@@ -1,8 +1,8 @@
 ; Exalted-UI Windows x86_64 Installer (Inno Setup 6)
-; Per-user install (no admin UAC prompt) with clean silent in-place auto-upgrades.
+; Per-user install (no admin UAC prompt) with clean previous-install removal and silent upgrades.
 
 #ifndef AppVersion
-  #define AppVersion "0.0.6"
+  #define AppVersion "0.0.7"
 #endif
 
 [Setup]
@@ -16,6 +16,8 @@ AppSupportURL=https://github.com/canarybuilds/Exalted-UI/issues
 AppUpdatesURL=https://github.com/canarybuilds/Exalted-UI/releases
 DefaultDirName={autopf}\Exalted-UI
 DefaultGroupName=Exalted-UI
+UsePreviousAppDir=yes
+DisableDirPage=auto
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64
@@ -29,7 +31,7 @@ UninstallDisplayName=Exalted-UI
 LicenseFile=..\..\LICENSE
 OutputDir=..\..\dist
 OutputBaseFilename=Exalted-UI-Setup-x86_64
-CloseApplications=yes
+CloseApplications=force
 CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
 
@@ -39,6 +41,22 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "Launch Exalted-UI automatically when Windows starts"; GroupDescription: "Startup:"; Flags: unchecked
+
+[InstallDelete]
+; Clear any stale runtime binaries, DLLs, temp files, or legacy folders before copying fresh files
+; (user config, hotkeys, saved searches, history, and Notes live in %APPDATA% / Documents and stay intact).
+Type: files; Name: "{app}\*.exe"
+Type: files; Name: "{app}\*.dll"
+Type: files; Name: "{app}\*.old"
+Type: files; Name: "{app}\*.tmp"
+Type: files; Name: "{app}\*.new"
+Type: files; Name: "{app}\README.md"
+Type: files; Name: "{app}\LICENSE"
+Type: files; Name: "{app}\CHANGELOG.md"
+Type: filesandordirs; Name: "{app}\etc"
+Type: filesandordirs; Name: "{app}\lib"
+Type: filesandordirs; Name: "{app}\share"
+Type: filesandordirs; Name: "{app}\bin"
 
 [Files]
 Source: "..\..\dist\Exalted-UI-windows-x86_64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -50,6 +68,95 @@ Name: "{autodesktop}\Exalted-UI"; Filename: "{app}\exalted-ui.exe"; Tasks: deskt
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Exalted-UI"; ValueData: """{app}\exalted-ui.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
+[UninstallDelete]
+Type: files; Name: "{app}\*.old"
+Type: files; Name: "{app}\*.tmp"
+Type: files; Name: "{app}\*.new"
+Type: files; Name: "{app}\*.log"
+
 [Run]
 Filename: "{app}\exalted-ui.exe"; Description: "{cm:LaunchProgram,Exalted-UI}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\exalted-ui.exe"; Flags: nowait skipifnotsilent
+
+[Code]
+const
+  EXALTED_UNINST_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B8F4C712-9D6E-4A3F-8E21-5C7B3E91A4F0}_is1';
+
+function IsSafeExaltedDir(const Dir: String): Boolean;
+var
+  CleanDir, Leaf: String;
+begin
+  CleanDir := RemoveBackslashUnlessRoot(Trim(Dir));
+  Leaf := ExtractFileName(CleanDir);
+  Result := (CleanDir <> '') and (CompareText(Leaf, 'Exalted-UI') = 0);
+end;
+
+procedure StopRunningExaltedUI();
+var
+  ResultCode: Integer;
+begin
+  // Force-stop any running Exalted-UI instance so Windows releases all .exe and .dll locks cleanly.
+  Exec(
+    ExpandConstant('{sys}\taskkill.exe'),
+    '/F /T /IM exalted-ui.exe',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  );
+  Sleep(350);
+end;
+
+procedure CleanPreviousInstallForRoot(RootKey: Integer);
+var
+  UninstallStr, UninstallExe, PrevDir: String;
+  ResultCode: Integer;
+begin
+  PrevDir := '';
+  RegQueryStringValue(RootKey, EXALTED_UNINST_KEY, 'InstallLocation', PrevDir);
+
+  if RegQueryStringValue(RootKey, EXALTED_UNINST_KEY, 'UninstallString', UninstallStr) then
+  begin
+    UninstallExe := RemoveQuotes(Trim(UninstallStr));
+    if (UninstallExe <> '') and FileExists(UninstallExe) then
+    begin
+      Exec(
+        UninstallExe,
+        '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS',
+        '',
+        SW_HIDE,
+        ewWaitUntilTerminated,
+        ResultCode
+      );
+      Sleep(400);
+    end;
+  end;
+
+  if (PrevDir <> '') and DirExists(PrevDir) and IsSafeExaltedDir(PrevDir) then
+  begin
+    DelTree(PrevDir, False, True, True);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  TargetDir: String;
+begin
+  StopRunningExaltedUI();
+  CleanPreviousInstallForRoot(HKCU);
+  CleanPreviousInstallForRoot(HKLM);
+  // Stop once more in case a relaunched instance appeared, then clear any leftover files in {app}.
+  StopRunningExaltedUI();
+  TargetDir := ExpandConstant('{app}');
+  if DirExists(TargetDir) and IsSafeExaltedDir(TargetDir) then
+  begin
+    DelTree(TargetDir, False, True, True);
+  end;
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopRunningExaltedUI();
+  Result := True;
+end;

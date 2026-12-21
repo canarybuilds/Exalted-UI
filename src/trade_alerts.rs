@@ -1416,6 +1416,7 @@ struct DealWindow {
     custom_size: Option<(i32, i32)>,
     reply_draft: String,
     reply_focused: bool,
+    reply_selected_all: bool,
     cursor_visible: bool,
     last_cursor_blink: Instant,
     scroll_from_bottom: f64,
@@ -1509,6 +1510,7 @@ impl TradeOverlayRuntime {
                     | EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
                     | EventMask::POINTER_MOTION
+                    | EventMask::ENTER_WINDOW
                     | EventMask::LEAVE_WINDOW
                     | EventMask::KEY_PRESS
                     | EventMask::FOCUS_CHANGE,
@@ -1550,6 +1552,7 @@ impl TradeOverlayRuntime {
             custom_size: None,
             reply_draft: String::new(),
             reply_focused: false,
+            reply_selected_all: false,
             cursor_visible: true,
             last_cursor_blink: Instant::now(),
             scroll_from_bottom: 0.0,
@@ -1829,6 +1832,7 @@ impl TradeOverlayRuntime {
             &deal,
             &dw.reply_draft,
             dw.reply_focused,
+            dw.reply_selected_all,
             dw.cursor_visible,
             dw.scroll_from_bottom,
             dw.win_w,
@@ -1886,6 +1890,7 @@ impl TradeOverlayRuntime {
                 let m = dw.reply_draft.trim().to_string();
                 dw.reply_draft.clear();
                 dw.reply_focused = false;
+                dw.reply_selected_all = false;
                 dw.scroll_from_bottom = 0.0;
                 m
             }
@@ -1905,7 +1910,7 @@ impl TradeOverlayRuntime {
         });
     }
 
-    fn handle_keypress(&mut self, deal_id: u64, keysym: u32) {
+    fn handle_keypress(&mut self, deal_id: u64, keysym: u32, ctrl: bool) {
         let is_min = self
             .book
             .deal_by_id(deal_id)
@@ -1924,26 +1929,61 @@ impl TradeOverlayRuntime {
         }
         const XK_ESCAPE: u32 = 0xff1b;
         const XK_BACKSPACE: u32 = 0xff08;
+        const XK_DELETE: u32 = 0xffff;
         const XK_RETURN: u32 = 0xff0d;
         const XK_KP_ENTER: u32 = 0xff8d;
+        const XK_HOME: u32 = 0xff50;
+        const XK_LEFT: u32 = 0xff51;
+        const XK_RIGHT: u32 = 0xff53;
+        const XK_END: u32 = 0xff57;
+
+        if ctrl {
+            let low = (keysym as u8).to_ascii_lowercase();
+            if low == b'a' {
+                if let Some(dw) = self.windows.get_mut(&deal_id) {
+                    dw.reply_selected_all = !dw.reply_draft.is_empty();
+                    dw.cursor_visible = true;
+                    dw.last_cursor_blink = Instant::now();
+                }
+                self.sync_and_redraw_all();
+            }
+            return;
+        }
 
         if keysym == XK_ESCAPE {
             if let Some(dw) = self.windows.get_mut(&deal_id) {
                 dw.reply_focused = false;
+                dw.reply_selected_all = false;
             }
             self.focus_game_window();
             self.sync_and_redraw_all();
+        } else if matches!(keysym, XK_LEFT | XK_RIGHT | XK_HOME | XK_END) {
+            if let Some(dw) = self.windows.get_mut(&deal_id) {
+                dw.reply_selected_all = false;
+                dw.cursor_visible = true;
+                dw.last_cursor_blink = Instant::now();
+            }
+            self.sync_and_redraw_all();
         } else if keysym == XK_RETURN || keysym == XK_KP_ENTER {
             self.send_reply_draft(deal_id);
-        } else if keysym == XK_BACKSPACE {
+        } else if keysym == XK_BACKSPACE || keysym == XK_DELETE {
             if let Some(dw) = self.windows.get_mut(&deal_id) {
-                dw.reply_draft.pop();
+                if dw.reply_selected_all {
+                    dw.reply_draft.clear();
+                    dw.reply_selected_all = false;
+                } else if keysym == XK_BACKSPACE {
+                    dw.reply_draft.pop();
+                }
                 dw.cursor_visible = true;
                 dw.last_cursor_blink = Instant::now();
             }
             self.sync_and_redraw_all();
         } else if (0x20..=0x7e).contains(&keysym) {
             if let Some(dw) = self.windows.get_mut(&deal_id) {
+                if dw.reply_selected_all {
+                    dw.reply_draft.clear();
+                    dw.reply_selected_all = false;
+                }
                 if dw.reply_draft.len() < 120 {
                     dw.reply_draft.push((keysym as u8) as char);
                     dw.cursor_visible = true;
@@ -2025,6 +2065,7 @@ impl TradeOverlayRuntime {
                     }
                     let target_win = self.windows.get_mut(&deal_id).map(|dw| {
                         dw.reply_focused = true;
+                        dw.reply_selected_all = false;
                         dw.cursor_visible = true;
                         dw.last_cursor_blink = Instant::now();
                         dw.win
@@ -2205,8 +2246,29 @@ impl TradeOverlayRuntime {
                             need_redraw = true;
                         }
                     }
+                    Event::EnterNotify(en) => {
+                        if let Some(did) = self.deal_id_for_window(en.event) {
+                            let is_game_focused = self
+                                .conn
+                                .get_input_focus()
+                                .ok()
+                                .and_then(|c| c.reply().ok())
+                                .map(|r| r.focus)
+                                .is_some_and(|f| {
+                                    self.anchor.is_some_and(|a| a.window as Window == f)
+                                });
+                            if is_game_focused {
+                                if let Some(w) = self.windows.get(&did).map(|dw| dw.win) {
+                                    self.grab_keyboard_focus(w);
+                                }
+                            }
+                        }
+                    }
                     Event::ButtonPress(bp) => {
                         if let Some(did) = self.deal_id_for_window(bp.event) {
+                            if let Some(w) = self.windows.get(&did).map(|dw| dw.win) {
+                                self.grab_keyboard_focus(w);
+                            }
                             let is_min = self
                                 .book
                                 .deal_by_id(did)
@@ -2287,10 +2349,12 @@ impl TradeOverlayRuntime {
                     }
                     Event::KeyPress(kp) => {
                         if let Some(did) = self.deal_id_for_window(kp.event) {
-                            let shift = (u16::from(kp.state) & 1) != 0;
+                            let st = u16::from(kp.state);
+                            let shift = (st & 1) != 0;
+                            let ctrl = (st & 4) != 0;
                             if let Some(&(plain, shifted)) = self.keymap.get(&kp.detail) {
                                 let sym = if shift && shifted != 0 { shifted } else { plain };
-                                self.handle_keypress(did, sym);
+                                self.handle_keypress(did, sym, ctrl);
                             }
                         }
                     }
@@ -2585,6 +2649,7 @@ fn render_trade_surface(
     deal: &TradeDeal,
     reply_draft: &str,
     reply_focused: bool,
+    reply_selected_all: bool,
     cursor_visible: bool,
     scroll_from_bottom: f64,
     width: i32,
@@ -3068,12 +3133,23 @@ fn render_trade_surface(
             lay.set_height(-1);
             lay.set_text(reply_draft);
             let (tw, _) = lay.pixel_size();
+            if reply_selected_all {
+                let sw = (tw as f64 + 4.0).min(text_max_w);
+                rounded_rect(&cr, text_x - 2.0, y + 3.5, sw, inp_h - 7.0, 2.0);
+                cr.set_source_rgba(
+                    pal.accent.0,
+                    pal.accent.1,
+                    pal.accent.2,
+                    if pal.is_dark() { 0.45 } else { 0.26 },
+                );
+                cr.fill()?;
+            }
             cr.move_to(text_x, y + 4.5);
             cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 1.0);
             pangocairo::functions::show_layout(&cr, &lay);
             caret_x = (text_x + tw as f64 + 1.5).min(pad + inp_w - 6.0);
         }
-        if cursor_visible {
+        if cursor_visible && !reply_selected_all {
             cr.set_source_rgba(pal.accent_strong.0, pal.accent_strong.1, pal.accent_strong.2, 1.0);
             cr.set_line_width(1.5);
             cr.move_to(caret_x, y + 4.5);
@@ -3618,6 +3694,7 @@ mod windows_trade_overlay {
         custom_size: Option<(i32, i32)>,
         reply_draft: String,
         reply_focused: bool,
+        reply_selected_all: bool,
         cursor_visible: bool,
         last_cursor_blink: Instant,
         scroll_from_bottom: f64,
@@ -3721,6 +3798,7 @@ mod windows_trade_overlay {
                             custom_size: None,
                             reply_draft: String::new(),
                             reply_focused: false,
+                            reply_selected_all: false,
                             cursor_visible: true,
                             last_cursor_blink: Instant::now(),
                             scroll_from_bottom: 0.0,
@@ -3798,6 +3876,7 @@ mod windows_trade_overlay {
                     &deal,
                     &dw.reply_draft,
                     dw.reply_focused,
+                    dw.reply_selected_all,
                     dw.cursor_visible,
                     dw.scroll_from_bottom,
                     desired_w,
@@ -3834,6 +3913,7 @@ mod windows_trade_overlay {
                     let m = dw.reply_draft.trim().to_string();
                     dw.reply_draft.clear();
                     dw.reply_focused = false;
+                    dw.reply_selected_all = false;
                     dw.scroll_from_bottom = 0.0;
                     m
                 }
@@ -3853,7 +3933,7 @@ mod windows_trade_overlay {
             });
         }
 
-        fn handle_keypress(&mut self, deal_id: u64, keysym: u32) {
+        fn handle_keypress(&mut self, deal_id: u64, keysym: u32, ctrl: bool) {
             let is_min = self
                 .book
                 .deal_by_id(deal_id)
@@ -3870,23 +3950,52 @@ mod windows_trade_overlay {
             if !focused {
                 return;
             }
+            if ctrl {
+                let low = (keysym as u8).to_ascii_lowercase();
+                if low == b'a' {
+                    if let Some(dw) = self.windows.get_mut(&deal_id) {
+                        dw.reply_selected_all = !dw.reply_draft.is_empty();
+                        dw.cursor_visible = true;
+                        dw.last_cursor_blink = Instant::now();
+                    }
+                    self.sync_and_redraw_all();
+                }
+                return;
+            }
             if keysym == 0xff1b {
                 if let Some(dw) = self.windows.get_mut(&deal_id) {
                     dw.reply_focused = false;
+                    dw.reply_selected_all = false;
                 }
                 self.focus_game_window();
                 self.sync_and_redraw_all();
+            } else if matches!(keysym, 0xff50 | 0xff51 | 0xff53 | 0xff57) {
+                if let Some(dw) = self.windows.get_mut(&deal_id) {
+                    dw.reply_selected_all = false;
+                    dw.cursor_visible = true;
+                    dw.last_cursor_blink = Instant::now();
+                }
+                self.sync_and_redraw_all();
             } else if keysym == 0xff0d {
                 self.send_reply_draft(deal_id);
-            } else if keysym == 0xff08 {
+            } else if keysym == 0xff08 || keysym == 0xffff {
                 if let Some(dw) = self.windows.get_mut(&deal_id) {
-                    dw.reply_draft.pop();
+                    if dw.reply_selected_all {
+                        dw.reply_draft.clear();
+                        dw.reply_selected_all = false;
+                    } else if keysym == 0xff08 {
+                        dw.reply_draft.pop();
+                    }
                     dw.cursor_visible = true;
                     dw.last_cursor_blink = Instant::now();
                 }
                 self.sync_and_redraw_all();
             } else if (0x20..=0x7e).contains(&keysym) {
                 if let Some(dw) = self.windows.get_mut(&deal_id) {
+                    if dw.reply_selected_all {
+                        dw.reply_draft.clear();
+                        dw.reply_selected_all = false;
+                    }
                     if dw.reply_draft.len() < 120 {
                         dw.reply_draft.push((keysym as u8) as char);
                         dw.cursor_visible = true;
@@ -4132,6 +4241,7 @@ mod windows_trade_overlay {
                             y,
                             root_x,
                             root_y,
+                            ..
                         } => {
                             self.handle_button_press(did, x as f64, y as f64, root_x, root_y);
                         }
@@ -4256,10 +4366,10 @@ mod windows_trade_overlay {
                                 }
                             }
                         }
-                        Win32Event::KeySym { keysym, .. } => {
-                            self.handle_keypress(did, keysym);
+                        Win32Event::KeySym { keysym, ctrl, .. } => {
+                            self.handle_keypress(did, keysym, ctrl);
                         }
-                        Win32Event::RawKeyDown { .. } => {}
+                        _ => {}
                     }
                 }
 
@@ -4465,6 +4575,7 @@ mod tests {
                 &book.deals[0],
                 "",
                 false,
+                false,
                 true,
                 0.0,
                 w1,
@@ -4493,6 +4604,7 @@ mod tests {
                 &book.deals[1],
                 "",
                 true,
+                false,
                 true,
                 0.0,
                 wb,
@@ -4551,6 +4663,7 @@ mod tests {
                 &book.deals[1],
                 "",
                 false,
+                false,
                 true,
                 40.0,
                 ws,
@@ -4604,6 +4717,7 @@ mod tests {
                     &ps,
                     deal,
                     "",
+                    false,
                     false,
                     true,
                     0.0,

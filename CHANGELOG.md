@@ -4,6 +4,24 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.7] - 2026-12-22
+
+### Added
+- **Full Desktop Text Editor for My Notes:** Upgraded **My Notes** with real cursor navigation (**Arrow keys** with preserved column memory, **Home / End**, **Page Up / Page Down**, **Ctrl + Left / Right** word jumps, **Ctrl + Home / End**), selection (**Shift + Arrows / Home / End / Page Up / Page Down**, **Ctrl + A**, click & drag, **Shift + Click**, double-click word select, triple-click line select), clipboard & history (**Ctrl + C**, **Ctrl + X**, **Ctrl + V** across Notes and search inputs, **Ctrl + Z** undo, **Ctrl + Y** / **Ctrl + Shift + Z** redo), **Ctrl + Backspace / Delete**, **Tab / Shift + Tab** multi-line indent/unindent, pixel-accurate multi-line highlighting, blinking vertical caret, and a live line/column/selection status bar.
+- **Taskbar Entry & Minimize to System Tray (Windows & Linux):** Shows a real taskbar entry with the Exalted-UI icon while running, adds a quick **Tray** button in the top bar plus a **Minimize: Taskbar | System Tray** preference in **Settings → General**, and supports left-click restore and a native tray right-click menu.
+- **Single-Instance Guard:** Prevents duplicate Exalted-UI instances from launching simultaneously on both Windows and Linux; starting a second copy cleanly brings the running overlay forward instead.
+- **Clean Previous-Install Cleanup:** The Windows `.exe` installer and Linux install script stop any running instance and wipe old install binaries and stale update caches before installing (while preserving your settings, hotkeys, run history, and drive-backed notes).
+- **Rich Gems & Skills Breakdown in Info (`Gems / Skills`):** Displays exact uncut gem type & tier (Uncut Skill / Spirit / Support Gem), character level requirements, granted skill sources (Jewels, Unique items, Ascendancy/Passives), mechanics (mana/spirit/cast time/crit), attribute requirements, and tags.
+- **Dedicated Tutorial Page on the Website:** Added a step-by-step interactive **Tutorial** page (`docs/tutorial.html`) and refreshed dark & light screenshots across the project site.
+
+### Changed
+- **Minimalist Market Search:** Focused the **Market → Search** screen on a clean centered search bar with 4 basic options and a tucked **▸ Advanced Filters** toggle; **Recent Market Searches** and **Saved Searches** now live exclusively in the **History** tab.
+- **Info Tab Details Layout:** Moved the **Where to Find** source card cleanly below **Stats & Effects** so item/gem stats are always readable first.
+
+### Fixed
+- **Window Click-Blocking Over Path of Exile 2:** Clicking anywhere inside an open Exalted-UI window (left, right, middle, or side clicks) now properly absorbs input and focuses the overlay instead of clicking items or ground inside the game behind it.
+- **`Ctrl + A` Select All Across All Inputs:** Selecting all text with visual highlight and instant replace/copy/cut/paste now works across Info Search, Market Search, Stat Filters, Numeric boxes, Notes, and Trade Chat reply boxes.
+
 ## [0.0.6] - 2026-12-22
 
 ### Changed

@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tutorial — Exalted-UI for Path of Exile 2</title>
+  <meta name="description" content="Step-by-step guide to installing and using Exalted-UI for Path of Exile 2: price checks, live market search, item drop database, trade chat, dungeon run tracking, and custom shortcuts." />
+  <link rel="icon" type="image/png" href="icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="index.html">
+        <img src="icon.png" alt="Exalted-UI icon" width="24" height="24" />
+        <span class="brand-name">Exalted-UI</span>
+        <span class="brand-ver">0.0.7</span>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <a href="index.html">Home</a>
+        <a class="nav-active" href="tutorial.html" aria-current="page">Tutorial</a>
+        <a href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">GitHub</a>
+        <button class="theme-toggle" id="themeToggle" type="button" aria-label="Switch color theme">Light</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="guide-hero">
+      <h1>Getting started with Exalted-UI</h1>
+      <p class="lead">
+        A practical walkthrough covering game setup, price checking, browser-free market searches, item drop lookups, trade chat, dungeon run tracking, and shortcut customization.
+      </p>
+    </section>
+
+    <div class="guide-layout">
+      <aside class="guide-toc" aria-label="Tutorial contents">
+        <p class="guide-toc-label">Contents</p>
+        <ol class="guide-toc-list">
+          <li><a href="#setup"><span class="guide-toc-num">01</span><span>Install &amp; game setup</span></a></li>
+          <li><a href="#price-check"><span class="guide-toc-num">02</span><span>Price checking</span></a></li>
+          <li><a href="#market"><span class="guide-toc-num">03</span><span>Live market search</span></a></li>
+          <li><a href="#info-db"><span class="guide-toc-num">04</span><span>Item info &amp; Waystones</span></a></li>
+          <li><a href="#trade-chat"><span class="guide-toc-num">05</span><span>Trade chat windows</span></a></li>
+          <li><a href="#runs"><span class="guide-toc-num">06</span><span>Dungeon run tracker</span></a></li>
+          <li><a href="#campaign-hud"><span class="guide-toc-num">07</span><span>Campaign, notes &amp; HUD</span></a></li>
+          <li><a href="#shortcuts-updates"><span class="guide-toc-num">08</span><span>Shortcuts, gear diff &amp; updates</span></a></li>
+          <li><a href="#troubleshooting"><span class="guide-toc-num">09</span><span>Troubleshooting</span></a></li>
+        </ol>
+      </aside>
+
+      <div class="guide-content">
+        <section class="guide-section" id="setup">
+          <div class="guide-head">
+            <span class="guide-step">01</span>
+            <h2>Install &amp; game setup</h2>
+          </div>
+          <p>Exalted-UI draws over Path of Exile 2 using native Windows (Win32) or Linux (X11) windows. Before launching, make sure the game is not locked in Exclusive Fullscreen.</p>
+          <ol class="guide-steps">
+            <li><strong>Set Path of Exile 2 display mode:</strong> In-game, open <strong>Options → Graphics</strong> and select <strong>Windowed Fullscreen</strong> (recommended) or <strong>Windowed</strong>.</li>
+            <li><strong>Install on Windows:</strong> Download <code>Exalted-UI-Setup-x86_64.exe</code> from <a class="text-link" href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">GitHub Releases</a> and run it. If an earlier version is installed, the installer closes it and clears old files automatically while keeping your config, custom shortcuts, saved searches, and notes.</li>
+            <li><strong>Install on Linux:</strong> Download <code>exalted-ui-linux-x86_64.tar.gz</code>, extract it, and run <code>./install.sh</code>. It stops any running copy, cleans old files, and installs the binary and desktop icon cleanly.</li>
+            <li><strong>Open or hide anytime:</strong> Exalted-UI adds an icon to your taskbar while running without stealing focus from the game. Click the taskbar icon or press <kbd>Shift</kbd> + <kbd>Space</kbd> to toggle the main window. Click <strong>Tray</strong> in the top-right corner (or switch <strong>Minimize → System Tray</strong> in Settings) to tuck it into the system tray.</li>
+          </ol>
+          <div class="guide-note">
+            <strong>Single-instance protection:</strong> Only one copy of Exalted-UI runs at a time. Launching the shortcut again simply brings up your existing window. On Windows, run Path of Exile 2 normally (not as Administrator) so global shortcuts are never blocked by Windows privilege isolation.
+          </div>
+        </section>
+
+        <section class="guide-section" id="price-check">
+          <div class="guide-head">
+            <span class="guide-step">02</span>
+            <h2>Price checking items</h2>
+          </div>
+          <p>Check the live market value of any item in your inventory, stash, or trade window without leaving the game.</p>
+          <ol class="guide-steps">
+            <li><strong>Hover and trigger:</strong> Hover over an item in Path of Exile 2 and press <kbd>Ctrl</kbd> + <kbd>D</kbd> (or <kbd>LB</kbd> + <kbd>D-Pad Up</kbd> on a controller).</li>
+            <li><strong>Read the estimate:</strong> The top-right panel shows the 7-day market trend and an outlier-trimmed median estimate across <strong>Buyout + Online</strong> listings, along with green/gray online dots and an <strong>Online Only</strong> toggle.</li>
+            <li><strong>Tune stat filters:</strong> Toggle individual modifier checkboxes on the left, adjust minimum rolls with <strong>- / +</strong>, switch between <strong>Smart / Strict / Base</strong> presets, or click <strong>+ Add</strong> to search any of the 4,053+ official PoE2 stats.</li>
+            <li><strong>Simulate Quality &amp; Augments:</strong> Toggle <strong>Q20%</strong> or click <strong>+ Add Slots</strong> to preview Runes and Soul Cores before spending currency.</li>
+            <li><strong>Inspect any listing:</strong> Click a seller row to view full mods, compare against your equipped gear, or click <strong>Whisper Seller</strong> directly in-game.</li>
+          </ol>
+          <figure class="guide-figure">
+            <div class="stage">
+              <div class="stage-canvas">
+                <img data-shot="price-check.png" src="images/price-check.png" width="760" height="560" loading="lazy" alt="Exalted-UI Price Check tab showing stat filters, 7-day trend graph, and live Trade2 listings" />
+              </div>
+            </div>
+            <figcaption>Price Check view with stat filters, 7-day price trend, online status dots, and lazy-loaded listings.</figcaption>
+          </figure>
+        </section>
+
+        <section class="guide-section" id="market">
+          <div class="guide-head">
+            <span class="guide-step">03</span>
+            <h2>Searching the live PoE2 market</h2>
+          </div>
+          <p>Search live Trade2 listings, compare upgrades against your equipped items, and message sellers without alt-tabbing to a web browser.</p>
+          <ol class="guide-steps">
+            <li><strong>Open Market:</strong> Press <kbd>Ctrl</kbd> + <kbd>S</kbd> (or <kbd>LB</kbd> + <kbd>D-Pad Down</kbd>) or click the <strong>Market</strong> tab.</li>
+            <li><strong>Quick search:</strong> Type an item or unique name (for example <code>Pragmatism</code>) in the centered search bar, optionally adjust <strong>Category</strong>, <strong>Rarity</strong>, <strong>Max Price</strong>, or <strong>Buyout + Online / Instant Buyout</strong>, and click <strong>Search</strong>.</li>
+            <li><strong>Deep filtering when you need it:</strong> Click <strong>▸ Advanced Filters</strong> to reveal Weapon DPS, Armour/Evasion/ES, Item Level, Sockets, Required Level (or <strong>My Lv</strong>), Corrupted status, Sort order, and all 4,053+ official PoE2 modifiers plus quick-add buttons.</li>
+            <li><strong>Browse results &amp; whisper:</strong> Click any result to inspect its artwork, exact modifiers, equipped gear diff, and seller status. Click <strong>Whisper Seller (In-Game)</strong> to send the buy whisper directly into PoE2 chat.</li>
+            <li><strong>History &amp; Saved Searches:</strong> Switch to the <strong>History</strong> sub-tab to re-run past searches or manage bookmarked searches.</li>
+          </ol>
+          <div class="guide-grid-2">
+            <figure class="guide-figure">
+              <div class="stage">
+                <div class="stage-canvas">
+                  <img data-shot="market-home.png" src="images/market-home.png" width="760" height="560" loading="lazy" alt="Exalted-UI minimal Market Search screen with centered search bar, basic options, and Advanced Filters toggle" />
+                </div>
+              </div>
+              <figcaption>Default Market search: clean search bar, four core options, and one-click Advanced Filters.</figcaption>
+            </figure>
+            <figure class="guide-figure">
+              <div class="stage">
+                <div class="stage-canvas">
+                  <img data-shot="market-search.png" src="images/market-search.png" width="760" height="560" loading="lazy" alt="Exalted-UI Market Results with seller list, item artwork beside stats, and whisper button" />
+                </div>
+              </div>
+              <figcaption>Market results with item artwork beside stats, seller status, and direct in-game whisper.</figcaption>
+            </figure>
+          </div>
+        </section>
+
+        <section class="guide-section" id="info-db">
+          <div class="guide-head">
+            <span class="guide-step">04</span>
+            <h2>Item drop database &amp; Waystone checker</h2>
+          </div>
+          <p>Look up where uniques, quest items, gems, or currency drop—or inspect Waystones for Hardcore danger mods.</p>
+          <ol class="guide-steps">
+            <li><strong>Inspect a hovered item or Waystone:</strong> Hover it in Path of Exile 2 and press <kbd>Ctrl</kbd> + <kbd>W</kbd> (or <kbd>LB</kbd> + <kbd>D-Pad Right</kbd>).</li>
+            <li><strong>Search the database directly:</strong> Open the <strong>Info</strong> tab, type an item, gem, skill, quest, boss, or monster name, and filter by <strong>Unique</strong>, <strong>Quest</strong>, <strong>Boss / Mob</strong>, <strong>Gems / Skills</strong>, or <strong>Currency</strong>.</li>
+            <li><strong>Read stats, gem levels &amp; drop sources:</strong> Gems show a clean spec box with their exact uncut gem level or Support tier, required character level, Spirit reservation or cost multiplier, weapon requirements, and tags. Granted skills clearly show whether they come from a Jewel, Unique item, base weapon, or Ascendancy, with <strong>Stats &amp; Effects</strong> above the <strong>Where to Find</strong> box.</li>
+            <li><strong>Hardcore Waystones:</strong> When checking a Waystone, deadly and caution mods are flagged first. Click any modifier to customize its warning level, and use the generated stash regex to highlight safe maps.</li>
+          </ol>
+          <figure class="guide-figure">
+            <div class="stage">
+              <div class="stage-canvas">
+                <img data-shot="info-database.png" src="images/info-database.png" width="760" height="560" loading="lazy" alt="Exalted-UI Info Database showing Ingenuity stats and effects above the Where to Find boss drop box" />
+              </div>
+            </div>
+            <figcaption>Info Database showing Stats &amp; Effects on top and Where to Find drop details cleanly underneath.</figcaption>
+          </figure>
+        </section>
+
+        <section class="guide-section" id="trade-chat">
+          <div class="guide-head">
+            <span class="guide-step">05</span>
+            <h2>Trade-only floating chat windows</h2>
+          </div>
+          <p>Never miss a buyer or seller whisper buried under global chat while mapping or leveling.</p>
+          <ol class="guide-steps">
+            <li><strong>Strict trade filtering:</strong> Exalted-UI watches your local <code>Client.txt</code> and surfaces only trade whispers—global, trade channel, local, and unrelated chatter are ignored.</li>
+            <li><strong>Independent per-player windows:</strong> Each buyer or seller opens in its own compact window showing online/AFK status, item &amp; price, stash tab location, and formatted chat history.</li>
+            <li><strong>One-click actions &amp; reply bar:</strong> Use <strong>Invite</strong>, <strong>Trade</strong>, <strong>Thanks</strong>, or <strong>Kick</strong>, or type a reply directly in the window to send it through in-game chat.</li>
+            <li><strong>Minimize to stacked pills:</strong> Minimize active trades into small corner pills displaying the player name, buy/sell badge, online dot, and unread count.</li>
+          </ol>
+          <figure class="guide-figure">
+            <div class="stage">
+              <div class="stage-canvas">
+                <img data-shot="trade-chat.png" src="images/trade-chat.png" width="760" height="560" loading="lazy" alt="Exalted-UI floating trade chat window with buyer details, whisper history, and quick action buttons" />
+              </div>
+            </div>
+            <figcaption>Floating trade chat window for a single trade deal with quick actions and reply bar.</figcaption>
+          </figure>
+        </section>
+
+        <section class="guide-section" id="runs">
+          <div class="guide-head">
+            <span class="guide-step">06</span>
+            <h2>Automatic dungeon run tracker</h2>
+          </div>
+          <p>Measure which maps and zones actually earn the best currency, fastest clears, and highest XP per hour.</p>
+          <ol class="guide-steps">
+            <li><strong>Automatic timing:</strong> Leave <strong>Auto-Detect</strong> on. Entering a combat zone or endgame map starts the timer automatically; portaling to town or hideout pauses it; returning to the same portal resumes the run.</li>
+            <li><strong>Manual control anytime:</strong> Press <kbd>F7</kbd> (or <kbd>LB</kbd> + <kbd>D-Pad Left</kbd>) to start or pause manually, and <kbd>F8</kbd> (or <kbd>LB</kbd> + <kbd>Select</kbd>) to end and save the run.</li>
+            <li><strong>Log drops effortlessly:</strong> Click quick currency buttons to record drops, or leave <strong>Auto-log price-checked drops</strong> enabled so valuable items you price-check are added to the run automatically.</li>
+            <li><strong>Compare zones in Rankings:</strong> Open the <strong>Rankings</strong> sub-tab to sort zones by <strong>Value / hr</strong>, <strong>Fastest</strong>, <strong>Best XP</strong>, or <strong>Total Loot</strong>.</li>
+          </ol>
+          <figure class="guide-figure">
+            <div class="stage">
+              <div class="stage-canvas">
+                <img data-shot="runs-live.png" src="images/runs-live.png" width="760" height="560" loading="lazy" alt="Exalted-UI Live Run tracker with timer, XP multiplier, Waystone bonuses, and quick loot logger" />
+              </div>
+            </div>
+            <figcaption>Live Run view tracking clear time, XP safe-zone efficiency, Waystone mods, and loot value per hour.</figcaption>
+          </figure>
+        </section>
+
+        <section class="guide-section" id="campaign-hud">
+          <div class="guide-head">
+            <span class="guide-step">07</span>
+            <h2>Campaign rewards, notes &amp; pinned HUD</h2>
+          </div>
+          <div class="guide-grid-2">
+            <div class="guide-card">
+              <h3>Campaign Rewards &amp; Notes</h3>
+              <p>Open <strong>Campaign &amp; Notes</strong> for the complete Act 1–4 and Interludes permanent reward checklist (Passives, Spirit, Resistances, Life, and Charm Slot). Switch to <strong>My Notes</strong> and click <strong>Edit</strong> to jot build reminders—notes save as plain text directly on your drive and stay read-only unless editing so they never steal focus.</p>
+            </div>
+            <div class="guide-card">
+              <h3>Pinned Overlay HUD</h3>
+              <p>In <strong>Settings → General</strong>, toggle <strong>Floating Bar</strong>, <strong>XP</strong>, <strong>Runs</strong>, <strong>Notes</strong>, <strong>Rewards</strong>, or <strong>Trade Chat</strong>. Drag the HUD bar anywhere on screen, adjust its <strong>opacity slider</strong>, collapse expandable panels, or click the hide arrow to slide the bar up into a small corner chevron.</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="guide-section" id="shortcuts-updates">
+          <div class="guide-head">
+            <span class="guide-step">08</span>
+            <h2>Custom shortcuts, gear comparison &amp; updates</h2>
+          </div>
+          <ol class="guide-steps">
+            <li><strong>Rebind any shortcut live:</strong> Open <strong>Settings → General</strong>, click any keycap under <strong>Keyboard Shortcuts</strong>, and press your preferred key combination. Press <kbd>Backspace</kbd> to unbind or <strong>Reset Defaults</strong> to restore original keys. Changes apply immediately with no restart.</li>
+            <li><strong>Compare gear against equipped items:</strong> Hover your currently equipped item in PoE2 and press <kbd>F10</kbd> (or <kbd>LB</kbd> + <kbd>Hold L3</kbd>) to save a snapshot for that slot. Hover any new drop, vendor item, or stash piece and press <kbd>F9</kbd> (or <kbd>Hold L3</kbd>) for a clear gain/loss stat breakdown.</li>
+            <li><strong>Taskbar or System Tray:</strong> Under <strong>Settings → General → Minimize</strong>, choose <strong>Taskbar</strong> (default) to keep Exalted-UI in the taskbar when hidden, or <strong>System Tray</strong> to hide it into the notification tray automatically.</li>
+            <li><strong>Silent verified updates:</strong> When a new release ships, Exalted-UI downloads and SHA-256 verifies it quietly in the background without interrupting gameplay. A small green <strong>Refresh</strong> icon appears in the top bar—click it whenever you are ready to restart and apply (toggleable in <strong>Settings → About</strong>).</li>
+          </ol>
+          <figure class="guide-figure">
+            <div class="stage">
+              <div class="stage-canvas">
+                <img data-shot="settings.png" src="images/settings.png" width="760" height="560" loading="lazy" alt="Exalted-UI Settings General tab showing League, Theme, Currency, Minimize to Taskbar or System Tray, Pinned Widgets, and live-rebindable Keyboard Shortcuts" />
+              </div>
+            </div>
+            <figcaption>Settings → General: league, light/dark theme, taskbar vs. system tray minimizing, pinned widgets, and live shortcut rebinding.</figcaption>
+          </figure>
+        </section>
+
+        <section class="guide-section" id="troubleshooting">
+          <div class="guide-head">
+            <span class="guide-step">09</span>
+            <h2>Troubleshooting</h2>
+          </div>
+          <div class="guide-faq">
+            <div class="guide-faq-item">
+              <h3>The overlay does not appear on top of Path of Exile 2</h3>
+              <p>Open Path of Exile 2 <strong>Options → Graphics</strong> and switch from Exclusive Fullscreen to <strong>Windowed Fullscreen</strong> or <strong>Windowed</strong>.</p>
+            </div>
+            <div class="guide-faq-item">
+              <h3>Ctrl + D does not trigger on Windows</h3>
+              <p>Make sure Path of Exile 2 is not running as Administrator (Windows blocks global shortcuts from non-admin apps when the focused game is elevated). If another overlay or tool uses <kbd>Ctrl</kbd> + <kbd>D</kbd>, rebind Price Check to any free key in <strong>Settings → General</strong>.</p>
+            </div>
+            <div class="guide-faq-item">
+              <h3>Windows SmartScreen warns on first launch</h3>
+              <p>Exalted-UI is a free, open-source community release without a paid commercial code-signing certificate yet. Verify the SHA-256 checksum on GitHub Releases if you wish, then click <strong>More info → Run anyway</strong>.</p>
+            </div>
+            <div class="guide-faq-item">
+              <h3>Where do I report a bug or suggest a feature?</h3>
+              <p>Click <strong>Report Bug</strong> or <strong>Feature Request</strong> in <strong>Settings → About</strong>, or open an issue directly on <a class="text-link" href="https://github.com/canarybuilds/Exalted-UI/issues" target="_blank" rel="noopener">GitHub Issues</a>.</p>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <div class="footer-meta">
+        <span>Exalted-UI 0.0.7 · MIT License</span>
+        <span class="footer-legal">Path of Exile 2 is a registered trademark of Grinding Gear Games. Independent community tool.</span>
+      </div>
+      <div class="footer-links">
+        <a href="index.html">Home</a>
+        <a href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/canarybuilds/Exalted-UI/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
+        <a href="https://github.com/canarybuilds/Exalted-UI/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const root = document.documentElement;
+    const themeBtn = document.getElementById('themeToggle');
+    const shots = Array.from(document.querySelectorAll('img[data-shot]'));
+
+    try {
+      const saved = localStorage.getItem('exalted-ui-theme');
+      if (saved === 'light' || saved === 'dark') root.setAttribute('data-theme', saved);
+    } catch (_) {}
+
+    function syncTheme() {
+      const isLight = root.getAttribute('data-theme') === 'light';
+      themeBtn.textContent = isLight ? 'Dark' : 'Light';
+      const prefix = isLight ? 'images/light/' : 'images/';
+      shots.forEach(img => {
+        img.src = prefix + img.dataset.shot;
+      });
+    }
+
+    themeBtn.addEventListener('click', () => {
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      try { localStorage.setItem('exalted-ui-theme', next); } catch (_) {}
+      syncTheme();
+    });
+
+    syncTheme();
+  </script>
+</body>
+</html>

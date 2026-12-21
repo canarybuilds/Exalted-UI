@@ -506,6 +506,7 @@ pub fn stage_github_update_in_background(
         .join("exalted-ui")
         .join("updates");
     fs::create_dir_all(&cache_dir).map_err(|e| format!("Failed creating update cache dir: {e}"))?;
+    cleanup_update_cache_dir(&cache_dir, None);
     let download_path = cache_dir.join(format!("staged-{safe_ver}-{safe_asset}"));
 
     let agent = http_agent_builder()
@@ -556,6 +557,7 @@ pub fn apply_staged_update_and_restart(
 
     if staged.is_setup_installer {
         let mut cmd = Command::new(download_path);
+        cmd.env("EXALTED_UI_RESTARTING", "1");
         cmd.args([
             "/VERYSILENT",
             "/SUPPRESSMSGBOXES",
@@ -601,6 +603,7 @@ pub fn apply_staged_update_and_restart(
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(400));
         let _ = Command::new(&relaunch_exe)
+            .env("EXALTED_UI_RESTARTING", "1")
             .creation_flags(DETACHED_PROCESS)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -662,6 +665,7 @@ pub fn stage_github_update_in_background(
         .join("exalted-ui")
         .join("updates");
     fs::create_dir_all(&cache_dir).map_err(|e| format!("Failed creating update cache dir: {e}"))?;
+    cleanup_update_cache_dir(&cache_dir, None);
 
     let safe_ver = sanitize_filename_component(&info.version, "latest");
     let safe_asset = sanitize_filename_component(
@@ -798,6 +802,7 @@ pub fn apply_staged_update_and_restart(
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(350));
             let _ = Command::new(&current_exe)
+                .env("EXALTED_UI_RESTARTING", "1")
                 .args(&relaunch_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -849,6 +854,37 @@ fn find_extracted_binary(dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Best-effort startup cleanup of leftover `.old`/`.new` update files and old cached installers.
+pub fn cleanup_stale_update_artifacts() {
+    if let Ok(cur) = std::env::current_exe() {
+        let _ = fs::remove_file(cur.with_extension("old.exe"));
+        let _ = fs::remove_file(cur.with_extension("old"));
+        let _ = fs::remove_file(cur.with_extension("new"));
+    }
+    let cache_dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("exalted-ui")
+        .join("updates");
+    cleanup_update_cache_dir(&cache_dir, None);
+}
+
+fn cleanup_update_cache_dir(cache_dir: &Path, keep_path: Option<&Path>) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if keep_path.is_some_and(|k| k == p) {
+            continue;
+        }
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 /// RFC-3986 percent-encoding (zero external crate dependencies).

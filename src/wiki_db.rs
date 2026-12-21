@@ -40,7 +40,7 @@ impl InfoDbFilter {
             InfoDbFilter::Unique => "Unique",
             InfoDbFilter::Quest => "Quest",
             InfoDbFilter::BossOrMob => "Boss / Mob",
-            InfoDbFilter::Gems => "Gems",
+            InfoDbFilter::Gems => "Gems / Skills",
             InfoDbFilter::Currency => "Currency",
         }
     }
@@ -74,6 +74,8 @@ pub enum SourceCategory {
     MobOrBoss,
     Mechanic,
     GlobalDrop,
+    Gemcutting,
+    GrantedSkill,
     VendorOrSpecial,
 }
 
@@ -84,8 +86,67 @@ impl SourceCategory {
             SourceCategory::MobOrBoss => "MOB / BOSS",
             SourceCategory::Mechanic => "ACTIVITY",
             SourceCategory::GlobalDrop => "WORLD DROP",
+            SourceCategory::Gemcutting => "GEMCUTTING",
+            SourceCategory::GrantedSkill => "GRANTED SKILL",
             SourceCategory::VendorOrSpecial => "SPECIAL",
         }
+    }
+}
+
+/// Rich Path of Exile 2 gem & granted-skill details (uncut gem tier, character level, Spirit cost,
+/// support multiplier, weapon requirements, tags, and Jewel / Unique / Ascendancy sources).
+#[derive(Debug, Clone)]
+pub struct GemSkillDetails {
+    pub kind_label: String,
+    pub uncut_gem_requirement: Option<String>,
+    pub gem_tier: Option<u32>,
+    pub min_char_level: Option<u32>,
+    pub primary_attribute: Option<String>,
+    pub spirit_reservation: Option<u32>,
+    pub cost_multiplier: Option<u32>,
+    pub cast_time: Option<String>,
+    pub max_level: Option<u32>,
+    pub weapon_restriction: Option<String>,
+    pub tags: Vec<String>,
+    pub description: Option<String>,
+    pub skill_id: Option<String>,
+    pub granted_by: Vec<String>,
+}
+
+/// Official Path of Exile 2 Uncut Skill / Spirit Gem level → minimum character level required.
+pub fn poe2_skill_gem_char_level(uncut_level: u32) -> u32 {
+    match uncut_level {
+        0 | 1 => 1,
+        2 => 3,
+        3 => 6,
+        4 => 10,
+        5 => 14,
+        6 => 18,
+        7 => 22,
+        8 => 26,
+        9 => 31,
+        10 => 36,
+        11 => 41,
+        12 => 46,
+        13 => 52,
+        14 => 58,
+        15 => 64,
+        16 => 66,
+        17 => 72,
+        18 => 78,
+        19 => 84,
+        _ => 90,
+    }
+}
+
+pub fn poe2_support_gem_tier_note(tier: u32) -> &'static str {
+    match tier {
+        1 => "Tier 1 Uncut Support Gem (Act 1+)",
+        2 => "Tier 2 Uncut Support Gem (Act 2–3+)",
+        3 => "Tier 3 Uncut Support Gem (Act 3–4+)",
+        4 => "Tier 4 Uncut Support Gem (Endgame Maps)",
+        5 => "Tier 5 Uncut Support Gem (High-Tier Maps)",
+        _ => "Uncut Support Gem",
     }
 }
 
@@ -108,6 +169,63 @@ pub struct WikiDbEntry {
     pub wiki_url: String,
     pub poe2db_url: String,
     pub extra_notes: Option<String>,
+    pub skill_details: Option<GemSkillDetails>,
+}
+
+impl WikiDbEntry {
+    pub fn is_gem_or_skill(&self) -> bool {
+        self.skill_details.is_some()
+            || self.item_class.contains("Gem")
+            || self.item_class.contains("Skill")
+    }
+
+    /// Merge resolved Jewel / Unique / Weapon / Ascendancy / Passive sources into this skill entry.
+    pub fn apply_granted_sources(&mut self, sources: Vec<String>) {
+        if sources.is_empty() {
+            return;
+        }
+        let is_cuttable = self
+            .skill_details
+            .as_ref()
+            .and_then(|d| d.uncut_gem_requirement.as_ref())
+            .is_some();
+
+        if let Some(ref mut det) = self.skill_details {
+            for s in &sources {
+                if !det.granted_by.iter().any(|x| x == s) {
+                    det.granted_by.push(s.clone());
+                }
+            }
+        }
+
+        if is_cuttable {
+            let line = format!("Also granted by: {}", sources.join(" · "));
+            if !self.where_to_find.iter().any(|l| l == &line) {
+                self.where_to_find.push(line);
+            }
+        } else {
+            // Standalone / granted skill (not cut from an uncut gem): show exact sources prominently!
+            self.source_category = SourceCategory::GrantedSkill;
+            self.item_class = "Granted Skill".to_string();
+            if let Some(ref mut det) = self.skill_details {
+                det.kind_label = if det.kind_label.contains("Meta") {
+                    "Granted Meta Skill".to_string()
+                } else {
+                    "Granted Skill".to_string()
+                };
+            }
+            if let Some(first) = sources.first() {
+                self.source_short = first.clone();
+            }
+            let mut next_where = vec![
+                "Not a cuttable gem — granted directly by:".to_string(),
+            ];
+            for s in sources {
+                next_where.push(s);
+            }
+            self.where_to_find = next_where;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +241,7 @@ pub struct WikiDbClient {
     http: ureq::Agent,
     search_cache: HashMap<(String, InfoDbFilter), (Instant, WikiDbSearchResult)>,
     detail_cache: HashMap<String, (Instant, String)>,
+    skill_source_cache: HashMap<String, (Instant, Vec<String>)>,
 }
 
 impl WikiDbClient {
@@ -138,10 +257,49 @@ impl WikiDbClient {
             http,
             search_cache: HashMap::new(),
             detail_cache: HashMap::new(),
+            skill_source_cache: HashMap::new(),
         }
     }
 
-    /// Query the live `poe2wiki.net` Cargo items database by item name, base type, quest, mob, or boss!
+    fn cargo_query(
+        &self,
+        tables: &str,
+        join_on: Option<&str>,
+        fields: &str,
+        where_clause: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let mut url = format!(
+            "https://www.poe2wiki.net/w/api.php?action=cargoquery&tables={}&fields={}&where={}&limit={}&format=json",
+            url_encode(tables),
+            url_encode(fields),
+            url_encode(where_clause),
+            limit,
+        );
+        if let Some(j) = join_on {
+            url.push_str("&join_on=");
+            url.push_str(&url_encode(j));
+        }
+        let resp = self
+            .http
+            .get(&url)
+            .call()
+            .map_err(|e| anyhow!("Could not reach PoE2 Wiki database: {e}"))?;
+        let mut raw_body = Vec::with_capacity(32 * 1024);
+        resp.into_reader()
+            .take(2 * 1024 * 1024)
+            .read_to_end(&mut raw_body)
+            .map_err(|e| anyhow!("Failed reading PoE2 Wiki response: {e}"))?;
+        let val: Value = serde_json::from_slice(&raw_body)
+            .map_err(|e| anyhow!("Invalid PoE2 Wiki JSON response: {e}"))?;
+        Ok(val
+            .get("cargoquery")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Query the live `poe2wiki.net` Cargo items & skills database by item/skill/gem name, quest, mob, or boss!
     pub fn search(&mut self, raw_query: &str, filter: InfoDbFilter) -> Result<WikiDbSearchResult> {
         let q = raw_query.trim();
         let cache_key = (q.to_ascii_lowercase(), filter);
@@ -157,34 +315,28 @@ impl WikiDbClient {
         let t0 = Instant::now();
         let where_clause = build_cargo_where(q, filter);
         let fields = "_pageName=page,name,class,rarity,base_item,drop_enabled,is_drop_restricted,drop_level,required_level,drop_text,help_text,stat_text,flavour_text,inventory_icon";
-        let url = format!(
-            "https://www.poe2wiki.net/w/api.php?action=cargoquery&tables=items&fields={}&where={}&limit=40&format=json",
-            url_encode(fields),
-            url_encode(&where_clause),
-        );
-
-        let resp = self
-            .http
-            .get(&url)
-            .call()
-            .map_err(|e| anyhow!("Could not reach PoE2 Wiki database: {e}"))?;
-        let mut raw_body = Vec::with_capacity(32 * 1024);
-        resp.into_reader()
-            .take(2 * 1024 * 1024)
-            .read_to_end(&mut raw_body)
-            .map_err(|e| anyhow!("Failed reading PoE2 Wiki response: {e}"))?;
-        let val: Value = serde_json::from_slice(&raw_body)
-            .map_err(|e| anyhow!("Invalid PoE2 Wiki JSON response: {e}"))?;
-
-        let raw_rows = val
-            .get("cargoquery")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
+        let raw_rows = self.cargo_query("items", None, fields, &where_clause, 40)?;
         let mut entries = parse_and_merge_cargo_rows(&raw_rows);
+
+        // Also search standalone `skill` pages (Jewel / Unique / Weapon / Ascendancy granted skills!)
+        if matches!(filter, InfoDbFilter::All | InfoDbFilter::Gems) && !q.is_empty() {
+            let safe_q = escape_cargo_like(q);
+            if !safe_q.is_empty() {
+                let sk_where = format!(
+                    "(active_skill_name LIKE '%{safe_q}%' OR _pageName LIKE '%{safe_q}%')"
+                );
+                let sk_fields = "_pageName=page,active_skill_name,skill_id,description,stat_text,cast_time,item_class_restriction,max_level,skill_icon";
+                if let Ok(sk_rows) = self.cargo_query("skill", None, sk_fields, &sk_where, 20) {
+                    merge_standalone_skill_rows(&mut entries, &sk_rows);
+                }
+            }
+        }
+
         sort_entries_by_relevance(&mut entries, q);
         entries.truncate(24);
+
+        // Enrich all returned Skill/Spirit/Support/Meta gems with uncut gem tier, char level, Spirit & tags!
+        self.enrich_gem_entries(&mut entries);
 
         let result = WikiDbSearchResult {
             query: q.to_string(),
@@ -199,6 +351,187 @@ impl WikiDbClient {
         self.search_cache
             .insert(cache_key, (Instant::now(), result.clone()));
         Ok(result)
+    }
+
+    fn enrich_gem_entries(&self, entries: &mut [WikiDbEntry]) {
+        let gem_pages: Vec<String> = entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.item_class.as_str(),
+                    "Skill Gem" | "Support Gem" | "Meta Skill Gem"
+                )
+            })
+            .map(|e| e.page_name.clone())
+            .collect();
+        if gem_pages.is_empty() {
+            return;
+        }
+        let in_list = build_cargo_in_list(&gem_pages);
+        if in_list.is_empty() {
+            return;
+        }
+        let where_in = format!("_pageName IN ({in_list})");
+
+        let gem_rows = self
+            .cargo_query(
+                "skill_gems",
+                None,
+                "_pageName=page,gem_tier,gem_tags,primary_attribute,gem_description",
+                &where_in,
+                40,
+            )
+            .unwrap_or_default();
+        let skill_rows = self
+            .cargo_query(
+                "skill",
+                None,
+                "_pageName=page,skill_id,cast_time,item_class_restriction,max_level,skill_icon,description",
+                &where_in,
+                40,
+            )
+            .unwrap_or_default();
+        let level0_rows = self
+            .cargo_query(
+                "skill_levels",
+                None,
+                "_pageName=page,spirit_reservation_flat,cost_multiplier,cooldown",
+                &format!("{where_in} AND level=0"),
+                40,
+            )
+            .unwrap_or_default();
+
+        apply_batched_gem_enrichment(entries, &gem_rows, &skill_rows, &level0_rows);
+    }
+
+    /// Resolve exact grant sources for a Skill or Gem (Jewels, Unique Items, Base Weapons,
+    /// Ascendancy Notables, or Passive Tree Skills).
+    pub fn fetch_skill_sources(
+        &mut self,
+        skill_name: &str,
+        skill_id: Option<&str>,
+    ) -> Vec<String> {
+        let key = format!(
+            "{}::{}",
+            skill_name.trim().to_ascii_lowercase(),
+            skill_id.unwrap_or("")
+        );
+        if let Some((ts, cached)) = self.skill_source_cache.get(&key) {
+            if ts.elapsed() < Duration::from_secs(900) {
+                return cached.clone();
+            }
+        }
+
+        let mut sources: Vec<String> = Vec::new();
+        let mut push_unique = |s: String| {
+            if !s.is_empty() && !sources.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                sources.push(s);
+            }
+        };
+
+        let safe_name = escape_cargo_like(skill_name);
+        let safe_id = skill_id.map(escape_cargo_like).unwrap_or_default();
+
+        // 1) Items & Jewels granting this skill inherently (`inherent_skills` JOIN `items`)
+        if !safe_id.is_empty() || !safe_name.is_empty() {
+            let where_inh = if !safe_id.is_empty() && !safe_name.is_empty() {
+                format!(
+                    "items.is_in_game=1 AND (inherent_skills.inherent_skills_ids HOLDS '{safe_id}' OR inherent_skills.inherent_skills_text LIKE '%{safe_name}%')"
+                )
+            } else if !safe_id.is_empty() {
+                format!(
+                    "items.is_in_game=1 AND inherent_skills.inherent_skills_ids HOLDS '{safe_id}'"
+                )
+            } else {
+                format!(
+                    "items.is_in_game=1 AND inherent_skills.inherent_skills_text LIKE '%{safe_name}%'"
+                )
+            };
+            if let Ok(rows) = self.cargo_query(
+                "inherent_skills,items",
+                Some("inherent_skills._pageID=items._pageID"),
+                "items.name=name,items.class=class,items.rarity=rarity",
+                &where_inh,
+                12,
+            ) {
+                for row in rows {
+                    if let Some(t) = row.get("title").and_then(|v| v.as_object()) {
+                        let nm = cargo_str(t, "name");
+                        let cls = cargo_str(t, "class");
+                        let rar = cargo_str(t, "rarity");
+                        if nm.is_empty() {
+                            continue;
+                        }
+                        let formatted = format_item_grant_source(&nm, &cls, &rar);
+                        push_unique(formatted);
+                    }
+                }
+            }
+        }
+
+        // 2) Jewels referencing or granting this specific skill in `items`
+        if !safe_name.is_empty() {
+            let where_jewel = format!(
+                "is_in_game=1 AND class LIKE '%Jewel%' AND stat_text LIKE '%{safe_name}%'"
+            );
+            if let Ok(rows) =
+                self.cargo_query("items", None, "name,class,rarity", &where_jewel, 8)
+            {
+                for row in rows {
+                    if let Some(t) = row.get("title").and_then(|v| v.as_object()) {
+                        let nm = cargo_str(t, "name");
+                        let rar = cargo_str(t, "rarity");
+                        if !nm.is_empty() {
+                            push_unique(format_item_grant_source(&nm, "Jewel", &rar));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3) Ascendancy Notables & Passive Tree Skills (`passive_skills`)
+        if !safe_name.is_empty() {
+            let where_pass = format!(
+                "stat_text LIKE '%Grants Skill%' AND stat_text LIKE '%{safe_name}%'"
+            );
+            if let Ok(rows) = self.cargo_query(
+                "passive_skills",
+                None,
+                "name,ascendancy_class,is_keystone",
+                &where_pass,
+                8,
+            ) {
+                for row in rows {
+                    if let Some(t) = row.get("title").and_then(|v| v.as_object()) {
+                        let nm = cargo_str(t, "name");
+                        let asc = cargo_str(t, "ascendancy class");
+                        let is_ks = cargo_str(t, "is keystone") == "1";
+                        if nm.is_empty() {
+                            continue;
+                        }
+                        if !asc.is_empty() {
+                            push_unique(format!("Ascendancy ({asc}): {nm}"));
+                        } else if is_ks {
+                            push_unique(format!(
+                                "Keystone Passive: {nm} (Passive Tree or Keystone Jewel)"
+                            ));
+                        } else {
+                            push_unique(format!(
+                                "Passive Notable: {nm} (Passive Tree or Notable Jewel)"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        sources.truncate(8);
+        if self.skill_source_cache.len() >= 64 {
+            self.skill_source_cache.clear();
+        }
+        self.skill_source_cache
+            .insert(key, (Instant::now(), sources.clone()));
+        sources
     }
 
     /// Lazily fetch concise quest / acquisition / usage notes from the item's wiki page when selected.
@@ -286,9 +619,10 @@ pub fn build_cargo_where(query: &str, filter: InfoDbFilter) -> String {
             "(drop_text LIKE '%Drops from%' OR drop_text LIKE '%drop randomly from%' OR drop_text LIKE '%defeating%' OR is_drop_restricted=1)"
                 .to_string(),
         ),
-        InfoDbFilter::Gems => {
-            parts.push("(class='Skill Gem' OR class='Support Gem')".to_string())
-        }
+        InfoDbFilter::Gems => parts.push(
+            "(class='Skill Gem' OR class='Support Gem' OR class='Meta Skill Gem' OR class='Uncut Skill Gem' OR class='Uncut Spirit Gem' OR class='Uncut Support Gem')"
+                .to_string(),
+        ),
         InfoDbFilter::Currency => parts.push(
             "(class='Currency Item' OR class='Augment' OR class='Omen' OR class='Socketable')"
                 .to_string(),
@@ -433,15 +767,17 @@ fn classify_source(
         );
     }
 
-    if item_class.eq_ignore_ascii_case("Skill Gem") || item_class.eq_ignore_ascii_case("Support Gem")
+    if item_class.eq_ignore_ascii_case("Skill Gem")
+        || item_class.eq_ignore_ascii_case("Support Gem")
+        || item_class.eq_ignore_ascii_case("Meta Skill Gem")
     {
         let lv_note = drop_level
             .filter(|&v| v > 1)
             .map(|v| format!(" (Area Level {v}+)"))
             .unwrap_or_default();
         return (
-            SourceCategory::GlobalDrop,
-            format!("Uncut Gem / World Drop{lv_note}"),
+            SourceCategory::Gemcutting,
+            format!("Uncut Gem / Gemcutting{lv_note}"),
             vec![format!(
                 "Engrave from an Uncut {} dropped anywhere from enemies, bosses, or quest rewards{lv_note}.",
                 item_class
@@ -764,10 +1100,373 @@ fn parse_and_merge_cargo_rows(rows: &[Value]) -> Vec<WikiDbEntry> {
             wiki_url,
             poe2db_url,
             extra_notes: None,
+            skill_details: None,
         });
     }
 
     out
+}
+
+fn cargo_str(t: &serde_json::Map<String, Value>, key: &str) -> String {
+    t.get(key)
+        .and_then(|v| v.as_str())
+        .map(decode_html_entities)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn build_cargo_in_list(pages: &[String]) -> String {
+    let mut quoted: Vec<String> = Vec::new();
+    for p in pages {
+        let safe = p.replace('\\', "").replace('\'', "\\'");
+        if !safe.is_empty() {
+            let item = format!("'{safe}'");
+            if !quoted.contains(&item) {
+                quoted.push(item);
+            }
+        }
+    }
+    quoted.join(",")
+}
+
+fn format_attribute_label(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "strength" | "str" => Some("Strength".to_string()),
+        "dexterity" | "dex" => Some("Dexterity".to_string()),
+        "intelligence" | "int" => Some("Intelligence".to_string()),
+        _ => None,
+    }
+}
+
+fn format_cast_time(raw: &str) -> Option<String> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if v <= 0.0 {
+        Some("Instant".to_string())
+    } else if (v - v.round()).abs() < 0.01 {
+        Some(format!("{:.1}s", v))
+    } else {
+        Some(format!("{v:.2}s").trim_end_matches('0').to_string() + "s")
+    }
+}
+
+fn format_item_grant_source(name: &str, item_class: &str, rarity: &str) -> String {
+    let cls_low = item_class.to_ascii_lowercase();
+    if cls_low.contains("jewel") {
+        if rarity.eq_ignore_ascii_case("unique") {
+            format!("Unique Jewel: {name}")
+        } else {
+            format!("Jewel: {name}")
+        }
+    } else if rarity.eq_ignore_ascii_case("unique") {
+        format!("Unique {item_class}: {name}")
+    } else {
+        format!("Base {item_class}: {name}")
+    }
+}
+
+/// Merge standalone `skill` table rows (Ascendancy, Jewel, Unique, or Weapon-granted skills that
+/// are not listed in the `items` table) into search results.
+fn merge_standalone_skill_rows(entries: &mut Vec<WikiDbEntry>, skill_rows: &[Value]) {
+    let existing_pages: std::collections::HashSet<String> = entries
+        .iter()
+        .map(|e| e.page_name.to_ascii_lowercase())
+        .collect();
+    let existing_names: std::collections::HashSet<String> = entries
+        .iter()
+        .map(|e| e.name.to_ascii_lowercase())
+        .collect();
+
+    for row in skill_rows {
+        let Some(t) = row.get("title").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let page_name = cargo_str(t, "page");
+        let active_name = cargo_str(t, "active skill name");
+        let name = if !active_name.is_empty() {
+            active_name
+        } else {
+            page_name.clone()
+        };
+        if name.is_empty() {
+            continue;
+        }
+        // Skip monster/internal skills that lack a clean active skill name or icon
+        let skill_id = cargo_str(t, "skill id");
+        let raw_icon = cargo_str(t, "skill icon");
+        if raw_icon.is_empty() && skill_id.is_empty() {
+            continue;
+        }
+        if existing_pages.contains(&page_name.to_ascii_lowercase())
+            || existing_names.contains(&name.to_ascii_lowercase())
+        {
+            continue;
+        }
+
+        let description = t
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(clean_poe2wiki_markup)
+            .filter(|s| !s.is_empty());
+        let stat_lines: Vec<String> = t
+            .get("stat text")
+            .and_then(|v| v.as_str())
+            .map(clean_poe2wiki_markup)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .take(10)
+            .collect();
+        let cast_time = format_cast_time(&cargo_str(t, "cast time"));
+        let weapon_restriction = {
+            let w = cargo_str(t, "item class restriction");
+            if w.is_empty() { None } else { Some(w) }
+        };
+        let max_level = cargo_str(t, "max level").parse::<u32>().ok().filter(|&v| v > 0);
+        let icon_candidate = if !raw_icon.is_empty() {
+            Some(raw_icon)
+        } else {
+            Some(format!("{name} skill icon.png"))
+        };
+        let (icon_url, icon_cache_key) = icon_url_and_key(icon_candidate.as_deref());
+
+        let wiki_slug = page_name.replace(' ', "_");
+        let wiki_url = format!("https://www.poe2wiki.net/wiki/{}", url_encode(&wiki_slug));
+        let poe2db_slug = name.replace(' ', "_");
+        let poe2db_url = format!("https://poe2db.tw/us/{}", url_encode(&poe2db_slug));
+
+        entries.push(WikiDbEntry {
+            page_name,
+            name,
+            item_class: "Granted Skill".to_string(),
+            rarity: "Gem".to_string(),
+            base_item: None,
+            required_level: None,
+            drop_level: None,
+            source_category: SourceCategory::GrantedSkill,
+            source_short: "Granted by Item, Jewel, or Ascendancy".to_string(),
+            where_to_find: vec![
+                "Granted skill (not cut from an uncut gem) — loading exact Jewel, Item, Weapon, or Ascendancy sources..."
+                    .to_string(),
+            ],
+            stat_lines,
+            help_text: None,
+            icon_url,
+            icon_cache_key,
+            wiki_url,
+            poe2db_url,
+            extra_notes: None,
+            skill_details: Some(GemSkillDetails {
+                kind_label: "Granted Skill".to_string(),
+                uncut_gem_requirement: None,
+                gem_tier: None,
+                min_char_level: None,
+                primary_attribute: None,
+                spirit_reservation: None,
+                cost_multiplier: None,
+                cast_time,
+                max_level,
+                weapon_restriction,
+                tags: Vec::new(),
+                description,
+                skill_id: if skill_id.is_empty() { None } else { Some(skill_id) },
+                granted_by: Vec::new(),
+            }),
+        });
+    }
+}
+
+fn apply_batched_gem_enrichment(
+    entries: &mut [WikiDbEntry],
+    gem_rows: &[Value],
+    skill_rows: &[Value],
+    level0_rows: &[Value],
+) {
+    let mut gem_map: HashMap<String, &serde_json::Map<String, Value>> = HashMap::new();
+    for r in gem_rows {
+        if let Some(t) = r.get("title").and_then(|v| v.as_object()) {
+            let p = cargo_str(t, "page").to_ascii_lowercase();
+            if !p.is_empty() {
+                gem_map.entry(p).or_insert(t);
+            }
+        }
+    }
+    let mut skill_map: HashMap<String, &serde_json::Map<String, Value>> = HashMap::new();
+    for r in skill_rows {
+        if let Some(t) = r.get("title").and_then(|v| v.as_object()) {
+            let p = cargo_str(t, "page").to_ascii_lowercase();
+            if !p.is_empty() {
+                skill_map.entry(p).or_insert(t);
+            }
+        }
+    }
+    let mut lv0_map: HashMap<String, &serde_json::Map<String, Value>> = HashMap::new();
+    for r in level0_rows {
+        if let Some(t) = r.get("title").and_then(|v| v.as_object()) {
+            let p = cargo_str(t, "page").to_ascii_lowercase();
+            if !p.is_empty() {
+                lv0_map.entry(p).or_insert(t);
+            }
+        }
+    }
+
+    for entry in entries.iter_mut() {
+        let pk = entry.page_name.to_ascii_lowercase();
+        let g = gem_map.get(&pk).copied();
+        let s = skill_map.get(&pk).copied();
+        let l0 = lv0_map.get(&pk).copied();
+        if g.is_none() && s.is_none() && l0.is_none() {
+            continue;
+        }
+
+        let gem_tier = g
+            .and_then(|t| cargo_str(t, "gem tier").parse::<u32>().ok())
+            .filter(|&v| v > 0);
+        let tags: Vec<String> = g
+            .map(|t| {
+                cargo_str(t, "gem tags")
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let primary_attribute = g.and_then(|t| format_attribute_label(&cargo_str(t, "primary attribute")));
+        let description = g
+            .and_then(|t| t.get("gem description").and_then(|v| v.as_str()))
+            .or_else(|| s.and_then(|t| t.get("description").and_then(|v| v.as_str())))
+            .map(clean_poe2wiki_markup)
+            .filter(|d| !d.is_empty());
+
+        let skill_id = s
+            .map(|t| cargo_str(t, "skill id"))
+            .filter(|v| !v.is_empty());
+        let cast_time = s.and_then(|t| format_cast_time(&cargo_str(t, "cast time")));
+        let weapon_restriction = s
+            .map(|t| cargo_str(t, "item class restriction"))
+            .filter(|v| !v.is_empty());
+        let max_level = s
+            .and_then(|t| cargo_str(t, "max level").parse::<u32>().ok())
+            .filter(|&v| v > 0);
+        let spirit_reservation = l0
+            .and_then(|t| cargo_str(t, "spirit reservation flat").parse::<u32>().ok())
+            .filter(|&v| v > 0);
+        let cost_multiplier = l0
+            .and_then(|t| cargo_str(t, "cost multiplier").parse::<u32>().ok())
+            .filter(|&v| v > 0 && v != 100);
+
+        // Prefer real skill icon if inventory_icon was missing
+        if entry.icon_url.is_none() {
+            if let Some(sk_icon) = s.map(|t| cargo_str(t, "skill icon")).filter(|v| !v.is_empty()) {
+                let (u, k) = icon_url_and_key(Some(&sk_icon));
+                entry.icon_url = u;
+                entry.icon_cache_key = k;
+            }
+        }
+
+        let is_support = entry.item_class.eq_ignore_ascii_case("Support Gem");
+        let is_meta = entry.item_class.eq_ignore_ascii_case("Meta Skill Gem");
+        let is_lineage = tags.iter().any(|t| t.eq_ignore_ascii_case("Lineage"));
+        let is_persistent = is_meta
+            || spirit_reservation.is_some()
+            || tags.iter().any(|t| t.eq_ignore_ascii_case("Persistent"));
+
+        let kind_label = if is_support && is_lineage {
+            "Lineage Support Gem".to_string()
+        } else if is_support {
+            "Support Gem".to_string()
+        } else if is_meta {
+            "Meta Spirit Gem".to_string()
+        } else if is_persistent {
+            "Spirit Gem".to_string()
+        } else {
+            "Skill Gem".to_string()
+        };
+
+        let mut uncut_gem_requirement: Option<String> = None;
+        let mut min_char_level: Option<u32> = None;
+
+        if is_support && !is_lineage {
+            if let Some(tier) = gem_tier {
+                uncut_gem_requirement = Some(format!("Uncut Support Gem — Tier {tier}"));
+                let tier_note = poe2_support_gem_tier_note(tier);
+                if matches!(
+                    entry.source_category,
+                    SourceCategory::Gemcutting | SourceCategory::GlobalDrop | SourceCategory::VendorOrSpecial
+                ) {
+                    entry.source_category = SourceCategory::Gemcutting;
+                    entry.source_short = format!("Uncut Support Gem · Tier {tier}");
+                    let mult_note = cost_multiplier
+                        .map(|m| format!(" (Cost Multiplier {m}%)"))
+                        .unwrap_or_default();
+                    entry.where_to_find = vec![
+                        format!("Cut from: {tier_note}{mult_note}."),
+                        "Drops from enemies, bosses, and campaign quests; engrave via right-clicking an Uncut Support Gem."
+                            .to_string(),
+                    ];
+                }
+            }
+        } else if !is_support {
+            if let Some(tier) = gem_tier {
+                let char_lv = poe2_skill_gem_char_level(tier);
+                min_char_level = Some(char_lv);
+                entry.required_level = Some(char_lv);
+                let uncut_kind = if is_persistent {
+                    "Uncut Spirit Gem"
+                } else {
+                    "Uncut Skill Gem"
+                };
+                uncut_gem_requirement = Some(format!("{uncut_kind} — Level {tier}+"));
+                if matches!(
+                    entry.source_category,
+                    SourceCategory::Gemcutting | SourceCategory::GlobalDrop | SourceCategory::VendorOrSpecial
+                ) {
+                    entry.source_category = SourceCategory::Gemcutting;
+                    let spirit_short = spirit_reservation
+                        .map(|sp| format!(" · {sp} Spirit"))
+                        .unwrap_or_default();
+                    entry.source_short =
+                        format!("{uncut_kind} Lv {tier}+ (Char Lv {char_lv}+{spirit_short})");
+                    let spirit_detail = spirit_reservation
+                        .map(|sp| format!(", reserves {sp} Spirit"))
+                        .unwrap_or_default();
+                    let max_note = max_level
+                        .map(|m| format!(" · scales up to Gem Lv {m}"))
+                        .unwrap_or_default();
+                    entry.where_to_find = vec![
+                        format!(
+                            "Cut from: {uncut_kind} Level {tier}+ (Min Character Level {char_lv}{spirit_detail}{max_note})."
+                        ),
+                        if is_persistent {
+                            "Uncut Spirit Gems drop from bosses, quests (e.g. King in the Mists), and endgame enemies."
+                                .to_string()
+                        } else {
+                            "Uncut Skill Gems drop anywhere from monsters, bosses, and campaign quests at matching area levels."
+                                .to_string()
+                        },
+                    ];
+                }
+            }
+        }
+
+        entry.skill_details = Some(GemSkillDetails {
+            kind_label,
+            uncut_gem_requirement,
+            gem_tier,
+            min_char_level,
+            primary_attribute,
+            spirit_reservation,
+            cost_multiplier,
+            cast_time,
+            max_level,
+            weapon_restriction,
+            tags,
+            description,
+            skill_id,
+            granted_by: Vec::new(),
+        });
+    }
 }
 
 fn sort_entries_by_relevance(entries: &mut [WikiDbEntry], query: &str) {
@@ -962,27 +1661,133 @@ mod tests {
     }
 
     #[test]
+    fn enriches_skill_spirit_support_and_granted_skills_accurately() {
+        let item_rows = vec![
+            serde_json::json!({
+                "title": {
+                    "page": "Hammer of the Gods",
+                    "name": "Hammer of the Gods",
+                    "class": "Skill Gem",
+                    "rarity": "Normal",
+                    "drop enabled": "0",
+                    "is drop restricted": "0"
+                }
+            }),
+            serde_json::json!({
+                "title": {
+                    "page": "Herald of Ash",
+                    "name": "Herald of Ash",
+                    "class": "Skill Gem",
+                    "rarity": "Normal",
+                    "drop enabled": "0",
+                    "is drop restricted": "0"
+                }
+            }),
+            serde_json::json!({
+                "title": {
+                    "page": "Brutality II",
+                    "name": "Brutality II",
+                    "class": "Support Gem",
+                    "rarity": "Normal",
+                    "drop enabled": "0",
+                    "is drop restricted": "0"
+                }
+            }),
+        ];
+        let mut entries = parse_and_merge_cargo_rows(&item_rows);
+        let gem_rows = vec![
+            serde_json::json!({"title": {"page": "Hammer of the Gods", "gem tier": "13", "gem tags": "Attack,AoE,Melee,Slam", "primary attribute": "strength", "gem description": "Call down a massive hammer."}}),
+            serde_json::json!({"title": {"page": "Herald of Ash", "gem tier": "4", "gem tags": "Buff,Persistent,Fire,Herald", "primary attribute": "strength", "gem description": "Overkill explosions ignite nearby foes."}}),
+            serde_json::json!({"title": {"page": "Brutality II", "gem tier": "2", "gem tags": "Support,Physical", "primary attribute": "strength", "gem description": "Boosts Physical damage."}}),
+        ];
+        let skill_rows = vec![
+            serde_json::json!({"title": {"page": "Hammer of the Gods", "skill id": "HammerOfTheGodsPlayer", "cast time": "1", "item class restriction": "One Hand Mace,Two Hand Mace", "max level": "20"}}),
+            serde_json::json!({"title": {"page": "Herald of Ash", "skill id": "HeraldOfAshPlayer", "cast time": "0", "max level": "20"}}),
+        ];
+        let lv0_rows = vec![
+            serde_json::json!({"title": {"page": "Herald of Ash", "spirit reservation flat": "30"}}),
+            serde_json::json!({"title": {"page": "Brutality II", "cost multiplier": "120"}}),
+        ];
+        apply_batched_gem_enrichment(&mut entries, &gem_rows, &skill_rows, &lv0_rows);
+
+        let hotg = entries.iter().find(|e| e.name == "Hammer of the Gods").unwrap();
+        let hd = hotg.skill_details.as_ref().unwrap();
+        assert_eq!(hd.kind_label, "Skill Gem");
+        assert_eq!(hd.uncut_gem_requirement.as_deref(), Some("Uncut Skill Gem — Level 13+"));
+        assert_eq!(hd.min_char_level, Some(52));
+        assert_eq!(hotg.required_level, Some(52));
+        assert_eq!(hotg.source_category, SourceCategory::Gemcutting);
+
+        let hoa = entries.iter().find(|e| e.name == "Herald of Ash").unwrap();
+        let had = hoa.skill_details.as_ref().unwrap();
+        assert_eq!(had.kind_label, "Spirit Gem");
+        assert_eq!(had.uncut_gem_requirement.as_deref(), Some("Uncut Spirit Gem — Level 4+"));
+        assert_eq!(had.min_char_level, Some(10));
+        assert_eq!(had.spirit_reservation, Some(30));
+
+        let brut = entries.iter().find(|e| e.name == "Brutality II").unwrap();
+        let bd = brut.skill_details.as_ref().unwrap();
+        assert_eq!(bd.kind_label, "Support Gem");
+        assert_eq!(bd.uncut_gem_requirement.as_deref(), Some("Uncut Support Gem — Tier 2"));
+        assert_eq!(bd.cost_multiplier, Some(120));
+
+        // Standalone Granted Skill (e.g. Jewel / Unique / Ascendancy)
+        let standalone_rows = vec![serde_json::json!({
+            "title": {
+                "page": "Fire Spell on Hit",
+                "active skill name": "Fire Spell on Melee Hit",
+                "skill id": "MetaCastFireSpellOnHitPlayer",
+                "description": "Triggers socketed [[Fire]] spells on Melee Hit.",
+                "cast time": "0",
+                "skill icon": "File:Fire Spell on Melee Hit skill icon.png"
+            }
+        })];
+        merge_standalone_skill_rows(&mut entries, &standalone_rows);
+        let fsoh = entries.iter_mut().find(|e| e.page_name == "Fire Spell on Hit").unwrap();
+        assert_eq!(fsoh.source_category, SourceCategory::GrantedSkill);
+        fsoh.apply_granted_sources(vec![
+            "Ascendancy (Smith of Kitava): Heat of the Forge".to_string(),
+            "Unique Jewel: Example Skill Jewel".to_string(),
+        ]);
+        assert!(fsoh.where_to_find.iter().any(|l| l.contains("Smith of Kitava")));
+        assert!(fsoh.where_to_find.iter().any(|l| l.contains("Unique Jewel")));
+    }
+
+    #[test]
     #[ignore]
     fn live_poe2wiki_smoke() {
         let mut client = WikiDbClient::new();
         for (q, filter) in [
             ("Ingenuity", InfoDbFilter::All),
             ("Sacrificial Heart", InfoDbFilter::All),
-            ("Venom Draught", InfoDbFilter::Quest),
-            ("Book of Specialisation", InfoDbFilter::Quest),
-            ("Lesser Jeweller's Orb", InfoDbFilter::Currency),
+            ("Hammer of the Gods", InfoDbFilter::Gems),
+            ("Herald of Ash", InfoDbFilter::Gems),
+            ("Brutality II", InfoDbFilter::Gems),
+            ("Rakiata's Flow", InfoDbFilter::Gems),
+            ("Decompose", InfoDbFilter::Gems),
+            ("Fire Spell on Hit", InfoDbFilter::Gems),
         ] {
             let res = client.search(q, filter).expect("live poe2wiki query failed");
             assert!(
                 !res.entries.is_empty(),
                 "expected matches for query={q} filter={filter:?}"
             );
-            let top = &res.entries[0];
+            let mut top = res.entries[0].clone();
+            if top.is_gem_or_skill() {
+                let sid = top
+                    .skill_details
+                    .as_ref()
+                    .and_then(|d| d.skill_id.as_deref())
+                    .map(str::to_string);
+                let srcs = client.fetch_skill_sources(&top.page_name, sid.as_deref());
+                top.apply_granted_sources(srcs);
+            }
             eprintln!(
-                "[LIVE] {q} -> {} [{}] ({}ms): {:?}",
+                "[LIVE] {q} -> {} [{}] ({}ms) | details={:?} | where={:?}",
                 top.name,
                 top.source_category.badge(),
                 res.elapsed_ms,
+                top.skill_details.as_ref().map(|d| (&d.kind_label, &d.uncut_gem_requirement, d.min_char_level, d.spirit_reservation, d.cost_multiplier)),
                 top.where_to_find
             );
         }

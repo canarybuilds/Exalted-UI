@@ -147,6 +147,7 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    actions::cleanup_stale_update_artifacts();
     let cli = Cli::parse();
     let cfg = load_or_create_config()?;
     let profile = load_build_profile(&cfg.active_build)?;
@@ -681,6 +682,11 @@ enum DaemonEvent {
 }
 
 fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()> {
+    let Some(_instance_guard) = acquire_single_instance() else {
+        println!("Exalted-UI is already running — focusing existing window.");
+        return Ok(());
+    };
+
     #[cfg(target_os = "windows")]
     let backend = "Win32";
     #[cfg(not(target_os = "windows"))]
@@ -889,6 +895,11 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                         }
                         DashboardEffect::CopyText(text) => {
                             let _ = clipboard.write_text(&text);
+                        }
+                        DashboardEffect::RequestClipboardPaste => {
+                            if let Some(txt) = clipboard.read_text() {
+                                dashboard.send(DashboardCommand::PasteText(txt));
+                            }
                         }
                         DashboardEffect::StashScrollToggle(enabled) => {
                             stash_scroll_enabled = enabled;
@@ -1772,4 +1783,155 @@ fn format_footer(
         "{lvl} {cls}{zone} · {} · Client.txt/{source} · {total_ms}ms · [Change item / B hide]",
         profile.ascendancy
     )
+}
+
+#[cfg(target_os = "windows")]
+type SingleInstanceGuard = crate::win32_overlay::Win32SingleInstance;
+
+#[cfg(target_os = "windows")]
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    crate::win32_overlay::Win32SingleInstance::acquire("Local\\Exalted-UI-SingleInstance-v1", true)
+}
+
+#[cfg(target_os = "linux")]
+struct SingleInstanceGuard {
+    _file: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_linux_lock_file(path: &std::path::Path, wake_existing: bool) -> Option<SingleInstanceGuard> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let max_attempts = if std::env::var_os("EXALTED_UI_RESTARTING").is_some() {
+        16
+    } else {
+        1
+    };
+    for attempt in 0..max_attempts {
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+        else {
+            return None;
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            let _ = file.set_len(0);
+            let _ = writeln!(file, "{}", std::process::id());
+            return Some(SingleInstanceGuard { _file: file });
+        }
+        if attempt + 1 < max_attempts {
+            std::thread::sleep(Duration::from_millis(120));
+            continue;
+        }
+        if wake_existing {
+            wake_existing_linux_instance();
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    let lock_path = dirs::runtime_dir()
+        .or_else(dirs::cache_dir)
+        .map(|d| d.join("exalted-ui.lock"))
+        .unwrap_or_else(|| {
+            let uid = unsafe { libc::geteuid() };
+            std::path::PathBuf::from(format!("/tmp/exalted-ui-{uid}.lock"))
+        });
+    acquire_linux_lock_file(&lock_path, true)
+}
+
+#[cfg(target_os = "linux")]
+fn wake_existing_linux_instance() {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt, EventMask,
+        CLIENT_MESSAGE_EVENT,
+    };
+    use x11rb::rust_connection::RustConnection;
+
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return;
+    };
+    let root = conn.setup().roots[screen_num].root;
+    let inst_atom = conn
+        .intern_atom(false, b"_EXALTED_UI_INSTANCE")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
+    let wake_atom = conn
+        .intern_atom(false, b"_EXALTED_UI_ACTIVATE")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom)
+        .unwrap_or(0);
+    if inst_atom == 0 || wake_atom == 0 {
+        return;
+    }
+    let existing_win = conn
+        .get_property(false, root, inst_atom, AtomEnum::WINDOW, 0, 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().and_then(|mut it| it.next()))
+        .unwrap_or(0);
+    if existing_win != 0 {
+        let ev = ClientMessageEvent {
+            response_type: CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window: existing_win,
+            type_: wake_atom,
+            data: ClientMessageData::from([1u32, 0, 0, 0, 0]),
+        };
+        let _ = conn.send_event(false, existing_win, EventMask::NO_EVENT, ev);
+        let _ = conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod single_instance_tests {
+    #[cfg(target_os = "linux")]
+    use super::acquire_linux_lock_file;
+
+    #[test]
+    fn single_instance_lock_blocks_second_holder_and_releases_on_drop() {
+        let nonce = std::process::id();
+        #[cfg(target_os = "linux")]
+        {
+            let lock_path = std::env::temp_dir().join(format!("exalted-ui-test-{nonce}.lock"));
+            let g1 = acquire_linux_lock_file(&lock_path, false);
+            assert!(g1.is_some(), "first lock acquisition must succeed");
+            let g2 = acquire_linux_lock_file(&lock_path, false);
+            assert!(g2.is_none(), "second lock acquisition must be rejected while first is active");
+            drop(g1);
+            let g3 = acquire_linux_lock_file(&lock_path, false);
+            assert!(g3.is_some(), "lock acquisition must succeed again after first guard drops");
+            drop(g3);
+            let _ = std::fs::remove_file(&lock_path);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let name = format!("Local\\Exalted-UI-TestLock-{nonce}");
+            let g1 = crate::win32_overlay::Win32SingleInstance::acquire(&name, false);
+            assert!(g1.is_some(), "first mutex acquisition must succeed");
+            let g2 = crate::win32_overlay::Win32SingleInstance::acquire(&name, false);
+            assert!(g2.is_none(), "second mutex acquisition must be rejected while first is active");
+            drop(g1);
+            let g3 = crate::win32_overlay::Win32SingleInstance::acquire(&name, false);
+            assert!(g3.is_some(), "mutex acquisition must succeed again after first guard drops");
+        }
+    }
 }

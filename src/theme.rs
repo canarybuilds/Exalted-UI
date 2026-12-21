@@ -809,3 +809,44 @@ pub fn rounded_rect(cr: &CairoCtx, x: f64, y: f64, w: f64, h: f64, r: f64) {
     cr.arc(x + r, y + r, r, 180.0 * deg, 270.0 * deg);
     cr.close_path();
 }
+
+/// Decodes the embedded golden Exalted-UI PNG into an EWMH `_NET_WM_ICON` `[width, height, argb...]`
+/// payload (non-premultiplied ARGB32) for Linux taskbars/docks.
+#[cfg(target_os = "linux")]
+pub fn app_icon_net_wm_icon_argb() -> Option<Vec<u32>> {
+    let mut cursor = Cursor::new(EXALTED_ICON_PNG);
+    let mut surf = ImageSurface::create_from_png(&mut cursor).ok()?;
+    let w = surf.width();
+    let h = surf.height();
+    let stride = surf.stride() as usize;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let data = surf.data().ok()?;
+    let mut out = Vec::with_capacity(2 + (w as usize) * (h as usize));
+    out.push(w as u32);
+    out.push(h as u32);
+    for y in 0..(h as usize) {
+        let row = &data[y * stride..y * stride + (w as usize) * 4];
+        for px in row.chunks_exact(4) {
+            // Cairo Format::ARgb32 is premultiplied BGRA on little-endian x86_64.
+            let b = px[0] as u32;
+            let g = px[1] as u32;
+            let r = px[2] as u32;
+            let a = px[3] as u32;
+            let (ur, ug, ub) = if a == 0 {
+                (0, 0, 0)
+            } else if a == 255 {
+                (r, g, b)
+            } else {
+                (
+                    ((r * 255 + a / 2) / a).min(255),
+                    ((g * 255 + a / 2) / a).min(255),
+                    ((b * 255 + a / 2) / a).min(255),
+                )
+            };
+            out.push((a << 24) | (ur << 16) | (ug << 8) | ub);
+        }
+    }
+    Some(out)
+}

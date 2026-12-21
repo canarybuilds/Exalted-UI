@@ -12,8 +12,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
-    WPARAM,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
+    LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
@@ -22,27 +22,46 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, PROCESS_QUERY_INFORMATION,
+    CreateMutexW, GetCurrentThreadId, OpenProcess, ReleaseMutex, PROCESS_QUERY_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
-    VK_ESCAPE, VK_F4, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, MsgWaitForMultipleObjects, PeekMessageW, PostThreadMessageW,
-    RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWL_USERDATA,
-    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MSG, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WM_APP, WM_CHAR, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, LoadIconW,
+    MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
+    GWL_USERDATA, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDI_APPLICATION, MA_ACTIVATE,
+    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, QS_ALLINPUT, SC_MAXIMIZE, SC_RESTORE,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_POPUP, WS_SYSMENU,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_QUERYOPEN: u32 = 0x0013;
 pub const WM_EXALTED_WAKE: u32 = WM_APP + 7;
+const WM_EXALTED_TRAY: u32 = WM_APP + 9;
+pub const WM_EXALTED_SHOW_EXISTING: u32 = WM_APP + 10;
+const TASKBAR_HOST_CLASS: &str = "ExaltedUITaskbarHost";
+const TRAY_ICON_UID: u32 = 1;
+const TRAY_CMD_OPEN: usize = 1001;
+const TRAY_CMD_TASKBAR: usize = 1002;
+const TRAY_CMD_EXIT: usize = 1003;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Win32InputMode {
@@ -54,21 +73,30 @@ pub enum Win32InputMode {
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
 pub enum Win32Event {
-    MouseDown { x: i32, y: i32, root_x: i32, root_y: i32 },
+    MouseDown { x: i32, y: i32, root_x: i32, root_y: i32, shift: bool },
     MouseUp { x: i32, y: i32, root_x: i32, root_y: i32 },
     MouseMove { x: i32, y: i32, root_x: i32, root_y: i32 },
     MouseLeave,
     MouseWheel { delta: i16, x: i32, y: i32 },
-    KeySym { keysym: u32, shift: bool },
+    KeySym { keysym: u32, ctrl: bool, shift: bool },
     RawKeyDown { vk: u16, ctrl: bool, alt: bool, shift: bool },
     FocusOut,
     Paint,
+    TaskbarRestore,
+    TrayRestore,
+    TrayShowTaskbar,
+    TaskbarClose,
 }
 
 thread_local! {
     static WIN32_EVENT_QUEUE: RefCell<VecDeque<(isize, Win32Event)>> =
         RefCell::new(VecDeque::with_capacity(64));
     static WIN32_CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
+    static WIN32_TASKBAR_CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
+    static WIN32_TASKBAR_CREATED_MSG: RefCell<u32> = const { RefCell::new(0) };
+    static WIN32_TRAY_ACTIVE: RefCell<bool> = const { RefCell::new(false) };
+    static WIN32_TRAY_ICON_HANDLE: RefCell<HICON> = const { RefCell::new(ptr::null_mut()) };
+    static WIN32_LAST_TASKBAR_RESTORE: RefCell<Option<std::time::Instant>> = const { RefCell::new(None) };
 }
 
 fn push_win32_event(hwnd: HWND, ev: Win32Event) {
@@ -219,7 +247,20 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             return HTCLIENT as LRESULT;
         }
-        WM_LBUTTONDOWN => {
+        WM_MOUSEACTIVATE => {
+            // In FullWindow interactive mode, activate Exalted-UI BEFORE mouse down fires so
+            // Path of Exile 2 loses foreground focus and never receives clicks behind the window!
+            let mode = GetWindowLongPtrW(hwnd, GWL_USERDATA);
+            if mode == 0 {
+                return MA_ACTIVATE as LRESULT;
+            }
+            return MA_NOACTIVATE as LRESULT;
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            if GetWindowLongPtrW(hwnd, GWL_USERDATA) == 0 && GetForegroundWindow() != hwnd {
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+            }
             let x = loword_i16(lparam);
             let y = hiword_i16(lparam);
             let (rx, ry) = cursor_root_xy();
@@ -230,8 +271,20 @@ unsafe extern "system" fn overlay_wnd_proc(
                     y,
                     root_x: rx,
                     root_y: ry,
+                    shift: is_shift_down(),
                 },
             );
+            return 0;
+        }
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            // Absorb right/middle/side clicks completely so they never pass through to the game!
+            if GetWindowLongPtrW(hwnd, GWL_USERDATA) == 0 && GetForegroundWindow() != hwnd {
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+            }
+            return 0;
+        }
+        WM_RBUTTONUP | WM_RBUTTONDBLCLK | WM_MBUTTONUP | WM_MBUTTONDBLCLK | WM_XBUTTONUP => {
             return 0;
         }
         WM_LBUTTONUP => {
@@ -314,12 +367,32 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let keysym = match vk {
                     v if v == VK_ESCAPE => Some(0xff1bu32),
                     v if v == VK_BACK => Some(0xff08u32),
+                    v if v == VK_DELETE => Some(0xffffu32),
                     v if v == VK_RETURN => Some(0xff0du32),
                     v if v == VK_TAB => Some(0xff09u32),
+                    v if v == VK_HOME => Some(0xff50u32),
+                    v if v == VK_LEFT => Some(0xff51u32),
+                    v if v == VK_UP => Some(0xff52u32),
+                    v if v == VK_RIGHT => Some(0xff53u32),
+                    v if v == VK_DOWN => Some(0xff54u32),
+                    v if v == VK_PRIOR => Some(0xff55u32),
+                    v if v == VK_NEXT => Some(0xff56u32),
+                    v if v == VK_END => Some(0xff57u32),
+                    0x41 | 0x43 | 0x56 | 0x58 | 0x59 | 0x5a if ctrl && !alt => {
+                        // Ctrl+A / C / V / X / Y / Z standard text-editor shortcuts
+                        Some((vk as u8).to_ascii_lowercase() as u32)
+                    }
                     _ => None,
                 };
                 if let Some(ks) = keysym {
-                    push_win32_event(hwnd, Win32Event::KeySym { keysym: ks, shift });
+                    push_win32_event(
+                        hwnd,
+                        Win32Event::KeySym {
+                            keysym: ks,
+                            ctrl,
+                            shift,
+                        },
+                    );
                 }
                 return 0;
             } else if vk != VK_F4 {
@@ -329,11 +402,14 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_CHAR => {
             let ch = wparam as u32;
-            if (0x20..=0x7e).contains(&ch) {
+            let altgr = is_ctrl_down() && is_alt_down();
+            if (!is_ctrl_down() || altgr) && ch >= 0x20 && ch != 0x7f && !(0xd800..=0xdfff).contains(&ch) {
+                let keysym = if ch <= 0xff { ch } else { 0x0100_0000 | ch };
                 push_win32_event(
                     hwnd,
                     Win32Event::KeySym {
-                        keysym: ch,
+                        keysym,
+                        ctrl: false,
                         shift: is_shift_down(),
                     },
                 );
@@ -473,12 +549,28 @@ impl Win32LayeredWindow {
             };
             SetWindowLongPtrW(self.hwnd, GWL_USERDATA, user_val);
             let mut ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            if mode == Win32InputMode::ClickThrough {
-                ex |= WS_EX_TRANSPARENT;
-            } else {
-                ex &= !WS_EX_TRANSPARENT;
+            match mode {
+                Win32InputMode::FullWindow => {
+                    ex &= !(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+                }
+                Win32InputMode::TopBar(_) => {
+                    ex = (ex & !WS_EX_TRANSPARENT) | WS_EX_NOACTIVATE;
+                }
+                Win32InputMode::ClickThrough => {
+                    ex |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+                }
             }
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
+            // Required by Win32 so cached GWL_EXSTYLE changes (WS_EX_TRANSPARENT/NOACTIVATE) take effect immediately!
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 
@@ -621,10 +713,32 @@ impl Win32LayeredWindow {
     pub fn grab_keyboard_focus(&self) {
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex & !WS_EX_NOACTIVATE) as isize);
+            if (ex & WS_EX_NOACTIVATE) != 0 {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex & !WS_EX_NOACTIVATE) as isize);
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
             SetForegroundWindow(self.hwnd);
             SetFocus(self.hwnd);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex | WS_EX_NOACTIVATE) as isize);
+            if self.input_mode != Win32InputMode::FullWindow {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex | WS_EX_NOACTIVATE) as isize);
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
         }
     }
 
@@ -724,5 +838,294 @@ pub fn capture_screen_rect_rgb(x: i32, y: i32, width: u32, height: u32) -> Resul
         DeleteDC(mem_dc);
         ReleaseDC(ptr::null_mut(), screen_dc);
         Ok(rgb)
+    }
+}
+
+fn build_notify_icon_data(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_UID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_EXALTED_TRAY;
+    nid.hIcon = hicon;
+    let tip = "Exalted-UI — Click to open";
+    for (i, ch) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
+        nid.szTip[i] = ch;
+    }
+    nid
+}
+
+fn push_debounced_taskbar_restore(hwnd: HWND) {
+    let should_emit = WIN32_LAST_TASKBAR_RESTORE.with(|last| {
+        let now = std::time::Instant::now();
+        let ok = last
+            .borrow()
+            .is_none_or(|prev| now.duration_since(prev) >= std::time::Duration::from_millis(200));
+        if ok {
+            *last.borrow_mut() = Some(now);
+        }
+        ok
+    });
+    if should_emit {
+        push_win32_event(hwnd, Win32Event::TaskbarRestore);
+    }
+}
+
+unsafe extern "system" fn taskbar_host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let taskbar_created = WIN32_TASKBAR_CREATED_MSG.with(|m| *m.borrow());
+    if taskbar_created != 0 && msg == taskbar_created {
+        let tray_on = WIN32_TRAY_ACTIVE.with(|a| *a.borrow());
+        if tray_on {
+            let hicon = WIN32_TRAY_ICON_HANDLE.with(|i| *i.borrow());
+            let nid = build_notify_icon_data(hwnd, hicon);
+            Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+        return 0;
+    }
+
+    match msg {
+        WM_QUERYOPEN => {
+            push_debounced_taskbar_restore(hwnd);
+            0
+        }
+        WM_SYSCOMMAND => {
+            let cmd = (wparam as u32) & 0xFFF0;
+            if cmd == SC_RESTORE || cmd == SC_MAXIMIZE {
+                push_debounced_taskbar_restore(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CLOSE => {
+            push_win32_event(hwnd, Win32Event::TaskbarClose);
+            0
+        }
+        WM_EXALTED_SHOW_EXISTING => {
+            push_win32_event(hwnd, Win32Event::TrayRestore);
+            0
+        }
+        WM_EXALTED_TRAY => {
+            let ev = (lparam as u32) & 0xFFFF;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                push_win32_event(hwnd, Win32Event::TrayRestore);
+                return 0;
+            }
+            if ev == WM_RBUTTONUP {
+                let menu = CreatePopupMenu();
+                if !menu.is_null() {
+                    let open_lbl = wide_null("Open Exalted-UI");
+                    let taskbar_lbl = wide_null("Show in Taskbar");
+                    let exit_lbl = wide_null("Exit Exalted-UI");
+                    AppendMenuW(menu, MF_STRING, TRAY_CMD_OPEN, open_lbl.as_ptr());
+                    AppendMenuW(menu, MF_STRING, TRAY_CMD_TASKBAR, taskbar_lbl.as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                    AppendMenuW(menu, MF_STRING, TRAY_CMD_EXIT, exit_lbl.as_ptr());
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    SetForegroundWindow(hwnd);
+                    let chosen = TrackPopupMenu(
+                        menu,
+                        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        ptr::null(),
+                    );
+                    PostMessageW(hwnd, 0, 0, 0);
+                    DestroyMenu(menu);
+                    match chosen as usize {
+                        TRAY_CMD_OPEN => push_win32_event(hwnd, Win32Event::TrayRestore),
+                        TRAY_CMD_TASKBAR => push_win32_event(hwnd, Win32Event::TrayShowTaskbar),
+                        TRAY_CMD_EXIT => push_win32_event(hwnd, Win32Event::TaskbarClose),
+                        _ => {}
+                    }
+                }
+                return 0;
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Lightweight Win32 Taskbar + System Tray presence host.
+/// Keeps a real golden-icon `Exalted-UI` entry in the Windows Taskbar while running (taking 0
+/// screen pixels and never stealing Path of Exile 2 focus), and cleanly switches to a native
+/// `Shell_NotifyIconW` tray icon when minimized to tray.
+pub struct Win32TaskbarTrayHost {
+    hwnd: HWND,
+    hicon: HICON,
+    in_tray: bool,
+}
+
+impl Win32TaskbarTrayHost {
+    pub fn create(start_in_tray: bool) -> Result<Self> {
+        let class_name = wide_null(TASKBAR_HOST_CLASS);
+        let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+        let hicon = unsafe {
+            // MAKEINTRESOURCEW(1): embedded icon resource ID 1 from packaging/windows/exalted-ui.rc.
+            let embedded = LoadIconW(hinst, ptr::without_provenance::<u16>(1));
+            if embedded.is_null() {
+                LoadIconW(ptr::null_mut(), IDI_APPLICATION)
+            } else {
+                embedded
+            }
+        };
+
+        let already = WIN32_TASKBAR_CLASS_REGISTERED.with(|r| *r.borrow());
+        if !already {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(taskbar_host_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: hicon,
+                hCursor: ptr::null_mut(),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+                hIconSm: hicon,
+            };
+            unsafe {
+                RegisterClassExW(&wc);
+                let msg = RegisterWindowMessageW(wide_null("TaskbarCreated").as_ptr());
+                WIN32_TASKBAR_CREATED_MSG.with(|m| *m.borrow_mut() = msg);
+            }
+            WIN32_TASKBAR_CLASS_REGISTERED.with(|r| *r.borrow_mut() = true);
+        }
+
+        let title = wide_null("Exalted-UI");
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MINIMIZE;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                style,
+                -32000,
+                -32000,
+                160,
+                40,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hinst,
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(anyhow!("CreateWindowExW failed for Exalted-UI taskbar host"));
+        }
+        WIN32_TRAY_ICON_HANDLE.with(|i| *i.borrow_mut() = hicon);
+
+        let mut host = Self {
+            hwnd,
+            hicon,
+            in_tray: false,
+        };
+        if start_in_tray {
+            host.set_tray_mode(true);
+        } else {
+            unsafe {
+                ShowWindow(host.hwnd, SW_SHOWMINNOACTIVE);
+            }
+        }
+        Ok(host)
+    }
+
+    pub fn set_tray_mode(&mut self, in_tray: bool) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        self.in_tray = in_tray;
+        WIN32_TRAY_ACTIVE.with(|a| *a.borrow_mut() = in_tray);
+        unsafe {
+            let nid = build_notify_icon_data(self.hwnd, self.hicon);
+            if in_tray {
+                ShowWindow(self.hwnd, SW_HIDE);
+                Shell_NotifyIconW(NIM_ADD, &nid);
+            } else {
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+            }
+        }
+    }
+}
+
+impl Drop for Win32TaskbarTrayHost {
+    fn drop(&mut self) {
+        WIN32_TRAY_ACTIVE.with(|a| *a.borrow_mut() = false);
+        unsafe {
+            if !self.hwnd.is_null() {
+                if self.in_tray {
+                    let nid = build_notify_icon_data(self.hwnd, self.hicon);
+                    Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
+                DestroyWindow(self.hwnd);
+                self.hwnd = ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Cross-process Win32 named mutex ensuring only one Exalted-UI instance can run at a time.
+/// If a second instance starts, it wakes the already-running instance and returns `None`.
+pub struct Win32SingleInstance {
+    handle: HANDLE,
+}
+
+impl Win32SingleInstance {
+    pub fn acquire(name: &str, wake_existing: bool) -> Option<Self> {
+        let wide_name = wide_null(name);
+        let max_attempts = if std::env::var_os("EXALTED_UI_RESTARTING").is_some() {
+            16
+        } else {
+            1
+        };
+        for attempt in 0..max_attempts {
+            unsafe {
+                let handle = CreateMutexW(ptr::null(), 1, wide_name.as_ptr());
+                if handle.is_null() {
+                    return None;
+                }
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    CloseHandle(handle);
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        continue;
+                    }
+                    if wake_existing {
+                        let cls = wide_null(TASKBAR_HOST_CLASS);
+                        let existing = FindWindowW(cls.as_ptr(), ptr::null());
+                        if !existing.is_null() {
+                            PostMessageW(existing, WM_EXALTED_SHOW_EXISTING, 0, 0);
+                        }
+                    }
+                    return None;
+                }
+                return Some(Self { handle });
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Win32SingleInstance {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle);
+                self.handle = ptr::null_mut();
+            }
+        }
     }
 }

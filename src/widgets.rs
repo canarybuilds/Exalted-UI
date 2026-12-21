@@ -305,6 +305,8 @@ pub struct WidgetsConfig {
     pub dark_mode: bool,
     /// Automatically check and install verified updates on startup (toggleable in Settings -> About)
     pub auto_update_enabled: bool,
+    /// When true, hiding Exalted-UI minimizes it into the system tray instead of keeping a taskbar entry
+    pub minimize_to_tray: bool,
     /// User-customizable global keyboard shortcuts (hot-reloaded live with zero restart)
     pub hotkeys: CustomHotkeys,
     /// Show clickable floating launcher bar at the top of PoE2 (no keyboard needed!)
@@ -365,6 +367,7 @@ impl Default for WidgetsConfig {
             trade_whisper_enabled: true,
             dark_mode: true,
             auto_update_enabled: true,
+            minimize_to_tray: false,
             hotkeys: CustomHotkeys::default(),
             floating_tab_enabled: true,
             floating_bar_hidden: false,

@@ -40,6 +40,9 @@ jobs:
         run: |
           mkdir -p dist/exalted-ui-linux-x86_64
           cp target/release/exalted-ui dist/exalted-ui-linux-x86_64/
+          cp packaging/linux/install.sh dist/exalted-ui-linux-x86_64/
+          chmod +x dist/exalted-ui-linux-x86_64/install.sh
+          cp assets/exalted-icon-64.png dist/exalted-ui-linux-x86_64/
           cp README.md LICENSE dist/exalted-ui-linux-x86_64/
           tar -C dist -czf exalted-ui-linux-x86_64.tar.gz exalted-ui-linux-x86_64
           sha256sum exalted-ui-linux-x86_64.tar.gz > exalted-ui-linux-x86_64.tar.gz.sha256

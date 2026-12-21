@@ -4,6 +4,12 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.3] - 2026-12-21
+
+### Fixed
+- **Windows Native HTTPS / TLS Support:** Explicitly attached Windows Schannel (`native-tls`) to every HTTP client across Price Check, Live Market Search, Item Artwork downloads, Info Database, Auto-Updater, and AI Advisor — fixing the `"cannot make HTTPS request because no TLS backend is configured"` error on Windows.
+- **Price Check Header Layout:** Kept the `LIVE TRADE2 LISTINGS` league header cleanly on a single line so it never wraps onto messages below it.
+
 ## [0.0.2] - 2026-12-21
 
 ### Added

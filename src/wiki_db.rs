@@ -127,7 +127,7 @@ pub struct WikiDbClient {
 
 impl WikiDbClient {
     pub fn new() -> Self {
-        let http = ureq::AgentBuilder::new()
+        let http = crate::actions::http_agent_builder()
             .timeout(Duration::from_secs(10))
             .user_agent(&format!(
                 "Exalted-UI/{} (https://github.com/canarybuilds/Exalted-UI)",

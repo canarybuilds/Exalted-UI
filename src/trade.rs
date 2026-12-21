@@ -1639,7 +1639,7 @@ pub struct TradeClient {
 
 impl TradeClient {
     pub fn new() -> Self {
-        let http = ureq::AgentBuilder::new()
+        let http = crate::actions::http_agent_builder()
             .timeout(Duration::from_secs(9))
             .user_agent(USER_AGENT)
             .build();
@@ -3081,7 +3081,7 @@ pub fn fetch_and_cache_item_icon(cache_key: &str, url: &str) -> Option<Vec<u8>> 
     }
     static ICON_HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     let agent = ICON_HTTP_AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
+        crate::actions::http_agent_builder()
             .timeout(Duration::from_secs(8))
             .user_agent(&format!(
                 "Exalted-UI/{} (native-rust-poe2-overlay)",

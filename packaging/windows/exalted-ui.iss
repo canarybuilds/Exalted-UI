@@ -2,7 +2,7 @@
 ; Per-user install (no admin UAC prompt) with clean silent in-place auto-upgrades.
 
 #ifndef AppVersion
-  #define AppVersion "0.0.2"
+  #define AppVersion "0.0.3"
 #endif
 
 [Setup]

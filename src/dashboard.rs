@@ -6797,10 +6797,16 @@ fn render_tab_price_check(
     } else {
         format!("▾ LIVE TRADE2 LISTINGS ({})", pc.league)
     };
-    draw_text_exact(
+    let hdr_max_w = if pc.trade_result.is_some() {
+        (right_w - 202.0).max(80.0)
+    } else {
+        (right_w - 20.0).max(120.0)
+    };
+    draw_text_single_line(
         cr,
         right_x + 10.0,
         ry + 6.5,
+        hdr_max_w,
         &hdr_status,
         "Cantarell Bold 8.2",
         if pc.is_searching {
@@ -6810,7 +6816,6 @@ fn render_tab_price_check(
         } else {
             pal.ink_2
         },
-        (right_w - 196.0).max(80.0) as i32,
     );
 
     if let Some(ref res) = pc.trade_result {

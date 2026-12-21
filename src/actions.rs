@@ -174,10 +174,39 @@ pub fn pick_windows_release_asset(assets: &[(String, String)]) -> Option<(String
     None
 }
 
+/// Build a `ureq::AgentBuilder` pre-configured with a working TLS backend on every platform.
+///
+/// `ureq 2.x` activates `rustls` automatically via the `tls` feature on Linux, whereas its
+/// `native-tls` feature on Windows is never wired as a default backend unless `.tls_connector(...)`
+/// is explicitly attached to the `AgentBuilder`.
+pub fn http_agent_builder() -> ureq::AgentBuilder {
+    #[cfg(target_os = "windows")]
+    {
+        static WIN_TLS: std::sync::OnceLock<
+            Option<std::sync::Arc<ureq::native_tls::TlsConnector>>,
+        > = std::sync::OnceLock::new();
+        let builder = ureq::AgentBuilder::new();
+        if let Some(tls) = WIN_TLS.get_or_init(|| match ureq::native_tls::TlsConnector::new() {
+            Ok(c) => Some(std::sync::Arc::new(c)),
+            Err(e) => {
+                eprintln!("[http] failed initializing Windows native-tls connector: {e}");
+                None
+            }
+        }) {
+            return builder.tls_connector(tls.clone());
+        }
+        builder
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ureq::AgentBuilder::new()
+    }
+}
+
 /// Query CanaryBuilds GitHub Releases API for the latest published version of Exalted-UI.
 /// Returns `Ok(None)` cleanly if no public release is published yet (HTTP 404).
 pub fn check_for_github_update() -> std::result::Result<Option<UpdateReleaseInfo>, String> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = http_agent_builder()
         .timeout(Duration::from_secs(8))
         .build();
     let resp = match agent
@@ -482,7 +511,7 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
         .join("updates");
     fs::create_dir_all(&cache_dir).map_err(|e| format!("Failed creating update cache dir: {e}"))?;
     let download_path = cache_dir.join(format!("download-{safe_ver}-{safe_asset}"));
-    let agent = ureq::AgentBuilder::new()
+    let agent = http_agent_builder()
         .timeout(Duration::from_secs(45))
         .build();
     let resp = agent
@@ -599,7 +628,7 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
     );
     let download_path = cache_dir.join(format!("download-{safe_ver}-{safe_asset}"));
 
-    let agent = ureq::AgentBuilder::new()
+    let agent = http_agent_builder()
         .timeout(Duration::from_secs(45))
         .build();
     let resp = agent
@@ -1085,5 +1114,27 @@ Note: ~price 5 exalted";
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
         assert!(parse_sha256_file("not-a-hash").is_none());
+    }
+
+    #[test]
+    fn https_agent_has_real_tls_backend_configured() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let srv = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let agent = http_agent_builder()
+            .timeout(Duration::from_secs(2))
+            .build();
+        let err = agent
+            .get(&format!("https://{addr}/"))
+            .call()
+            .expect_err("dummy loopback close should fail TLS handshake");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("no TLS backend is configured") && !msg.contains("Unknown Scheme"),
+            "HTTPS agent lacked TLS backend: {msg}"
+        );
+        let _ = srv.join();
     }
 }

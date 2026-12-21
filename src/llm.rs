@@ -70,7 +70,7 @@ pub struct MercuryClient {
 
 impl MercuryClient {
     pub fn new(cfg: &AppConfig, profile: &BuildProfile) -> Self {
-        let http = ureq::AgentBuilder::new()
+        let http = crate::actions::http_agent_builder()
             .timeout(Duration::from_secs(cfg.mercury_timeout_s.clamp(4, 30)))
             .build();
         Self {

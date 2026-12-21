@@ -7,7 +7,7 @@
 **Native Rust overlay for Path of Exile 2 on Linux (X11) and Windows (Win32)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4a64a.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.0.5-2f6feb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.0.6-2f6feb.svg)](CHANGELOG.md)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20X11%20%7C%20Windows%20Win32-2ea043.svg)](#installation)
 [![ToS Compliant](https://img.shields.io/badge/PoE2%20ToS-Zero%20Memory%20Reading-2ea043.svg)](SECURITY.md)
 
@@ -98,11 +98,11 @@ Built-in Act 1–4 + Interlude permanent campaign reward checklist alongside loc
 ## Key Features
 
 - **Live Price Check (`Ctrl + D` / `LB + D-Pad Up`):** Outlier-trimmed fair value estimates, 7-day trend graphs, Smart/Strict/Base presets, custom stat filter autocomplete, lazy-loaded seller listings, and a searchable Augment & Q20% simulator.
-- **Browser-Free Live Market (`Ctrl + S` / `LB + D-Pad Down`):** Full PoE2 Trade2 filtering, saved searches, search history, item comparison vs. equipped gear, and one-click in-game whisper.
+- **Browser-Free Live Market (`Ctrl + S` / `LB + D-Pad Down`):** Clean search bar & basic filters by default with 4,053+ PoE2 Trade2 stat modifiers tucked into one-click Advanced Filters, saved searches, search history, item comparison vs. equipped gear, and one-click in-game whisper.
 - **PoE2 Item Database & Waystone Checker (`Ctrl + W` / `LB + D-Pad Right`):** Live quest/NPC/boss/mob drop source search with cached official icons, plus Hardcore Waystone mod danger tagging and safe-map stash regex generation.
 - **Automatic Dungeon Run Tracker (`Runs` Tab):** Auto-starts on combat zone entry, auto-pauses in town/hideout or AFK, auto-resumes same portal instances, tracks XP efficiency, deaths, level-ups, linked Waystones, 1-click currency logging, and dungeon farming leaderboards.
 - **Trade-Only Floating Chat:** Strictly filters trade whispers only (zero global/public clutter), independent stacked minimized pills with online/AFK status dots, built-in reply bar, and full chat history.
-- **Stash Helper & Campaign Reference:** Quick stash search presets, `Ctrl + Mouse Wheel` stash tab scrolling, complete Act 1–4 + Interlude permanent campaign reward checklist, drive-backed editable Notes, and collapsible/hideable pinned HUD bar.
+- **Campaign Rewards, Notes & Stash Scroll:** Complete Act 1–4 + Interlude permanent campaign reward checklist, drive-backed editable Notes, `Ctrl + Mouse Wheel` stash tab scrolling, and collapsible/hideable pinned HUD bar.
 - **Dark & Light Themes + Auto-Updates:** Instant theme switching (`T`), draggable & resizable windows, and built-in automatic updates with SHA-256 checksum verification (toggleable anytime in **Settings → About**).
 
 ---

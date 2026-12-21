@@ -827,6 +827,38 @@ impl MarketSearchQuery {
         }
     }
 
+    /// Count active advanced filters (equipment minimums, level/ilvl, sockets, corrupted, or stat filters).
+    pub fn advanced_filter_count(&self) -> usize {
+        let mut n = 0usize;
+        if self.min_dps.is_some_and(|v| v > 0.0) {
+            n += 1;
+        }
+        if self.min_armour.is_some_and(|v| v > 0) {
+            n += 1;
+        }
+        if self.min_evasion.is_some_and(|v| v > 0) {
+            n += 1;
+        }
+        if self.min_es.is_some_and(|v| v > 0) {
+            n += 1;
+        }
+        if self.min_ilvl.is_some_and(|v| v > 0) {
+            n += 1;
+        }
+        if self.min_sockets.is_some_and(|v| v > 0) {
+            n += 1;
+        }
+        if self.effective_max_req_level().is_some() {
+            n += 1;
+        }
+        if self.corrupted != CorruptedFilter::Any {
+            n += 1;
+        }
+        n += self.custom_stats.iter().filter(|s| s.enabled).count();
+        n += self.stats.iter().filter(|s| s.enabled).count();
+        n
+    }
+
     pub fn summary_title(&self) -> String {
         let mut parts = Vec::new();
         if !self.name_query.trim().is_empty() {

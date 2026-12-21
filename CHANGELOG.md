@@ -4,6 +4,13 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.6] - 2026-12-22
+
+### Changed
+- **Minimalist Market Search with Tucked Advanced Filters:** Streamlined the Market tab to show the search bar and core filters (**Category**, **Rarity**, **Max Price**, **Sale Type**, **Sort**) alongside Saved & Recent Searches by default, while tucking all equipment stats, level/socket requirements, and 4,053+ modifier filters neatly behind a one-click **▸ Advanced Filters** toggle (showing an active filter count badge when used).
+- **Clear Shortcut Banners on Price & Info Tabs:** Added a full-width top prompt row in both **Price** (above Recent Price Checks) and **Info** (above Quick Filters & History) showing the player's actual configured keyboard shortcut (default `Ctrl + D` / `Ctrl + W`) and controller chord.
+- **Cleaner Main Window Chrome:** Moved the **Exit** button to the bottom-right footer beside the resize corner and hid the **Stash Helper** tab for a cleaner 6-tab navigation bar.
+
 ## [0.0.5] - 2026-12-22
 
 ### Added

@@ -441,6 +441,7 @@ pub enum DashboardTab {
     PriceCheck,
     ItemInfo,
     ItemSearch,
+    #[allow(dead_code)]
     StashHelper,
     XpAndTimer,
     CampaignNotes,
@@ -452,7 +453,6 @@ impl DashboardTab {
         (DashboardTab::PriceCheck, "Price"),
         (DashboardTab::ItemInfo, "Info"),
         (DashboardTab::ItemSearch, "Market"),
-        (DashboardTab::StashHelper, "Stash Helper"),
         (DashboardTab::XpAndTimer, "Runs"),
         (DashboardTab::CampaignNotes, "Campaign & Notes"),
         (DashboardTab::Settings, "Settings"),
@@ -772,6 +772,7 @@ enum UiAction {
     },
     // Browser-free PoE2 Market Search Tab actions
     SetSearchSubTab(SearchSubTab),
+    ToggleMarketAdvanced,
     ToggleCategoryPicker,
     PickMarketCategory(MarketCategory),
     PickItemAutocomplete(String),
@@ -926,6 +927,7 @@ pub struct DashboardState {
     pub info_db_notes_pending: HashSet<String>,
     pub search_query: String,
     pub search_subtab: SearchSubTab,
+    pub market_advanced_open: bool,
     pub category_picker_open: bool,
     pub stat_search_query: String,
     pub num_edit_buf: String,
@@ -1019,6 +1021,7 @@ impl DashboardState {
             info_db_notes_pending: HashSet::new(),
             search_query: String::new(),
             search_subtab: SearchSubTab::Filters,
+            market_advanced_open: false,
             category_picker_open: false,
             stat_search_query: String::new(),
             num_edit_buf: String::new(),
@@ -4163,6 +4166,11 @@ impl DashboardRuntime {
                     self.state.text_focus = TextFocus::None;
                 }
             }
+            UiAction::ToggleMarketAdvanced => {
+                self.state.market_advanced_open = !self.state.market_advanced_open;
+                self.state.category_picker_open = false;
+                self.state.text_focus = TextFocus::None;
+            }
             UiAction::ToggleCategoryPicker => {
                 self.state.category_picker_open = !self.state.category_picker_open;
                 self.state.text_focus = TextFocus::None;
@@ -5760,10 +5768,8 @@ fn render_interactive_dashboard_into(
         UpdateCheckStatus::ReadyToRestart(s) => Some(s.tag_name.as_str()),
         _ => None,
     };
-    let exit_w = 50.0;
-    let exit_x = width as f64 - exit_w - 14.0;
-    let hide_w = 54.0;
-    let hide_x = exit_x - hide_w - 6.0;
+    let hide_w = 56.0;
+    let hide_x = width as f64 - hide_w - 14.0;
     let refresh_w = 28.0;
     let refresh_x = hide_x - refresh_w - 6.0;
     let right_controls_x = if staged_update_ver.is_some() {
@@ -5802,7 +5808,7 @@ fn render_interactive_dashboard_into(
         )?;
     }
 
-    // Clean top-right `Hide` and `Exit` buttons
+    // Clean top-right `Hide` button (`Exit` lives cleanly at bottom-right of the main window!)
     draw_toned_button(
         &cr,
         &mut hitboxes,
@@ -5814,18 +5820,6 @@ fn render_interactive_dashboard_into(
         "Hide",
         ButtonTone::Neutral,
         UiAction::CloseInteractive,
-    );
-    draw_toned_button(
-        &cr,
-        &mut hitboxes,
-        state.hover_pos,
-        exit_x,
-        8.5,
-        exit_w,
-        27.0,
-        "Exit",
-        ButtonTone::BadSoft,
-        UiAction::ExitApp,
     );
 
     // Modern Segmented Tab Navigation Track (exact segmented control design!)
@@ -5906,7 +5900,7 @@ fn render_interactive_dashboard_into(
     }
 
     let body_y = 90.0;
-    let body_h = height as f64 - body_y - 26.0;
+    let body_h = height as f64 - body_y - 30.0;
     let body_w = width as f64 - 28.0;
 
     match state.tab {
@@ -5959,10 +5953,14 @@ fn render_interactive_dashboard_into(
             .as_deref()
             .unwrap_or(&default_foot)
     };
-    draw_text_exact(
+    let exit_w = 46.0;
+    let exit_x = width as f64 - exit_w - 24.0;
+    let exit_y = height as f64 - 24.0;
+    draw_text_single_line(
         &cr,
         16.0,
-        height as f64 - 21.0,
+        height as f64 - 21.5,
+        (exit_x - 26.0).max(160.0),
         foot,
         if refresh_hovered || hovering_stash {
             "Cantarell Bold 8.3"
@@ -5976,7 +5974,18 @@ fn render_interactive_dashboard_into(
         } else {
             pal.ink_3
         },
-        (width as f64 - 46.0).max(160.0) as i32,
+    );
+    draw_toned_button(
+        &cr,
+        &mut hitboxes,
+        state.hover_pos,
+        exit_x,
+        exit_y,
+        exit_w,
+        20.0,
+        "Exit",
+        ButtonTone::BadSoft,
+        UiAction::ExitApp,
     );
 
     // Crisp bottom-right diagonal resize grip (brightens on hover; double-click resets 760x560)
@@ -6107,6 +6116,62 @@ fn rarity_accent_color(item: &ParsedPoe2Item) -> (f64, f64, f64) {
     }
 }
 
+/// Full-width calm shortcut guide row shown above Price Check and Info history views.
+#[allow(clippy::too_many_arguments)]
+fn draw_shortcut_banner_row(
+    cr: &CairoCtx,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    key_label: &str,
+    prompt_text: &str,
+    controller_hint: &str,
+    pal: &ThemePalette,
+) -> Result<()> {
+    draw_card_surface(cr, x, y, w, h, pal.accent_soft, pal.accent_line, 3.0)?;
+
+    // Left keycap badge showing the user's actual bound shortcut
+    let klay = pangocairo::functions::create_layout(cr);
+    klay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.4")));
+    klay.set_text(key_label);
+    let (kw, kh) = klay.pixel_size();
+    let badge_w = (kw as f64 + 18.0).clamp(58.0, 128.0);
+    let badge_h = 22.0;
+    let bx = x + 10.0;
+    let by = y + (h - badge_h) / 2.0;
+    let badge_bg = if pal.is_dark() { pal.bg } else { pal.surface };
+    let badge_ink = if pal.is_dark() { pal.warn } else { pal.accent_strong };
+    draw_card_surface(cr, bx, by, badge_w, badge_h, badge_bg, pal.accent_line, 3.0)?;
+    cr.move_to(bx + (badge_w - kw as f64) / 2.0, by + (badge_h - kh as f64) / 2.0);
+    cr.set_source_rgba(badge_ink.0, badge_ink.1, badge_ink.2, 1.0);
+    pangocairo::functions::show_layout(cr, &klay);
+
+    // Right subtle controller hint
+    let clay = pangocairo::functions::create_layout(cr);
+    clay.set_font_description(Some(&cached_font_desc("JetBrains Mono 7.6")));
+    clay.set_text(controller_hint);
+    let (cw_px, ch_px) = clay.pixel_size();
+    let cx = x + w - 12.0 - cw_px as f64;
+    cr.move_to(cx, y + (h - ch_px as f64) / 2.0);
+    cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 1.0);
+    pangocairo::functions::show_layout(cr, &clay);
+
+    // Clear instruction copy in the middle
+    let tx = bx + badge_w + 12.0;
+    let tw = (cx - tx - 12.0).max(120.0);
+    draw_text_single_line(
+        cr,
+        tx,
+        y + (h - 14.0) / 2.0,
+        tw,
+        prompt_text,
+        "Cantarell Bold 8.8",
+        pal.ink,
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_item_history_card(
     cr: &CairoCtx,
@@ -6127,7 +6192,7 @@ fn render_item_history_card(
     let cw = w - pad * 2.0;
 
     draw_card_surface(cr, x, y, w, h, pal.surface, pal.line, 3.0)?;
-    draw_text_exact(cr, x + pad, y + 13.0, title, "Cantarell Bold 9.6", pal.ink, 300);
+    draw_text_exact(cr, x + pad, y + 12.0, title, "Cantarell Bold 9.4", pal.ink, 300);
 
     if !entries.is_empty() {
         draw_toned_button(
@@ -6135,7 +6200,7 @@ fn render_item_history_card(
             hitboxes,
             state.hover_pos,
             x + w - pad - 58.0,
-            y + 10.0,
+            y + 9.0,
             58.0,
             22.0,
             "Clear",
@@ -6148,31 +6213,37 @@ fn render_item_history_card(
         );
     }
 
-    draw_text_single_line(
-        cr,
-        x + pad,
-        y + 34.0,
-        cw,
-        empty_hint,
-        "Cantarell 8.3",
-        pal.ink_3,
-    );
-    draw_divider(cr, x + pad, x + w - pad, y + 54.0, &pal)?;
+    let list_top = if empty_hint.trim().is_empty() {
+        draw_divider(cr, x + pad, x + w - pad, y + 38.0, &pal)?;
+        y + 46.0
+    } else {
+        draw_text_single_line(
+            cr,
+            x + pad,
+            y + 33.0,
+            cw,
+            empty_hint,
+            "Cantarell 8.2",
+            pal.ink_3,
+        );
+        draw_divider(cr, x + pad, x + w - pad, y + 52.0, &pal)?;
+        y + 60.0
+    };
 
     if entries.is_empty() {
         draw_text_single_line(
             cr,
             x + pad,
-            y + 72.0,
+            list_top + 10.0,
             cw,
             "No recent history yet — your checked items will appear here automatically.",
             "Cantarell 8.8",
-            pal.ink_2,
+            pal.ink_3,
         );
         return Ok(());
     }
 
-    let mut ry = y + 64.0;
+    let mut ry = list_top;
     let row_h = 44.0;
     let skip_n = scroll.min(entries.len().saturating_sub(1));
     for (idx, entry) in entries.iter().enumerate().skip(skip_n) {
@@ -6300,22 +6371,29 @@ fn render_tab_price_check(
     h: f64,
 ) -> Result<()> {
     let Some(ref pc) = state.price_check else {
-        let price_key = state.widgets.hotkeys.price_check.display_label();
-        let hint = format!(
-            "Hover any item in Path of Exile 2 and press {price_key} to price check, or click a recent item below."
-        );
+        let pal = active_palette();
+        let binding = &state.widgets.hotkeys.price_check;
+        let key_lbl = binding.display_label();
+        let prompt = if binding.is_unbound() {
+            "Set a Price Check shortcut in Settings → General to check hovered items in Path of Exile 2"
+                .to_string()
+        } else {
+            format!("To check an item's price, hover it in Path of Exile 2 and press {key_lbl}")
+        };
+        let banner_h = 38.0;
+        draw_shortcut_banner_row(cr, x, y, w, banner_h, &key_lbl, &prompt, "LB + ↑", &pal)?;
         return render_item_history_card(
             cr,
             hitboxes,
             state,
             "Recent Price Checks",
-            &hint,
+            "",
             &state.widgets.price_history,
             state.price_history_scroll,
             x,
-            y,
+            y + banner_h + 8.0,
             w,
-            h,
+            (h - banner_h - 8.0).max(120.0),
             true,
         );
     };
@@ -8378,7 +8456,7 @@ fn draw_wiki_entry_icon(
     Ok(())
 }
 
-/// Default Info view when no search is active: minimal filter strip + search & inspect history!
+/// Default Info view when no search is active: full-width shortcut banner, sleek filter strip & history!
 fn render_info_db_search_home(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -8390,50 +8468,53 @@ fn render_info_db_search_home(
 ) -> Result<()> {
     let pal = active_palette();
 
-    // Compact Minimal Filter Card (just 6 crisp pills — clean and uncluttered!)
-    let filt_h = 56.0;
-    draw_card_surface(cr, x, y, w, filt_h, pal.surface, pal.line, 3.0)?;
-    draw_text_exact(
+    // Full-width shortcut prompt row using the user's configured Info shortcut (default Ctrl+W)
+    let info_binding = &state.widgets.hotkeys.item_info;
+    let info_key = info_binding.display_label();
+    let info_prompt = if info_binding.is_unbound() {
+        "Set an Item Info shortcut in Settings → General to inspect hovered items & Waystones"
+            .to_string()
+    } else {
+        format!("To inspect an item or Waystone, hover it in Path of Exile 2 and press {info_key}")
+    };
+    let banner_h = 36.0;
+    draw_shortcut_banner_row(
         cr,
-        x + 12.0,
-        y + 7.0,
-        "FILTER BY SOURCE / TYPE",
-        "Cantarell Bold 7.8",
-        if pal.is_dark() { pal.warn } else { pal.ink_2 },
-        200,
-    );
-    draw_text_single_line(
-        cr,
-        x + 188.0,
-        y + 7.0,
-        (w - 200.0).max(120.0),
-        "Find exact quests, NPCs, bosses, mobs, zones & drop levels",
-        "Cantarell 7.8",
-        pal.ink_3,
-    );
+        x,
+        y,
+        w,
+        banner_h,
+        &info_key,
+        &info_prompt,
+        "LB + →",
+        &pal,
+    )?;
 
+    // Sleek single-row filter pills (minimalist, zero wasted vertical space!)
+    let pill_y = y + banner_h + 7.0;
+    let pill_h = 24.0;
     let gap = 6.0;
     let pills = InfoDbFilter::ALL;
-    let pw = ((w - 24.0 - gap * (pills.len() as f64 - 1.0)) / pills.len() as f64).floor();
+    let pw = ((w - gap * (pills.len() as f64 - 1.0)) / pills.len() as f64).floor();
     for (i, &f) in pills.iter().enumerate() {
         let on = state.info_db_filter == f;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            x + 12.0 + i as f64 * (pw + gap),
-            y + 26.0,
+            x + i as f64 * (pw + gap),
+            pill_y,
             pw,
-            23.0,
+            pill_h,
             f.label(),
             if on { ButtonTone::Primary } else { ButtonTone::Neutral },
             UiAction::SetInfoDbFilter(f),
         );
     }
 
-    // History Card below filters (shows recent DB searches + recent Ctrl+W inspected items!)
-    let hy = y + filt_h + 8.0;
-    let hh = (h - filt_h - 8.0).max(140.0);
+    // History Card below filters (shows recent DB searches + recent inspected items!)
+    let hy = pill_y + pill_h + 8.0;
+    let hh = (h - (hy - y)).max(120.0);
     let pad = 14.0;
     let cw = w - pad * 2.0;
     draw_card_surface(cr, x, hy, w, hh, pal.surface, pal.line, 3.0)?;
@@ -10098,7 +10179,7 @@ fn render_tab_item_search(
 ) -> Result<()> {
     let pal = active_palette();
 
-    // ── Top Bar: Segmented Sub-Tab Switcher (`Filters | Results | History | Catalog`) + Search Input ──
+    // ── Top Bar: Clean Segmented Switcher (`Search | Results | History | Catalog`) + Wide Search Box ──
     let seg_track_w = 266.0;
     draw_segmented_track(cr, x, y, seg_track_w, 28.0, 8.0, &pal)?;
     let res_lbl = match &state.market_result {
@@ -10106,7 +10187,7 @@ fn render_tab_item_search(
         None => "Results".to_string(),
     };
     let sub_tabs: [(&str, f64, SearchSubTab); 4] = [
-        ("Filters", 56.0, SearchSubTab::Filters),
+        ("Search", 56.0, SearchSubTab::Filters),
         (&res_lbl, 82.0, SearchSubTab::Results),
         ("History", 60.0, SearchSubTab::History),
         ("Catalog", 59.0, SearchSubTab::Catalog),
@@ -10144,8 +10225,8 @@ fn render_tab_item_search(
     }
 
     let inp_x = x + seg_track_w + 8.0;
-    let right_w = if state.search_subtab == SearchSubTab::Catalog { 62.0 } else { 184.0 };
-    let inp_w = (w - seg_track_w - 8.0 - right_w - 6.0).max(140.0);
+    let right_w = if state.search_subtab == SearchSubTab::Catalog { 62.0 } else { 134.0 };
+    let inp_w = (w - seg_track_w - 8.0 - right_w - 6.0).max(160.0);
     let focused = state.text_focus == TextFocus::ItemSearch;
     draw_input_box(cr, inp_x, y, inp_w, 28.0, focused, &pal)?;
     hitboxes.push(HitBox {
@@ -10158,7 +10239,7 @@ fn render_tab_item_search(
     let placeholder = if state.search_subtab == SearchSubTab::Catalog {
         "Search Unique, Currency, Gem, Rune, Tablet..."
     } else {
-        "Search item name / unique (or leave blank)..."
+        "Search item name or unique (e.g. Pragmatism)..."
     };
     draw_reactive_input_text(
         cr,
@@ -10210,22 +10291,10 @@ fn render_tab_item_search(
         state.hover_pos,
         bx + 82.0,
         y,
-        48.0,
-        28.0,
-        "Save",
-        ButtonTone::AccentSoft,
-        UiAction::SaveMarketSearch,
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        bx + 134.0,
-        y,
-        50.0,
+        52.0,
         28.0,
         "Reset",
-        ButtonTone::BadSoft,
+        ButtonTone::Neutral,
         UiAction::ResetMarketFilters,
     );
 
@@ -10340,8 +10409,9 @@ fn draw_numeric_box(
     hitboxes.push(HitBox { x, y, w, h, action });
 }
 
-/// Full Path of Exile 2 Market-style Filter Builder (`Category Grid` + `Equipment/Requirements/Trade`
-/// + `+ Add Stat Filter` over ALL 4,053 official PoE2 stats!).
+/// Clean minimalist Market filter builder: basic filters visible by default, with full
+/// Advanced Filters (DPS, defences, level, sockets, corrupted, and 4,053+ PoE2 stats) tucked
+/// cleanly behind a 1-click toggle so everyday searching stays effortless!
 fn render_market_filters_builder(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -10353,6 +10423,369 @@ fn render_market_filters_builder(
 ) -> Result<()> {
     let pal = active_palette();
     let mq = &state.market_query;
+    let adv_count = mq.advanced_filter_count();
+
+    if !state.market_advanced_open {
+        // ── SIMPLE MINIMAL MODE (default): Basic Filters + Tucked Advanced Toggle + Quick History ──
+        if state.category_picker_open {
+            draw_card_surface(cr, x, y, w, h, pal.surface, pal.line, 3.0)?;
+            draw_section_header(cr, x, y, w, 28.0, &pal)?;
+            draw_text_exact(
+                cr,
+                x + 14.0,
+                y + 7.0,
+                "Select Item Category",
+                "Cantarell Bold 8.6",
+                if pal.is_dark() { pal.warn } else { pal.ink },
+                240,
+            );
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                x + w - 70.0,
+                y + 4.0,
+                58.0,
+                20.0,
+                "Done",
+                ButtonTone::Neutral,
+                UiAction::ToggleCategoryPicker,
+            );
+            let cols = 5usize;
+            let gap = 6.0;
+            let pad = 14.0;
+            let bw = ((w - pad * 2.0 - gap * (cols as f64 - 1.0)) / cols as f64).floor();
+            let bh = 28.0;
+            let start_y = y + 38.0;
+            for (i, &cat) in MarketCategory::ALL.iter().enumerate() {
+                let col = i % cols;
+                let row = i / cols;
+                let bx = x + pad + col as f64 * (bw + gap);
+                let by = start_y + row as f64 * (bh + 6.0);
+                if by + bh > y + h - 8.0 {
+                    break;
+                }
+                let active = mq.category == cat;
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    cat.label(),
+                    if active { ButtonTone::Primary } else { ButtonTone::Neutral },
+                    UiAction::PickMarketCategory(cat),
+                );
+            }
+            return Ok(());
+        }
+
+        let pad = 14.0;
+        let cw = w - pad * 2.0;
+        let basic_h = 114.0;
+        draw_card_surface(cr, x, y, w, basic_h, pal.surface, pal.line, 3.0)?;
+
+        // Row 1: Category (left) + Rarity pills (right)
+        let r1_y = y + 12.0;
+        let cat_w = (cw * 0.44).clamp(210.0, 320.0);
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + pad,
+            r1_y,
+            cat_w,
+            26.0,
+            &format!("Category:  {}  ▾", mq.category.label()),
+            if mq.category != MarketCategory::Any {
+                ButtonTone::AccentSoft
+            } else {
+                ButtonTone::Neutral
+            },
+            UiAction::ToggleCategoryPicker,
+        );
+
+        let rars = [
+            MarketRarityFilter::Any,
+            MarketRarityFilter::Rare,
+            MarketRarityFilter::Unique,
+            MarketRarityFilter::Magic,
+        ];
+        let rar_x = x + pad + cat_w + 10.0;
+        let rar_total_w = (cw - cat_w - 10.0).max(200.0);
+        let r_gap = 5.0;
+        let rw = ((rar_total_w - r_gap * 3.0) / 4.0).floor();
+        for (i, &rf) in rars.iter().enumerate() {
+            let active = mq.rarity == rf;
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                rar_x + i as f64 * (rw + r_gap),
+                r1_y,
+                rw,
+                26.0,
+                rf.label(),
+                if active { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                UiAction::SetMarketRarity(rf),
+            );
+        }
+
+        // Row 2: Max Budget + Currency + Sale Type + Sort
+        let r2_y = r1_y + 34.0;
+        let lbl_w = 72.0;
+        let num_w = 78.0;
+        let cur_w = 58.0;
+        draw_filter_label_cell(cr, x + pad, r2_y, lbl_w, 25.0, &pal)?;
+        draw_text_exact(cr, x + pad + 8.0, r2_y + 5.0, "Max Price", "Cantarell 8.2", pal.ink_2, 64);
+        draw_numeric_box(
+            cr,
+            hitboxes,
+            state,
+            x + pad + lbl_w + 1.0,
+            r2_y,
+            num_w,
+            25.0,
+            "any",
+            mq.max_price.as_ref().map(|(a, _)| format!("{a:.0}")),
+            TextFocus::MarketNumeric(MarketNumericField::MaxPrice),
+            UiAction::FocusMarketNumeric(MarketNumericField::MaxPrice),
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + pad + lbl_w + num_w + 5.0,
+            r2_y,
+            cur_w,
+            25.0,
+            mq.short_budget_currency(),
+            ButtonTone::WarnSoft,
+            UiAction::CycleMarketBudgetCurrency,
+        );
+
+        let right_start = x + pad + lbl_w + num_w + cur_w + 15.0;
+        let right_rem = (x + w - pad - right_start).max(200.0);
+        let half_r = ((right_rem - 8.0) / 2.0).floor();
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            right_start,
+            r2_y,
+            half_r,
+            25.0,
+            mq.status.label(),
+            if mq.status == MarketStatusFilter::InstantBuyout {
+                ButtonTone::AccentSoft
+            } else {
+                ButtonTone::GoodSoft
+            },
+            UiAction::CycleMarketStatus,
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            right_start + half_r + 8.0,
+            r2_y,
+            right_rem - half_r - 8.0,
+            25.0,
+            mq.sort.label(),
+            ButtonTone::Neutral,
+            UiAction::CycleMarketSort,
+        );
+
+        // Row 3: Subtle divider + Tucked `▸ Advanced Filters` toggle & `Save Search`
+        let div_y = r2_y + 32.0;
+        draw_divider(cr, x + pad, x + w - pad, div_y, &pal)?;
+        let adv_y = div_y + 6.0;
+        let adv_lbl = if adv_count > 0 {
+            format!("▸ Advanced Filters ({adv_count} active)")
+        } else {
+            "▸ Advanced Filters  (DPS, Defences, Level & 4,053+ Mods)".to_string()
+        };
+        let adv_w: f64 = if adv_count > 0 { 220.0 } else { 360.0 };
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + pad,
+            adv_y,
+            adv_w.min(cw - 102.0),
+            22.0,
+            &adv_lbl,
+            if adv_count > 0 { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+            UiAction::ToggleMarketAdvanced,
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + w - pad - 92.0,
+            adv_y,
+            92.0,
+            22.0,
+            "Save Search",
+            ButtonTone::Neutral,
+            UiAction::SaveMarketSearch,
+        );
+
+        // ── Bottom Calm Area: Saved & Recent Market Searches (1-click re-run) ──
+        let hist_y = y + basic_h + 10.0;
+        let hist_h = (h - basic_h - 10.0).max(110.0);
+        draw_card_surface(cr, x, hist_y, w, hist_h, pal.surface, pal.line, 3.0)?;
+        draw_section_header(cr, x, hist_y, w, 25.0, &pal)?;
+        draw_text_exact(
+            cr,
+            x + pad,
+            hist_y + 6.0,
+            "▾ SAVED & RECENT SEARCHES",
+            "Cantarell Bold 7.9",
+            if pal.is_dark() { pal.warn } else { pal.ink_2 },
+            240,
+        );
+        let mut cy = hist_y + 33.0;
+        if !state.widgets.saved_market_searches.is_empty() {
+            let mut sx = x + pad;
+            for (i, sv) in state.widgets.saved_market_searches.iter().take(3).enumerate() {
+                let sw = ((cw - 12.0) / 3.0).floor() - 22.0;
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    sx,
+                    cy,
+                    sw,
+                    22.0,
+                    &sv.label,
+                    ButtonTone::AccentSoft,
+                    UiAction::RunSavedMarketSearch(i),
+                );
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    sx + sw + 2.0,
+                    cy,
+                    18.0,
+                    22.0,
+                    "×",
+                    ButtonTone::BadSoft,
+                    UiAction::DeleteSavedMarketSearch(i),
+                );
+                sx += sw + 26.0;
+            }
+            cy += 30.0;
+        }
+        if state.widgets.market_history.is_empty() && state.widgets.saved_market_searches.is_empty() {
+            draw_text_exact(
+                cr,
+                x + pad,
+                cy + 8.0,
+                "Type an item name above (like Pragmatism) or choose a Category, then click Search.\nOpen Advanced Filters anytime for DPS, Armour/Evasion/ES, level caps, and 4,053+ official PoE2 stat filters.",
+                "Cantarell 8.6",
+                pal.ink_3,
+                cw as i32,
+            );
+        } else {
+            for (idx, h_entry) in state.widgets.market_history.iter().enumerate() {
+                if cy + 32.0 > hist_y + hist_h - 8.0 {
+                    break;
+                }
+                let del_w = 22.0;
+                let row_w = cw - del_w - 6.0;
+                let is_hov = state.hover_pos.is_some_and(|(mx, my)| {
+                    mx >= x + pad && mx <= x + pad + row_w && my >= cy && my <= cy + 28.0
+                });
+                let rbg = if is_hov {
+                    pal.hover
+                } else if pal.is_dark() {
+                    pal.bg
+                } else {
+                    pal.surface_subtle
+                };
+                draw_card_surface(cr, x + pad, cy, row_w, 28.0, rbg, if is_hov { pal.line_hover } else { pal.line }, 2.5)?;
+                draw_text_single_line(
+                    cr,
+                    x + pad + 10.0,
+                    cy + 6.5,
+                    (row_w - 108.0).max(120.0),
+                    &h_entry.label,
+                    "Cantarell Bold 8.4",
+                    pal.ink,
+                );
+                draw_text_single_line(
+                    cr,
+                    x + pad + row_w - 92.0,
+                    cy + 7.5,
+                    84.0,
+                    &h_entry.timestamp,
+                    "JetBrains Mono 7.5",
+                    pal.ink_3,
+                );
+                hitboxes.push(HitBox {
+                    x: x + pad,
+                    y: cy,
+                    w: row_w,
+                    h: 28.0,
+                    action: UiAction::RunMarketHistoryItem(idx),
+                });
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    x + pad + row_w + 6.0,
+                    cy + 3.0,
+                    del_w,
+                    22.0,
+                    "×",
+                    ButtonTone::BadSoft,
+                    UiAction::DeleteMarketHistoryItem(idx),
+                );
+                cy += 33.0;
+            }
+        }
+        return Ok(());
+    }
+
+    // ── ADVANCED MODE (1-click expanded): Full Equipment, Requirements, Trade & 4,053+ Stat Filters ──
+    let adv_bar_h = 26.0;
+    let hide_lbl = if adv_count > 0 {
+        format!("▾ Hide Advanced Filters ({adv_count} active)")
+    } else {
+        "▾ Hide Advanced Filters".to_string()
+    };
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x,
+        y,
+        220.0,
+        22.0,
+        &hide_lbl,
+        ButtonTone::AccentSoft,
+        UiAction::ToggleMarketAdvanced,
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - 92.0,
+        y,
+        92.0,
+        22.0,
+        "Save Search",
+        ButtonTone::Neutral,
+        UiAction::SaveMarketSearch,
+    );
+
+    let y = y + adv_bar_h;
+    let h = (h - adv_bar_h).max(200.0);
+
     let left_w = 342.0;
     let right_x = x + left_w + 10.0;
     let right_w = w - left_w - 10.0;
@@ -14953,11 +15386,17 @@ mod tests {
                         let mut f = File::create(format!("{d}/{tag}_price.png")).unwrap();
                         surf.write_to_png(&mut f).unwrap();
                     } else if tab == DashboardTab::ItemSearch {
+                        assert!(
+                            hbs.iter().any(|h| matches!(h.action, UiAction::ToggleMarketAdvanced)),
+                            "Market view must expose Advanced Filters toggle"
+                        );
                         let mut f = File::create(format!("{d}/{tag}_search_filters.png")).unwrap();
                         surf.write_to_png(&mut f).unwrap();
-                    } else if tab == DashboardTab::StashHelper {
-                        let mut f = File::create(format!("{d}/{tag}_stash.png")).unwrap();
-                        surf.write_to_png(&mut f).unwrap();
+                        state.market_advanced_open = true;
+                        let (adv_surf, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+                        let mut fa = File::create(format!("{d}/{tag}_search_advanced.png")).unwrap();
+                        adv_surf.write_to_png(&mut fa).unwrap();
+                        state.market_advanced_open = false;
                     } else if tab == DashboardTab::XpAndTimer {
                         let mut f = File::create(format!("{d}/{tag}_xp.png")).unwrap();
                         surf.write_to_png(&mut f).unwrap();

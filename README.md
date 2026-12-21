@@ -4,14 +4,14 @@
 
 # Exalted-UI
 
-**Ultra-lightweight native Rust overlay for Path of Exile 2 on Linux (X11) and Windows (Win32)**
+**Native Rust overlay for Path of Exile 2 on Linux (X11) and Windows (Win32)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4a64a.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/Version-0.0.1-2f6feb.svg)](CHANGELOG.md)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20X11%20%7C%20Windows%20Win32-2ea043.svg)](#installation)
 [![ToS Compliant](https://img.shields.io/badge/PoE2%20ToS-Zero%20Memory%20Reading-2ea043.svg)](SECURITY.md)
 
-[Website](https://canarybuilds.github.io/Exalted-UI/) · [CanaryBuilds](https://canarybuilds.com) · [Releases](https://github.com/canarybuilds/Exalted-UI/releases) · [Report a Bug](https://github.com/canarybuilds/Exalted-UI/issues/new?template=bug_report.md) · [Request a Feature](https://github.com/canarybuilds/Exalted-UI/issues/new?template=feature_request.md)
+[Website](https://canarybuilds.github.io/Exalted-UI/) · [Releases](https://github.com/canarybuilds/Exalted-UI/releases) · [Report a Bug](https://github.com/canarybuilds/Exalted-UI/issues/new?template=bug_report.md) · [Request a Feature](https://github.com/canarybuilds/Exalted-UI/issues/new?template=feature_request.md)
 
 </div>
 
@@ -19,47 +19,79 @@
 
 ## Why Exalted-UI?
 
-Most desktop game overlays run a full embedded browser engine under the hood, consuming **100 MB to 600 MB+ of RAM** and spiking frame times mid-combat.
+Most desktop game overlays run a full embedded web browser under the hood, using **100 MB to 600 MB+ of RAM**, taking seconds to launch, and consuming background CPU while you play.
 
-**Exalted-UI** is written from scratch in pure native Rust with hardware-friendly Cairo + Pango rendering directly over X11 and Win32:
+**Exalted-UI** is written from scratch in native Rust with direct Cairo + Pango rendering over X11 and Win32 — no Electron, no Chromium, and no memory reading.
 
-- **Ultra-small footprint:** **~9 MB RAM at startup** (~30 MB active with live market caches) and a **~6 MB single binary** — **5× to 20× lighter** than typical 100–600 MB browser-based overlays.
-- **0% idle CPU:** Completely sleeps when minimized or paused; zero frame drops in Path of Exile 2.
-- **100% ToS-compliant:** Strictly **zero memory reading**, **zero DLL injection**, **zero packet sniffing**, and **zero combat automation**. Uses only clipboard item text, `Client.txt`, and official public APIs.
-- **Full Keyboard & Controller Support:** Seamless shortcuts on Linux (`evdev`) and Windows (`XInput`) for Xbox, PlayStation, Steam Deck, and 8BitDo gamepads.
+### Performance & Footprint Comparison
+
+| Metric | Exalted-UI (Native Rust) | Typical Browser-Based Overlays |
+| :--- | :--- | :--- |
+| **RAM usage** | **~9 MB** startup · **~30 MB** active | 100 MB – 600 MB+ |
+| **Download size** | **~2.9 MB** (Linux) · **~9.6 MB** (Windows portable) | 80 MB – 200 MB+ |
+| **Executable size** | **~6 MB** native binary | Bundled browser engine + JS runtime |
+| **Startup speed** | **Instant (< 0.1 s)** | 2 – 5 seconds |
+| **Idle CPU usage** | **0%** (sleeps during combat) | 1% – 5% background runtime |
+| **UI repaint speed** | **~2–5 ms** native Cairo/Pango frame | Browser DOM + compositor overhead |
+| **Live market search** | Built-in native Trade2 UI (no alt-tab) | External browser or heavy webview |
+| **Controller support** | Built-in Linux (`evdev`) & Windows (`XInput`) | Keyboard-only or partial |
+| **Memory reading** | **None** (clipboard, `Client.txt` & public APIs only) | None |
 
 ---
 
-## Screenshots
+## Screenshots (Dark & Light Themes)
 
-### Live Price Check, Augment Simulator & 7-Day Trend
-Instantly price-check hovered items with outlier-trimmed median estimates, 7-day price trend line graphs, custom stat filter autocomplete across 4,053+ official PoE2 stats, and a searchable Rune / Soul Core & Q20% simulator.
+Exalted-UI includes both **Dark** and **Light** native themes (`T` to toggle anytime inside the menu).
 
-![Exalted-UI Price Check](docs/images/price-check.png)
+### Price Check, Augment Simulator & 7-Day Trend
+Outlier-trimmed median estimates, 7-day price trend line graphs, custom stat filter autocomplete across 4,053+ official PoE2 stats, and a searchable Rune / Soul Core & Q20% simulator.
 
-### Browser-Free Live Market Search & Item Inspector
-Filter, inspect, compare against your equipped gear, and send in-game buy whispers directly inside the overlay — no alt-tabbing to a web browser required.
-
-![Exalted-UI Market Search](docs/images/market-search.png)
-
-### Live PoE2 Item Database (`Info` Tab)
-Search any item, quest, boss, or monster to see **exactly where to find it** (specific quests, NPCs, bosses, monsters, zones, and minimum drop area levels), alongside instant Waystone danger checking (`Ctrl + W`).
-
-![Exalted-UI Info Database](docs/images/info-database.png)
-
-### Automatic Dungeon Run Tracker & Farming Rankings (`Runs` Tab)
-Automatically detects dungeon and map entries, pauses in town/hideout, resumes on portal re-entry, tracks XP efficiency, links inspected Waystones, auto-values price-checked drops, and crowns your **Best for Farming**, **Fastest Clear**, and **Best for XP** dungeons.
-
-| Live Dungeon Monitor | Dungeon Farming Rankings |
+| Dark Theme | Light Theme |
 | :---: | :---: |
-| ![Live Dungeon Run](docs/images/runs-live.png) | ![Dungeon Rankings](docs/images/runs-rankings.png) |
+| ![Price Check Dark](docs/images/price-check.png) | ![Price Check Light](docs/images/light/price-check.png) |
 
-### Independent Trade-Only Chat Windows & Campaign Rewards
-Never miss a trade whisper buried in global chat. Each buyer or seller gets an independent floating trade window with online/AFK indicators, chat history, stash location, and one-click Invite / Trade / Thanks / Kick buttons.
+### Browser-Free Live Market Search & Equipped Gear Comparison
+Search live Trade2 listings directly inside the overlay, compare seller items against your equipped gear, save reusable upgrade queries, and whisper sellers in one click without alt-tabbing.
 
-| Floating Trade Chat | Permanent Campaign Rewards & Notes |
+| Dark Theme | Light Theme |
 | :---: | :---: |
-| ![Floating Trade Chat](docs/images/trade-chat.png) | ![Campaign Rewards](docs/images/campaign-rewards.png) |
+| ![Market Search Dark](docs/images/market-search.png) | ![Market Search Light](docs/images/light/market-search.png) |
+
+### Live PoE2 Item Database & Waystone Checker (`Info` Tab)
+Search any item, quest, boss, or monster to see **where to find it** (specific quests, NPCs, bosses, monsters, zones, and minimum drop area levels), alongside instant Waystone danger checking (`Ctrl + W`).
+
+| Dark Theme | Light Theme |
+| :---: | :---: |
+| ![Info Database Dark](docs/images/info-database.png) | ![Info Database Light](docs/images/light/info-database.png) |
+
+### Automatic Dungeon Run Tracker (`Runs` Tab)
+Detects dungeon and map entries automatically from `Client.txt`, pauses in town or hideout, resumes on portal re-entry, tracks XP efficiency, links inspected Waystones, logs price-checked drops and currency, and ranks your best farming zones.
+
+| Live Run Monitor (Dark) | Live Run Monitor (Light) |
+| :---: | :---: |
+| ![Live Dungeon Run Dark](docs/images/runs-live.png) | ![Live Dungeon Run Light](docs/images/light/runs-live.png) |
+
+| Farming Rankings (Dark) | Farming Rankings (Light) |
+| :---: | :---: |
+| ![Dungeon Rankings Dark](docs/images/runs-rankings.png) | ![Dungeon Rankings Light](docs/images/light/runs-rankings.png) |
+
+### Independent Trade-Only Floating Chat
+Extracts incoming and outgoing trade whispers into independent per-player floating windows with online/AFK indicators, chat history, stash location, stacked minimized pills, and one-click Invite / Trade / Thanks / Kick buttons.
+
+| Dark Theme | Light Theme |
+| :---: | :---: |
+| ![Floating Trade Chat Dark](docs/images/trade-chat.png) | ![Floating Trade Chat Light](docs/images/light/trade-chat.png) |
+
+### Campaign Rewards, Notes & Settings
+Built-in Act 1–4 + Interlude permanent campaign reward checklist alongside local editable notes, plus clean settings for themes, pinned HUD widgets, shortcuts, and SHA-256 verified updates.
+
+| Campaign Rewards (Dark) | Campaign Rewards (Light) |
+| :---: | :---: |
+| ![Campaign Rewards Dark](docs/images/campaign-rewards.png) | ![Campaign Rewards Light](docs/images/light/campaign-rewards.png) |
+
+| Settings (Dark) | Settings (Light) |
+| :---: | :---: |
+| ![Settings Dark](docs/images/settings.png) | ![Settings Light](docs/images/light/settings.png) |
 
 ---
 
@@ -77,7 +109,7 @@ Never miss a trade whisper buried in global chat. Each buyer or seller gets an i
 
 ## Keyboard & Controller Shortcuts
 
-Exalted-UI works seamlessly with both **Keyboard + Mouse** and **Controllers** (Linux `evdev` and Windows `XInput`):
+Exalted-UI supports both **Keyboard + Mouse** and **Controllers** (Xbox, PlayStation, Steam Deck, and 8BitDo via Linux `evdev` and Windows `XInput`):
 
 | Action | Keyboard | Controller |
 | :--- | :--- | :--- |

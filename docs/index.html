@@ -71,14 +71,14 @@
       <div class="preview-shell">
         <div class="preview-rail">
           <div class="tabbar" role="tablist" aria-label="Overlay screens">
-            <button class="tab active" type="button" role="tab" aria-selected="true" data-key="1" data-img="images/price-check.png" data-alt="Exalted-UI Price Check overlay showing outlier-trimmed price estimate, 7-day trend graph, stat filters, and live listings" data-cap="Outlier-trimmed price estimates, 7-day trend graph, stat filters, and Rune or Soul Core simulator"><kbd>1</kbd><span>Price check</span></button>
-            <button class="tab" type="button" role="tab" aria-selected="false" data-key="2" data-img="images/market-search.png" data-alt="Exalted-UI Market Search overlay with filter builder, equipped gear comparison, and whisper actions" data-cap="In-game Trade2 search with saved queries, equipped gear comparison, and direct whisper buttons"><kbd>2</kbd><span>Market</span></button>
-            <button class="tab" type="button" role="tab" aria-selected="false" data-key="3" data-img="images/info-database.png" data-alt="Exalted-UI Info Database overlay showing PoE2 item drop sources, quests, bosses, and area levels" data-cap="Item drop database showing exact quests, NPCs, bosses, monsters, zones, and Waystone warnings"><kbd>3</kbd><span>Info DB</span></button>
-            <button class="tab" type="button" role="tab" aria-selected="false" data-key="4" data-img="images/runs-live.png" data-alt="Exalted-UI Live Runs monitor showing active dungeon timer, XP efficiency, Waystone mods, and loot log" data-cap="Automatic dungeon timer that pauses in town or hideout and tracks XP efficiency, Waystones, and drops"><kbd>4</kbd><span>Live runs</span></button>
-            <button class="tab" type="button" role="tab" aria-selected="false" data-key="5" data-img="images/runs-rankings.png" data-alt="Exalted-UI Run Rankings leaderboard comparing farming value per hour, clear time, and XP across zones" data-cap="Farming rankings comparing zones by value per hour, clear time, and XP per hour"><kbd>5</kbd><span>Rankings</span></button>
-            <button class="tab" type="button" role="tab" aria-selected="false" data-key="6" data-img="images/trade-chat.png" data-alt="Exalted-UI Trade Chat floating window with player online status, stash location, and quick whisper buttons" data-cap="Independent per-player trade windows with online/AFK status, stash location, and quick replies"><kbd>6</kbd><span>Trade chat</span></button>
-            <button class="tab" type="button" role="tab" aria-selected="false" data-key="7" data-img="images/campaign-rewards.png" data-alt="Exalted-UI Campaign and Notes tab showing Act 1 to 4 permanent rewards checklist and local notes" data-cap="Act 1–4 and Interlude permanent reward checklist paired with local editable notes"><kbd>7</kbd><span>Campaign</span></button>
-            <button class="tab" type="button" role="tab" aria-selected="false" data-key="8" data-img="images/settings.png" data-alt="Exalted-UI Settings tab showing theme switch, pinned HUD controls, keyboard and controller shortcuts" data-cap="Dark and light themes, pinned HUD controls, keyboard and controller bindings, and SHA-256 verified updates"><kbd>8</kbd><span>Settings</span></button>
+            <button class="tab active" type="button" role="tab" aria-selected="true" data-key="1" data-file="price-check.png" data-alt="Exalted-UI Price Check overlay showing outlier-trimmed price estimate, 7-day trend graph, stat filters, and live listings" data-cap="Outlier-trimmed price estimates, 7-day trend graph, stat filters, and Rune or Soul Core simulator"><kbd>1</kbd><span>Price check</span></button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-key="2" data-file="market-search.png" data-alt="Exalted-UI Market Search overlay with filter builder, equipped gear comparison, and whisper actions" data-cap="In-game Trade2 search with saved queries, equipped gear comparison, and direct whisper buttons"><kbd>2</kbd><span>Market</span></button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-key="3" data-file="info-database.png" data-alt="Exalted-UI Info Database overlay showing PoE2 item drop sources, quests, bosses, and area levels" data-cap="Item drop database showing exact quests, NPCs, bosses, monsters, zones, and Waystone warnings"><kbd>3</kbd><span>Info DB</span></button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-key="4" data-file="runs-live.png" data-alt="Exalted-UI Live Runs monitor showing active dungeon timer, XP efficiency, Waystone mods, and loot log" data-cap="Automatic dungeon timer that pauses in town or hideout and tracks XP efficiency, Waystones, and drops"><kbd>4</kbd><span>Live runs</span></button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-key="5" data-file="runs-rankings.png" data-alt="Exalted-UI Run Rankings leaderboard comparing farming value per hour, clear time, and XP across zones" data-cap="Farming rankings comparing zones by value per hour, clear time, and XP per hour"><kbd>5</kbd><span>Rankings</span></button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-key="6" data-file="trade-chat.png" data-alt="Exalted-UI Trade Chat floating window with player online status, stash location, and quick whisper buttons" data-cap="Independent per-player trade windows with online/AFK status, stash location, and quick replies"><kbd>6</kbd><span>Trade chat</span></button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-key="7" data-file="campaign-rewards.png" data-alt="Exalted-UI Campaign and Notes tab showing Act 1 to 4 permanent rewards checklist and local notes" data-cap="Act 1–4 and Interlude permanent reward checklist paired with local editable notes"><kbd>7</kbd><span>Campaign</span></button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-key="8" data-file="settings.png" data-alt="Exalted-UI Settings tab showing theme switch, pinned HUD controls, keyboard and controller shortcuts" data-cap="Dark and light themes, pinned HUD controls, keyboard and controller bindings, and SHA-256 verified updates"><kbd>8</kbd><span>Settings</span></button>
           </div>
           <div class="rail-meta">
             <p class="rail-caption" id="shotCap">Outlier-trimmed price estimates, 7-day trend graph, stat filters, and Rune or Soul Core simulator</p>
@@ -203,17 +203,26 @@ cd Exalted-UI &amp;&amp; cargo build --release
   </footer>
 
   <script>
+    const root = document.documentElement;
     const shotImg = document.getElementById('shotImg');
     const shotCap = document.getElementById('shotCap');
     const tabs = Array.from(document.querySelectorAll('.tab'));
+    let activeTab = tabs[0];
+
+    function shotPath(file) {
+      return root.getAttribute('data-theme') === 'light'
+        ? 'images/light/' + file
+        : 'images/' + file;
+    }
 
     function activateTab(tab) {
+      activeTab = tab;
       tabs.forEach(t => {
         const active = t === tab;
         t.classList.toggle('active', active);
         t.setAttribute('aria-selected', active ? 'true' : 'false');
       });
-      shotImg.src = tab.dataset.img;
+      shotImg.src = shotPath(tab.dataset.file);
       shotImg.alt = tab.dataset.alt;
       shotCap.textContent = tab.dataset.cap;
     }
@@ -229,12 +238,19 @@ cd Exalted-UI &amp;&amp; cargo build --release
     });
 
     const themeBtn = document.getElementById('themeToggle');
-    const root = document.documentElement;
+    function syncTheme() {
+      const isLight = root.getAttribute('data-theme') === 'light';
+      themeBtn.textContent = isLight ? 'Dark' : 'Light';
+      shotImg.src = shotPath(activeTab.dataset.file);
+    }
+
     themeBtn.addEventListener('click', () => {
       const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
       root.setAttribute('data-theme', next);
-      themeBtn.textContent = next === 'dark' ? 'Light' : 'Dark';
+      syncTheme();
     });
+
+    syncTheme();
 
     const copyBtn = document.getElementById('copyCmd');
     const linuxCmd = document.getElementById('linuxCmd');

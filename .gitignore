@@ -6,5 +6,6 @@
 !assets/*.png
 !docs/*.png
 !docs/images/*.png
+!docs/images/light/*.png
 .DS_Store
 debug/

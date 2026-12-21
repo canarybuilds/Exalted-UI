@@ -14237,11 +14237,9 @@ mod tests {
             assert!(idb_boss_hbs
                 .iter()
                 .any(|h| matches!(h.action, UiAction::ShopCatalogItemLive(_))));
-            if dark {
-                if let Some(ref d) = preview_dir {
-                    let mut f = File::create(format!("{d}/dark_info_db_boss.png")).unwrap();
-                    idb_boss.write_to_png(&mut f).unwrap();
-                }
+            if let Some(ref d) = preview_dir {
+                let mut f = File::create(format!("{d}/{tag}_info_db_boss.png")).unwrap();
+                idb_boss.write_to_png(&mut f).unwrap();
             }
             state.info_db_result = None;
             state.info_db_selected_idx = None;
@@ -14420,11 +14418,9 @@ mod tests {
             assert!(r_live_hbs
                 .iter()
                 .any(|h| matches!(h.action, UiAction::RunLogQuickDrop(0))));
-            if dark {
-                if let Some(ref d) = preview_dir {
-                    let mut f = File::create(format!("{d}/dark_runs_live.png")).unwrap();
-                    r_live.write_to_png(&mut f).unwrap();
-                }
+            if let Some(ref d) = preview_dir {
+                let mut f = File::create(format!("{d}/{tag}_runs_live.png")).unwrap();
+                r_live.write_to_png(&mut f).unwrap();
             }
             state.runs_subtab = RunsSubTab::Rankings;
             let (r_rank, r_rank_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();

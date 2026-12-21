@@ -6883,6 +6883,12 @@ impl DashboardRuntime {
     /// Move focus from Path of Exile 2 to Exalted-UI (NEVER stealing focus from other desktop apps!)
     /// so Proton/Wine XI2 raw clicks and Win32 DirectInput clicks never pass through into the game.
     fn claim_focus_from_game_if_needed(&self) {
+        if self
+            .just_closed_to_game
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(650))
+        {
+            return;
+        }
         if self.is_game_window_focused() {
             self.focus_overlay_window();
         }
@@ -10398,7 +10404,7 @@ fn render_tab_item_info(
         inp_w - 18.0,
         28.0,
         &state.info_db_query,
-        "Search PoE2 item, quest, boss, or mob...",
+        "Search anything: fire, spirit, ms, stun, rings, skills, bosses...",
         "Cantarell 9.0",
         focused,
         state.text_selected_all,
@@ -10621,23 +10627,29 @@ fn render_info_db_search_home(
         draw_text_single_line(
             cr,
             x + pad,
-            hy + 42.0,
+            hy + 38.0,
             cw,
-            "Type any PoE2 item, quest, boss, or monster above — or try one of these:",
-            "Cantarell 8.8",
+            "Type any single keyword — stat, item type, skill, boss, or quest — then click Shop Market on any match:",
+            "Cantarell 8.6",
             pal.ink_2,
         );
-        let examples: [(&str, &str, InfoDbFilter); 4] = [
+        let examples: [(&str, &str, InfoDbFilter); 8] = [
+            ("Spirit", "Gear & Gems", InfoDbFilter::All),
+            ("Movement Speed", "Speed Gear", InfoDbFilter::All),
+            ("Fire", "Skills & Items", InfoDbFilter::All),
+            ("Ignite", "Ailment Build", InfoDbFilter::All),
+            ("Stun", "Melee & Mods", InfoDbFilter::All),
+            ("Minion", "Summon Gear", InfoDbFilter::All),
             ("Ingenuity", "Boss Drop", InfoDbFilter::Unique),
-            ("Sacrificial Heart", "Mob Drop", InfoDbFilter::Quest),
-            ("Venom Draught", "Quest Reward", InfoDbFilter::Quest),
             ("Book of Specialisation", "Quests", InfoDbFilter::Quest),
         ];
         let eg = 8.0;
         let ew = ((cw - eg * 3.0) / 4.0).floor();
         for (i, (q, hint, filt)) in examples.iter().enumerate() {
-            let ex = x + pad + i as f64 * (ew + eg);
-            let ey = hy + 68.0;
+            let col = i % 4;
+            let row = i / 4;
+            let ex = x + pad + col as f64 * (ew + eg);
+            let ey = hy + 64.0 + row as f64 * 48.0;
             let lbl = format!("{q}\n{hint}");
             draw_toned_button(
                 cr,
@@ -10646,7 +10658,7 @@ fn render_info_db_search_home(
                 ex,
                 ey,
                 ew,
-                42.0,
+                40.0,
                 &lbl,
                 ButtonTone::AccentSoft,
                 UiAction::QuickInfoDbSearch {
@@ -10658,10 +10670,10 @@ fn render_info_db_search_home(
         draw_text_single_line(
             cr,
             x + pad,
-            hy + 128.0,
+            hy + 170.0,
             cw,
-            "Tip: Hover any Waystone or item in-game and press Ctrl + W to inspect it here too.",
-            "Cantarell 8.2",
+            "Shortcuts supported: ms, es, hp, crit, mf, armor, thorns, fire ring, breach — or hover an item + Ctrl + W.",
+            "Cantarell 8.1",
             pal.ink_3,
         );
         return Ok(());
@@ -10945,7 +10957,7 @@ fn render_info_db_results_view(
                 cr,
                 x + 10.0,
                 split_y + 36.0,
-                "No matching items found. Try a shorter name or switch filter to All.",
+                "No matches found. Try a single keyword like fire, spirit, ms, crit, stun, ring, or switch filter to All.",
                 "Cantarell 8.8",
                 pal.ink_3,
                 (left_w - 20.0) as i32,
@@ -11031,14 +11043,22 @@ fn render_info_db_results_view(
                     "Cantarell Bold 8.7",
                     rar_title,
                 );
+                let (sub_txt, sub_col) = if let Some(ref reason) = e.match_reason {
+                    (
+                        format!("✦ {reason}"),
+                        if pal.is_dark() { pal.accent_strong } else { pal.accent },
+                    )
+                } else {
+                    (e.source_short.clone(), pal.ink_2)
+                };
                 draw_text_single_line(
                     cr,
                     text_x,
                     ry + 22.0,
                     (x + 6.0 + row_w - 8.0 - text_x).max(80.0),
-                    &e.source_short,
+                    &sub_txt,
                     "Cantarell 7.8",
-                    pal.ink_2,
+                    sub_col,
                 );
 
                 hitboxes.push(HitBox {
@@ -11394,13 +11414,23 @@ fn render_info_db_entry_inspector(
             if cur_y + 14.5 > upper_max_y {
                 break;
             }
+            let is_kw_hit = !state.info_db_query.trim().is_empty()
+                && crate::wiki_db::text_matches_search_query(line, &state.info_db_query);
+            let (stat_font, stat_col) = if is_kw_hit {
+                (
+                    "Cantarell Bold 8.2",
+                    if pal.is_dark() { pal.warn } else { pal.accent },
+                )
+            } else {
+                ("Cantarell 8.1", pal.accent_strong)
+            };
             let (_, lh) = draw_text_exact(
                 cr,
                 x + pad + 6.0,
                 cur_y,
                 &format!("• {line}"),
-                "Cantarell 8.1",
-                pal.accent_strong,
+                stat_font,
+                stat_col,
                 (cw - 12.0) as i32,
             );
             cur_y += lh as f64 + 2.0;
@@ -11474,10 +11504,23 @@ fn render_info_db_entry_inspector(
         }
     }
 
-    // ── Bottom Action Bar (`Shop Market` + `PoE2 Wiki` + `PoE2DB` + `Stash`) ──
+    // ── Bottom Action Bar (`Shop Market →` + `PoE2 Wiki` + `PoE2DB` + `Stash`) ──
     draw_divider(cr, x + pad, x + w - pad, footer_y - 4.0, &pal)?;
+    let granted_shop_item: Option<String> = if entry.item_class.eq_ignore_ascii_case("Granted Skill") {
+        entry.skill_details.as_ref().and_then(|sd| {
+            sd.granted_by
+                .iter()
+                .find(|s| s.starts_with("Unique ") || s.starts_with("Jewel: "))
+                .or_else(|| sd.granted_by.iter().find(|s| s.starts_with("Base ")))
+                .and_then(|s| s.split_once(": "))
+                .map(|(_, nm)| nm.trim().to_string())
+                .filter(|nm| !nm.is_empty())
+        })
+    } else {
+        None
+    };
     let is_non_tradeable = entry.item_class.eq_ignore_ascii_case("Quest Item")
-        || entry.item_class.eq_ignore_ascii_case("Granted Skill");
+        || (entry.item_class.eq_ignore_ascii_case("Granted Skill") && granted_shop_item.is_none());
     let gap = 6.0;
     if is_non_tradeable {
         let bw = ((cw - gap) / 2.0).floor();
@@ -11506,6 +11549,7 @@ fn render_info_db_entry_inspector(
             UiAction::OpenUrl(entry.poe2db_url.clone()),
         );
     } else {
+        let shop_target = granted_shop_item.unwrap_or_else(|| entry.name.clone());
         let bw = ((cw - gap * 3.0) / 4.0).floor();
         draw_toned_button(
             cr,
@@ -11515,9 +11559,9 @@ fn render_info_db_entry_inspector(
             footer_y + 2.0,
             bw,
             26.0,
-            "Shop Market",
+            "Shop Market →",
             ButtonTone::Primary,
-            UiAction::ShopCatalogItemLive(entry.name.clone()),
+            UiAction::ShopCatalogItemLive(shop_target.clone()),
         );
         draw_toned_button(
             cr,
@@ -11553,7 +11597,7 @@ fn render_info_db_entry_inspector(
             26.0,
             "Stash",
             ButtonTone::AccentSoft,
-            UiAction::StashSearch(format!("\"{}\"", entry.name)),
+            UiAction::StashSearch(format!("\"{shop_target}\"")),
         );
     }
 
@@ -12346,15 +12390,20 @@ fn render_listing_inspector(
 
     // 1-Click Legal In-Game Buy Action Bar right at the very bottom!
     let act_y = bot_y + seller_box_h + 5.0;
-    let whisper_text = listing.whisper.clone().unwrap_or_else(|| {
-        format!(
-            "@{} Hi, I would like to buy your {} listed for {} in {}",
-            listing.seller_ign,
-            listing.display_title(),
-            listing.price_label(),
-            state.widgets.trade_league
-        )
-    });
+    let whisper_text = listing
+        .whisper
+        .as_deref()
+        .map(crate::clipboard::sanitize_chat_line)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let body = format!(
+                "Hi, I would like to buy your {} listed for {} in {}",
+                listing.display_title(),
+                listing.price_label(),
+                state.widgets.trade_league
+            );
+            crate::clipboard::format_whisper_message(&listing.seller_ign, &body)
+        });
     let copy_w = 76.0;
     let site_w = 54.0;
     let gap = 6.0;
@@ -18109,6 +18158,7 @@ mod tests {
                                 .into(),
                         ),
                         skill_details: None,
+                        match_reason: None,
                     },
                     WikiDbEntry {
                         page_name: "Ingenuity".into(),
@@ -18135,6 +18185,7 @@ mod tests {
                         poe2db_url: "https://poe2db.tw/us/Ingenuity".into(),
                         extra_notes: None,
                         skill_details: None,
+                        match_reason: Some("(40-80)% increased bonuses gained from Equipped Rings".into()),
                     },
                     WikiDbEntry {
                         page_name: "Hammer of the Gods".into(),
@@ -18185,6 +18236,7 @@ mod tests {
                             skill_id: Some("HammerOfTheGodsPlayer".into()),
                             granted_by: Vec::new(),
                         }),
+                        match_reason: Some("Requires Maximum Glory (built via Heavy Stuns)".into()),
                     },
                     WikiDbEntry {
                         page_name: "Decompose".into(),
@@ -18235,6 +18287,7 @@ mod tests {
                                 "Unique Wand: Cursecarver".into(),
                             ],
                         }),
+                        match_reason: None,
                     },
                     WikiDbEntry {
                         page_name: "Venom Draught of Clarity".into(),
@@ -18257,6 +18310,7 @@ mod tests {
                         poe2db_url: "https://poe2db.tw/us/Venom_Draught_of_Clarity".into(),
                         extra_notes: None,
                         skill_details: None,
+                        match_reason: None,
                     },
                 ],
             });

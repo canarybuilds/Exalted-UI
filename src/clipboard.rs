@@ -30,6 +30,43 @@ pub fn is_poe_clipboard_item(text: &str) -> bool {
     trimmed.starts_with("Item Class: ") || trimmed.starts_with("Rarity: ")
 }
 
+/// Normalize a chat command or whisper into a clean single line (no embedded newlines).
+pub fn sanitize_chat_line(raw: &str) -> String {
+    raw.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+/// Format an outgoing PoE2 whisper cleanly (`@Player message`), stripping any stray `@`
+/// on the player name or accidental duplicate `@Player ` prefix in the message body.
+pub fn format_whisper_message(player: &str, body: &str) -> String {
+    let clean_player = player
+        .trim()
+        .trim_start_matches('@')
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    let clean_body = sanitize_chat_line(body);
+    if clean_player.is_empty() {
+        return clean_body;
+    }
+    let trimmed_body = if let Some(rest) = clean_body.strip_prefix('@') {
+        if let Some((target, tail)) = rest.split_once(char::is_whitespace) {
+            if target.eq_ignore_ascii_case(clean_player) {
+                tail.trim_start()
+            } else {
+                clean_body.as_str()
+            }
+        } else {
+            clean_body.as_str()
+        }
+    } else {
+        clean_body.as_str()
+    };
+    format!("@{clean_player} {trimmed_body}")
+}
+
 #[derive(Debug, Clone)]
 pub struct ClipboardCopyResult {
     pub text: String,
@@ -285,16 +322,17 @@ struct ClipAtoms {
 
 struct KeyCodes {
     ctrl: u8,
+    ctrl_keys: Vec<u8>,
+    shift_keys: Vec<u8>,
     alt_keys: Vec<u8>,
     c: u8,
     v: u8,
     a: u8,
     f: u8,
     enter: u8,
-    esc: u8,
+    backspace: u8,
     home: u8,
     delete: u8,
-    up: u8,
     left: u8,
     right: u8,
 }
@@ -764,9 +802,7 @@ impl ClipboardWorker {
         }
     }
 
-    /// Release any currently pressed Alt (`Mod1`) keycodes via XTEST so Alt+W triggers
-    /// a crystal-clean `Ctrl + C` without held Alt interfering with item copying.
-    fn release_held_alt_keys(&mut self) {
+    fn release_held_keys(&mut self, keycodes: &[u8]) {
         let Ok(cookie) = self.conn.query_keymap() else {
             return;
         };
@@ -774,7 +810,7 @@ impl ClipboardWorker {
             return;
         };
         let mut released_any = false;
-        for &kc in &self.keys.alt_keys {
+        for &kc in keycodes {
             let byte = (kc >> 3) as usize;
             let bit = 1u8 << (kc & 7);
             if byte < reply.keys.len() && (reply.keys[byte] & bit) != 0 {
@@ -795,6 +831,25 @@ impl ClipboardWorker {
             let _ = self.conn.sync();
             thread::sleep(Duration::from_millis(8));
         }
+    }
+
+    /// Release any currently pressed Alt (`Mod1`) keycodes via XTEST so Alt+W triggers
+    /// a crystal-clean `Ctrl + C` without held Alt interfering with item copying.
+    fn release_held_alt_keys(&mut self) {
+        let alts = self.keys.alt_keys.clone();
+        self.release_held_keys(&alts);
+    }
+
+    /// Release any currently pressed Shift/Ctrl/Alt modifiers before opening PoE2 chat so
+    /// `Enter` never becomes `Ctrl+Enter` (which auto-inserts the previous whisper target!).
+    fn release_held_modifiers(&mut self) {
+        let mut mods = Vec::with_capacity(
+            self.keys.alt_keys.len() + self.keys.shift_keys.len() + self.keys.ctrl_keys.len(),
+        );
+        mods.extend_from_slice(&self.keys.alt_keys);
+        mods.extend_from_slice(&self.keys.shift_keys);
+        mods.extend_from_slice(&self.keys.ctrl_keys);
+        self.release_held_keys(&mods);
     }
 
     /// Synthesize clean `Ctrl + C` via X11 XTEST following Exiled Exchange 2's exact safety sequence.
@@ -829,39 +884,52 @@ impl ClipboardWorker {
         Ok(())
     }
 
-    /// Exact EE2 `typeInChat`: supports `@last`, auto-clear prefixes (`# % @ $ & /`), Enter -> Paste -> Send -> restore!
+    /// Clean PoE2 in-game chat paste & send: always clears any existing `@PreviousPlayer ` prefix
+    /// with `Ctrl+A -> Backspace` (twice for sticky prefix chips / frame drops) before pasting!
     fn type_in_chat_flow(&mut self, raw_text: &str, send: bool, restore_clipboard: bool) -> Result<()> {
+        let clean_text = sanitize_chat_line(raw_text);
+        if clean_text.is_empty() {
+            return Ok(());
+        }
         let saved = self.read_clipboard();
         let enter = self.keys.enter;
         let a_key = self.keys.a;
         let v_key = self.keys.v;
+        let backspace = self.keys.backspace;
         let home = self.keys.home;
         let del = self.keys.delete;
-        let up = self.keys.up;
-        let esc = self.keys.esc;
 
-        if let Some(rest) = raw_text.strip_prefix("@last ") {
+        self.release_held_modifiers();
+
+        if let Some(rest) = clean_text.strip_prefix("@last ") {
             self.write_clipboard(rest.to_string())?;
             self.pump_for_ms(20);
             self.tap_ctrl_key(enter)?;
-        } else if let Some(rest) = raw_text.strip_suffix("@last") {
+            self.pump_for_ms(45);
+        } else if let Some(rest) = clean_text.strip_suffix("@last") {
             self.write_clipboard(rest.to_string())?;
             self.pump_for_ms(20);
             self.tap_ctrl_key(enter)?;
-            self.pump_for_ms(15);
+            self.pump_for_ms(45);
             self.tap_key(home)?;
             self.tap_key(home)?;
             self.tap_key(del)?;
         } else {
-            self.write_clipboard(raw_text.to_string())?;
+            self.write_clipboard(clean_text)?;
             self.pump_for_ms(20);
             self.tap_key(enter)?;
-            self.pump_for_ms(25);
-            let first = raw_text.chars().next().unwrap_or(' ');
-            if !matches!(first, '#' | '%' | '@' | '$' | '&' | '/') {
-                self.tap_ctrl_key(a_key)?;
-                self.pump_for_ms(15);
-            }
+            self.pump_for_ms(50);
+            // Always wipe the entire PoE2 chat input (including any pre-filled `@OldPlayer `
+            // whisper target!) — running twice handles both a separate sticky channel prefix
+            // and any single dropped frame right after opening chat.
+            self.tap_ctrl_key(a_key)?;
+            self.pump_for_ms(18);
+            self.tap_key(backspace)?;
+            self.pump_for_ms(16);
+            self.tap_ctrl_key(a_key)?;
+            self.pump_for_ms(14);
+            self.tap_key(backspace)?;
+            self.pump_for_ms(16);
         }
 
         self.tap_ctrl_key(v_key)?;
@@ -870,11 +938,6 @@ impl ClipboardWorker {
         if send {
             self.tap_key(enter)?;
             self.pump_for_ms(25);
-            // Restore last chat context like EE2
-            self.tap_key(enter)?;
-            self.tap_key(up)?;
-            self.tap_key(up)?;
-            self.tap_key(esc)?;
         }
 
         if restore_clipboard {
@@ -1008,7 +1071,7 @@ impl ClipboardWorker {
     }
 }
 
-/// Resolve live X11 keycodes for Ctrl, C, V, A, F, Enter, Escape, Home, Delete, Up, Left, Right.
+/// Resolve live X11 keycodes for Ctrl, Shift, Alt, C, V, A, F, Enter, Backspace, Home, Delete, Left, Right.
 fn resolve_x11_keycodes(conn: &RustConnection) -> KeyCodes {
     const XK_CONTROL_L: u32 = 0xffe3;
     const XK_C: u32 = 0x0063;
@@ -1016,10 +1079,9 @@ fn resolve_x11_keycodes(conn: &RustConnection) -> KeyCodes {
     const XK_A: u32 = 0x0061;
     const XK_F: u32 = 0x0066;
     const XK_RETURN: u32 = 0xff0d;
-    const XK_ESCAPE: u32 = 0xff1b;
+    const XK_BACKSPACE: u32 = 0xff08;
     const XK_HOME: u32 = 0xff50;
     const XK_DELETE: u32 = 0xffff;
-    const XK_UP: u32 = 0xff52;
     const XK_LEFT: u32 = 0xff51;
     const XK_RIGHT: u32 = 0xff53;
 
@@ -1029,16 +1091,17 @@ fn resolve_x11_keycodes(conn: &RustConnection) -> KeyCodes {
 
     let mut ks = KeyCodes {
         ctrl: 37,
+        ctrl_keys: vec![37, 105],
+        shift_keys: vec![50, 62],
         alt_keys: vec![64, 108],
         c: 54,
         v: 55,
         a: 38,
         f: 41,
         enter: 36,
-        esc: 9,
+        backspace: 22,
         home: 110,
         delete: 119,
-        up: 111,
         left: 113,
         right: 114,
     };
@@ -1047,13 +1110,25 @@ fn resolve_x11_keycodes(conn: &RustConnection) -> KeyCodes {
         if let Ok(reply) = cookie.reply() {
             let kpm = reply.keycodes_per_modifier() as usize;
             if kpm > 0 && reply.keycodes.len() >= kpm * 4 {
-                // Row 3 is Mod1 (Alt) — automatically handles altwin:swap_alt_win & custom remaps!
-                let mut alts = Vec::new();
-                for &kc in &reply.keycodes[3 * kpm..4 * kpm] {
-                    if (8..200).contains(&kc) && !alts.contains(&kc) {
-                        alts.push(kc);
+                let collect_row = |row: usize| -> Vec<u8> {
+                    let mut out = Vec::new();
+                    for &kc in &reply.keycodes[row * kpm..(row + 1) * kpm] {
+                        if (8..200).contains(&kc) && !out.contains(&kc) {
+                            out.push(kc);
+                        }
                     }
+                    out
+                };
+                // Row 0 = Shift, Row 2 = Control, Row 3 = Mod1 (Alt)
+                let shifts = collect_row(0);
+                if !shifts.is_empty() {
+                    ks.shift_keys = shifts;
                 }
+                let ctrls = collect_row(2);
+                if !ctrls.is_empty() {
+                    ks.ctrl_keys = ctrls;
+                }
+                let alts = collect_row(3);
                 if !alts.is_empty() {
                     ks.alt_keys = alts;
                 }
@@ -1079,10 +1154,9 @@ fn resolve_x11_keycodes(conn: &RustConnection) -> KeyCodes {
                         XK_A => ks.a = kc,
                         XK_F => ks.f = kc,
                         XK_RETURN => ks.enter = kc,
-                        XK_ESCAPE => ks.esc = kc,
+                        XK_BACKSPACE => ks.backspace = kc,
                         XK_HOME => ks.home = kc,
                         XK_DELETE => ks.delete = kc,
-                        XK_UP => ks.up = kc,
                         XK_LEFT => ks.left = kc,
                         XK_RIGHT => ks.right = kc,
                         _ => {}
@@ -1110,7 +1184,7 @@ mod windows_impl {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_A, VK_C, VK_DELETE, VK_F,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_A, VK_BACK, VK_C, VK_F,
         VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RETURN, VK_RIGHT,
         VK_RMENU, VK_RSHIFT, VK_V,
     };
@@ -1188,7 +1262,6 @@ mod windows_impl {
             v if v == VK_LEFT
                 || v == VK_RIGHT
                 || v == VK_HOME
-                || v == VK_DELETE
                 || v == VK_RCONTROL
                 || v == VK_RMENU
         );
@@ -1227,6 +1300,19 @@ mod windows_impl {
         send_vk(vk, true);
         thread::sleep(Duration::from_millis(14));
         send_vk(VK_LCONTROL, true);
+    }
+
+    fn release_held_modifiers() {
+        let mut released = false;
+        for vk in [VK_LSHIFT, VK_RSHIFT, VK_LMENU, VK_RMENU, VK_LCONTROL, VK_RCONTROL] {
+            if vk_down(vk) {
+                send_vk(vk, true);
+                released = true;
+            }
+        }
+        if released {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Synthesize a reliable hardware-scancode `Ctrl + C` for Path of Exile 2 on Windows.
@@ -1359,21 +1445,34 @@ mod windows_impl {
                                 restore_clipboard,
                                 reply,
                             } => {
+                                let clean_text = sanitize_chat_line(&text);
+                                if clean_text.is_empty() {
+                                    let _ = reply.send(Ok(()));
+                                    continue;
+                                }
                                 let prev = if restore_clipboard {
                                     read_windows_clipboard_once()
                                 } else {
                                     None
                                 };
-                                let res = write_windows_clipboard(&text).map(|()| {
+                                let res = write_windows_clipboard(&clean_text).map(|()| {
+                                    release_held_modifiers();
                                     thread::sleep(Duration::from_millis(24));
                                     tap_vk(VK_RETURN);
-                                    thread::sleep(Duration::from_millis(36));
+                                    thread::sleep(Duration::from_millis(50));
+                                    // Always clear any pre-filled `@OldPlayer ` whisper target &
+                                    // draft text with Backspace (twice for sticky prefix chips /
+                                    // dropped frames) before pasting the new whisper!
+                                    send_ctrl_combo(VK_A);
+                                    thread::sleep(Duration::from_millis(18));
+                                    tap_vk(VK_BACK);
+                                    thread::sleep(Duration::from_millis(16));
                                     send_ctrl_combo(VK_A);
                                     thread::sleep(Duration::from_millis(14));
-                                    tap_vk(VK_DELETE);
-                                    thread::sleep(Duration::from_millis(14));
+                                    tap_vk(VK_BACK);
+                                    thread::sleep(Duration::from_millis(16));
                                     send_ctrl_combo(VK_V);
-                                    thread::sleep(Duration::from_millis(24));
+                                    thread::sleep(Duration::from_millis(45));
                                     if send {
                                         tap_vk(VK_RETURN);
                                     } else {
@@ -1505,5 +1604,21 @@ mod tests {
         assert!(is_poe_clipboard_item("\u{feff}Item Class: Belts\nRarity: Magic"));
         assert!(!is_poe_clipboard_item("__EXALTED_UI_FORCE_EMPTY_123456"));
         assert!(!is_poe_clipboard_item("https://mobalytics.gg/poe-2/"));
+    }
+
+    #[test]
+    fn formats_clean_single_line_whispers_without_duplicate_player_prefix() {
+        assert_eq!(
+            format_whisper_message("SellerOne", "Hi, I would like to buy your item"),
+            "@SellerOne Hi, I would like to buy your item"
+        );
+        assert_eq!(
+            format_whisper_message("@SellerOne", "@sellerone  on my way!\nThanks"),
+            "@SellerOne on my way! Thanks"
+        );
+        assert_eq!(
+            sanitize_chat_line("  @SellerTwo Hi\r\nline2  "),
+            "@SellerTwo Hi line2"
+        );
     }
 }

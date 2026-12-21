@@ -170,6 +170,7 @@ pub struct WikiDbEntry {
     pub poe2db_url: String,
     pub extra_notes: Option<String>,
     pub skill_details: Option<GemSkillDetails>,
+    pub match_reason: Option<String>,
 }
 
 impl WikiDbEntry {
@@ -242,6 +243,14 @@ pub struct WikiDbClient {
     search_cache: HashMap<(String, InfoDbFilter), (Instant, WikiDbSearchResult)>,
     detail_cache: HashMap<String, (Instant, String)>,
     skill_source_cache: HashMap<String, (Instant, Vec<String>)>,
+    gem_enrich_cache: HashMap<String, (Instant, GemEnrichRecord)>,
+}
+
+#[derive(Debug, Clone)]
+struct GemEnrichRecord {
+    gem_row: Option<Value>,
+    skill_row: Option<Value>,
+    level0_row: Option<Value>,
 }
 
 impl WikiDbClient {
@@ -258,6 +267,7 @@ impl WikiDbClient {
             search_cache: HashMap::new(),
             detail_cache: HashMap::new(),
             skill_source_cache: HashMap::new(),
+            gem_enrich_cache: HashMap::new(),
         }
     }
 
@@ -269,37 +279,13 @@ impl WikiDbClient {
         where_clause: &str,
         limit: usize,
     ) -> Result<Vec<Value>> {
-        let mut url = format!(
-            "https://www.poe2wiki.net/w/api.php?action=cargoquery&tables={}&fields={}&where={}&limit={}&format=json",
-            url_encode(tables),
-            url_encode(fields),
-            url_encode(where_clause),
-            limit,
-        );
-        if let Some(j) = join_on {
-            url.push_str("&join_on=");
-            url.push_str(&url_encode(j));
-        }
-        let resp = self
-            .http
-            .get(&url)
-            .call()
-            .map_err(|e| anyhow!("Could not reach PoE2 Wiki database: {e}"))?;
-        let mut raw_body = Vec::with_capacity(32 * 1024);
-        resp.into_reader()
-            .take(2 * 1024 * 1024)
-            .read_to_end(&mut raw_body)
-            .map_err(|e| anyhow!("Failed reading PoE2 Wiki response: {e}"))?;
-        let val: Value = serde_json::from_slice(&raw_body)
-            .map_err(|e| anyhow!("Invalid PoE2 Wiki JSON response: {e}"))?;
-        Ok(val
-            .get("cargoquery")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default())
+        cargo_query_with(&self.http, tables, join_on, fields, where_clause, limit)
     }
 
-    /// Query the live `poe2wiki.net` Cargo items & skills database by item/skill/gem name, quest, mob, or boss!
+    /// Search the live `poe2wiki.net` database like a search engine:
+    /// a single keyword (or multi-word combo + PoE2 shorthand like `ms`, `es`, `crit`, `armor`)
+    /// matches item names, classes, bases, stats/effects, skill descriptions, gem tags,
+    /// quests, bosses, and mobs — ranked by relevance with "why it matched" snippets!
     pub fn search(&mut self, raw_query: &str, filter: InfoDbFilter) -> Result<WikiDbSearchResult> {
         let q = raw_query.trim();
         let cache_key = (q.to_ascii_lowercase(), filter);
@@ -313,30 +299,131 @@ impl WikiDbClient {
         }
 
         let t0 = Instant::now();
-        let where_clause = build_cargo_where(q, filter);
+        let tokens = tokenize_search_query(q);
         let fields = "_pageName=page,name,class,rarity,base_item,drop_enabled,is_drop_restricted,drop_level,required_level,drop_text,help_text,stat_text,flavour_text,inventory_icon";
-        let raw_rows = self.cargo_query("items", None, fields, &where_clause, 40)?;
-        let mut entries = parse_and_merge_cargo_rows(&raw_rows);
 
-        // Also search standalone `skill` pages (Jewel / Unique / Weapon / Ascendancy granted skills!)
-        if matches!(filter, InfoDbFilter::All | InfoDbFilter::Gems) && !q.is_empty() {
-            let safe_q = escape_cargo_like(q);
-            if !safe_q.is_empty() {
-                let sk_where = format!(
-                    "(active_skill_name LIKE '%{safe_q}%' OR _pageName LIKE '%{safe_q}%')"
-                );
-                let sk_fields = "_pageName=page,active_skill_name,skill_id,description,stat_text,cast_time,item_class_restriction,max_level,skill_icon";
-                if let Ok(sk_rows) = self.cargo_query("skill", None, sk_fields, &sk_where, 20) {
-                    merge_standalone_skill_rows(&mut entries, &sk_rows);
+        let mut all_item_rows: Vec<Value> = Vec::new();
+        let mut skill_rows: Vec<Value> = Vec::new();
+
+        if tokens.is_empty() {
+            let where_clause = build_cargo_where(q, filter);
+            all_item_rows = self.cargo_query("items", None, fields, &where_clause, 45)?;
+        } else {
+            // Lean 2-query parallel burst (keeps poe2wiki.net happy with zero 429 rate limits!):
+            // 1) Full-text discovery across names, classes, bases, stats, effects, drops, help text
+            // 2) Standalone granted skills (`skill` table) when searching All / Gems
+            let w_full =
+                build_cargo_where_tiered(q, filter, CargoSearchTier::FullTextDiscovery, true);
+            let search_skills = matches!(filter, InfoDbFilter::All | InfoDbFilter::Gems);
+            let w_skill = if search_skills {
+                build_skill_table_where(&tokens, true)
+            } else {
+                String::new()
+            };
+            let sk_fields = "_pageName=page,active_skill_name,skill_id,description,stat_text,cast_time,item_class_restriction,max_level,skill_icon";
+
+            let http_ref = &self.http;
+            let (res_full, res_sk) = std::thread::scope(|s| {
+                let h_full = s.spawn(|| {
+                    cargo_query_with(http_ref, "items", None, fields, &w_full, 65)
+                });
+                let h_sk = s.spawn(|| {
+                    if search_skills && !w_skill.is_empty() {
+                        cargo_query_with(http_ref, "skill", None, sk_fields, &w_skill, 20)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                });
+                (
+                    h_full.join().unwrap_or_else(|_| Ok(Vec::new())),
+                    h_sk.join().unwrap_or_else(|_| Ok(Vec::new())),
+                )
+            });
+
+            let full_hit_ceiling = match res_full {
+                Ok(rows) => {
+                    let ceiling = rows.len() >= 65;
+                    all_item_rows.extend(rows);
+                    ceiling
+                }
+                Err(e) => {
+                    if res_sk.is_err() {
+                        return Err(e);
+                    }
+                    false
+                }
+            };
+            if let Ok(rows) = res_sk {
+                skill_rows = rows;
+            }
+
+            // Only run a follow-up A-Z Title/Base/Drop query when:
+            // - the broad query hit the 65-row alphabetical cap (so late-alphabet names like
+            //   `Fireball` or `Zarokh` never get cut off), OR
+            // - broad discovery returned very few hits (e.g. searching a white base item name!).
+            if full_hit_ceiling || all_item_rows.len() < 8 {
+                let w_title =
+                    build_cargo_where_tiered(q, filter, CargoSearchTier::TitleAndSource, true);
+                if let Ok(rows) = self.cargo_query("items", None, fields, &w_title, 45) {
+                    all_item_rows.extend(rows);
+                }
+            }
+
+            // If searching Gems/All by a gem tag (e.g. `slam`, `warcry`, `minion`, `herald`) and
+            // few gems surfaced yet, also query `skill_gems.gem_tags HOLDS LIKE`.
+            let gem_count = all_item_rows
+                .iter()
+                .filter(|r| {
+                    r.pointer("/title/class")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|c| c.contains("Gem"))
+                })
+                .count();
+            if search_skills && gem_count < 6 {
+                let w_gem_tags = build_gem_tags_join_where(&tokens, true);
+                if !w_gem_tags.is_empty() {
+                    let gem_join_fields = "items._pageName=page,items.name=name,items.class=class,items.rarity=rarity,items.base_item=base_item,items.drop_enabled=drop_enabled,items.is_drop_restricted=is_drop_restricted,items.drop_level=drop_level,items.required_level=required_level,items.drop_text=drop_text,items.help_text=help_text,items.stat_text=stat_text,items.flavour_text=flavour_text,items.inventory_icon=inventory_icon";
+                    if let Ok(rows) = self.cargo_query(
+                        "skill_gems,items",
+                        Some("skill_gems._pageID=items._pageID"),
+                        gem_join_fields,
+                        &w_gem_tags,
+                        20,
+                    ) {
+                        all_item_rows.extend(rows);
+                    }
+                }
+            }
+
+            // Relaxed multi-keyword OR fallback if strict AND came up almost empty!
+            if tokens.len() >= 2 && all_item_rows.len() + skill_rows.len() < 3 {
+                let w_or =
+                    build_cargo_where_tiered(q, filter, CargoSearchTier::FullTextDiscovery, false);
+                if let Ok(rows) = self.cargo_query("items", None, fields, &w_or, 40) {
+                    all_item_rows.extend(rows);
                 }
             }
         }
 
-        sort_entries_by_relevance(&mut entries, q);
-        entries.truncate(24);
+        let mut entries = parse_and_merge_cargo_rows(&all_item_rows);
+        if !skill_rows.is_empty() {
+            merge_standalone_skill_rows(&mut entries, &skill_rows);
+        }
+
+        rank_and_annotate_entries(&mut entries, q, &tokens);
+        entries.truncate(40);
 
         // Enrich all returned Skill/Spirit/Support/Meta gems with uncut gem tier, char level, Spirit & tags!
         self.enrich_gem_entries(&mut entries);
+
+        // Re-annotate any gem entries that gained descriptions/tags during enrichment
+        if !tokens.is_empty() {
+            for e in &mut entries {
+                if e.match_reason.is_none() {
+                    e.match_reason = build_match_reason_snippet(e, &tokens);
+                }
+            }
+        }
 
         let result = WikiDbSearchResult {
             query: q.to_string(),
@@ -353,7 +440,7 @@ impl WikiDbClient {
         Ok(result)
     }
 
-    fn enrich_gem_entries(&self, entries: &mut [WikiDbEntry]) {
+    fn enrich_gem_entries(&mut self, entries: &mut [WikiDbEntry]) {
         let gem_pages: Vec<String> = entries
             .iter()
             .filter(|e| {
@@ -362,44 +449,133 @@ impl WikiDbClient {
                     "Skill Gem" | "Support Gem" | "Meta Skill Gem"
                 )
             })
+            .take(18)
             .map(|e| e.page_name.clone())
             .collect();
         if gem_pages.is_empty() {
             return;
         }
-        let in_list = build_cargo_in_list(&gem_pages);
-        if in_list.is_empty() {
-            return;
-        }
-        let where_in = format!("_pageName IN ({in_list})");
 
-        let gem_rows = self
-            .cargo_query(
-                "skill_gems",
-                None,
-                "_pageName=page,gem_tier,gem_tags,primary_attribute,gem_description",
-                &where_in,
-                40,
-            )
-            .unwrap_or_default();
-        let skill_rows = self
-            .cargo_query(
-                "skill",
-                None,
-                "_pageName=page,skill_id,cast_time,item_class_restriction,max_level,skill_icon,description",
-                &where_in,
-                40,
-            )
-            .unwrap_or_default();
-        let level0_rows = self
-            .cargo_query(
-                "skill_levels",
-                None,
-                "_pageName=page,spirit_reservation_flat,cost_multiplier,cooldown",
-                &format!("{where_in} AND level=0"),
-                40,
-            )
-            .unwrap_or_default();
+        let mut gem_rows: Vec<Value> = Vec::new();
+        let mut skill_rows: Vec<Value> = Vec::new();
+        let mut level0_rows: Vec<Value> = Vec::new();
+        let mut missing_pages: Vec<String> = Vec::new();
+
+        for page in &gem_pages {
+            let key = page.to_ascii_lowercase();
+            if let Some((ts, rec)) = self.gem_enrich_cache.get(&key) {
+                if ts.elapsed() < Duration::from_secs(900) {
+                    if let Some(ref r) = rec.gem_row {
+                        gem_rows.push(r.clone());
+                    }
+                    if let Some(ref r) = rec.skill_row {
+                        skill_rows.push(r.clone());
+                    }
+                    if let Some(ref r) = rec.level0_row {
+                        level0_rows.push(r.clone());
+                    }
+                    continue;
+                }
+            }
+            missing_pages.push(page.clone());
+        }
+
+        if !missing_pages.is_empty() {
+            let in_list = build_cargo_in_list(&missing_pages);
+            if !in_list.is_empty() {
+                let where_in = format!("_pageName IN ({in_list})");
+                let where_lv0 = format!("{where_in} AND level=0");
+                let http_ref = &self.http;
+
+                let (f_gem, f_sk, f_lv0) = std::thread::scope(|s| {
+                    let h_gem = s.spawn(|| {
+                        cargo_query_with(
+                            http_ref,
+                            "skill_gems",
+                            None,
+                            "_pageName=page,gem_tier,gem_tags,primary_attribute,gem_description",
+                            &where_in,
+                            40,
+                        )
+                        .unwrap_or_default()
+                    });
+                    let h_sk = s.spawn(|| {
+                        cargo_query_with(
+                            http_ref,
+                            "skill",
+                            None,
+                            "_pageName=page,skill_id,cast_time,item_class_restriction,max_level,skill_icon,description",
+                            &where_in,
+                            40,
+                        )
+                        .unwrap_or_default()
+                    });
+                    let h_lv0 = s.spawn(|| {
+                        cargo_query_with(
+                            http_ref,
+                            "skill_levels",
+                            None,
+                            "_pageName=page,spirit_reservation_flat,cost_multiplier,cooldown",
+                            &where_lv0,
+                            40,
+                        )
+                        .unwrap_or_default()
+                    });
+                    (
+                        h_gem.join().unwrap_or_default(),
+                        h_sk.join().unwrap_or_default(),
+                        h_lv0.join().unwrap_or_default(),
+                    )
+                });
+
+                if self.gem_enrich_cache.len() >= 180 {
+                    self.gem_enrich_cache.clear();
+                }
+                let now = Instant::now();
+                for page in &missing_pages {
+                    let pk = page.to_ascii_lowercase();
+                    let gr = f_gem
+                        .iter()
+                        .find(|r| {
+                            r.pointer("/title/page")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|p| p.eq_ignore_ascii_case(page))
+                        })
+                        .cloned();
+                    let sr = f_sk
+                        .iter()
+                        .find(|r| {
+                            r.pointer("/title/page")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|p| p.eq_ignore_ascii_case(page))
+                        })
+                        .cloned();
+                    let lr = f_lv0
+                        .iter()
+                        .find(|r| {
+                            r.pointer("/title/page")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|p| p.eq_ignore_ascii_case(page))
+                        })
+                        .cloned();
+                    self.gem_enrich_cache.insert(
+                        pk,
+                        (
+                            now,
+                            GemEnrichRecord {
+                                gem_row: gr,
+                                skill_row: sr,
+                                level0_row: lr,
+                            },
+                        ),
+                    );
+                }
+
+                gem_rows.extend(f_gem);
+                skill_rows.extend(f_sk);
+                level0_rows.extend(f_lv0);
+            }
+        }
 
         apply_batched_gem_enrichment(entries, &gem_rows, &skill_rows, &level0_rows);
     }
@@ -582,6 +758,233 @@ impl WikiDbClient {
     }
 }
 
+fn cargo_query_with(
+    http: &ureq::Agent,
+    tables: &str,
+    join_on: Option<&str>,
+    fields: &str,
+    where_clause: &str,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let mut url = format!(
+        "https://www.poe2wiki.net/w/api.php?action=cargoquery&tables={}&fields={}&where={}&limit={}&format=json",
+        url_encode(tables),
+        url_encode(fields),
+        url_encode(where_clause),
+        limit,
+    );
+    if let Some(j) = join_on {
+        url.push_str("&join_on=");
+        url.push_str(&url_encode(j));
+    }
+    let resp = match http.get(&url).call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(429, _)) => {
+            std::thread::sleep(Duration::from_millis(650));
+            http.get(&url).call().map_err(|e| match e {
+                ureq::Error::Status(429, _) => {
+                    anyhow!("PoE2 Wiki is busy for a moment — please wait a second and try again.")
+                }
+                other => anyhow!("Could not reach PoE2 Wiki database: {other}"),
+            })?
+        }
+        Err(e) => return Err(anyhow!("Could not reach PoE2 Wiki database: {e}")),
+    };
+    let mut raw_body = Vec::with_capacity(32 * 1024);
+    resp.into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut raw_body)
+        .map_err(|e| anyhow!("Failed reading PoE2 Wiki response: {e}"))?;
+    let val: Value = serde_json::from_slice(&raw_body)
+        .map_err(|e| anyhow!("Invalid PoE2 Wiki JSON response: {e}"))?;
+    Ok(val
+        .get("cargoquery")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchTokenGroup {
+    pub raw: String,
+    pub variants: Vec<String>,
+}
+
+fn expand_poe2_keyword(tok: &str) -> Vec<String> {
+    let low = tok.to_ascii_lowercase();
+    let expanded: &[&str] = match low.as_str() {
+        "armor" => &["armor", "armour"],
+        "armour" => &["armour"],
+        "chest" => &["body armour"],
+        "ms" => &["movement speed"],
+        "es" => &["energy shield"],
+        "hp" => &["life"],
+        "mf" | "iir" => &["rarity of items"],
+        "res" | "resist" | "resists" => &["resistance"],
+        "crit" | "crits" => &["critical"],
+        "ele" => &["elemental"],
+        "phys" => &["physical"],
+        "dps" | "dmg" => &["damage"],
+        "str" => &["strength"],
+        "dex" => &["dexterity"],
+        "int" => &["intelligence"],
+        "ias" | "as" => &["attack speed"],
+        "fcr" | "cs" => &["cast speed"],
+        "aoe" => &["area of effect", "aoe"],
+        "dot" => &["damage over time"],
+        "cdr" | "cd" => &["cooldown"],
+        "burn" | "burning" => &["burn", "ignite"],
+        "bleed" | "bleeding" => &["bleed"],
+        "poison" | "poisoned" => &["poison"],
+        "shock" | "shocked" => &["shock"],
+        "freeze" | "frozen" => &["freeze", "frozen"],
+        "chill" | "chilled" => &["chill"],
+        "stun" | "stunned" => &["stun"],
+        "summon" | "summoner" | "skeleton" | "skeletons" => &[tok, "minion"],
+        "map" | "maps" => &["waystone"],
+        "2h" => &["two hand"],
+        "1h" => &["one hand"],
+        "ring" | "rings" => &["ring"],
+        "boot" | "boots" => &["boots"],
+        "glove" | "gloves" => &["gloves"],
+        "helm" | "helmet" | "helmets" => &["helmet"],
+        "belt" | "belts" => &["belt"],
+        "amulet" | "amulets" => &["amulet"],
+        "shield" | "shields" => &["shield"],
+        "quiver" | "quivers" => &["quiver"],
+        "wand" | "wands" => &["wand"],
+        "staff" | "staves" => &["staff"],
+        "bow" | "bows" => &["bow"],
+        "crossbow" | "crossbows" => &["crossbow"],
+        "mace" | "maces" => &["mace"],
+        "spear" | "spears" => &["spear"],
+        "sword" | "swords" => &["sword"],
+        "axe" | "axes" => &["axe"],
+        "dagger" | "daggers" => &["dagger"],
+        "claw" | "claws" => &["claw"],
+        "sceptre" | "sceptres" | "scepter" | "scepters" => &["sceptre"],
+        "jewel" | "jewels" => &["jewel"],
+        "charm" | "charms" => &["charm"],
+        "flask" | "flasks" => &["flask"],
+        "rune" | "runes" => &["rune"],
+        "omen" | "omens" => &["omen"],
+        "essence" | "essences" => &["essence"],
+        "orb" | "orbs" => &["orb"],
+        "gem" | "gems" => &["gem"],
+        "skill" | "skills" => &["skill"],
+        "support" | "supports" => &["support"],
+        "unique" | "uniques" => &["unique"],
+        "quest" | "quests" => &["quest"],
+        "boss" | "bosses" => &["boss", "drops from"],
+        "minions" => &["minion"],
+        "curses" => &["curse"],
+        "totems" => &["totem"],
+        "warcry" | "warcries" => &["warcry"],
+        "slams" => &["slam"],
+        "heralds" => &["herald"],
+        "charges" => &["charge"],
+        _ => &[tok],
+    };
+    let mut out = Vec::new();
+    for v in expanded {
+        let s = v.trim().to_string();
+        if !s.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&s)) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Tokenize a free-text query into search-engine keyword groups (supporting quoted phrases,
+/// plural normalization, stopword trimming, and common PoE2 abbreviations like `ms`, `es`, `crit`).
+pub fn tokenize_search_query(query: &str) -> Vec<SearchTokenGroup> {
+    const STOPWORDS: &[&str] = &[
+        "for", "with", "the", "of", "in", "from", "on", "a", "an", "to", "by", "and",
+    ];
+    let mut raw_tokens: Vec<String> = Vec::new();
+    let mut chars = query.trim().chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut phrase = String::new();
+            for c in chars.by_ref() {
+                if c == '"' {
+                    break;
+                }
+                phrase.push(c);
+            }
+            let p = phrase.trim().to_string();
+            if !p.is_empty() {
+                raw_tokens.push(p);
+            }
+        } else {
+            let mut word = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() || c == '"' {
+                    break;
+                }
+                word.push(c);
+                chars.next();
+            }
+            let cleaned = word
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-' && c != '+')
+                .to_string();
+            if !cleaned.is_empty() {
+                raw_tokens.push(cleaned);
+            }
+        }
+    }
+
+    let has_content_word = raw_tokens
+        .iter()
+        .any(|t| !STOPWORDS.contains(&t.to_ascii_lowercase().as_str()));
+    let mut groups: Vec<SearchTokenGroup> = Vec::new();
+    for tok in raw_tokens {
+        let low = tok.to_ascii_lowercase();
+        if has_content_word && STOPWORDS.contains(&low.as_str()) {
+            continue;
+        }
+        let variants = if tok.contains(' ') {
+            vec![tok.clone()]
+        } else {
+            expand_poe2_keyword(&tok)
+        };
+        if !variants.is_empty() {
+            groups.push(SearchTokenGroup { raw: tok, variants });
+            if groups.len() >= 4 {
+                break;
+            }
+        }
+    }
+    groups
+}
+
+/// Returns true if `text` matches any expanded search keyword in `query` (case-insensitive).
+pub fn text_matches_search_query(text: &str, query: &str) -> bool {
+    let tokens = tokenize_search_query(query);
+    if tokens.is_empty() {
+        return false;
+    }
+    let low = text.to_ascii_lowercase();
+    tokens.iter().any(|g| {
+        g.variants
+            .iter()
+            .any(|v| low.contains(&v.to_ascii_lowercase()))
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CargoSearchTier {
+    /// High-precision title, base item, class, and drop source match (A–Z complete!).
+    TitleAndSource,
+    /// Full-text search-engine discovery across stats, effects, help text, classes, and drops.
+    FullTextDiscovery,
+}
+
 fn escape_cargo_like(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -600,7 +1003,66 @@ fn escape_cargo_like(s: &str) -> String {
     out.trim().to_string()
 }
 
-pub fn build_cargo_where(query: &str, filter: InfoDbFilter) -> String {
+fn build_token_predicate(group: &SearchTokenGroup, cols: &[&str]) -> Option<String> {
+    let mut alts: Vec<String> = Vec::new();
+    for v in &group.variants {
+        let safe = escape_cargo_like(v);
+        if safe.is_empty() {
+            continue;
+        }
+        for col in cols {
+            alts.push(format!("{col} LIKE '%{safe}%'"));
+        }
+    }
+    if alts.is_empty() {
+        None
+    } else {
+        Some(format!("({})", alts.join(" OR ")))
+    }
+}
+
+fn build_skill_table_where(tokens: &[SearchTokenGroup], require_all: bool) -> String {
+    let cols = ["active_skill_name", "_pageName", "description", "stat_text"];
+    let clauses: Vec<String> = tokens
+        .iter()
+        .filter_map(|g| build_token_predicate(g, &cols))
+        .collect();
+    if clauses.is_empty() {
+        return String::new();
+    }
+    let joiner = if require_all { " AND " } else { " OR " };
+    format!("({})", clauses.join(joiner))
+}
+
+fn build_gem_tags_join_where(tokens: &[SearchTokenGroup], require_all: bool) -> String {
+    let mut clauses: Vec<String> = Vec::new();
+    for g in tokens {
+        let mut alts: Vec<String> = Vec::new();
+        for v in &g.variants {
+            let safe = escape_cargo_like(v);
+            if safe.is_empty() {
+                continue;
+            }
+            alts.push(format!("skill_gems.gem_tags HOLDS LIKE '%{safe}%'"));
+            alts.push(format!("skill_gems.gem_description LIKE '%{safe}%'"));
+        }
+        if !alts.is_empty() {
+            clauses.push(format!("({})", alts.join(" OR ")));
+        }
+    }
+    if clauses.is_empty() {
+        return String::new();
+    }
+    let joiner = if require_all { " AND " } else { " OR " };
+    format!("items.is_in_game=1 AND ({})", clauses.join(joiner))
+}
+
+fn build_cargo_where_tiered(
+    query: &str,
+    filter: InfoDbFilter,
+    tier: CargoSearchTier,
+    require_all: bool,
+) -> String {
     let mut parts: Vec<String> = vec![
         "is_in_game=1".to_string(),
         "class != 'Cosmetic Item'".to_string(),
@@ -609,7 +1071,17 @@ pub fn build_cargo_where(query: &str, filter: InfoDbFilter) -> String {
     ];
 
     match filter {
-        InfoDbFilter::All => {}
+        InfoDbFilter::All => {
+            if tier == CargoSearchTier::FullTextDiscovery {
+                // Prioritize Uniques, Gems, Currency, Jewels, Runes, Omens, and Quest items so
+                // 1-word stat searches (`spirit`, `ms`, `fire`, `thorns`, `crit`) surface iconic
+                // build-defining gear & gems instead of 60 white normal base types!
+                parts.push(
+                    "(rarity='Unique' OR class IN ('Skill Gem','Support Gem','Meta Skill Gem','Uncut Skill Gem','Uncut Spirit Gem','Uncut Support Gem','Currency Item','Augment','Omen','Socketable','Quest Item','Jewel'))"
+                        .to_string(),
+                );
+            }
+        }
         InfoDbFilter::Unique => parts.push("rarity='Unique'".to_string()),
         InfoDbFilter::Quest => parts.push(
             "(class='Quest Item' OR drop_text LIKE '%quest%' OR drop_text LIKE '%Obtained from%' OR drop_text LIKE '%speaking to%')"
@@ -629,17 +1101,38 @@ pub fn build_cargo_where(query: &str, filter: InfoDbFilter) -> String {
         ),
     }
 
-    let safe_q = escape_cargo_like(query);
-    if !safe_q.is_empty() {
-        parts.push(format!(
-            "(name LIKE '%{safe_q}%' OR base_item LIKE '%{safe_q}%' OR drop_text LIKE '%{safe_q}%')"
-        ));
+    let tokens = tokenize_search_query(query);
+    if !tokens.is_empty() {
+        let cols: &[&str] = match tier {
+            CargoSearchTier::TitleAndSource => &["name", "base_item", "class", "drop_text"],
+            CargoSearchTier::FullTextDiscovery => &[
+                "name",
+                "base_item",
+                "class",
+                "rarity",
+                "stat_text",
+                "drop_text",
+                "help_text",
+            ],
+        };
+        let clauses: Vec<String> = tokens
+            .iter()
+            .filter_map(|g| build_token_predicate(g, cols))
+            .collect();
+        if !clauses.is_empty() {
+            let joiner = if require_all { " AND " } else { " OR " };
+            parts.push(format!("({})", clauses.join(joiner)));
+        }
     } else if filter == InfoDbFilter::All {
         // Default discovery when clicking Search with empty query: show notable drop-restricted & quest items!
         parts.push("(drop_text IS NOT NULL AND drop_text != '')".to_string());
     }
 
     parts.join(" AND ")
+}
+
+pub fn build_cargo_where(query: &str, filter: InfoDbFilter) -> String {
+    build_cargo_where_tiered(query, filter, CargoSearchTier::FullTextDiscovery, true)
 }
 
 fn decode_html_entities(s: &str) -> String {
@@ -1101,6 +1594,7 @@ fn parse_and_merge_cargo_rows(rows: &[Value]) -> Vec<WikiDbEntry> {
             poe2db_url,
             extra_notes: None,
             skill_details: None,
+            match_reason: None,
         });
     }
 
@@ -1273,6 +1767,7 @@ fn merge_standalone_skill_rows(entries: &mut Vec<WikiDbEntry>, skill_rows: &[Val
                 skill_id: if skill_id.is_empty() { None } else { Some(skill_id) },
                 granted_by: Vec::new(),
             }),
+            match_reason: None,
         });
     }
 }
@@ -1469,24 +1964,241 @@ fn apply_batched_gem_enrichment(
     }
 }
 
-fn sort_entries_by_relevance(entries: &mut [WikiDbEntry], query: &str) {
-    fn rank<'a>(e: &'a WikiDbEntry, ql: &str) -> (u8, usize, &'a str) {
-        let nl = e.name.to_ascii_lowercase();
-        let r = if !ql.is_empty() && nl == ql {
-            0
-        } else if !ql.is_empty() && nl.starts_with(ql) {
-            1
-        } else if !ql.is_empty() && nl.contains(ql) {
-            2
-        } else if e.rarity.eq_ignore_ascii_case("unique") {
-            3
-        } else {
-            4
-        };
-        (r, e.name.len(), e.name.as_str())
+fn contains_whole_word(haystack_low: &str, needle_low: &str) -> bool {
+    if needle_low.is_empty() {
+        return false;
     }
+    for (idx, _) in haystack_low.match_indices(needle_low) {
+        let before_ok = idx == 0
+            || !haystack_low[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+        let after_idx = idx + needle_low.len();
+        let after_ok = after_idx >= haystack_low.len()
+            || !haystack_low[after_idx..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn token_hits_text(group: &SearchTokenGroup, text_low: &str) -> bool {
+    group
+        .variants
+        .iter()
+        .any(|v| text_low.contains(&v.to_ascii_lowercase()))
+}
+
+fn truncate_snippet(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() > max_chars {
+        format!("{}…", chars[..max_chars.saturating_sub(1)].iter().collect::<String>())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Build a concise "why it matched" snippet for the results list (e.g., matching stat mod,
+/// boss/quest source, or skill tag/effect) so 1-keyword searches show instant context!
+fn build_match_reason_snippet(e: &WikiDbEntry, tokens: &[SearchTokenGroup]) -> Option<String> {
+    if tokens.is_empty() {
+        return None;
+    }
+    // 1) Best matching stat line (huge UX win for `spirit`, `ms`, `thorns`, `ignite`, `crit`, `fire`!)
+    let mut best_stat: Option<(usize, &str)> = None;
+    for line in &e.stat_lines {
+        let low = line.to_ascii_lowercase();
+        let hits = tokens.iter().filter(|g| token_hits_text(g, &low)).count();
+        if hits > 0 && best_stat.is_none_or(|(bh, _)| hits > bh) {
+            best_stat = Some((hits, line.as_str()));
+        }
+    }
+    if let Some((_, line)) = best_stat {
+        return Some(truncate_snippet(line, 56));
+    }
+
+    // 2) Matching skill description or gem tags
+    if let Some(ref sd) = e.skill_details {
+        if let Some(ref desc) = sd.description {
+            let low = desc.to_ascii_lowercase();
+            if tokens.iter().any(|g| token_hits_text(g, &low)) {
+                return Some(truncate_snippet(desc, 56));
+            }
+        }
+        let matching_tags: Vec<&str> = sd
+            .tags
+            .iter()
+            .filter(|t| {
+                let low = t.to_ascii_lowercase();
+                tokens.iter().any(|g| token_hits_text(g, &low))
+            })
+            .map(String::as_str)
+            .collect();
+        if !matching_tags.is_empty() {
+            return Some(format!("Tags: {}", matching_tags.join(", ")));
+        }
+    }
+
+    // 3) Matching drop / boss / quest line
+    for w in &e.where_to_find {
+        let low = w.to_ascii_lowercase();
+        if tokens.iter().any(|g| token_hits_text(g, &low)) {
+            return Some(truncate_snippet(w, 56));
+        }
+    }
+
+    // 4) Matching help text
+    if let Some(ref help) = e.help_text {
+        let low = help.to_ascii_lowercase();
+        if tokens.iter().any(|g| token_hits_text(g, &low)) {
+            return Some(truncate_snippet(help, 56));
+        }
+    }
+
+    None
+}
+
+fn score_search_entry(e: &WikiDbEntry, ql: &str, tokens: &[SearchTokenGroup]) -> i32 {
+    let name_low = e.name.to_ascii_lowercase();
+    let class_low = e.item_class.to_ascii_lowercase();
+    let base_low = e
+        .base_item
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let rar_low = e.rarity.to_ascii_lowercase();
+    let drop_low = e.where_to_find.join(" ").to_ascii_lowercase();
+    let stat_low = e.stat_lines.join(" ").to_ascii_lowercase();
+    let help_low = e
+        .help_text
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let desc_low = e
+        .skill_details
+        .as_ref()
+        .and_then(|d| d.description.as_deref())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let mut score: i32 = 0;
+
+    if !ql.is_empty() {
+        if name_low == ql {
+            score += 1200;
+        } else if name_low.starts_with(ql) {
+            score += 820;
+        } else if contains_whole_word(&name_low, ql) {
+            score += 620;
+        } else if name_low.contains(ql) {
+            score += 460;
+        }
+    }
+
+    let mut matched_tokens = 0usize;
+    for g in tokens {
+        let mut hit_this = false;
+        let mut best_tok_pts = 0i32;
+
+        for v in &g.variants {
+            let vl = v.to_ascii_lowercase();
+            if name_low == vl {
+                best_tok_pts = best_tok_pts.max(440);
+                hit_this = true;
+            } else if name_low.starts_with(&vl) {
+                best_tok_pts = best_tok_pts.max(350);
+                hit_this = true;
+            } else if contains_whole_word(&name_low, &vl) {
+                best_tok_pts = best_tok_pts.max(300);
+                hit_this = true;
+            } else if name_low.contains(&vl) {
+                // Mid-word substring (e.g. "Soa[ring]" for "ring") ranks below real class/stat hits!
+                best_tok_pts = best_tok_pts.max(95);
+                hit_this = true;
+            }
+            if class_low == vl || base_low == vl || rar_low == vl {
+                best_tok_pts = best_tok_pts.max(270);
+                hit_this = true;
+            } else if contains_whole_word(&class_low, &vl) || contains_whole_word(&base_low, &vl) {
+                best_tok_pts = best_tok_pts.max(230);
+                hit_this = true;
+            } else if class_low.contains(&vl) || base_low.contains(&vl) {
+                best_tok_pts = best_tok_pts.max(150);
+                hit_this = true;
+            }
+            if contains_whole_word(&drop_low, &vl) {
+                best_tok_pts = best_tok_pts.max(185);
+                hit_this = true;
+            } else if drop_low.contains(&vl) {
+                best_tok_pts = best_tok_pts.max(130);
+                hit_this = true;
+            }
+            if contains_whole_word(&stat_low, &vl) {
+                best_tok_pts = best_tok_pts.max(195);
+                hit_this = true;
+            } else if stat_low.contains(&vl) || desc_low.contains(&vl) || help_low.contains(&vl) {
+                best_tok_pts = best_tok_pts.max(125);
+                hit_this = true;
+            }
+        }
+        if hit_this {
+            matched_tokens += 1;
+            score += best_tok_pts;
+        }
+    }
+
+    if tokens.len() >= 2 && matched_tokens == tokens.len() {
+        score += 280;
+    }
+
+    // Quality / player-utility tiebreaker: build-defining Uniques, Gems, Jewels, Currency & Boss drops
+    // naturally float above generic white base items!
+    if e.rarity.eq_ignore_ascii_case("unique") {
+        score += 65;
+    } else if e.is_gem_or_skill() {
+        score += 55;
+    } else if matches!(
+        e.item_class.as_str(),
+        "Currency Item" | "Augment" | "Omen" | "Socketable" | "Jewel"
+    ) {
+        score += 42;
+    } else if matches!(
+        e.source_category,
+        SourceCategory::MobOrBoss | SourceCategory::Quest | SourceCategory::Mechanic
+    ) {
+        score += 36;
+    }
+
+    score
+}
+
+fn rank_and_annotate_entries(
+    entries: &mut [WikiDbEntry],
+    query: &str,
+    tokens: &[SearchTokenGroup],
+) {
     let ql = query.trim().to_ascii_lowercase();
-    entries.sort_by(|a, b| rank(a, &ql).cmp(&rank(b, &ql)));
+    for e in entries.iter_mut() {
+        let name_exact = !ql.is_empty() && e.name.to_ascii_lowercase() == ql;
+        e.match_reason = if name_exact {
+            None
+        } else {
+            build_match_reason_snippet(e, tokens)
+        };
+    }
+    entries.sort_by(|a, b| {
+        let sa = score_search_entry(a, &ql, tokens);
+        let sb = score_search_entry(b, &ql, tokens);
+        sb.cmp(&sa)
+            .then_with(|| a.name.len().cmp(&b.name.len()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 fn strip_inline_wiki_tooltip_blob(line: &str) -> String {
@@ -1754,17 +2466,77 @@ mod tests {
     }
 
     #[test]
+    fn search_engine_expands_single_keywords_ranks_and_extracts_match_reasons() {
+        let ms_toks = tokenize_search_query("ms");
+        assert_eq!(ms_toks.len(), 1);
+        assert!(ms_toks[0].variants.iter().any(|v| v == "movement speed"));
+
+        let armor_toks = tokenize_search_query("fire armor for rings");
+        assert_eq!(armor_toks.len(), 3); // stopword "for" dropped
+        assert!(armor_toks[1].variants.iter().any(|v| v == "armour"));
+        assert!(armor_toks[2].variants.iter().any(|v| v == "ring"));
+
+        assert!(text_matches_search_query("+25% increased Movement Speed", "ms"));
+        assert!(text_matches_search_query("+100 to Spirit", "spirit"));
+        assert!(!text_matches_search_query("+50 to maximum Life", "spirit"));
+
+        let w = build_cargo_where("fire ring", InfoDbFilter::All);
+        assert!(w.contains("stat_text LIKE '%fire%'"));
+        assert!(w.contains("class LIKE '%ring%'"));
+
+        // Ranking puts exact name first, then stat-matched Unique above white normal item, with snippet!
+        let rows = vec![
+            serde_json::json!({
+                "title": {
+                    "page": "Plain Stick",
+                    "name": "Plain Stick",
+                    "class": "Wand",
+                    "rarity": "Normal",
+                    "stat text": "+10 to Spirit",
+                    "drop enabled": "1"
+                }
+            }),
+            serde_json::json!({
+                "title": {
+                    "page": "Alpha's Howl",
+                    "name": "Alpha's Howl",
+                    "class": "Helmet",
+                    "rarity": "Unique",
+                    "base item": "Armoured Cap",
+                    "stat text": "+100 to Spirit<br>Presence Area of Effect is doubled",
+                    "drop enabled": "1"
+                }
+            }),
+            serde_json::json!({
+                "title": {
+                    "page": "Uncut Spirit Gem",
+                    "name": "Uncut Spirit Gem",
+                    "class": "Uncut Spirit Gem",
+                    "rarity": "Normal",
+                    "drop enabled": "1"
+                }
+            }),
+        ];
+        let mut entries = parse_and_merge_cargo_rows(&rows);
+        let toks = tokenize_search_query("spirit");
+        rank_and_annotate_entries(&mut entries, "spirit", &toks);
+        assert_eq!(entries[0].name, "Uncut Spirit Gem");
+        assert_eq!(entries[1].name, "Alpha's Howl");
+        assert_eq!(entries[1].match_reason.as_deref(), Some("+100 to Spirit"));
+    }
+
+    #[test]
     #[ignore]
     fn live_poe2wiki_smoke() {
         let mut client = WikiDbClient::new();
         for (q, filter) in [
+            ("spirit", InfoDbFilter::All),
+            ("ms", InfoDbFilter::All),
+            ("thorns", InfoDbFilter::All),
+            ("fire ring", InfoDbFilter::All),
+            ("ignite", InfoDbFilter::All),
             ("Ingenuity", InfoDbFilter::All),
-            ("Sacrificial Heart", InfoDbFilter::All),
             ("Hammer of the Gods", InfoDbFilter::Gems),
-            ("Herald of Ash", InfoDbFilter::Gems),
-            ("Brutality II", InfoDbFilter::Gems),
-            ("Rakiata's Flow", InfoDbFilter::Gems),
-            ("Decompose", InfoDbFilter::Gems),
             ("Fire Spell on Hit", InfoDbFilter::Gems),
         ] {
             let res = client.search(q, filter).expect("live poe2wiki query failed");
@@ -1772,23 +2544,17 @@ mod tests {
                 !res.entries.is_empty(),
                 "expected matches for query={q} filter={filter:?}"
             );
-            let mut top = res.entries[0].clone();
-            if top.is_gem_or_skill() {
-                let sid = top
-                    .skill_details
-                    .as_ref()
-                    .and_then(|d| d.skill_id.as_deref())
-                    .map(str::to_string);
-                let srcs = client.fetch_skill_sources(&top.page_name, sid.as_deref());
-                top.apply_granted_sources(srcs);
-            }
+            let top3: Vec<String> = res
+                .entries
+                .iter()
+                .take(3)
+                .map(|e| format!("{} [{}] ({:?})", e.name, e.item_class, e.match_reason))
+                .collect();
             eprintln!(
-                "[LIVE] {q} -> {} [{}] ({}ms) | details={:?} | where={:?}",
-                top.name,
-                top.source_category.badge(),
+                "[LIVE] '{q}' ({} hits in {}ms) -> {}",
+                res.entries.len(),
                 res.elapsed_ms,
-                top.skill_details.as_ref().map(|d| (&d.kind_label, &d.uncut_gem_requirement, d.min_char_level, d.spirit_reservation, d.cost_multiplier)),
-                top.where_to_find
+                top3.join(" | ")
             );
         }
     }

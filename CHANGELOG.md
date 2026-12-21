@@ -4,6 +4,14 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.8] - 2026-12-22
+
+### Added
+- **Search-Engine Style Info Tab (Single-Keyword Discovery → 1-Click Market):** Type any single keyword (`spirit`, `fire`, `ignite`, `thorns`, `stun`, `bleed`, `minion`, `ring`, `boots`, `quiver`, `breach`, `king`) or PoE2 shorthand (`ms`, `es`, `hp`, `crit`, `mf`, `res`, `armor`, `burn`, `2h`) or multi-word combo (`fire ring`, `unique boots`) to match across item names, item types, stats & effects, skill descriptions, gem tags, bosses, mobs, and quests — ranked by relevance (up to 40 results) with `✦` "why it matched" snippets, highlighted matching stats in the inspector, parallelized + cached gem enrichment, and 1-click **Shop Market →** handoff (including shopping for the Unique/Jewel item that grants a Granted Skill).
+
+### Fixed
+- **Trade Whisper Name Stacking (`@OldPlayer @NewPlayer`) on Linux & Windows:** Always releases held modifiers and wipes any pre-filled `@PreviousPlayer` prefix in Path of Exile 2's in-game chat box with **Ctrl + A → Backspace** (twice for sticky prefix chips / frame drops) before pasting a new whisper, removes the old chat-history recall after sending, explicitly focuses Path of Exile 2 before sending (and pauses hover-focus stealing while sending), and prevents duplicate `@Player @Player` prefixes or multi-line breaks in outgoing trade PMs.
+
 ## [0.0.7] - 2026-12-22
 
 ### Added

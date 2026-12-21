@@ -2,7 +2,7 @@
 ; Per-user install (no admin UAC prompt) with clean previous-install removal and silent upgrades.
 
 #ifndef AppVersion
-  #define AppVersion "0.0.7"
+  #define AppVersion "0.0.8"
 #endif
 
 [Setup]

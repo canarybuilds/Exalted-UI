@@ -1905,7 +1905,7 @@ impl TradeOverlayRuntime {
         self.sync_and_redraw_all();
         self.focus_game_window();
         let _ = self.effect_tx.send(TradeOverlayEffect::RunChatCommand {
-            text: format!("@{player} {msg}"),
+            text: crate::clipboard::format_whisper_message(&player, &msg),
             send: true,
         });
     }
@@ -3225,7 +3225,10 @@ fn render_trade_surface(
                     "Wait",
                     ButtonTone::Neutral,
                     TradeButtonAction::ChatAction {
-                        text: format!("@{} One sec, in a map!", deal.player),
+                        text: crate::clipboard::format_whisper_message(
+                            &deal.player,
+                            "One sec, in a map!",
+                        ),
                         send: true,
                         mark_invited: false,
                     },
@@ -3243,7 +3246,7 @@ fn render_trade_surface(
                     "Thanks",
                     if traded { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
                     TradeButtonAction::ChatAction {
-                        text: format!("@{} Thanks, glhf!", deal.player),
+                        text: crate::clipboard::format_whisper_message(&deal.player, "Thanks, glhf!"),
                         send: true,
                         mark_invited: false,
                     },
@@ -3289,7 +3292,7 @@ fn render_trade_surface(
                     "Thanks",
                     ButtonTone::Neutral,
                     TradeButtonAction::ChatAction {
-                        text: format!("@{} Thanks, glhf!", deal.player),
+                        text: crate::clipboard::format_whisper_message(&deal.player, "Thanks, glhf!"),
                         send: true,
                         mark_invited: false,
                     },
@@ -3928,7 +3931,7 @@ mod windows_trade_overlay {
             self.sync_and_redraw_all();
             self.focus_game_window();
             let _ = self.effect_tx.send(TradeOverlayEffect::RunChatCommand {
-                text: format!("@{player} {msg}"),
+                text: crate::clipboard::format_whisper_message(&player, &msg),
                 send: true,
             });
         }

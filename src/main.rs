@@ -841,10 +841,12 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                 DaemonEvent::TradeEffect(teff) => {
                     match teff {
                         TradeOverlayEffect::RunChatCommand { text, send } => {
-                            thread::sleep(Duration::from_millis(45));
+                            capture::focus_game_window(&xconn, &cfg.game_window_title);
+                            thread::sleep(Duration::from_millis(55));
                             let _ = clipboard.type_in_chat(&text, send, cfg.restore_clipboard);
                         }
                         TradeOverlayEffect::RunStashSearch(query) => {
+                            capture::focus_game_window(&xconn, &cfg.game_window_title);
                             thread::sleep(Duration::from_millis(45));
                             let _ = clipboard.stash_search(&query, cfg.restore_clipboard);
                         }
@@ -854,6 +856,7 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                 DaemonEvent::Effect(eff) => {
                     match eff {
                         DashboardEffect::RunStashSearch(query) => {
+                            capture::focus_game_window(&xconn, &cfg.game_window_title);
                             thread::sleep(Duration::from_millis(45));
                             let _ = clipboard.stash_search(&query, cfg.restore_clipboard);
                         }
@@ -865,7 +868,8 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                             online,
                             afk,
                         } => {
-                            thread::sleep(Duration::from_millis(45));
+                            capture::focus_game_window(&xconn, &cfg.game_window_title);
+                            thread::sleep(Duration::from_millis(55));
                             let _ = clipboard.type_in_chat(&whisper, true, cfg.restore_clipboard);
                             if trade_whisper_enabled {
                                 let gw = find_game_window(&xconn, &cfg.game_window_title)
@@ -923,7 +927,9 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                         DashboardEffect::ExitApp => {
                             break;
                         }
-                        DashboardEffect::FocusGameWindow => {}
+                        DashboardEffect::FocusGameWindow => {
+                            capture::focus_game_window(&xconn, &cfg.game_window_title);
+                        }
                     }
                     continue;
                 }

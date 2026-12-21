@@ -5,9 +5,13 @@ use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat, InputFocus, Window};
+#[cfg(target_os = "linux")]
+use x11rb::CURRENT_TIME;
 #[cfg(target_os = "linux")]
 use x11rb::rust_connection::RustConnection;
+#[cfg(target_os = "linux")]
+use x11rb::wrapper::ConnectionExt as _;
 
 /// Cross-platform display connection handle (X11 connection on Linux, zero-sized Win32 handle on Windows).
 pub struct DisplayConn {
@@ -29,6 +33,29 @@ impl DisplayConn {
         {
             Ok(Self {})
         }
+    }
+}
+
+/// Explicitly bring Path of Exile 2 into keyboard focus (used before synthesizing in-game chat
+/// whispers or stash searches so keystrokes always land in the game instead of the overlay).
+pub fn focus_game_window(conn: &DisplayConn, title_substr: &str) -> bool {
+    let Ok(Some(gw)) = find_game_window(conn, title_substr) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let _ = conn.conn.set_input_focus(
+            InputFocus::POINTER_ROOT,
+            gw.window as Window,
+            CURRENT_TIME,
+        );
+        let _ = conn.conn.sync();
+        true
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::win32_overlay::focus_hwnd(gw.window);
+        true
     }
 }
 

@@ -909,6 +909,9 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                         DashboardEffect::HotkeyRecording(active) => {
                             hotkey_recording.store(active, Ordering::Relaxed);
                         }
+                        DashboardEffect::ExitApp => {
+                            break;
+                        }
                         DashboardEffect::FocusGameWindow => {}
                     }
                     continue;

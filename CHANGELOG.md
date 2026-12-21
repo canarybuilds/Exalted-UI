@@ -4,6 +4,15 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.5] - 2026-12-22
+
+### Added
+- **Silent Background Auto-Updates + Refresh Icon (`↻`):** Downloads and SHA-256 verifies updates quietly in the background without interrupting gameplay, then displays a small green refresh icon in the main header bar and minimized floating bar with a **"Restart to apply update"** hover tooltip.
+- **Exit Button in Main Window:** Added a clean **Exit** button right beside **Hide** in the main header bar for one-click clean shutdown.
+
+### Fixed
+- **Full PoE2 Market & Price Check Coverage (`available` default):** Switched both Market Search and Price Check default status from legacy in-person `"online"` to Path of Exile 2's official `"available"` (**Buyout + Online**), returning all Merchant's Tab Instant Buyout listings alongside online in-person sellers (e.g., 1,677+ listings for *Pragmatism* instead of 2).
+
 ## [0.0.4] - 2026-12-22
 
 ### Added

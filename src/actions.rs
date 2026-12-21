@@ -3,9 +3,7 @@ use std::fs;
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-#[cfg(not(target_os = "windows"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -32,6 +30,17 @@ pub struct UpdateReleaseInfo {
     pub asset_name: Option<String>,
     pub asset_sha256_url: Option<String>,
     pub is_newer: bool,
+}
+
+/// Verified update downloaded and staged silently in the background, ready to apply on restart.
+#[derive(Debug, Clone)]
+pub struct StagedUpdate {
+    pub version: String,
+    pub tag_name: String,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub installer_path: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub is_setup_installer: bool,
 }
 
 impl UpdateReleaseInfo {
@@ -471,23 +480,14 @@ fn verify_asset_sha256(
     Ok(())
 }
 
-/// Download, verify, and install a newer Exalted-UI release binary or installer for Windows.
+/// Download & SHA-256 verify a newer Windows release silently in the background without
+/// interrupting gameplay or closing the running app yet.
 #[cfg(target_os = "windows")]
-pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-
-    let safe_release_url = if is_trusted_release_page(&info.html_url) {
-        info.html_url.as_str()
-    } else {
-        GITHUB_RELEASES_URL
-    };
+pub fn stage_github_update_in_background(
+    info: &UpdateReleaseInfo,
+) -> std::result::Result<StagedUpdate, String> {
     let Some(ref url) = info.asset_url else {
-        let _ = open_url(safe_release_url);
-        return Ok(format!(
-            "Opened {} release page in browser (no direct Windows asset attached)",
-            info.tag_name
-        ));
+        return Err("No direct Windows update asset attached to this release".to_string());
     };
     if !is_trusted_update_url(url) {
         return Err("Refused update download from untrusted host".to_string());
@@ -499,18 +499,15 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
     );
     let low_asset = safe_asset.to_ascii_lowercase();
     if low_asset.ends_with(".zip") {
-        let _ = open_url(safe_release_url);
-        return Ok(format!(
-            "Opened {} Windows ZIP release in browser — extract over your Exalted-UI folder to update!",
-            info.tag_name
-        ));
+        return Err("Windows ZIP releases require manual extraction".to_string());
     }
     let cache_dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("exalted-ui")
         .join("updates");
     fs::create_dir_all(&cache_dir).map_err(|e| format!("Failed creating update cache dir: {e}"))?;
-    let download_path = cache_dir.join(format!("download-{safe_ver}-{safe_asset}"));
+    let download_path = cache_dir.join(format!("staged-{safe_ver}-{safe_asset}"));
+
     let agent = http_agent_builder()
         .timeout(Duration::from_secs(45))
         .build();
@@ -531,11 +528,34 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
         return Err("Downloaded asset is not a valid Windows executable".to_string());
     }
     fs::write(&download_path, &bytes).map_err(|e| format!("Failed saving update file: {e}"))?;
+
+    Ok(StagedUpdate {
+        version: info.version.clone(),
+        tag_name: info.tag_name.clone(),
+        installer_path: Some(download_path),
+        is_setup_installer: low_asset.contains("setup") || low_asset.contains("installer"),
+    })
+}
+
+/// Apply a previously downloaded & SHA-256 verified Windows update and relaunch cleanly.
+#[cfg(target_os = "windows")]
+pub fn apply_staged_update_and_restart(
+    staged: &StagedUpdate,
+) -> std::result::Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let Some(ref download_path) = staged.installer_path else {
+        return Err("Staged update file is missing".to_string());
+    };
+    if !download_path.exists() {
+        return Err("Staged update file was removed — check for updates again".to_string());
+    }
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
 
-    if low_asset.contains("setup") || low_asset.contains("installer") {
-        let mut cmd = Command::new(&download_path);
+    if staged.is_setup_installer {
+        let mut cmd = Command::new(download_path);
         cmd.args([
             "/VERYSILENT",
             "/SUPPRESSMSGBOXES",
@@ -559,12 +579,12 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
             .spawn()
             .map_err(|e| format!("Failed launching update installer: {e}"))?;
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(650));
+            std::thread::sleep(Duration::from_millis(450));
             std::process::exit(0);
         });
         return Ok(format!(
-            "Installing Exalted-UI v{} — restarting automatically...",
-            info.version
+            "Restarting to apply Exalted-UI v{}...",
+            staged.version
         ));
     }
 
@@ -572,15 +592,14 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
     let _ = fs::remove_file(&old_exe);
     fs::rename(&current_exe, &old_exe)
         .map_err(|e| format!("Failed rotating running Windows executable: {e}"))?;
-    if let Err(e) = fs::copy(&download_path, &current_exe) {
+    if let Err(e) = fs::copy(download_path, &current_exe) {
         let _ = fs::rename(&old_exe, &current_exe);
-        let _ = fs::remove_file(&download_path);
         return Err(format!("Failed installing updated executable: {e}"));
     }
-    let _ = fs::remove_file(&download_path);
+    let _ = fs::remove_file(download_path);
     let relaunch_exe = current_exe.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(550));
+        std::thread::sleep(Duration::from_millis(400));
         let _ = Command::new(&relaunch_exe)
             .creation_flags(DETACHED_PROCESS)
             .stdin(Stdio::null())
@@ -590,26 +609,49 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
         std::process::exit(0);
     });
     Ok(format!(
-        "Installed Exalted-UI v{} — restarting automatically...",
-        info.version
+        "Restarting to apply Exalted-UI v{}...",
+        staged.version
     ))
 }
 
-/// Download, ELF-verify, and atomically install a newer Linux Exalted-UI release binary,
-/// then trigger a graceful restart if running under `exalted-ui.service`.
-#[cfg(not(target_os = "windows"))]
+/// Download, verify, and immediately install a newer Exalted-UI release for Windows.
+#[cfg(target_os = "windows")]
 pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<String, String> {
     let safe_release_url = if is_trusted_release_page(&info.html_url) {
         info.html_url.as_str()
     } else {
         GITHUB_RELEASES_URL
     };
-    let Some(ref url) = info.asset_url else {
+    let Some(ref _url) = info.asset_url else {
         let _ = open_url(safe_release_url);
         return Ok(format!(
-            "Opened {} release page in browser (no direct Linux binary asset attached)",
+            "Opened {} release page in browser (no direct Windows asset attached)",
             info.tag_name
         ));
+    };
+    if info
+        .asset_name
+        .as_deref()
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"))
+    {
+        let _ = open_url(safe_release_url);
+        return Ok(format!(
+            "Opened {} Windows ZIP release in browser — extract over your Exalted-UI folder to update!",
+            info.tag_name
+        ));
+    }
+    let staged = stage_github_update_in_background(info)?;
+    apply_staged_update_and_restart(&staged)
+}
+
+/// Download, SHA-256 + ELF verify, and atomically stage a newer Linux Exalted-UI release binary
+/// silently in the background without restarting the active overlay yet.
+#[cfg(not(target_os = "windows"))]
+pub fn stage_github_update_in_background(
+    info: &UpdateReleaseInfo,
+) -> std::result::Result<StagedUpdate, String> {
+    let Some(ref url) = info.asset_url else {
+        return Err("No direct Linux update asset attached to this release".to_string());
     };
     if !is_trusted_update_url(url) {
         return Err("Refused update download from untrusted host".to_string());
@@ -721,7 +763,21 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
     let _ = fs::remove_file(&download_path);
     let _ = fs::remove_dir_all(&extract_dir);
 
-    // Gracefully restart systemd user service if active!
+    Ok(StagedUpdate {
+        version: info.version.clone(),
+        tag_name: info.tag_name.clone(),
+        installer_path: None,
+        is_setup_installer: false,
+    })
+}
+
+/// Restart Linux Exalted-UI to launch the already-swapped updated binary.
+#[cfg(not(target_os = "windows"))]
+pub fn apply_staged_update_and_restart(
+    staged: &StagedUpdate,
+) -> std::result::Result<String, String> {
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
     let is_systemd = Command::new("systemctl")
         .args(["--user", "is-active", "--quiet", "exalted-ui.service"])
         .status()
@@ -731,22 +787,17 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
         let _ = Command::new("sh")
             .args([
                 "-c",
-                "sleep 0.6 && systemctl --user restart exalted-ui.service",
+                "sleep 0.35 && systemctl --user restart exalted-ui.service",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
-        Ok(format!(
-            "Installed Exalted-UI v{} — restarting overlay automatically...",
-            info.version
-        ))
     } else {
-        let relaunch_exe = current_exe.clone();
         let relaunch_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(550));
-            let _ = Command::new(&relaunch_exe)
+            std::thread::sleep(Duration::from_millis(350));
+            let _ = Command::new(&current_exe)
                 .args(&relaunch_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -754,11 +805,30 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
                 .spawn();
             std::process::exit(0);
         });
-        Ok(format!(
-            "Installed Exalted-UI v{} — restarting automatically...",
-            info.version
-        ))
     }
+    Ok(format!(
+        "Restarting to apply Exalted-UI v{}...",
+        staged.version
+    ))
+}
+
+/// Download, ELF-verify, and immediately install & restart a newer Linux Exalted-UI release binary.
+#[cfg(not(target_os = "windows"))]
+pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<String, String> {
+    let safe_release_url = if is_trusted_release_page(&info.html_url) {
+        info.html_url.as_str()
+    } else {
+        GITHUB_RELEASES_URL
+    };
+    if info.asset_url.is_none() {
+        let _ = open_url(safe_release_url);
+        return Ok(format!(
+            "Opened {} release page in browser (no direct Linux binary asset attached)",
+            info.tag_name
+        ));
+    }
+    let staged = stage_github_update_in_background(info)?;
+    apply_staged_update_and_restart(&staged)
 }
 
 #[cfg(not(target_os = "windows"))]

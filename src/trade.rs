@@ -665,32 +665,37 @@ impl MarketSort {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarketStatusFilter {
-    Online,
+    /// Official PoE2 Trade2 default (`"available"`): Instant Buyout + Online In-Person sellers!
+    Available,
     InstantBuyout,
+    Online,
     Any,
 }
 
 impl MarketStatusFilter {
     pub fn cycle(self) -> Self {
         match self {
-            MarketStatusFilter::Online => MarketStatusFilter::InstantBuyout,
-            MarketStatusFilter::InstantBuyout => MarketStatusFilter::Any,
-            MarketStatusFilter::Any => MarketStatusFilter::Online,
+            MarketStatusFilter::Available => MarketStatusFilter::InstantBuyout,
+            MarketStatusFilter::InstantBuyout => MarketStatusFilter::Online,
+            MarketStatusFilter::Online => MarketStatusFilter::Any,
+            MarketStatusFilter::Any => MarketStatusFilter::Available,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            MarketStatusFilter::Online => "Online Only",
+            MarketStatusFilter::Available => "Buyout + Online",
             MarketStatusFilter::InstantBuyout => "Instant Buyout",
-            MarketStatusFilter::Any => "Online + Offline",
+            MarketStatusFilter::Online => "In Person (Online)",
+            MarketStatusFilter::Any => "All (Incl. Offline)",
         }
     }
 
     pub fn trade2_option(self) -> &'static str {
         match self {
-            MarketStatusFilter::Online => "online",
+            MarketStatusFilter::Available => "available",
             MarketStatusFilter::InstantBuyout => "securable",
+            MarketStatusFilter::Online => "online",
             MarketStatusFilter::Any => "any",
         }
     }
@@ -770,7 +775,7 @@ impl MarketSearchQuery {
             use_my_level: false,
             player_level,
             corrupted: CorruptedFilter::Any,
-            status: MarketStatusFilter::Online,
+            status: MarketStatusFilter::Available,
             instant_buyout_only: false,
             sort: MarketSort::PriceAsc,
             stats: default_market_quick_stats(),
@@ -792,7 +797,7 @@ impl MarketSearchQuery {
         self.max_req_level = None;
         self.use_my_level = false;
         self.corrupted = CorruptedFilter::Any;
-        self.status = MarketStatusFilter::Online;
+        self.status = MarketStatusFilter::Available;
         self.instant_buyout_only = false;
         self.sort = MarketSort::PriceAsc;
         self.custom_stats.clear();
@@ -3304,7 +3309,7 @@ pub fn build_trade2_query_json(state: &PriceCheckState) -> Value {
     let status_opt = if state.instant_buyout_only {
         "securable"
     } else {
-        "online"
+        "available"
     };
     query.insert("status".to_string(), json!({ "option": status_opt }));
 
@@ -3820,6 +3825,10 @@ Item Level: 60
         );
         let q = build_trade2_query_json(&state);
         assert_eq!(
+            q.pointer("/query/status/option").and_then(|v| v.as_str()),
+            Some("available")
+        );
+        assert_eq!(
             q.pointer("/query/filters/type_filters/filters/category/option")
                 .and_then(|v| v.as_str()),
             Some("accessory.belt")
@@ -3829,6 +3838,24 @@ Item Level: 60
             .and_then(|v| v.as_array())
             .unwrap();
         assert_eq!(stats.len(), 2);
+
+        // Market Search must also default to PoE2's `"available"` (Instant Buyout + Online)
+        // so Merchant's Tab listings like Pragmatism return the full market instead of 2 legacy hits.
+        let mut mq = MarketSearchQuery::default_for(
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            None,
+        );
+        mq.name_query = "Pragmatism".to_string();
+        let mjson = build_market_search_json(&mq, &idx);
+        assert_eq!(
+            mjson.pointer("/query/status/option").and_then(|v| v.as_str()),
+            Some("available")
+        );
+        assert_eq!(
+            mjson.pointer("/query/term").and_then(|v| v.as_str()),
+            Some("Pragmatism")
+        );
     }
 
     #[test]

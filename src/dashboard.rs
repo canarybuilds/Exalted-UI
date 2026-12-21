@@ -31,10 +31,10 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::CURRENT_TIME;
 
 use crate::actions::{
-    check_for_github_update, craft_of_exile_url, filterblade_url, github_bug_report_url,
-    github_feature_request_url, install_github_update, open_path_in_system, open_url,
-    poe2_wiki_url, poe2db_item_url, poe2db_url, UpdateReleaseInfo, APP_VERSION,
-    CANARYBUILDS_ORG_URL, GITHUB_RELEASES_URL,
+    apply_staged_update_and_restart, check_for_github_update, craft_of_exile_url, filterblade_url,
+    github_bug_report_url, github_feature_request_url, install_github_update, open_path_in_system,
+    open_url, poe2_wiki_url, poe2db_item_url, poe2db_url, stage_github_update_in_background,
+    StagedUpdate, UpdateReleaseInfo, APP_VERSION, CANARYBUILDS_ORG_URL, GITHUB_RELEASES_URL,
 };
 use crate::build_profile::{load_equipped_store, EquippedGearStore};
 #[cfg(target_os = "linux")]
@@ -164,6 +164,8 @@ enum TradeWorkReq {
         page_name: String,
     },
     CheckForUpdates,
+    StageUpdateBg(Box<UpdateReleaseInfo>),
+    ApplyStagedUpdate(Box<StagedUpdate>),
     InstallUpdate(Box<UpdateReleaseInfo>),
     Shutdown,
 }
@@ -207,6 +209,7 @@ enum TradeWorkResp {
         png_bytes: Option<Vec<u8>>,
     },
     UpdateCheckDone(Result<Option<UpdateReleaseInfo>, String>),
+    UpdateStagedDone(Result<StagedUpdate, String>),
     UpdateInstallDone(Result<String, String>),
 }
 
@@ -371,6 +374,16 @@ fn spawn_trade_worker(
                         let _ = trade_resp_tx.send(TradeWorkResp::UpdateCheckDone(res));
                         notify_fd(wake_write_fd);
                     }
+                    TradeWorkReq::StageUpdateBg(info) => {
+                        let res = stage_github_update_in_background(&info);
+                        let _ = trade_resp_tx.send(TradeWorkResp::UpdateStagedDone(res));
+                        notify_fd(wake_write_fd);
+                    }
+                    TradeWorkReq::ApplyStagedUpdate(staged) => {
+                        let res = apply_staged_update_and_restart(&staged);
+                        let _ = trade_resp_tx.send(TradeWorkResp::UpdateInstallDone(res));
+                        notify_fd(wake_write_fd);
+                    }
                     TradeWorkReq::InstallUpdate(info) => {
                         let res = install_github_update(&info);
                         let _ = trade_resp_tx.send(TradeWorkResp::UpdateInstallDone(res));
@@ -465,6 +478,8 @@ pub enum UpdateCheckStatus {
     UpToDate(UpdateReleaseInfo),
     UpdateAvailable(UpdateReleaseInfo),
     NoPublishedRelease,
+    DownloadingBg(String),
+    ReadyToRestart(StagedUpdate),
     Installing(String),
     Installed(String),
     Error(String),
@@ -520,6 +535,7 @@ pub enum DashboardEffect {
     ThemeModeChanged(bool),
     HotkeysChanged(Box<CustomHotkeys>),
     HotkeyRecording(bool),
+    ExitApp,
     FocusGameWindow,
 }
 
@@ -676,6 +692,8 @@ impl DashboardHandle {
 #[derive(Debug, Clone)]
 enum UiAction {
     CloseInteractive,
+    ExitApp,
+    RestartToApplyUpdate,
     OpenFromFloatingTab(Option<DashboardTab>),
     ToggleHideFloatingBar,
     ToggleCollapsePinnedHud,
@@ -1166,6 +1184,7 @@ struct DashboardRuntime {
     dirty: bool,
     last_hud_tick: Instant,
     last_cursor_blink: Instant,
+    last_auto_update_check: Instant,
     auto_update_attempted: bool,
     manual_update_check: bool,
 }
@@ -1239,6 +1258,7 @@ impl DashboardRuntime {
             dirty: false,
             last_hud_tick: Instant::now(),
             last_cursor_blink: Instant::now(),
+            last_auto_update_check: Instant::now(),
             auto_update_attempted: false,
             manual_update_check: false,
         })
@@ -1365,6 +1385,7 @@ impl DashboardRuntime {
             dirty: false,
             last_hud_tick: Instant::now(),
             last_cursor_blink: Instant::now(),
+            last_auto_update_check: Instant::now(),
             auto_update_attempted: false,
             manual_update_check: false,
         };
@@ -1498,6 +1519,13 @@ impl DashboardRuntime {
                 self.last_cursor_blink = Instant::now();
                 self.dirty = true;
             }
+            if self.state.widgets.auto_update_enabled
+                && !self.auto_update_attempted
+                && self.last_auto_update_check.elapsed() >= Duration::from_secs(1800)
+            {
+                self.last_auto_update_check = Instant::now();
+                let _ = self.trade_tx.send(TradeWorkReq::CheckForUpdates);
+            }
 
             if self.dirty {
                 self.dirty = false;
@@ -1559,6 +1587,13 @@ impl DashboardRuntime {
                 self.state.cursor_visible = !self.state.cursor_visible;
                 self.last_cursor_blink = Instant::now();
                 self.dirty = true;
+            }
+            if self.state.widgets.auto_update_enabled
+                && !self.auto_update_attempted
+                && self.last_auto_update_check.elapsed() >= Duration::from_secs(1800)
+            {
+                self.last_auto_update_check = Instant::now();
+                let _ = self.trade_tx.send(TradeWorkReq::CheckForUpdates);
             }
 
             if self.dirty {
@@ -1864,13 +1899,15 @@ impl DashboardRuntime {
                             && info.can_auto_install()
                         {
                             self.auto_update_attempted = true;
-                            self.state.update_status = UpdateCheckStatus::Installing(ver.clone());
-                            self.state.status_banner = Some(format!(
-                                "Auto-updating Exalted-UI to v{ver}..."
-                            ));
+                            self.state.update_status = UpdateCheckStatus::DownloadingBg(ver.clone());
+                            if was_manual {
+                                self.state.status_banner = Some(format!(
+                                    "Downloading Exalted-UI v{ver} in background..."
+                                ));
+                            }
                             let _ = self
                                 .trade_tx
-                                .send(TradeWorkReq::InstallUpdate(Box::new(info)));
+                                .send(TradeWorkReq::StageUpdateBg(Box::new(info)));
                         } else {
                             self.state.update_status = UpdateCheckStatus::UpdateAvailable(info);
                             self.state.status_banner = Some(format!(
@@ -1899,6 +1936,19 @@ impl DashboardRuntime {
                             self.state.status_banner = Some(e.clone());
                             self.state.update_status = UpdateCheckStatus::Error(e);
                         }
+                    }
+                }
+                self.dirty = true;
+            }
+            TradeWorkResp::UpdateStagedDone(result) => {
+                match result {
+                    Ok(staged) => {
+                        self.state.update_status = UpdateCheckStatus::ReadyToRestart(staged);
+                    }
+                    Err(e) => {
+                        // Allow a future retry if background download failed temporarily.
+                        self.auto_update_attempted = false;
+                        self.state.update_status = UpdateCheckStatus::Error(e);
                     }
                 }
                 self.dirty = true;
@@ -2331,7 +2381,7 @@ impl DashboardRuntime {
         self.state.market_query.status = if s.instant_buyout_only {
             MarketStatusFilter::InstantBuyout
         } else {
-            MarketStatusFilter::Online
+            MarketStatusFilter::Available
         };
         self.state.market_query.sort = MarketSort::from_id(&s.sort_id);
         self.state.market_query.custom_stats = s
@@ -3654,6 +3704,22 @@ impl DashboardRuntime {
                 self.state.text_focus = TextFocus::None;
                 self.restore_game_focus();
             }
+            UiAction::ExitApp => {
+                self.cancel_hotkey_recording(false);
+                let _ = save_widgets_config(&self.state.widgets);
+                let _ = self.effect_tx.send(DashboardEffect::ExitApp);
+            }
+            UiAction::RestartToApplyUpdate => {
+                if let UpdateCheckStatus::ReadyToRestart(staged) = self.state.update_status.clone() {
+                    let ver = staged.version.clone();
+                    self.state.update_status = UpdateCheckStatus::Installing(ver.clone());
+                    self.state.status_banner =
+                        Some(format!("Restarting to apply Exalted-UI v{ver}..."));
+                    let _ = self
+                        .trade_tx
+                        .send(TradeWorkReq::ApplyStagedUpdate(Box::new(staged)));
+                }
+            }
             UiAction::OpenFromFloatingTab(maybe_tab) => {
                 self.user_opened_once = true;
                 self.state.interactive = true;
@@ -4161,15 +4227,12 @@ impl DashboardRuntime {
                 self.state.market_online_only = !self.state.market_online_only;
                 self.state.market_scroll = 0;
                 if self.state.market_online_only {
-                    let mut has_online = false;
                     let mut first_online = None;
                     if let Some(ref res) = self.state.market_result {
                         for (idx, l) in res.listings.iter().enumerate() {
                             if l.online {
-                                has_online = true;
-                                if first_online.is_none() {
-                                    first_online = Some(idx);
-                                }
+                                first_online = Some(idx);
+                                break;
                             }
                         }
                         if let Some(sel) = self.state.market_selected_idx {
@@ -4179,11 +4242,6 @@ impl DashboardRuntime {
                         } else {
                             self.state.market_selected_idx = first_online;
                         }
-                    }
-                    if !has_online && self.state.market_query.status != MarketStatusFilter::Online {
-                        self.state.market_query.status = MarketStatusFilter::Online;
-                        self.state.market_query.instant_buyout_only = false;
-                        self.dispatch_market_search();
                     }
                 }
             }
@@ -4302,6 +4360,7 @@ impl DashboardRuntime {
                 self.state.tab = DashboardTab::ItemSearch;
                 self.state.search_query = name;
                 self.state.market_query.reset_filters();
+                self.state.market_online_only = false;
                 self.dispatch_market_search();
             }
             UiAction::OpenTradeUrl(url) | UiAction::OpenUrl(url) => {
@@ -4620,7 +4679,9 @@ impl DashboardRuntime {
             UiAction::CheckForUpdates => {
                 if !matches!(
                     self.state.update_status,
-                    UpdateCheckStatus::Checking | UpdateCheckStatus::Installing(_)
+                    UpdateCheckStatus::Checking
+                        | UpdateCheckStatus::DownloadingBg(_)
+                        | UpdateCheckStatus::Installing(_)
                 ) {
                     self.manual_update_check = true;
                     self.state.update_status = UpdateCheckStatus::Checking;
@@ -4664,6 +4725,15 @@ impl DashboardRuntime {
             }
             UiAction::InstallUpdate => {
                 match self.state.update_status.clone() {
+                    UpdateCheckStatus::ReadyToRestart(staged) => {
+                        let ver = staged.version.clone();
+                        self.state.update_status = UpdateCheckStatus::Installing(ver.clone());
+                        self.state.status_banner =
+                            Some(format!("Restarting to apply Exalted-UI v{ver}..."));
+                        let _ = self
+                            .trade_tx
+                            .send(TradeWorkReq::ApplyStagedUpdate(Box::new(staged)));
+                    }
                     UpdateCheckStatus::UpdateAvailable(info) => {
                         let ver = info.version.clone();
                         self.state.update_status = UpdateCheckStatus::Installing(ver.clone());
@@ -4679,7 +4749,9 @@ impl DashboardRuntime {
                             info.version
                         ));
                     }
-                    UpdateCheckStatus::Checking | UpdateCheckStatus::Installing(_) => {}
+                    UpdateCheckStatus::Checking
+                    | UpdateCheckStatus::DownloadingBg(_)
+                    | UpdateCheckStatus::Installing(_) => {}
                     _ => {
                         // Not checked yet -> run a live update check first!
                         self.manual_update_check = true;
@@ -5071,20 +5143,26 @@ fn measure_pinned_hud_dims(state: &DashboardState) -> (i32, i32, i32) {
         0
     };
     let notes_h = if show_notes { 14 + note_lines * 17 } else { 0 };
-    // Reserve clean horizontal space for the inline transparency slider (+72px) and optional HUD chevron (+58px)
+    // Reserve clean horizontal space for the inline transparency slider (+72px), optional HUD chevron (+58px),
+    // and optional compact update-ready refresh icon (+28px).
     let hud_btn_extra = if has_expandable { 58 } else { 0 };
+    let update_btn_extra = if matches!(state.update_status, UpdateCheckStatus::ReadyToRestart(_)) {
+        28
+    } else {
+        0
+    };
     let base_w = if show_stats {
         if state.widgets.xp_pinned && state.widgets.stopwatch_pinned {
-            756 + hud_btn_extra
+            756 + hud_btn_extra + update_btn_extra
         } else if state.widgets.xp_pinned {
-            584 + hud_btn_extra
+            584 + hud_btn_extra + update_btn_extra
         } else {
-            446 + hud_btn_extra
+            446 + hud_btn_extra + update_btn_extra
         }
     } else if show_notes {
-        480
+        480 + update_btn_extra
     } else {
-        244 + hud_btn_extra
+        244 + hud_btn_extra + update_btn_extra
     };
     let width = base_w.max(sheet_w);
     let mut height = bar_h;
@@ -5304,7 +5382,25 @@ fn render_pinned_hud_into(
         );
         right_edge -= 5.0;
 
-        // 2) Optional `Menu` button when bar displays live pinned HUD stats
+        // 2) Optional compact Refresh icon (`↻`) when a background update is staged and ready!
+        let mut hud_refresh_hovered = false;
+        if matches!(state.update_status, UpdateCheckStatus::ReadyToRestart(_)) {
+            let ref_w = 22.0;
+            right_edge -= ref_w;
+            hud_refresh_hovered = draw_refresh_icon_button(
+                &cr,
+                &mut hitboxes,
+                state.hover_pos,
+                right_edge,
+                btn_y,
+                ref_w,
+                btn_h,
+                &pal,
+            )?;
+            right_edge -= 5.0;
+        }
+
+        // 3) Optional `Menu` button when bar displays live pinned HUD stats
         if state.widgets.floating_tab_enabled && !parts.is_empty() {
             let menu_w = 48.0;
             right_edge -= menu_w;
@@ -5406,9 +5502,19 @@ fn render_pinned_hud_into(
         });
         right_edge -= 8.0;
 
-        // Left / center content of bar (brand mark + either compact title OR live XP/Timer stats)
+        // Left / center content of bar (brand mark + hover prompt OR compact title OR live XP/Timer stats)
         draw_brand_mark(&cr, 19.0, (bh - 20.0) / 2.0, 20.0, &pal)?;
-        if parts.is_empty() {
+        if hud_refresh_hovered {
+            draw_text_single_line(
+                &cr,
+                44.0,
+                (bh - 14.0) / 2.0,
+                (right_edge - 44.0).max(80.0),
+                "Restart to apply update",
+                "Cantarell Bold 8.6",
+                pal.good,
+            );
+        } else if parts.is_empty() {
             draw_text_single_line(
                 &cr,
                 44.0,
@@ -5650,11 +5756,24 @@ fn render_interactive_dashboard_into(
         ),
         None => state.widgets.trade_league.clone(),
     };
-    let close_w = 58.0;
-    let close_x = width as f64 - close_w - 14.0;
+    let staged_update_ver = match &state.update_status {
+        UpdateCheckStatus::ReadyToRestart(s) => Some(s.tag_name.as_str()),
+        _ => None,
+    };
+    let exit_w = 50.0;
+    let exit_x = width as f64 - exit_w - 14.0;
+    let hide_w = 54.0;
+    let hide_x = exit_x - hide_w - 6.0;
+    let refresh_w = 28.0;
+    let refresh_x = hide_x - refresh_w - 6.0;
+    let right_controls_x = if staged_update_ver.is_some() {
+        refresh_x
+    } else {
+        hide_x
+    };
 
     let pill_x = 136.0;
-    let max_pill_w = (close_x - pill_x - 12.0).max(160.0);
+    let max_pill_w = (right_controls_x - pill_x - 12.0).max(160.0);
     let (rtw, _) = measure_text(&cr, &rate_text, "JetBrains Mono 8.0", max_pill_w as i32);
     let pill_w = (rtw as f64 + 36.0).clamp(120.0, max_pill_w);
     draw_card_surface(&cr, pill_x, 9.5, pill_w, 25.0, pal.bg, pal.line, 12.5)?;
@@ -5668,18 +5787,45 @@ fn render_interactive_dashboard_into(
     cr.set_source_rgba(pal.ink_2.0, pal.ink_2.1, pal.ink_2.2, 1.0);
     pangocairo::functions::show_layout(&cr, &rlay);
 
-    // Clean top-right `Hide` button (no icon, Market tab & Light/Dark switcher live in Tabs & Settings!)
+    // Optional compact Refresh icon (`↻`) when a verified background update is ready to apply!
+    let mut refresh_hovered = false;
+    if staged_update_ver.is_some() {
+        refresh_hovered = draw_refresh_icon_button(
+            &cr,
+            &mut hitboxes,
+            state.hover_pos,
+            refresh_x,
+            8.5,
+            refresh_w,
+            27.0,
+            &pal,
+        )?;
+    }
+
+    // Clean top-right `Hide` and `Exit` buttons
     draw_toned_button(
         &cr,
         &mut hitboxes,
         state.hover_pos,
-        close_x,
+        hide_x,
         8.5,
-        close_w,
+        hide_w,
         27.0,
         "Hide",
         ButtonTone::Neutral,
         UiAction::CloseInteractive,
+    );
+    draw_toned_button(
+        &cr,
+        &mut hitboxes,
+        state.hover_pos,
+        exit_x,
+        8.5,
+        exit_w,
+        27.0,
+        "Exit",
+        ButtonTone::BadSoft,
+        UiAction::ExitApp,
     );
 
     // Modern Segmented Tab Navigation Track (exact segmented control design!)
@@ -5803,7 +5949,9 @@ fn render_interactive_dashboard_into(
         state.widgets.hotkeys.item_info.display_label(),
         state.widgets.hotkeys.market_search.display_label(),
     );
-    let foot = if hovering_stash {
+    let foot = if refresh_hovered {
+        "Restart to apply update"
+    } else if hovering_stash {
         "Requires Stash open in Path of Exile 2 — focuses Stash filter (Ctrl+F) and highlights matching items"
     } else {
         state
@@ -5816,8 +5964,18 @@ fn render_interactive_dashboard_into(
         16.0,
         height as f64 - 21.0,
         foot,
-        if hovering_stash { "Cantarell Bold 8.3" } else { "Cantarell 8.3" },
-        if hovering_stash { pal.warn } else { pal.ink_3 },
+        if refresh_hovered || hovering_stash {
+            "Cantarell Bold 8.3"
+        } else {
+            "Cantarell 8.3"
+        },
+        if refresh_hovered {
+            pal.good
+        } else if hovering_stash {
+            pal.warn
+        } else {
+            pal.ink_3
+        },
         (width as f64 - 46.0).max(160.0) as i32,
     );
 
@@ -5834,7 +5992,107 @@ fn render_interactive_dashboard_into(
     }
     cr.stroke()?;
 
+    // Floating hover tooltip right below the Refresh update icon (rendered last so it sits cleanly on top!)
+    if refresh_hovered {
+        if let Some(tag) = staged_update_ver {
+            let tip_txt = format!("Restart to apply update ({tag})");
+            let tlay = pangocairo::functions::create_layout(&cr);
+            tlay.set_font_description(Some(&cached_font_desc("Cantarell Bold 8.2")));
+            tlay.set_text(&tip_txt);
+            let (tw, th) = tlay.pixel_size();
+            let tip_w = (tw as f64 + 18.0).max(146.0);
+            let tip_h = 24.0;
+            let tip_x = (refresh_x + refresh_w - tip_w).clamp(14.0, width as f64 - tip_w - 14.0);
+            let tip_y = 40.0;
+            rounded_rect(&cr, tip_x + 1.5, tip_y + 2.0, tip_w, tip_h, 4.0);
+            cr.set_source_rgba(0.0, 0.0, 0.0, if pal.is_dark() { 0.55 } else { 0.16 });
+            cr.fill()?;
+            let tip_bg = if pal.is_dark() { pal.surface_2 } else { pal.surface };
+            draw_card_surface(&cr, tip_x, tip_y, tip_w, tip_h, tip_bg, pal.good, 4.0)?;
+            cr.move_to(
+                tip_x + (tip_w - tw as f64) / 2.0,
+                tip_y + (tip_h - th as f64) / 2.0,
+            );
+            cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 1.0);
+            pangocairo::functions::show_layout(&cr, &tlay);
+        }
+    }
+
     Ok(hitboxes)
+}
+
+/// Crisp vector circular refresh icon button (`↻`) for restarting to apply a background-staged update.
+#[allow(clippy::too_many_arguments)]
+fn draw_refresh_icon_button(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    hover_pos: Option<(f64, f64)>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    pal: &ThemePalette,
+) -> Result<bool> {
+    let hov = hover_pos.is_some_and(|(mx, my)| mx >= x && mx <= x + w && my >= y && my <= y + h);
+    let (bg, bd, fg) = if pal.is_dark() {
+        (
+            if hov {
+                (0.11, 0.36, 0.24)
+            } else {
+                (0.075, 0.24, 0.165)
+            },
+            if hov { pal.good } else { pal.good_line },
+            pal.good,
+        )
+    } else {
+        (
+            if hov {
+                (0.075, 0.43, 0.27)
+            } else {
+                (0.086, 0.48, 0.31)
+            },
+            pal.good,
+            pal.cta_ink,
+        )
+    };
+    draw_card_surface(cr, x, y, w, h, bg, bd, 3.0)?;
+
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    let r = (w.min(h) * 0.27).clamp(4.4, 6.0);
+    let start_a = 0.72; // bottom-right (~41 deg)
+    let end_a = start_a + std::f64::consts::TAU * 0.78; // clockwise sweep to top-right
+    cr.save()?;
+    cr.set_source_rgba(fg.0, fg.1, fg.2, 1.0);
+    cr.set_line_width(if w >= 26.0 { 1.75 } else { 1.5 });
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.new_sub_path();
+    cr.arc(cx, cy, r, start_a, end_a);
+    cr.stroke()?;
+
+    // Exact tangential arrowhead at `end_a` pointing clockwise
+    let ex = cx + r * end_a.cos();
+    let ey = cy + r * end_a.sin();
+    let tx = -end_a.sin();
+    let ty = end_a.cos();
+    let nx = -end_a.cos();
+    let ny = -end_a.sin();
+    let wing = if w >= 26.0 { 3.3 } else { 2.7 };
+    cr.move_to(ex - wing * tx - 1.2 * nx, ey - wing * ty - 1.2 * ny);
+    cr.line_to(ex, ey);
+    cr.line_to(ex - 0.9 * tx + wing * nx, ey - 0.9 * ty + wing * ny);
+    cr.stroke()?;
+    cr.restore()?;
+
+    hitboxes.push(HitBox {
+        x,
+        y,
+        w,
+        h,
+        action: UiAction::RestartToApplyUpdate,
+    });
+    Ok(hov)
 }
 
 fn rarity_accent_color(item: &ParsedPoe2Item) -> (f64, f64, f64) {
@@ -6559,7 +6817,7 @@ fn render_tab_price_check(
         by,
         buy_w,
         21.0,
-        if pc.instant_buyout_only { "✓ Buyout" } else { "Online" },
+        if pc.instant_buyout_only { "✓ Buyout" } else { "Available" },
         if pc.instant_buyout_only { (0.21, 0.16, 0.08) } else { (0.12, 0.14, 0.20) },
         if pc.instant_buyout_only { (0.86, 0.71, 0.39) } else { (0.42, 0.48, 0.58) },
         UiAction::ToggleInstantBuyout,
@@ -13233,7 +13491,10 @@ fn render_tab_settings(
     let g_x = x + 3.0;
     let a_x = x + 3.0 + half_w;
     let is_general = state.settings_subtab == SettingsSubTab::General;
-    let has_update = matches!(state.update_status, UpdateCheckStatus::UpdateAvailable(_));
+    let has_update = matches!(
+        state.update_status,
+        UpdateCheckStatus::UpdateAvailable(_) | UpdateCheckStatus::ReadyToRestart(_)
+    );
     if is_general {
         draw_segmented_active(cr, g_x, y + 2.5, half_w, seg_h - 5.0, 2.5, &pal)?;
     } else {
@@ -13707,6 +13968,20 @@ fn render_settings_about_view(
             false,
             false,
         ),
+        UpdateCheckStatus::DownloadingBg(ver) => (
+            format!("Downloading v{ver} in background..."),
+            Some("You can keep playing — a refresh icon will appear when ready.".to_string()),
+            pal.accent_strong,
+            false,
+            true,
+        ),
+        UpdateCheckStatus::ReadyToRestart(staged) => (
+            format!("Update {} ready to apply", staged.tag_name),
+            Some("Downloaded & verified in background — click Restart to Update.".to_string()),
+            pal.good,
+            true,
+            false,
+        ),
         UpdateCheckStatus::Installing(ver) => (
             format!("Installing v{ver}..."),
             None,
@@ -13766,8 +14041,10 @@ fn render_settings_about_view(
         UiAction::CheckForUpdates,
     );
     let install_lbl = match &state.update_status {
+        UpdateCheckStatus::ReadyToRestart(_) => "Restart to Update".to_string(),
         UpdateCheckStatus::UpdateAvailable(info) => format!("Install {}", info.tag_name),
-        UpdateCheckStatus::Installing(_) => "Installing...".to_string(),
+        UpdateCheckStatus::DownloadingBg(_) => "Downloading...".to_string(),
+        UpdateCheckStatus::Installing(_) => "Restarting...".to_string(),
         _ => "Install Update".to_string(),
     };
     draw_toned_button(
@@ -14860,9 +15137,42 @@ mod tests {
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::CheckForUpdates)));
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::InstallUpdate)));
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::ToggleAutoUpdate)));
+                assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::ExitApp)));
+                assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::CloseInteractive)));
                 if let Some(ref d) = preview_dir {
                     let mut f = File::create(format!("{d}/dark_settings_about.png")).unwrap();
                     s_ab_idle.write_to_png(&mut f).unwrap();
+                }
+                // Background-staged update ready -> refresh icon in main bar + hover tooltip + HUD bar!
+                state.update_status = UpdateCheckStatus::ReadyToRestart(StagedUpdate {
+                    version: "0.0.5".to_string(),
+                    tag_name: "v0.0.5".to_string(),
+                    installer_path: None,
+                    is_setup_installer: false,
+                });
+                let (_, hbs_rdy) = render_interactive_dashboard(&state, 0.93).unwrap();
+                let ref_hb = hbs_rdy
+                    .iter()
+                    .find(|h| matches!(h.action, UiAction::RestartToApplyUpdate))
+                    .expect("missing main-bar refresh button when update is staged");
+                state.hover_pos = Some((ref_hb.x + ref_hb.w / 2.0, ref_hb.y + ref_hb.h / 2.0));
+                let (s_rdy_dark, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+                if let Some(ref d) = preview_dir {
+                    let mut f = File::create(format!("{d}/dark_update_ready_hover.png")).unwrap();
+                    s_rdy_dark.write_to_png(&mut f).unwrap();
+                }
+                state.widgets.dark_mode = false;
+                let (s_rdy_light, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+                if let Some(ref d) = preview_dir {
+                    let mut f = File::create(format!("{d}/light_update_ready_hover.png")).unwrap();
+                    s_rdy_light.write_to_png(&mut f).unwrap();
+                }
+                state.widgets.dark_mode = true;
+                state.hover_pos = None;
+                let hud_rdy = render_pinned_hud(&state, 0.93).unwrap();
+                if let Some(ref d) = preview_dir {
+                    let mut f = File::create(format!("{d}/dark_hud_update_ready.png")).unwrap();
+                    hud_rdy.write_to_png(&mut f).unwrap();
                 }
                 state.update_status = UpdateCheckStatus::UpdateAvailable(UpdateReleaseInfo {
                     version: "0.2.0".to_string(),

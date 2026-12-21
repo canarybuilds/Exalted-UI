@@ -828,7 +828,7 @@ pub fn app_icon_net_wm_icon_argb() -> Option<Vec<u32>> {
     out.push(h as u32);
     for y in 0..(h as usize) {
         let row = &data[y * stride..y * stride + (w as usize) * 4];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             // Cairo Format::ARgb32 is premultiplied BGRA on little-endian x86_64.
             let b = px[0] as u32;
             let g = px[1] as u32;

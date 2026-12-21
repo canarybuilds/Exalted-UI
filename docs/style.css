@@ -1,36 +1,40 @@
 :root {
-  --bg: #111110;
-  --surface: #171615;
-  --surface-raised: #201f1d;
-  --line: rgba(239, 233, 222, 0.09);
-  --line-strong: rgba(239, 233, 222, 0.18);
-  --ink: #efe9de;
-  --ink-2: #a59f95;
-  --ink-3: #807a71;
-  --accent: #d4ae5e;
-  --primary-bg: #efe9de;
-  --primary-bg-hover: #ffffff;
-  --primary-ink: #111110;
-  --stage-bg: #0d0f13;
+  --bg: #090a0c;
+  --surface: #111318;
+  --surface-raised: #16181c;
+  --line: #24272d;
+  --line-strong: #3e6b9c;
+  --ink: #eaeaea;
+  --ink-2: #b5b8be;
+  --ink-3: #7f848c;
+  --accent: #87bcf7;
+  --primary-bg: #113254;
+  --primary-bg-hover: #1a4570;
+  --primary-border: #3e6b9c;
+  --primary-border-hover: #55759d;
+  --primary-ink: #f6f9fd;
+  --stage-bg: #040506;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 [data-theme="light"] {
-  --bg: #f6f4ef;
-  --surface: #fdfcf9;
-  --surface-raised: #ede9e0;
-  --line: rgba(28, 25, 22, 0.1);
-  --line-strong: rgba(28, 25, 22, 0.22);
-  --ink: #1c1916;
-  --ink-2: #575148;
-  --ink-3: #70685d;
-  --accent: #8a5e14;
-  --primary-bg: #1c1916;
-  --primary-bg-hover: #312c26;
-  --primary-ink: #fdfcf9;
-  --stage-bg: #eef1f5;
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --surface-raised: #eff2f7;
+  --line: #dbe1ea;
+  --line-strong: #94b4dc;
+  --ink: #141b26;
+  --ink-2: #586272;
+  --ink-3: #6a7484;
+  --accent: #1b5ead;
+  --primary-bg: #1b5ead;
+  --primary-bg-hover: #144e96;
+  --primary-border: #1b5ead;
+  --primary-border-hover: #144e96;
+  --primary-ink: #ffffff;
+  --stage-bg: #f4f6f9;
 }
 
 *, *::before, *::after {
@@ -198,12 +202,12 @@ a {
 .btn-primary {
   background: var(--primary-bg);
   color: var(--primary-ink);
-  border: 1px solid var(--primary-bg);
+  border: 1px solid var(--primary-border);
 }
 
 .btn-primary:hover {
   background: var(--primary-bg-hover);
-  border-color: var(--primary-bg-hover);
+  border-color: var(--primary-border-hover);
 }
 
 .btn-secondary {

@@ -169,12 +169,14 @@ pub fn find_game_window_x11(
 pub fn find_game_window_win32(title_hint: &str) -> Result<Option<GameWindowInfo>> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, IsWindowVisible,
+        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextW,
+        IsWindowVisible,
     };
 
     struct SearchState {
         hint_lower: String,
         fg: HWND,
+        best_priority: u8,
         found: Option<GameWindowInfo>,
     }
 
@@ -183,40 +185,93 @@ pub fn find_game_window_win32(title_hint: &str) -> Result<Option<GameWindowInfo>
             return 1;
         }
         let state = &mut *(lparam as *mut SearchState);
-        let mut buf = [0u16; 256];
-        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if len <= 0 {
+
+        let mut cls_buf = [0u16; 128];
+        let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let class_name = if cls_len > 0 {
+            String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+        } else {
+            String::new()
+        };
+        // Never misidentify browsers, File Explorer, terminals, or our own overlay as PoE2.
+        if matches!(
+            class_name.as_str(),
+            "ExaltedUiLayeredOverlayClass"
+                | "Chrome_WidgetWin_1"
+                | "Chrome_WidgetWin_0"
+                | "MozillaWindowClass"
+                | "CabinetWClass"
+                | "ExploreWClass"
+                | "ApplicationFrameWindow"
+                | "ConsoleWindowClass"
+                | "CASCADIA_HOSTING_WINDOW_CLASS"
+        ) {
             return 1;
         }
-        let title = String::from_utf16_lossy(&buf[..len as usize]);
+
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let title = if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
         let title_l = title.to_lowercase();
-        let is_poe2 = (!state.hint_lower.is_empty() && title_l == state.hint_lower)
-            || (title_l.contains("path of exile 2")
-                && !title_l.contains("chrome")
-                && !title_l.contains("edge")
-                && !title_l.contains("firefox")
-                && !title_l.contains("brave")
-                && !title_l.contains("discord"));
-        if is_poe2 {
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetWindowRect(hwnd, &mut rc) != 0 {
-                let w = (rc.right - rc.left).max(0) as u16;
-                let h = (rc.bottom - rc.top).max(0) as u16;
-                if w >= 320 && h >= 240 {
+
+        // Priority 3: official GGG game window class (`POEWindowClass`).
+        // Priority 2: exact title match ("Path of Exile 2") on non-browser window.
+        // Priority 1: substring match excluding browsers/launchers/chat windows.
+        let priority = if class_name.eq_ignore_ascii_case("POEWindowClass") {
+            3u8
+        } else if !state.hint_lower.is_empty() && title_l == state.hint_lower {
+            2u8
+        } else if title_l.contains("path of exile 2")
+            && !title_l.contains("chrome")
+            && !title_l.contains("edge")
+            && !title_l.contains("firefox")
+            && !title_l.contains("brave")
+            && !title_l.contains("opera")
+            && !title_l.contains("vivaldi")
+            && !title_l.contains("discord")
+            && !title_l.contains("steam")
+            && !title_l.contains("exalted-ui")
+            && !title_l.contains("path of building")
+        {
+            1u8
+        } else {
+            0u8
+        };
+
+        if priority == 0 {
+            return 1;
+        }
+
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rc) != 0 {
+            let w = (rc.right - rc.left).max(0) as u16;
+            let h = (rc.bottom - rc.top).max(0) as u16;
+            if w >= 320 && h >= 240 {
+                let focused = hwnd == state.fg;
+                if priority > state.best_priority
+                    || (priority == state.best_priority && focused)
+                {
+                    state.best_priority = priority;
                     state.found = Some(GameWindowInfo {
                         window: hwnd as usize as u64,
                         x: rc.left as i16,
                         y: rc.top as i16,
                         width: w,
                         height: h,
-                        focused: hwnd == state.fg,
+                        focused,
                     });
-                    return 0;
+                    if priority == 3 && focused {
+                        return 0;
+                    }
                 }
             }
         }
@@ -226,6 +281,7 @@ pub fn find_game_window_win32(title_hint: &str) -> Result<Option<GameWindowInfo>
     let mut st = SearchState {
         hint_lower: title_hint.to_lowercase(),
         fg: unsafe { GetForegroundWindow() },
+        best_priority: 0,
         found: None,
     };
     unsafe {

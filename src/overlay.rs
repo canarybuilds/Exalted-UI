@@ -497,7 +497,15 @@ fn verdict_badge_style(
 
 fn make_pango_layout(cr: &CairoCtx, text: &str, font: &str, max_w_px: i32) -> pango::Layout {
     let layout = pangocairo::functions::create_layout(cr);
-    layout.set_font_description(Some(&FontDescription::from_string(font)));
+    #[cfg(target_os = "windows")]
+    let fd = FontDescription::from_string(
+        &font
+            .replace("Cantarell", "Segoe UI")
+            .replace("JetBrains Mono", "Consolas"),
+    );
+    #[cfg(not(target_os = "windows"))]
+    let fd = FontDescription::from_string(font);
+    layout.set_font_description(Some(&fd));
     layout.set_width(max_w_px * pango::SCALE);
     layout.set_wrap(WrapMode::WordChar);
     layout.set_ellipsize(EllipsizeMode::None);

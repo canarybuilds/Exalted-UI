@@ -270,22 +270,21 @@ impl TradeListing {
     }
 
     pub fn seller_status_label(&self) -> String {
+        let presence = if self.online { "Online" } else { "Offline" };
         if self.instant_buyout {
             if let Some(fee) = self.gold_fee {
                 if fee >= 1000 {
-                    format!("Instant Buyout · {:.1}k Gold", fee as f64 / 1000.0)
+                    format!("{presence} · Instant Buyout · {:.1}k Gold", fee as f64 / 1000.0)
                 } else {
-                    format!("Instant Buyout · {fee} Gold")
+                    format!("{presence} · Instant Buyout · {fee} Gold")
                 }
             } else {
-                "Instant Buyout".to_string()
+                format!("{presence} · Instant Buyout")
             }
-        } else if self.afk {
-            "AFK".to_string()
-        } else if self.online {
-            "Online".to_string()
+        } else if self.online && self.afk {
+            "Online (AFK)".to_string()
         } else {
-            "Offline".to_string()
+            presence.to_string()
         }
     }
 
@@ -1079,6 +1078,7 @@ pub struct PriceCheckState {
     pub min_dps: Option<f64>,
     pub corrupted_filter: CorruptedFilter,
     pub instant_buyout_only: bool,
+    pub online_only: bool,
     pub stat_filters: Vec<TradeStatFilter>,
     pub trade_result: Option<TradeSearchResult>,
     pub is_searching: bool,
@@ -1241,6 +1241,7 @@ impl PriceCheckState {
                 CorruptedFilter::Any
             },
             instant_buyout_only: false,
+            online_only: false,
             item,
             league,
             core_currency,

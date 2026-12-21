@@ -63,7 +63,13 @@ fn cached_font(font: &str) -> pango::FontDescription {
         if let Some(fd) = map.get(font) {
             return fd.clone();
         }
-        let fd = pango::FontDescription::from_string(font);
+        #[cfg(target_os = "windows")]
+        let resolved = font
+            .replace("Cantarell", "Segoe UI")
+            .replace("JetBrains Mono", "Consolas");
+        #[cfg(not(target_os = "windows"))]
+        let resolved = font.to_string();
+        let fd = pango::FontDescription::from_string(&resolved);
         map.insert(font.to_string(), fd.clone());
         fd
     })

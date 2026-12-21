@@ -7,7 +7,7 @@
 **Native Rust overlay for Path of Exile 2 on Linux (X11) and Windows (Win32)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4a64a.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.0.1-2f6feb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.0.2-2f6feb.svg)](CHANGELOG.md)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20X11%20%7C%20Windows%20Win32-2ea043.svg)](#installation)
 [![ToS Compliant](https://img.shields.io/badge/PoE2%20ToS-Zero%20Memory%20Reading-2ea043.svg)](SECURITY.md)
 
@@ -28,7 +28,7 @@ Most desktop game overlays run a full embedded web browser under the hood, using
 | Metric | Exalted-UI (Native Rust) | Typical Browser-Based Overlays |
 | :--- | :--- | :--- |
 | **RAM usage** | **~9 MB** startup · **~30 MB** active | 100 MB – 600 MB+ |
-| **Download size** | **~2.9 MB** (Linux) · **~9.6 MB** (Windows portable) | 80 MB – 200 MB+ |
+| **Download size** | **~2.9 MB** (Linux) · **~9 MB** (Windows installer) | 80 MB – 200 MB+ |
 | **Executable size** | **~6 MB** native binary | Bundled browser engine + JS runtime |
 | **Startup speed** | **Instant (< 0.1 s)** | 2 – 5 seconds |
 | **Idle CPU usage** | **0%** (sleeps during combat) | 1% – 5% background runtime |
@@ -103,7 +103,7 @@ Built-in Act 1–4 + Interlude permanent campaign reward checklist alongside loc
 - **Automatic Dungeon Run Tracker (`Runs` Tab):** Auto-starts on combat zone entry, auto-pauses in town/hideout or AFK, auto-resumes same portal instances, tracks XP efficiency, deaths, level-ups, linked Waystones, 1-click currency logging, and dungeon farming leaderboards.
 - **Trade-Only Floating Chat:** Strictly filters trade whispers only (zero global/public clutter), independent stacked minimized pills with online/AFK status dots, built-in reply bar, and full chat history.
 - **Stash Helper & Campaign Reference:** Quick stash search presets, `Ctrl + Mouse Wheel` stash tab scrolling, complete Act 1–4 + Interlude permanent campaign reward checklist, drive-backed editable Notes, and collapsible/hideable pinned HUD bar.
-- **Dark & Light Themes + Resizable Windows:** Instant theme switching (`T`), draggable & resizable windows, and built-in GitHub update checker with SHA-256 checksum verification.
+- **Dark & Light Themes + Auto-Updates:** Instant theme switching (`T`), draggable & resizable windows, and built-in automatic updates with SHA-256 checksum verification (toggleable anytime in **Settings → About**).
 
 ---
 
@@ -134,7 +134,7 @@ Exalted-UI supports both **Keyboard + Mouse** and **Controllers** (Xbox, PlaySta
 ### Download Prebuilt Releases (Recommended)
 Grab the latest Linux or Windows package from **[GitHub Releases](https://github.com/canarybuilds/Exalted-UI/releases)**:
 
-- **Windows (`Exalted-UI-windows-x86_64.zip`):** Extract anywhere and run `exalted-ui.exe`.
+- **Windows Installer (`Exalted-UI-Setup-x86_64.exe` — Recommended):** Run the installer for Start Menu, Desktop shortcut, optional auto-start, and seamless auto-updates (no admin prompt required). A portable **`Exalted-UI-windows-x86_64.zip`** is also provided if you prefer extract-and-run.
   - *Note:* Until code signing is active, Windows SmartScreen may show "Windows protected your PC" on unsigned open-source apps — click **More info → Run anyway**.
 - **Linux (`exalted-ui-linux-x86_64.tar.gz`):** Extract and run `./exalted-ui`.
 

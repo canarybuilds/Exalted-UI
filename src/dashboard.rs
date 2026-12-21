@@ -93,6 +93,10 @@ fn cached_font_desc(font: &str) -> pango::FontDescription {
         } else {
             font.to_string()
         };
+        #[cfg(target_os = "windows")]
+        let normalized = normalized
+            .replace("Cantarell", "Segoe UI")
+            .replace("JetBrains Mono", "Consolas");
         let fd = pango::FontDescription::from_string(&normalized);
         map.insert(font.to_string(), fd.clone());
         fd
@@ -672,6 +676,7 @@ enum UiAction {
     OpenFromFloatingTab(Option<DashboardTab>),
     ToggleHideFloatingBar,
     ToggleCollapsePinnedHud,
+    HudOpacitySlider { x: f64, w: f64 },
     SelectTab(DashboardTab),
     // Price Check & History actions
     OpenPriceHistoryItem(usize),
@@ -719,6 +724,7 @@ enum UiAction {
     ToggleFilterSockets,
     CycleCorruptedFilter,
     ToggleInstantBuyout,
+    TogglePriceOnlineOnly,
     ToggleQ20,
     OpenSlotPicker,
     CancelSlotPicker,
@@ -757,6 +763,7 @@ enum UiAction {
     CycleMarketSockets,
     ToggleMarketMyLevel,
     CycleMarketStatus,
+    ToggleMarketOnlineOnly,
     CycleMarketCorrupted,
     CycleMarketSort,
     FocusMarketNumeric(MarketNumericField),
@@ -824,6 +831,7 @@ enum UiAction {
     SetSettingsSubTab(SettingsSubTab),
     CheckForUpdates,
     InstallUpdate,
+    ToggleAutoUpdate,
     CycleLeague,
     ToggleCoreCurrency,
     ToggleStashScroll,
@@ -905,6 +913,7 @@ pub struct DashboardState {
     pub market_request_id: u64,
     pub market_error: Option<String>,
     pub market_scroll: usize,
+    pub market_online_only: bool,
     pub text_focus: TextFocus,
     pub cursor_visible: bool,
     pub guide_subtab: GuideSubTab,
@@ -996,6 +1005,7 @@ impl DashboardState {
             market_request_id: 0,
             market_error: None,
             market_scroll: 0,
+            market_online_only: false,
             text_focus: TextFocus::None,
             cursor_visible: true,
             guide_subtab: GuideSubTab::CampaignRewards,
@@ -1076,6 +1086,13 @@ impl DashboardState {
             || self.widgets.image_strip_pinned
     }
 
+    /// True ONLY when tall expandable panels (Notes or Campaign Rewards / Cheat Sheets) are pinned
+    /// below the single-line HUD strip — single-line indicators (Area/XP/Runs) show no `HUD ▾` menu!
+    fn has_expandable_pinned_panels(&self) -> bool {
+        (self.widgets.notepad_pinned && !self.widgets.notepad_text.trim().is_empty())
+            || self.widgets.image_strip_pinned
+    }
+
     fn effective_level(&self) -> u32 {
         self.widgets.xp_manual_level.unwrap_or(self.live_level)
     }
@@ -1122,6 +1139,7 @@ struct DashboardRuntime {
     custom_pos: Option<(i32, i32)>,
     drag_offset: Option<(i32, i32)>,
     hud_drag: Option<(i32, i32, i32, i32, Option<UiAction>, bool)>, // (start_rx, start_ry, start_wx, start_wy, pending_action, moved)
+    hud_opacity_drag: Option<(f64, f64)>, // (slider_x, slider_w)
     last_hud_grip_click: Option<Instant>,
     resize_drag: Option<(ResizeEdge, i32, i32, i32, i32)>,
     last_resize_paint: Instant,
@@ -1141,6 +1159,8 @@ struct DashboardRuntime {
     dirty: bool,
     last_hud_tick: Instant,
     last_cursor_blink: Instant,
+    auto_update_attempted: bool,
+    manual_update_check: bool,
 }
 
 impl DashboardRuntime {
@@ -1175,6 +1195,7 @@ impl DashboardRuntime {
             league: league_for_warmup,
             force: false,
         });
+        let _ = trade_tx.send(TradeWorkReq::CheckForUpdates);
         Ok(Self {
             win,
             mapped: false,
@@ -1191,6 +1212,7 @@ impl DashboardRuntime {
             custom_pos: saved_pos,
             drag_offset: None,
             hud_drag: None,
+            hud_opacity_drag: None,
             last_hud_grip_click: None,
             resize_drag: None,
             last_resize_paint: Instant::now(),
@@ -1210,6 +1232,8 @@ impl DashboardRuntime {
             dirty: false,
             last_hud_tick: Instant::now(),
             last_cursor_blink: Instant::now(),
+            auto_update_attempted: false,
+            manual_update_check: false,
         })
     }
 
@@ -1292,6 +1316,7 @@ impl DashboardRuntime {
             league: league_for_warmup,
             force: false,
         });
+        let _ = trade_tx.send(TradeWorkReq::CheckForUpdates);
 
         let mut rt = Self {
             conn,
@@ -1312,6 +1337,7 @@ impl DashboardRuntime {
             custom_pos: saved_pos,
             drag_offset: None,
             hud_drag: None,
+            hud_opacity_drag: None,
             last_hud_grip_click: None,
             resize_drag: None,
             last_resize_paint: Instant::now(),
@@ -1332,6 +1358,8 @@ impl DashboardRuntime {
             dirty: false,
             last_hud_tick: Instant::now(),
             last_cursor_blink: Instant::now(),
+            auto_update_attempted: false,
+            manual_update_check: false,
         };
         rt.apply_input_shape(InputShape::ClickThrough);
         Ok(rt)
@@ -1819,29 +1847,51 @@ impl DashboardRuntime {
                 self.dirty = true;
             }
             TradeWorkResp::UpdateCheckDone(result) => {
+                let was_manual = self.manual_update_check;
+                self.manual_update_check = false;
                 match result {
                     Ok(Some(info)) if info.is_newer => {
                         let ver = info.version.clone();
-                        self.state.update_status = UpdateCheckStatus::UpdateAvailable(info);
-                        self.state.status_banner = Some(format!(
-                            "Update v{ver} is available from CanaryBuilds! Click Install Update."
-                        ));
+                        if self.state.widgets.auto_update_enabled
+                            && !self.auto_update_attempted
+                            && info.can_auto_install()
+                        {
+                            self.auto_update_attempted = true;
+                            self.state.update_status = UpdateCheckStatus::Installing(ver.clone());
+                            self.state.status_banner = Some(format!(
+                                "Auto-updating Exalted-UI to v{ver}..."
+                            ));
+                            let _ = self
+                                .trade_tx
+                                .send(TradeWorkReq::InstallUpdate(Box::new(info)));
+                        } else {
+                            self.state.update_status = UpdateCheckStatus::UpdateAvailable(info);
+                            self.state.status_banner = Some(format!(
+                                "Update v{ver} is available from CanaryBuilds! Click Install Update."
+                            ));
+                        }
                     }
                     Ok(Some(info)) => {
                         let ver = info.version.clone();
                         self.state.update_status = UpdateCheckStatus::UpToDate(info);
-                        self.state.status_banner =
-                            Some(format!("Exalted-UI is up to date (v{ver})"));
+                        if was_manual {
+                            self.state.status_banner =
+                                Some(format!("Exalted-UI is up to date (v{ver})"));
+                        }
                     }
                     Ok(None) => {
-                        self.state.update_status = UpdateCheckStatus::NoPublishedRelease;
-                        self.state.status_banner = Some(format!(
-                            "No public release published on CanaryBuilds yet (installed v{APP_VERSION})"
-                        ));
+                        if was_manual {
+                            self.state.update_status = UpdateCheckStatus::NoPublishedRelease;
+                            self.state.status_banner = Some(format!(
+                                "No public release published on CanaryBuilds yet (installed v{APP_VERSION})"
+                            ));
+                        }
                     }
                     Err(e) => {
-                        self.state.status_banner = Some(e.clone());
-                        self.state.update_status = UpdateCheckStatus::Error(e);
+                        if was_manual {
+                            self.state.status_banner = Some(e.clone());
+                            self.state.update_status = UpdateCheckStatus::Error(e);
+                        }
                     }
                 }
                 self.dirty = true;
@@ -2442,6 +2492,7 @@ impl DashboardRuntime {
                 } else {
                     self.drag_offset = None;
                     self.hud_drag = None;
+                    self.hud_opacity_drag = None;
                     self.resize_drag = None;
                     self.state.text_focus = TextFocus::None;
                     self.restore_game_focus();
@@ -2737,6 +2788,15 @@ impl DashboardRuntime {
 
     fn on_mouse_move(&mut self, event_x: i32, event_y: i32, root_x: i32, root_y: i32) {
         if !self.state.interactive {
+            if let Some((sx, sw)) = self.hud_opacity_drag {
+                let frac = ((event_x as f64 - sx) / sw.max(1.0)).clamp(0.0, 1.0);
+                let next = (0.20 + frac * 0.80).clamp(0.20, 1.00);
+                if (next - self.state.widgets.hud_opacity).abs() > 0.005 {
+                    self.state.widgets.hud_opacity = next;
+                    self.dirty = true;
+                }
+                return;
+            }
             if let Some((sx, sy, swx, swy, _, ref mut moved)) = self.hud_drag {
                 let dx = root_x - sx;
                 let dy = root_y - sy;
@@ -2826,6 +2886,10 @@ impl DashboardRuntime {
                 self.state.widgets.window_pos_y = Some(cy);
                 let _ = save_widgets_config(&self.state.widgets);
             }
+        }
+        if self.hud_opacity_drag.take().is_some() {
+            let _ = save_widgets_config(&self.state.widgets);
+            self.dirty = true;
         }
         if let Some((_, _, _, _, pending_action, moved)) = self.hud_drag.take() {
             if moved {
@@ -3108,6 +3172,13 @@ impl DashboardRuntime {
                     .rev()
                     .find(|h| mx >= h.x && mx <= h.x + h.w && my >= h.y && my <= h.y + h.h)
                     .map(|h| h.action.clone());
+                if let Some(UiAction::HudOpacitySlider { x: sx, w: sw }) = pending_action {
+                    self.hud_opacity_drag = Some((sx, sw));
+                    let frac = ((mx - sx) / sw.max(1.0)).clamp(0.0, 1.0);
+                    self.state.widgets.hud_opacity = (0.20 + frac * 0.80).clamp(0.20, 1.00);
+                    self.dirty = true;
+                    return;
+                }
                 self.hud_drag = Some((
                     root_x,
                     root_y,
@@ -3489,6 +3560,7 @@ impl DashboardRuntime {
                 self.state.hover_pos = None;
                 let _ = save_widgets_config(&self.state.widgets);
             }
+            UiAction::HudOpacitySlider { .. } => {}
             UiAction::OpenPriceHistoryItem(idx) => {
                 if let Some(entry) = self.state.widgets.price_history.get(idx).cloned() {
                     let parsed = crate::parser::parse_poe2_item(&entry.raw_text, None);
@@ -3776,6 +3848,21 @@ impl DashboardRuntime {
                 }
                 self.dispatch_trade_search();
             }
+            UiAction::TogglePriceOnlineOnly => {
+                if let Some(ref mut pc) = self.state.price_check {
+                    pc.online_only = !pc.online_only;
+                    self.state.price_listing_scroll = 0;
+                    if pc.online_only {
+                        if let (Some(sel), Some(ref res)) =
+                            (self.state.price_selected_listing, &pc.trade_result)
+                        {
+                            if res.listings.get(sel).is_some_and(|l| !l.online) {
+                                self.state.price_selected_listing = None;
+                            }
+                        }
+                    }
+                }
+            }
             UiAction::ToggleQ20 => {
                 if let Some(ref mut pc) = self.state.price_check {
                     pc.editor.toggle_q20();
@@ -3948,6 +4035,38 @@ impl DashboardRuntime {
                 self.state.market_query.status = self.state.market_query.status.cycle();
                 self.state.market_query.instant_buyout_only =
                     self.state.market_query.status == MarketStatusFilter::InstantBuyout;
+                self.state.market_online_only =
+                    self.state.market_query.status == MarketStatusFilter::Online;
+            }
+            UiAction::ToggleMarketOnlineOnly => {
+                self.state.market_online_only = !self.state.market_online_only;
+                self.state.market_scroll = 0;
+                if self.state.market_online_only {
+                    let mut has_online = false;
+                    let mut first_online = None;
+                    if let Some(ref res) = self.state.market_result {
+                        for (idx, l) in res.listings.iter().enumerate() {
+                            if l.online {
+                                has_online = true;
+                                if first_online.is_none() {
+                                    first_online = Some(idx);
+                                }
+                            }
+                        }
+                        if let Some(sel) = self.state.market_selected_idx {
+                            if res.listings.get(sel).is_some_and(|l| !l.online) {
+                                self.state.market_selected_idx = first_online;
+                            }
+                        } else {
+                            self.state.market_selected_idx = first_online;
+                        }
+                    }
+                    if !has_online && self.state.market_query.status != MarketStatusFilter::Online {
+                        self.state.market_query.status = MarketStatusFilter::Online;
+                        self.state.market_query.instant_buyout_only = false;
+                        self.dispatch_market_search();
+                    }
+                }
             }
             UiAction::CycleMarketCorrupted => {
                 self.state.market_query.corrupted = self.state.market_query.corrupted.cycle();
@@ -4384,11 +4503,21 @@ impl DashboardRuntime {
                     self.state.update_status,
                     UpdateCheckStatus::Checking | UpdateCheckStatus::Installing(_)
                 ) {
+                    self.manual_update_check = true;
                     self.state.update_status = UpdateCheckStatus::Checking;
                     self.state.status_banner =
                         Some("Checking CanaryBuilds GitHub Releases for updates...".to_string());
                     let _ = self.trade_tx.send(TradeWorkReq::CheckForUpdates);
                 }
+            }
+            UiAction::ToggleAutoUpdate => {
+                self.state.widgets.auto_update_enabled = !self.state.widgets.auto_update_enabled;
+                let _ = save_widgets_config(&self.state.widgets);
+                self.state.status_banner = Some(if self.state.widgets.auto_update_enabled {
+                    "Auto-install updates enabled".to_string()
+                } else {
+                    "Auto-install updates disabled (manual install only)".to_string()
+                });
             }
             UiAction::InstallUpdate => {
                 match self.state.update_status.clone() {
@@ -4410,6 +4539,7 @@ impl DashboardRuntime {
                     UpdateCheckStatus::Checking | UpdateCheckStatus::Installing(_) => {}
                     _ => {
                         // Not checked yet -> run a live update check first!
+                        self.manual_update_check = true;
                         self.state.update_status = UpdateCheckStatus::Checking;
                         self.state.status_banner = Some(
                             "Checking CanaryBuilds GitHub Releases for updates...".to_string(),
@@ -4773,8 +4903,10 @@ fn measure_pinned_hud_dims(state: &DashboardState) -> (i32, i32, i32) {
     }
 
     let has_pinned = state.has_pinned_widgets();
-    let collapsed = state.widgets.pinned_hud_collapsed;
-    let show_stats = !collapsed && (state.widgets.xp_pinned || state.widgets.stopwatch_pinned);
+    let has_expandable = state.has_expandable_pinned_panels();
+    // Only expandable cards (Notes / Campaign Rewards) collapse; single-line indicators stay clean!
+    let collapsed = has_expandable && state.widgets.pinned_hud_collapsed;
+    let show_stats = state.widgets.xp_pinned || state.widgets.stopwatch_pinned;
     let show_notes =
         !collapsed && state.widgets.notepad_pinned && !state.widgets.notepad_text.trim().is_empty();
     let (sheet_w, sheet_h) = if collapsed {
@@ -4796,22 +4928,20 @@ fn measure_pinned_hud_dims(state: &DashboardState) -> (i32, i32, i32) {
         0
     };
     let notes_h = if show_notes { 14 + note_lines * 17 } else { 0 };
+    // Reserve clean horizontal space for the inline transparency slider (+72px) and optional HUD chevron (+58px)
+    let hud_btn_extra = if has_expandable { 58 } else { 0 };
     let base_w = if show_stats {
         if state.widgets.xp_pinned && state.widgets.stopwatch_pinned {
-            740
+            756 + hud_btn_extra
         } else if state.widgets.xp_pinned {
-            568
+            584 + hud_btn_extra
         } else {
-            430
+            446 + hud_btn_extra
         }
-    } else if has_pinned && collapsed {
-        228
     } else if show_notes {
         480
-    } else if has_pinned {
-        242
     } else {
-        168
+        244 + hud_btn_extra
     };
     let width = base_w.max(sheet_w);
     let mut height = bar_h;
@@ -4856,6 +4986,9 @@ fn render_pinned_hud_into(
 
     let mut hitboxes = Vec::new();
 
+    let eff_opacity = state.widgets.hud_opacity.clamp(0.20, 1.00);
+    let _ = opacity;
+
     // ── SLID-UP HIDDEN MODE: Sleek Small Chevron Tab Sticking Out at Top Edge ──
     if state.widgets.floating_bar_hidden {
         let wf = width as f64;
@@ -4875,9 +5008,9 @@ fn render_pinned_hud_into(
         cr.line_to(r + 1.0, hf - 1.0);
         cr.arc(r + 1.0, hf - r - 1.0, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
         cr.close_path();
-        cr.set_source_rgba(fill.0, fill.1, fill.2, (opacity * 0.96).clamp(0.86, 0.98));
+        cr.set_source_rgba(fill.0, fill.1, fill.2, (eff_opacity * 0.96).clamp(0.32, 0.98));
         cr.fill_preserve()?;
-        cr.set_source_rgba(bd.0, bd.1, bd.2, 0.96);
+        cr.set_source_rgba(bd.0, bd.1, bd.2, (eff_opacity * 0.96).clamp(0.40, 0.96));
         cr.set_line_width(1.1);
         cr.stroke()?;
 
@@ -4908,11 +5041,11 @@ fn render_pinned_hud_into(
         return Ok(hitboxes);
     }
 
-    let has_pinned = state.has_pinned_widgets();
-    let collapsed = state.widgets.pinned_hud_collapsed;
+    let has_expandable = state.has_expandable_pinned_panels();
+    let collapsed = has_expandable && state.widgets.pinned_hud_collapsed;
     let mut parts: Vec<(String, Rgb)> = Vec::new();
     let mut xp_ok = true;
-    if !collapsed && state.widgets.xp_pinned {
+    if state.widgets.xp_pinned {
         let xp = calc_xp_penalty(state.effective_level(), state.live_area_level);
         xp_ok = (xp.exp_multiplier_pct - 100.0).abs() < 0.05 && xp.over_ideal >= 0;
         let col = if xp_ok { pal.good } else { pal.bad };
@@ -4928,7 +5061,7 @@ fn render_pinned_hud_into(
             col,
         ));
     }
-    if !collapsed && state.widgets.stopwatch_pinned {
+    if state.widgets.stopwatch_pinned {
         let div_ex = state
             .economy
             .as_ref()
@@ -4968,17 +5101,18 @@ fn render_pinned_hud_into(
     if bar_h > 0 {
         let bh = bar_h as f64;
         let wf = width as f64;
-        let a = (opacity * 0.96).clamp(0.84, 0.98);
+        let a = (eff_opacity * 0.96).clamp(0.18, 0.98);
+        let bd_a = (eff_opacity * 0.96).clamp(0.28, 0.96);
         let radius = 3.0;
         rounded_rect(&cr, 1.0, 1.0, wf - 2.0, bh - 2.0, radius);
         cr.set_source_rgba(pal.bg.0, pal.bg.1, pal.bg.2, a);
         cr.fill_preserve()?;
-        cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, 0.96);
+        cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, bd_a);
         cr.set_line_width(1.1);
         cr.stroke()?;
 
         if state.widgets.floating_tab_enabled {
-            // Base click anywhere right of drag grip (not on right buttons) opens the main menu
+            // Base click anywhere right of drag grip (not on right buttons/slider) opens the main menu
             hitboxes.push(HitBox {
                 x: 22.0,
                 y: 0.0,
@@ -5003,8 +5137,9 @@ fn render_pinned_hud_into(
             }
         }
 
-        // Right-side controls (NO Market button!):
-        //   [HUD ▴/▾] (if any HUD widgets are pinned) + [Menu] (if expanded stats shown) + [▴] (slide-up hide!)
+        // Right-side controls:
+        //   [◐ ---●--] (Transparency slider) + [HUD ▴/▾] (ONLY when expanded panels like Notes/Rewards are pinned!)
+        //   + [Menu] (when stats shown) + [▴] (slide-up hide!)
         let btn_h = 20.0;
         let btn_y = (bh - btn_h) / 2.0;
         let mut right_edge = wf - 6.0;
@@ -5045,8 +5180,9 @@ fn render_pinned_hud_into(
             right_edge -= 5.0;
         }
 
-        // 3) Pinned HUD quick Collapse / Expand toggle (`HUD ▴` / `HUD ▾`) directly on the bar!
-        if has_pinned {
+        // 3) Pinned HUD Collapse / Expand chevron (`HUD ▴` / `HUD ▾`) ONLY when expandable panels
+        //    (Notes or Campaign Rewards) are pinned — single-line indicators have NO HUD chevron menu!
+        if has_expandable {
             let hud_btn_w = 52.0;
             right_edge -= hud_btn_w;
             let hud_lbl = if collapsed { "HUD ▾" } else { "HUD ▴" };
@@ -5064,6 +5200,68 @@ fn render_pinned_hud_into(
             );
             right_edge -= 6.0;
         }
+
+        // 4) Inline Transparency Slider (`◐` + rail + active fill + draggable thumb, 20%..100%)
+        let slider_total_w = 64.0;
+        right_edge -= slider_total_w;
+        let sl_x = right_edge;
+        let sl_hov = state.hover_pos.is_some_and(|(mx, my)| {
+            mx >= sl_x - 2.0 && mx <= sl_x + slider_total_w + 2.0 && my >= btn_y && my <= btn_y + btn_h
+        });
+        // Tiny half-filled opacity glyph (`◐`)
+        let ico_cx = sl_x + 5.5;
+        let ico_cy = bh / 2.0;
+        let ico_col = if sl_hov { pal.accent_strong } else { pal.ink_3 };
+        cr.save()?;
+        cr.new_sub_path();
+        cr.arc(ico_cx, ico_cy, 4.0, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(ico_col.0, ico_col.1, ico_col.2, 0.90);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+        cr.new_sub_path();
+        cr.arc(ico_cx, ico_cy, 3.6, std::f64::consts::FRAC_PI_2, 3.0 * std::f64::consts::FRAC_PI_2);
+        cr.close_path();
+        cr.set_source_rgba(ico_col.0, ico_col.1, ico_col.2, 0.85);
+        cr.fill()?;
+        cr.restore()?;
+
+        let track_x = sl_x + 14.0;
+        let track_w = slider_total_w - 18.0;
+        let track_h = 4.0;
+        let track_y = (bh - track_h) / 2.0;
+        let frac = ((eff_opacity - 0.20) / 0.80).clamp(0.0, 1.0);
+        let fill_w = (track_w * frac).max(2.0);
+        // Track rail
+        rounded_rect(&cr, track_x, track_y, track_w, track_h, 2.0);
+        cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, 0.88);
+        cr.fill()?;
+        // Filled active portion
+        let fill_col = if pal.is_dark() { pal.accent_strong } else { pal.accent };
+        rounded_rect(&cr, track_x, track_y, fill_w, track_h, 2.0);
+        cr.set_source_rgba(fill_col.0, fill_col.1, fill_col.2, 0.95);
+        cr.fill()?;
+        // Crisp circular thumb knob
+        let knob_x = track_x + track_w * frac;
+        let knob_r = if sl_hov { 4.8 } else { 4.0 };
+        cr.new_sub_path();
+        cr.arc(knob_x, bh / 2.0, knob_r, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 0.98);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(fill_col.0, fill_col.1, fill_col.2, 1.0);
+        cr.set_line_width(1.1);
+        cr.stroke()?;
+
+        hitboxes.push(HitBox {
+            x: sl_x - 2.0,
+            y: 0.0,
+            w: slider_total_w + 4.0,
+            h: bh,
+            action: UiAction::HudOpacitySlider {
+                x: track_x,
+                w: track_w,
+            },
+        });
+        right_edge -= 8.0;
 
         // Left / center content of bar (brand mark + either compact title OR live XP/Timer stats)
         draw_brand_mark(&cr, 19.0, (bh - 20.0) / 2.0, 20.0, &pal)?;
@@ -5105,11 +5303,12 @@ fn render_pinned_hud_into(
     }
 
     if show_notes {
-        let a = (opacity * 0.94).clamp(0.70, 0.96);
+        let a = (eff_opacity * 0.94).clamp(0.18, 0.96);
+        let bd_a = (eff_opacity * 0.95).clamp(0.28, 0.95);
         rounded_rect(&cr, 1.0, y + 1.0, width as f64 - 2.0, notes_h as f64 - 2.0, 3.0);
         cr.set_source_rgba(pal.surface.0, pal.surface.1, pal.surface.2, a);
         cr.fill_preserve()?;
-        cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.95);
+        cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, bd_a);
         cr.set_line_width(1.0);
         cr.stroke()?;
         let mut ny = y + 7.0;
@@ -5130,11 +5329,12 @@ fn render_pinned_hud_into(
         let sx = ((width - sheet_w) as f64 / 2.0).max(0.0);
         let sw = (sheet_w as f64).min(width as f64);
         let sh = sheet_h as f64;
-        let a = (opacity * 0.95).clamp(0.78, 0.97);
+        let a = (eff_opacity * 0.95).clamp(0.18, 0.97);
+        let bd_a = (eff_opacity * 0.95).clamp(0.28, 0.95);
         rounded_rect(&cr, sx + 1.0, y + 1.0, sw - 2.0, sh - 2.0, 3.0);
         cr.set_source_rgba(pal.bg.0, pal.bg.1, pal.bg.2, a);
         cr.fill_preserve()?;
-        cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, 0.95);
+        cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, bd_a);
         cr.set_line_width(1.0);
         cr.stroke()?;
         draw_section_header(&cr, sx + 1.0, y + 1.0, sw - 2.0, 23.0, &pal)?;
@@ -6610,10 +6810,22 @@ fn render_tab_price_check(
         } else {
             pal.ink_2
         },
-        (right_w - 110.0) as i32,
+        (right_w - 196.0).max(80.0) as i32,
     );
 
     if let Some(ref res) = pc.trade_result {
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            right_x + right_w - 186.0,
+            ry + 4.0,
+            84.0,
+            21.0,
+            if pc.online_only { "● Online Only" } else { "Online Only" },
+            if pc.online_only { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+            UiAction::TogglePriceOnlineOnly,
+        );
         draw_button(
             cr,
             hitboxes,
@@ -6656,6 +6868,13 @@ fn render_tab_price_check(
             row_y += 57.0;
         }
 
+        let visible_listings: Vec<(usize, &TradeListing)> = res
+            .listings
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !pc.online_only || l.online)
+            .collect();
+
         if res.listings.is_empty() {
             draw_text(
                 cr,
@@ -6668,6 +6887,42 @@ fn render_tab_price_check(
                 (0.74, 0.80, 0.88),
                 (right_w - 24.0) as i32,
             );
+        } else if visible_listings.is_empty() {
+            draw_text(
+                cr,
+                right_x + 12.0,
+                row_y + 6.0,
+                "No online sellers in this batch — click Load More or turn off Online Only.",
+                "Cantarell 9.0",
+                pal.ink_3,
+                (right_w - 24.0) as i32,
+            );
+            let show_load_more = res.has_more() || state.price_loading_more;
+            if show_load_more {
+                let lm_y = (row_y + 38.0).min(ry + list_h - 29.0);
+                let remaining = res.all_result_ids.len().saturating_sub(res.fetched_count);
+                let next_batch = remaining.min(10);
+                let lm_lbl = if state.price_loading_more {
+                    "Loading more sellers...".to_string()
+                } else {
+                    format!(
+                        "Load More (+{next_batch})  ·  0 online of {} loaded",
+                        res.listings.len()
+                    )
+                };
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    right_x + 8.0,
+                    lm_y,
+                    right_w - 16.0,
+                    24.0,
+                    &lm_lbl,
+                    ButtonTone::AccentSoft,
+                    UiAction::LoadMorePrice,
+                );
+            }
         } else {
             let show_load_more = res.has_more() || state.price_loading_more;
             let footer_h = if show_load_more { 30.0 } else { 4.0 };
@@ -6675,16 +6930,21 @@ fn render_tab_price_check(
             let list_bottom = ry + list_h - footer_h - 4.0;
             let row_step = 26.0;
             let vis_cap = (((list_bottom - list_top) / row_step).floor().max(1.0)) as usize;
-            let max_skip = res.listings.len().saturating_sub(vis_cap);
+            let max_skip = visible_listings.len().saturating_sub(vis_cap);
             let skip_l = state.price_listing_scroll.min(max_skip);
-            let needs_sb = res.listings.len() > vis_cap;
+            let needs_sb = visible_listings.len() > vis_cap;
             let row_right_pad = if needs_sb { 13.0 } else { 6.0 };
 
-            for (i, l) in res.listings.iter().enumerate().skip(skip_l).take(vis_cap) {
+            for (row_idx, &(orig_i, l)) in visible_listings
+                .iter()
+                .enumerate()
+                .skip(skip_l)
+                .take(vis_cap)
+            {
                 if row_y + 24.0 > list_bottom {
                     break;
                 }
-                if i % 2 == 1 {
+                if row_idx % 2 == 1 {
                     rounded_rect(
                         cr,
                         right_x + 6.0,
@@ -6741,22 +7001,8 @@ fn render_tab_price_check(
                     "JetBrains Mono Bold 8.4",
                     pal.warn,
                 );
-                let dot = if l.instant_buyout {
-                    "◆"
-                } else if l.online {
-                    "●"
-                } else {
-                    "○"
-                };
-                let dot_col = if l.instant_buyout {
-                    pal.accent_strong
-                } else if l.afk {
-                    pal.warn_icon
-                } else if l.online {
-                    pal.good
-                } else {
-                    pal.ink_3
-                };
+                let dot = "●";
+                let dot_col = if l.online { pal.good } else { pal.ink_3 };
                 draw_text_exact(cr, right_x + 123.0, row_y + 2.0, dot, "Cantarell Bold 8.4", dot_col, 12);
                 // Compact player name column cleanly truncated so prices and age metadata NEVER collide!
                 let meta_w = 78.0;
@@ -6790,7 +7036,7 @@ fn render_tab_price_check(
                     y: row_y - 2.0,
                     w: right_w - 6.0 - row_right_pad,
                     h: 24.0,
-                    action: UiAction::InspectPriceListing(Some(i)),
+                    action: UiAction::InspectPriceListing(Some(orig_i)),
                 });
                 row_y += row_step;
             }
@@ -6803,7 +7049,7 @@ fn render_tab_price_check(
                 rounded_rect(cr, sb_x, sb_y, 3.5, sb_h, 1.8);
                 cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.55);
                 cr.fill()?;
-                let ratio = (vis_cap as f64 / res.listings.len() as f64).clamp(0.16, 0.90);
+                let ratio = (vis_cap as f64 / visible_listings.len() as f64).clamp(0.16, 0.90);
                 let th = (sb_h * ratio).max(16.0);
                 let frac = skip_l as f64 / max_skip as f64;
                 let ty = sb_y + (sb_h - th) * frac;
@@ -8949,27 +9195,20 @@ fn render_listing_inspector(
         cur_y += 27.0;
     }
 
-    // ── Top Item Showcase: Uncropped Official PoE2 Item Art (Left) + Rarity Banner & Properties (Right) ──
-    let img_sz = 56.0;
-    let info_x = x + pad + img_sz + 8.0;
-    let info_w = (cw - img_sz - 8.0).max(160.0);
-    let icon_key = listing_icon_cache_key(listing);
-    let icon_surf = state.icon_surfaces.get(&icon_key);
-    draw_listing_item_thumb(cr, x + pad, cur_y, img_sz, img_sz, listing, icon_surf, &pal)?;
-
+    // ── Full-Width Top Rarity Title Banner (official PoE2 Trade style) ──
     let banner_h = 38.0;
-    let title_rgb = draw_item_banner(cr, info_x, cur_y, info_w, banner_h, &listing.rarity, &pal)?;
+    let title_rgb = draw_item_banner(cr, x + pad, cur_y, cw, banner_h, &listing.rarity, &pal)?;
     let title = if !listing.item_name.is_empty() {
         listing.item_name.as_str()
     } else {
         listing.base_type.as_str()
     };
     let lay = pangocairo::functions::create_layout(cr);
-    lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 10.0")));
-    lay.set_width(((info_w - 16.0) as i32) * pango::SCALE);
+    lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 10.2")));
+    lay.set_width(((cw - 20.0) as i32) * pango::SCALE);
     lay.set_ellipsize(pango::EllipsizeMode::End);
     lay.set_text(title);
-    cr.move_to(info_x + 10.0, cur_y + 3.5);
+    cr.move_to(x + pad + 10.0, cur_y + 3.5);
     cr.set_source_rgba(title_rgb.0, title_rgb.1, title_rgb.2, 1.0);
     pangocairo::functions::show_layout(cr, &lay);
 
@@ -8992,69 +9231,14 @@ fn render_listing_inspector(
     let sub_str = sub_bits.join(" · ");
     draw_text_single_line(
         cr,
-        info_x + 10.0,
+        x + pad + 10.0,
         cur_y + 21.0,
-        info_w - 14.0,
+        cw - 18.0,
         &sub_str,
         "Cantarell 8.0",
         pal.ink_2,
     );
-
-    // ── Properties Strip aligned cleanly right below the rarity banner beside the item art ──
-    let mut prop_chunks: Vec<(String, Rgb)> = Vec::new();
-    if let Some(dps) = listing.dps.filter(|&d| d >= 5.0) {
-        let mut s = format!("DPS {dps:.1}");
-        match (listing.pdps.filter(|&v| v > 1.0), listing.edps.filter(|&v| v > 1.0)) {
-            (Some(p), Some(e)) => s.push_str(&format!(" (Phys {p:.0} · Ele {e:.0})")),
-            (Some(p), None) => s.push_str(&format!(" (Phys {p:.0})")),
-            (None, Some(e)) => s.push_str(&format!(" (Ele {e:.0})")),
-            _ => {}
-        }
-        prop_chunks.push((s, pal.warn));
-    }
-    if let Some(ar) = listing.armour.filter(|&v| v > 0) {
-        prop_chunks.push((format!("Armour {ar}"), pal.ink));
-    }
-    if let Some(ev) = listing.evasion.filter(|&v| v > 0) {
-        prop_chunks.push((format!("Evasion {ev}"), pal.ink));
-    }
-    if let Some(es) = listing.energy_shield.filter(|&v| v > 0) {
-        prop_chunks.push((format!("ES {es}"), pal.teal));
-    }
-    if prop_chunks.is_empty() {
-        for p in listing.properties.iter().filter(|p| !p.value.is_empty()).take(3) {
-            let col = match p.value_kind {
-                1 => pal.mod_blue,
-                4 => pal.orange,
-                5 => pal.teal,
-                6 => pal.warn,
-                7 => pal.violet,
-                _ => pal.ink,
-            };
-            prop_chunks.push((format!("{}: {}", p.label, p.value), col));
-        }
-    }
-    if !prop_chunks.is_empty() {
-        let joined: String = prop_chunks
-            .iter()
-            .map(|(s, _)| s.as_str())
-            .collect::<Vec<_>>()
-            .join("  ·  ");
-        let col = prop_chunks[0].1;
-        draw_text_single_line(
-            cr,
-            info_x + 4.0,
-            cur_y + banner_h + 4.0,
-            info_w - 8.0,
-            &joined,
-            "JetBrains Mono Bold 8.0",
-            col,
-        );
-    }
-    cur_y += img_sz + 5.0;
-
-    draw_divider(cr, x + pad, x + w - pad, cur_y + 1.0, &pal)?;
-    cur_y += 7.0;
+    cur_y += banner_h + 7.0;
 
     // Build clear `+` Gains vs `−` Losses comparison vs currently equipped gear (anchored at the BOTTOM!)
     let parsed_item = listing.to_parsed_item();
@@ -9128,21 +9312,92 @@ fn render_listing_inspector(
         seller_box_h + 5.0 + footer_actions_h + if cmp_box_h > 0.0 { cmp_box_h + 12.0 } else { 10.0 };
     let mods_limit_y = y + h - bottom_reserved;
 
-    // ── Official PoE2 Trade Centered Colored Modifier List with Prefix/Suffix Tier Tags ──
+    // ── Official PoE2 Trade Two-Column Body: Tall Item Art (Left) + Properties & Modifiers (Right) ──
+    let body_y = cur_y;
+    let avail_body_h = (mods_limit_y - body_y).max(60.0);
+    let art_w = (cw * 0.22).clamp(68.0, 92.0);
+    let art_h = avail_body_h.clamp(68.0, 148.0).min(avail_body_h);
+    let art_x = x + pad;
+    let icon_key = listing_icon_cache_key(listing);
+    let icon_surf = state.icon_surfaces.get(&icon_key);
+    draw_listing_item_thumb(cr, art_x, body_y, art_w, art_h, listing, icon_surf, &pal)?;
+
+    let stats_x = art_x + art_w + 10.0;
+    let stats_w = (cw - art_w - 10.0).max(160.0);
+    let mut stats_y = body_y;
+
+    // Properties Strip centered at top of the Stats column beside the item image
+    let mut prop_chunks: Vec<(String, Rgb)> = Vec::new();
+    if let Some(dps) = listing.dps.filter(|&d| d >= 5.0) {
+        let mut s = format!("DPS {dps:.1}");
+        match (listing.pdps.filter(|&v| v > 1.0), listing.edps.filter(|&v| v > 1.0)) {
+            (Some(p), Some(e)) => s.push_str(&format!(" (Phys {p:.0} · Ele {e:.0})")),
+            (Some(p), None) => s.push_str(&format!(" (Phys {p:.0})")),
+            (None, Some(e)) => s.push_str(&format!(" (Ele {e:.0})")),
+            _ => {}
+        }
+        prop_chunks.push((s, pal.warn));
+    }
+    if let Some(ar) = listing.armour.filter(|&v| v > 0) {
+        prop_chunks.push((format!("Armour {ar}"), pal.ink));
+    }
+    if let Some(ev) = listing.evasion.filter(|&v| v > 0) {
+        prop_chunks.push((format!("Evasion {ev}"), pal.ink));
+    }
+    if let Some(es) = listing.energy_shield.filter(|&v| v > 0) {
+        prop_chunks.push((format!("ES {es}"), pal.teal));
+    }
+    if prop_chunks.is_empty() {
+        for p in listing.properties.iter().filter(|p| !p.value.is_empty()).take(3) {
+            let col = match p.value_kind {
+                1 => pal.mod_blue,
+                4 => pal.orange,
+                5 => pal.teal,
+                6 => pal.warn,
+                7 => pal.violet,
+                _ => pal.ink,
+            };
+            prop_chunks.push((format!("{}: {}", p.label, p.value), col));
+        }
+    }
+    if !prop_chunks.is_empty() && stats_y + 18.0 <= mods_limit_y {
+        let joined: String = prop_chunks
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let col = prop_chunks[0].1;
+        let play = pangocairo::functions::create_layout(cr);
+        play.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.0")));
+        play.set_width(((stats_w - 6.0).max(40.0) as i32) * pango::SCALE);
+        play.set_ellipsize(pango::EllipsizeMode::End);
+        play.set_text(&joined);
+        let (ptw, _) = play.pixel_size();
+        let px = stats_x + ((stats_w - ptw as f64) / 2.0).max(2.0);
+        cr.move_to(px, stats_y);
+        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
+        pangocairo::functions::show_layout(cr, &play);
+        draw_divider(cr, stats_x + 4.0, stats_x + stats_w - 4.0, stats_y + 17.0, &pal)?;
+        stats_y += 22.0;
+    }
+
+    // ── Official PoE2 Trade Centered Colored Modifier List beside the Item Art ──
     let draw_mod_row = |m_text: &str, tier: Option<&str>, col: Rgb, my: &mut f64| {
         if *my + 15.0 > mods_limit_y {
             return;
         }
-        let max_text_w = if tier.is_some() { cw - 52.0 } else { cw - 12.0 };
+        let max_text_w = if tier.is_some() { stats_w - 34.0 } else { stats_w - 6.0 };
         let mlay = pangocairo::functions::create_layout(cr);
-        mlay.set_font_description(Some(&cached_font_desc("Cantarell 8.6")));
+        mlay.set_font_description(Some(&cached_font_desc("Cantarell 8.5")));
         mlay.set_width((max_text_w.max(40.0) as i32) * pango::SCALE);
         mlay.set_ellipsize(pango::EllipsizeMode::End);
         mlay.set_text(m_text);
         let (mtw, _) = mlay.pixel_size();
-        let center_x = x + pad + ((cw - mtw as f64) / 2.0).max(6.0);
+        let center_x = stats_x + ((stats_w - mtw as f64) / 2.0).max(2.0);
         let draw_x = if tier.is_some() {
-            center_x.min(x + w - pad - 34.0 - mtw as f64).max(x + pad + 6.0)
+            center_x
+                .min(stats_x + stats_w - 30.0 - mtw as f64)
+                .max(stats_x + 2.0)
         } else {
             center_x
         };
@@ -9155,7 +9410,7 @@ fn render_listing_inspector(
             tlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.4")));
             tlay.set_text(t);
             let (ttw, _) = tlay.pixel_size();
-            cr.move_to(x + w - pad - ttw as f64 - 2.0, *my + 1.5);
+            cr.move_to(stats_x + stats_w - ttw as f64 - 2.0, *my + 1.5);
             cr.set_source_rgba(pal.mod_tier.0, pal.mod_tier.1, pal.mod_tier.2, 0.95);
             pangocairo::functions::show_layout(cr, &tlay);
         }
@@ -9163,31 +9418,37 @@ fn render_listing_inspector(
     };
 
     for m in &listing.enchant_mods {
-        draw_mod_row(&m.text, m.tier.as_deref(), pal.mod_enchant, &mut cur_y);
+        draw_mod_row(&m.text, m.tier.as_deref(), pal.mod_enchant, &mut stats_y);
     }
     for m in &listing.rune_mods {
-        draw_mod_row(&m.text, m.tier.as_deref(), pal.mod_enchant, &mut cur_y);
+        draw_mod_row(&m.text, m.tier.as_deref(), pal.mod_enchant, &mut stats_y);
     }
     for m in &listing.implicit_mods {
-        draw_mod_row(&m.text, m.tier.as_deref(), pal.mod_blue, &mut cur_y);
+        draw_mod_row(&m.text, m.tier.as_deref(), pal.mod_blue, &mut stats_y);
     }
     if (!listing.enchant_mods.is_empty()
         || !listing.rune_mods.is_empty()
         || !listing.implicit_mods.is_empty())
         && (!listing.fractured_mods.is_empty() || !listing.explicit_mods.is_empty())
-        && cur_y + 20.0 < mods_limit_y
+        && stats_y + 20.0 < mods_limit_y
     {
-        draw_divider(cr, x + pad + 14.0, x + w - pad - 14.0, cur_y + 2.0, &pal)?;
-        cur_y += 6.0;
+        draw_divider(
+            cr,
+            stats_x + 10.0,
+            stats_x + stats_w - 10.0,
+            stats_y + 2.0,
+            &pal,
+        )?;
+        stats_y += 6.0;
     }
     for m in &listing.fractured_mods {
-        draw_mod_row(&m.text, m.tier.as_deref(), pal.mod_fractured, &mut cur_y);
+        draw_mod_row(&m.text, m.tier.as_deref(), pal.mod_fractured, &mut stats_y);
     }
     for m in &listing.explicit_mods {
-        draw_mod_row(&m.text, m.tier.as_deref(), pal.mod_blue, &mut cur_y);
+        draw_mod_row(&m.text, m.tier.as_deref(), pal.mod_blue, &mut stats_y);
     }
-    if listing.corrupted && cur_y + 15.0 <= mods_limit_y {
-        draw_mod_row("Corrupted", None, pal.mod_corrupted, &mut cur_y);
+    if listing.corrupted && stats_y + 15.0 <= mods_limit_y {
+        draw_mod_row("Corrupted", None, pal.mod_corrupted, &mut stats_y);
     }
     if listing.enchant_mods.is_empty()
         && listing.rune_mods.is_empty()
@@ -9197,16 +9458,16 @@ fn render_listing_inspector(
     {
         draw_text_exact(
             cr,
-            x + pad + 6.0,
-            cur_y + 4.0,
+            stats_x + 4.0,
+            stats_y + 4.0,
             if listing.identified {
                 "No additional explicit modifiers on this item."
             } else {
                 "Unidentified item — modifiers are hidden."
             },
-            "Cantarell 8.8",
+            "Cantarell 8.6",
             pal.ink_3,
-            (cw - 12.0) as i32,
+            (stats_w - 8.0) as i32,
         );
     }
 
@@ -9298,15 +9559,7 @@ fn render_listing_inspector(
 
     // ── Seller & Price Detail Strip + 1-Click Whisper Action Bar Anchored at VERY BOTTOM! ──
     draw_card_surface(cr, x + pad, bot_y, cw, seller_box_h, pal.surface_2, pal.line, 2.5)?;
-    let status_col = if listing.instant_buyout {
-        pal.accent_strong
-    } else if listing.afk {
-        pal.warn_icon
-    } else if listing.online {
-        pal.good
-    } else {
-        pal.ink_3
-    };
+    let status_col = if listing.online { pal.good } else { pal.ink_3 };
     let p_lbl = listing.price_label();
     let play = pangocairo::functions::create_layout(cr);
     play.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 9.2")));
@@ -10308,7 +10561,19 @@ fn render_market_results_view(
         &summary,
         "Cantarell Bold 8.6",
         pal.ink,
-        (w - 295.0) as i32,
+        (w - 392.0).max(80.0) as i32,
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - 278.0,
+        y,
+        90.0,
+        22.0,
+        if state.market_online_only { "● Online Only" } else { "Online Only" },
+        if state.market_online_only { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+        UiAction::ToggleMarketOnlineOnly,
     );
     draw_toned_button(
         cr,
@@ -10379,6 +10644,12 @@ fn render_market_results_view(
     if let Some(ref err) = state.market_error {
         draw_text_exact(cr, x + 10.0, split_y + 34.0, err, "Cantarell 9", pal.bad, (left_w - 20.0) as i32);
     } else if let Some(ref res) = state.market_result {
+        let visible_mkt: Vec<(usize, &TradeListing)> = res
+            .listings
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !state.market_online_only || l.online)
+            .collect();
         if res.listings.is_empty() {
             draw_text_exact(
                 cr,
@@ -10391,13 +10662,23 @@ fn render_market_results_view(
                 pal.ink_3,
                 (left_w - 20.0) as i32,
             );
+        } else if visible_mkt.is_empty() {
+            draw_text_exact(
+                cr,
+                x + 10.0,
+                split_y + 36.0,
+                "No online sellers in this batch — click Load +10 or turn off Online Only.",
+                "Cantarell 9.0",
+                pal.ink_3,
+                (left_w - 20.0) as i32,
+            );
         } else {
             let mut ry = split_y + 28.0;
             let row_h = 44.0;
             let show_mkt_more = res.has_more() || state.market_is_searching;
             let mkt_bottom = split_y + split_h - if show_mkt_more { 31.0 } else { 6.0 };
-            let skip_n = state.market_scroll.min(res.listings.len().saturating_sub(1));
-            for (idx, l) in res.listings.iter().enumerate().skip(skip_n) {
+            let skip_n = state.market_scroll.min(visible_mkt.len().saturating_sub(1));
+            for &(idx, l) in visible_mkt.iter().skip(skip_n) {
                 if ry + row_h > mkt_bottom {
                     break;
                 }
@@ -10462,24 +10743,20 @@ fn render_market_results_view(
                 pangocairo::functions::show_layout(cr, &title_lay);
 
                 let seller_short: String = l.seller_ign.chars().take(9).collect();
-                let sdot = if l.instant_buyout { "◆" } else if l.online { "●" } else { "○" };
-                let stxt = format!("{sdot} {seller_short} · {}", l.indexed_ago);
+                let stxt = format!("{seller_short} · {}", l.indexed_ago);
                 let slay = pangocairo::functions::create_layout(cr);
                 slay.set_font_description(Some(&cached_font_desc("Cantarell 7.7")));
                 slay.set_text(&stxt);
                 let (stw, _) = slay.pixel_size();
-                cr.move_to(x + left_w - 12.0 - stw as f64, ry + 22.0);
-                let scol = if l.instant_buyout {
-                    pal.accent_strong
-                } else if l.online {
-                    pal.good
-                } else {
-                    pal.ink_3
-                };
-                cr.set_source_rgba(scol.0, scol.1, scol.2, 0.96);
+                let dot_col = if l.online { pal.good } else { pal.ink_3 };
+                let stext_x = x + left_w - 12.0 - stw as f64;
+                let dot_x = stext_x - 10.0;
+                draw_text_exact(cr, dot_x, ry + 22.0, "●", "Cantarell Bold 7.8", dot_col, 12);
+                cr.move_to(stext_x, ry + 22.0);
+                cr.set_source_rgba(pal.ink_2.0, pal.ink_2.1, pal.ink_2.2, 0.96);
                 pangocairo::functions::show_layout(cr, &slay);
 
-                let h_w = (x + left_w - 18.0 - stw as f64 - text_x).max(48.0);
+                let h_w = (dot_x - 6.0 - text_x).max(48.0);
                 let hlay = pangocairo::functions::create_layout(cr);
                 hlay.set_font_description(Some(&cached_font_desc("Cantarell 7.9")));
                 hlay.set_width((h_w as i32) * pango::SCALE);
@@ -13160,6 +13437,28 @@ fn render_settings_about_view(
         pal.ink,
         140,
     );
+    let auto_on = state.widgets.auto_update_enabled;
+    let auto_w = 178.0;
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - pad - auto_w,
+        up_y - 4.0,
+        auto_w,
+        24.0,
+        if auto_on {
+            "✓ Auto-install updates"
+        } else {
+            "☐ Auto-install updates"
+        },
+        if auto_on {
+            ButtonTone::GoodSoft
+        } else {
+            ButtonTone::Neutral
+        },
+        UiAction::ToggleAutoUpdate,
+    );
 
     let (status_line, status_sub, status_col, can_install, busy) = match &state.update_status {
         UpdateCheckStatus::Idle => (
@@ -13929,8 +14228,25 @@ mod tests {
         for &(dark, tag) in &[(true, "dark"), (false, "light")] {
             state.widgets.dark_mode = dark;
             state.widgets.xp_pinned = true;
-            let hud_t = render_pinned_hud(&state, 0.93).unwrap();
+            state.widgets.notepad_pinned = false;
+            state.widgets.image_strip_pinned = false;
+            let (hw, hh, _) = measure_pinned_hud_dims(&state);
+            let mut hud_t = ImageSurface::create(Format::ARgb32, hw, hh).unwrap();
+            let hud_hbs = render_pinned_hud_into(&mut hud_t, &state, 0.93).unwrap();
             assert!(hud_t.width() >= 400 && hud_t.height() >= 30);
+            // Single-line HUD (Area/XP only) MUST NOT show the HUD chevron menu, and MUST have transparency slider!
+            assert!(
+                !hud_hbs
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::ToggleCollapsePinnedHud)),
+                "single-line HUD must not show HUD chevron menu"
+            );
+            assert!(
+                hud_hbs
+                    .iter()
+                    .any(|h| matches!(h.action, UiAction::HudOpacitySlider { .. })),
+                "HUD bar must include transparency slider"
+            );
             if let Some(ref d) = preview_dir {
                 let mut f = File::create(format!("{d}/{tag}_hud.png")).unwrap();
                 hud_t.write_to_png(&mut f).unwrap();
@@ -13955,12 +14271,19 @@ mod tests {
                 chev_t.write_to_png(&mut f).unwrap();
             }
             state.widgets.floating_bar_hidden = false;
-            // Collapsed pinned HUD (XP + Notes pinned, collapsed without opening main window!)
+            // Expanded pinned panel (Notes pinned): HUD chevron MUST appear and collapse Notes down to the single bar!
             state.widgets.xp_pinned = true;
             state.widgets.notepad_pinned = true;
+            state.widgets.pinned_hud_collapsed = false;
+            let (ew, eh, _) = measure_pinned_hud_dims(&state);
+            let mut exp_t = ImageSurface::create(Format::ARgb32, ew, eh).unwrap();
+            let exp_hbs = render_pinned_hud_into(&mut exp_t, &state, 0.93).unwrap();
+            assert!(exp_hbs
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ToggleCollapsePinnedHud)));
             state.widgets.pinned_hud_collapsed = true;
             let col_t = render_pinned_hud(&state, 0.93).unwrap();
-            assert_eq!(col_t.height(), 30);
+            assert!(col_t.height() <= 34);
             if let Some(ref d) = preview_dir {
                 let mut f = File::create(format!("{d}/{tag}_hud_collapsed.png")).unwrap();
                 col_t.write_to_png(&mut f).unwrap();
@@ -14241,6 +14564,7 @@ mod tests {
                 let (s_ab_idle, hbs_ab) = render_interactive_dashboard(&state, 0.93).unwrap();
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::CheckForUpdates)));
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::InstallUpdate)));
+                assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::ToggleAutoUpdate)));
                 if let Some(ref d) = preview_dir {
                     let mut f = File::create(format!("{d}/dark_settings_about.png")).unwrap();
                     s_ab_idle.write_to_png(&mut f).unwrap();

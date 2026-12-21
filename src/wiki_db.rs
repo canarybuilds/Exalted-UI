@@ -790,13 +790,71 @@ fn sort_entries_by_relevance(entries: &mut [WikiDbEntry], query: &str) {
     entries.sort_by(|a, b| rank(a, &ql).cmp(&rank(b, &ql)));
 }
 
-fn extract_concise_wiki_notes(raw_extract: &str) -> String {
-    let mut picked: Vec<String> = Vec::new();
-    for line in raw_extract.lines().map(str::trim) {
-        if line.is_empty() {
+fn strip_inline_wiki_tooltip_blob(line: &str) -> String {
+    // MediaWiki `explaintext=1` flattens inline PoE2 item hoverboxes right into prose, e.g.:
+    // "Pragmatism is a unique Maji PlatemailMaji PlatemailArmour: 303Evasion: 276...Requires Level 65."
+    const MARKERS: &[&str] = &[
+        "Armour:",
+        "Evasion:",
+        "Energy Shield:",
+        "Physical Damage:",
+        "Elemental Damage:",
+        "Critical Hit Chance:",
+        "Attacks per Second:",
+        "Quality:",
+        "Block chance:",
+        "Movement Speed:",
+        "Requires Level",
+        "Charm Slots:",
+        "Item Level:",
+    ];
+    let mut earliest: Option<usize> = None;
+    for marker in MARKERS {
+        if let Some(pos) = line.find(marker) {
+            if pos > 12 && line[..pos].ends_with(|c: char| c.is_ascii_alphanumeric() || c == ')') {
+                earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+            }
+        }
+    }
+    let Some(pos) = earliest else {
+        return line.to_string();
+    };
+    let mut before = line[..pos].trim_end();
+    // Strip duplicated hoverbox header glued onto the base item name ("Maji PlatemailMaji Platemail").
+    let max_half = (before.len() / 2).min(48);
+    for len in (3..=max_half).rev() {
+        let mid = before.len() - len;
+        let start = mid - len;
+        if !before.is_char_boundary(start) || !before.is_char_boundary(mid) {
             continue;
         }
-        let low = line.to_ascii_lowercase();
+        let starts_at_word = start == 0
+            || before[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace());
+        if starts_at_word && before[start..mid].eq_ignore_ascii_case(&before[mid..]) {
+            before = before[..mid].trim_end();
+            break;
+        }
+    }
+    if before.is_empty() {
+        return String::new();
+    }
+    if before.ends_with(['.', '!', '?']) {
+        before.to_string()
+    } else {
+        format!("{before}.")
+    }
+}
+
+fn extract_concise_wiki_notes(raw_extract: &str) -> String {
+    let mut picked: Vec<String> = Vec::new();
+    for raw_line in raw_extract.lines().map(str::trim) {
+        if raw_line.is_empty() {
+            continue;
+        }
+        let low = raw_line.to_ascii_lowercase();
         if low == "version history"
             || low == "references"
             || low == "see also"
@@ -808,12 +866,15 @@ fn extract_concise_wiki_notes(raw_extract: &str) -> String {
         if low == "item acquisition" || low == "mechanics" {
             continue;
         }
-        // Skip noisy duplicated inline hoverbox text when present in MediaWiki plain extracts
+        let line = strip_inline_wiki_tooltip_blob(raw_line);
+        if line.is_empty() {
+            continue;
+        }
         if line.len() > 260 {
             let trimmed: String = line.chars().take(240).collect();
             picked.push(format!("{trimmed}…"));
         } else {
-            picked.push(line.to_string());
+            picked.push(line);
         }
         if picked.len() >= 3 {
             break;
@@ -893,6 +954,11 @@ mod tests {
             poe2wiki_static_icon_url("File:Alchemist&#039;s Boon inventory icon.png").as_deref(),
             Some("https://www.poe2wiki.net/images/7/7a/Alchemist%27s_Boon_inventory_icon.png")
         );
+        let noisy = "Pragmatism is a unique Maji PlatemailMaji PlatemailArmour: 303Evasion: 276Movement Speed: -4.0%Requires Level 65, 67 Str, 67 Dex.\nGrants Wildwood Empowerment Bonuses based on your Charms.";
+        let cleaned = extract_concise_wiki_notes(noisy);
+        assert!(cleaned.starts_with("Pragmatism is a unique Maji Platemail."), "got: {cleaned}");
+        assert!(!cleaned.contains("PlatemailMaji"), "got: {cleaned}");
+        assert!(cleaned.contains("Wildwood Empowerment"), "got: {cleaned}");
     }
 
     #[test]

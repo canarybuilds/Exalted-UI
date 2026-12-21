@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 mod actions;
 mod build_profile;
 mod capture;
@@ -672,7 +674,11 @@ enum DaemonEvent {
 }
 
 fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()> {
-    println!("Exalted-UI starting (native Rust X11 Path of Exile 2 Overlay — zero memory reading)");
+    #[cfg(target_os = "windows")]
+    let backend = "Win32";
+    #[cfg(not(target_os = "windows"))]
+    let backend = "X11";
+    println!("Exalted-UI starting (native Rust {backend} Path of Exile 2 Overlay — zero memory reading)");
     println!("  Build:      {}", profile.name);
     println!(
         "  Capture:    {} (Ctrl+C clipboard-first, automatic tooltip OCR fallback)",
@@ -938,50 +944,100 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                         let game_win = find_game_window(&xconn, &cfg.game_window_title)
                             .ok()
                             .flatten();
-                        if cfg.only_when_game_focused {
+                        let game_win = if cfg.only_when_game_focused {
                             match game_win {
-                                Some(w) if w.focused => {}
+                                Some(w) if w.focused => Some(w),
+                                #[cfg(target_os = "windows")]
+                                Some(mut w)
+                                    if crate::win32_overlay::is_foreground_our_process() =>
+                                {
+                                    // User hovered an item in PoE2 right after interacting with Exalted-UI:
+                                    // return focus briefly to PoE2 so Ctrl+C reaches the game cleanly.
+                                    crate::win32_overlay::focus_hwnd(w.window);
+                                    thread::sleep(Duration::from_millis(28));
+                                    w.focused = true;
+                                    Some(w)
+                                }
                                 _ => continue,
                             }
-                        }
+                        } else {
+                            game_win
+                        };
                         if active_watch.take().is_some() {
                             overlay.send(OverlayCommand::Hide);
                             thread::sleep(Duration::from_millis(18));
                         }
-                        let (_, _, _, captured_res) = capture_and_ocr_with_early_status(
-                            &xconn,
-                            &cfg,
-                            game_win,
-                            &overlay,
-                            &clipboard,
-                            false,
-                        );
-                        overlay.send(OverlayCommand::Hide);
-                        if let Ok(Some(captured)) = captured_res {
-                            let parsed = parse_poe2_item(
-                                &captured.primary_text,
-                                captured.rarity_hint.as_deref(),
+                        // Fast clipboard-first path for Ctrl+D / Ctrl+W: skips full-screen BitBlt/OCR
+                        // before sending Ctrl+C (~25-50ms instead of ~250-450ms on Windows 1440p/4K).
+                        let fast_pair: Option<(String, Option<String>)> =
+                            if cfg.capture_mode != "ocr" {
+                                clipboard
+                                    .copy_poe2_item(
+                                        cfg.clipboard_timeout_ms.max(450),
+                                        cfg.restore_clipboard,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .map(|r| (r.text, None))
+                            } else {
+                                None
+                            };
+                        let item_pair = if let Some(pair) = fast_pair {
+                            Some(pair)
+                        } else {
+                            let (_, _, _, captured_res) = capture_and_ocr_with_early_status(
+                                &xconn,
+                                &cfg,
+                                game_win,
+                                &overlay,
+                                &clipboard,
+                                false,
                             );
+                            overlay.send(OverlayCommand::Hide);
+                            captured_res
+                                .ok()
+                                .flatten()
+                                .map(|c| (c.primary_text, c.rarity_hint))
+                        };
+                        if let Some((raw_text, rarity_hint)) = item_pair {
+                            let parsed = parse_poe2_item(&raw_text, rarity_hint.as_deref());
                             if matches!(event, TriggerEvent::PriceCheck { .. }) {
                                 dashboard.send(DashboardCommand::ShowPriceCheck {
-                                    raw_text: captured.primary_text,
+                                    raw_text,
                                     item: parsed,
                                     anchor: game_win,
                                 });
                             } else {
                                 dashboard.send(DashboardCommand::ShowItemOrWaystone {
-                                    raw_text: captured.primary_text,
+                                    raw_text,
                                     item: parsed,
                                     anchor: game_win,
                                 });
                             }
                         } else {
+                            #[cfg(target_os = "windows")]
+                            let elevated_block = game_win
+                                .map(|w| crate::win32_overlay::is_window_elevated_mismatch(w.window))
+                                .unwrap_or(false);
+                            #[cfg(not(target_os = "windows"))]
+                            let elevated_block = false;
+                            let (title, message) = if elevated_block {
+                                (
+                                    "PoE2 is running as Administrator".to_string(),
+                                    "Right-click Exalted-UI and choose Run as administrator so Ctrl+D can read hovered items.".to_string(),
+                                )
+                            } else {
+                                (
+                                    "No item detected".to_string(),
+                                    "Hover an item in Path of Exile 2 (Windowed Fullscreen) and try again.".to_string(),
+                                )
+                            };
                             overlay.send(OverlayCommand::ShowError {
-                                title: "No item detected".to_string(),
-                                message: "Hover an item in Path of Exile 2 and try again.".to_string(),
+                                title,
+                                message,
                                 anchor: game_win,
                                 tooltip_rect: None,
-                                ttl: Some(Duration::from_secs(3)),
+                                ttl: Some(Duration::from_secs(4)),
                             });
                         }
                     }

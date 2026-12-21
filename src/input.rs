@@ -734,16 +734,26 @@ pub use linux_input::{discover_keyboards, discover_mice, spawn_input_listeners};
 #[cfg(target_os = "windows")]
 mod windows_input {
     use super::*;
+    use std::ptr;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
+    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_D, VK_ESCAPE, VK_F10, VK_F7, VK_F8, VK_F9, VK_MENU, VK_S,
-        VK_SHIFT, VK_SPACE, VK_W,
+        GetAsyncKeyState, VK_CONTROL, VK_D, VK_ESCAPE, VK_F10, VK_F7, VK_F8, VK_F9, VK_LCONTROL,
+        VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_S, VK_SHIFT, VK_SPACE,
+        VK_W,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XInputGetState, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN,
         XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP,
         XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_SHOULDER,
         XINPUT_GAMEPAD_START, XINPUT_STATE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+        MSG, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
     };
 
     pub fn discover_gamepads() -> Vec<DetectedDevice> {
@@ -779,6 +789,110 @@ mod windows_input {
 
     fn key_down(vk: u16) -> bool {
         unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+    }
+
+    fn ctrl_down() -> bool {
+        key_down(VK_LCONTROL) || key_down(VK_RCONTROL) || key_down(VK_CONTROL)
+    }
+
+    fn alt_down() -> bool {
+        key_down(VK_LMENU) || key_down(VK_RMENU) || key_down(VK_MENU)
+    }
+
+    fn shift_down() -> bool {
+        key_down(VK_LSHIFT) || key_down(VK_RSHIFT) || key_down(VK_SHIFT)
+    }
+
+    fn trigger_slot(ev: TriggerEvent) -> usize {
+        match ev {
+            TriggerEvent::PriceCheck { .. } => 0,
+            TriggerEvent::ItemInfoCheck => 1,
+            TriggerEvent::OpenItemSearch => 2,
+            TriggerEvent::ToggleDashboard => 3,
+            TriggerEvent::InspectItem => 4,
+            TriggerEvent::SaveEquipped => 5,
+            TriggerEvent::StopwatchToggle => 6,
+            TriggerEvent::StopwatchReset => 7,
+            TriggerEvent::Dismiss => 8,
+            TriggerEvent::StashScroll { .. } => 9,
+        }
+    }
+
+    struct WinHookShared {
+        tx: Mutex<Option<Sender<TriggerEvent>>>,
+        origin: Instant,
+        last_ms: [AtomicU64; 10],
+    }
+
+    static WIN_HOOK_SHARED: OnceLock<WinHookShared> = OnceLock::new();
+
+    fn shared_state() -> &'static WinHookShared {
+        WIN_HOOK_SHARED.get_or_init(|| WinHookShared {
+            tx: Mutex::new(None),
+            origin: Instant::now(),
+            last_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+        })
+    }
+
+    /// Deduplicated trigger dispatch shared between the instant `WH_KEYBOARD_LL` hook
+    /// and the UIPI-tolerant `GetAsyncKeyState` fallback watcher (prevents double-firing).
+    fn emit_deduped(ev: TriggerEvent) {
+        let st = shared_state();
+        let slot = trigger_slot(ev);
+        let now_ms = st.origin.elapsed().as_millis() as u64 + 1;
+        let prev = st.last_ms[slot].load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < 220 {
+            return;
+        }
+        if st.last_ms[slot]
+            .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(guard) = st.tx.lock() {
+            if let Some(ref tx) = *guard {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+
+    unsafe extern "system" fn ll_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 && (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize) {
+            let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            if (kb.flags & LLKHF_INJECTED) == 0 {
+                let vk = kb.vkCode as u16;
+                let ctrl = ctrl_down();
+                let alt = alt_down();
+                let shift = shift_down();
+                let ev = match vk {
+                    v if v == VK_D && ctrl && !shift => Some(TriggerEvent::PriceCheck { locked: alt }),
+                    v if v == VK_W && (ctrl ^ alt) && !shift => Some(TriggerEvent::ItemInfoCheck),
+                    v if v == VK_S && (ctrl ^ alt) && !shift => Some(TriggerEvent::OpenItemSearch),
+                    v if v == VK_SPACE && shift && !ctrl && !alt => {
+                        Some(TriggerEvent::ToggleDashboard)
+                    }
+                    v if v == VK_F9 && !ctrl && !alt => Some(TriggerEvent::InspectItem),
+                    v if v == VK_F10 && !ctrl && !alt => Some(TriggerEvent::SaveEquipped),
+                    v if v == VK_F7 && !ctrl && !alt && !shift => {
+                        Some(TriggerEvent::StopwatchToggle)
+                    }
+                    v if v == VK_F8 && !ctrl && !alt && !shift => {
+                        Some(TriggerEvent::StopwatchReset)
+                    }
+                    v if v == VK_ESCAPE => Some(TriggerEvent::Dismiss),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    emit_deduped(ev);
+                }
+            }
+        }
+        CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
     }
 
     pub fn spawn_input_listeners(
@@ -882,18 +996,47 @@ mod windows_input {
                 }
             })?;
 
-        // 2) Lightweight global Win32 hotkey edge-detector (works even over borderless PoE2!)
+        // 2) Instant low-level Win32 keyboard hook (`WH_KEYBOARD_LL`, 0ms latency, 0% idle CPU)
+        //    paired with a deduplicated `GetAsyncKeyState` fallback so hotkeys are still detected
+        //    even if Path of Exile 2 is running elevated as Administrator (Windows UIPI).
         if enable_keyboard_hotkeys {
-            let tx_kb = tx.clone();
+            if let Ok(mut guard) = shared_state().tx.lock() {
+                *guard = Some(tx);
+            }
+
+            let stop_hook = stop.clone();
+            thread::Builder::new()
+                .name("poe2-win-kb-hook".to_string())
+                .spawn(move || unsafe {
+                    let hook = SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(ll_keyboard_proc),
+                        ptr::null_mut(),
+                        0,
+                    );
+                    if hook.is_null() {
+                        return;
+                    }
+                    let mut msg: MSG = std::mem::zeroed();
+                    while !stop_hook.load(Ordering::Relaxed) {
+                        MsgWaitForMultipleObjects(0, ptr::null(), 0, 200, QS_ALLINPUT);
+                        while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    UnhookWindowsHookEx(hook);
+                })?;
+
             let stop_kb = stop.clone();
             thread::Builder::new()
                 .name("poe2-win-hotkeys".to_string())
                 .spawn(move || {
                     let mut prev = [false; 9];
                     while !stop_kb.load(Ordering::Relaxed) {
-                        let ctrl = key_down(VK_CONTROL);
-                        let alt = key_down(VK_MENU);
-                        let shift = key_down(VK_SHIFT);
+                        let ctrl = ctrl_down();
+                        let alt = alt_down();
+                        let shift = shift_down();
                         let cur = [
                             key_down(VK_D),
                             key_down(VK_W),
@@ -907,24 +1050,24 @@ mod windows_input {
                         ];
                         let rising = |i: usize| cur[i] && !prev[i];
 
-                        if rising(0) && ctrl {
-                            let _ = tx_kb.send(TriggerEvent::PriceCheck { locked: alt });
-                        } else if rising(1) && (ctrl || alt) {
-                            let _ = tx_kb.send(TriggerEvent::ItemInfoCheck);
-                        } else if rising(2) && (ctrl || alt) {
-                            let _ = tx_kb.send(TriggerEvent::OpenItemSearch);
+                        if rising(0) && ctrl && !shift {
+                            emit_deduped(TriggerEvent::PriceCheck { locked: alt });
+                        } else if rising(1) && (ctrl ^ alt) && !shift {
+                            emit_deduped(TriggerEvent::ItemInfoCheck);
+                        } else if rising(2) && (ctrl ^ alt) && !shift {
+                            emit_deduped(TriggerEvent::OpenItemSearch);
                         } else if rising(3) && shift && !ctrl && !alt {
-                            let _ = tx_kb.send(TriggerEvent::ToggleDashboard);
-                        } else if rising(4) {
-                            let _ = tx_kb.send(TriggerEvent::InspectItem);
-                        } else if rising(5) {
-                            let _ = tx_kb.send(TriggerEvent::SaveEquipped);
-                        } else if rising(6) {
-                            let _ = tx_kb.send(TriggerEvent::StopwatchToggle);
-                        } else if rising(7) {
-                            let _ = tx_kb.send(TriggerEvent::StopwatchReset);
+                            emit_deduped(TriggerEvent::ToggleDashboard);
+                        } else if rising(4) && !ctrl && !alt {
+                            emit_deduped(TriggerEvent::InspectItem);
+                        } else if rising(5) && !ctrl && !alt {
+                            emit_deduped(TriggerEvent::SaveEquipped);
+                        } else if rising(6) && !ctrl && !alt && !shift {
+                            emit_deduped(TriggerEvent::StopwatchToggle);
+                        } else if rising(7) && !ctrl && !alt && !shift {
+                            emit_deduped(TriggerEvent::StopwatchReset);
                         } else if rising(8) {
-                            let _ = tx_kb.send(TriggerEvent::Dismiss);
+                            emit_deduped(TriggerEvent::Dismiss);
                         }
                         prev = cur;
                         thread::sleep(Duration::from_millis(16));

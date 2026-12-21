@@ -6,7 +6,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
-#[cfg(not(target_os = "windows"))]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -33,6 +32,32 @@ pub struct UpdateReleaseInfo {
     pub asset_name: Option<String>,
     pub asset_sha256_url: Option<String>,
     pub is_newer: bool,
+}
+
+impl UpdateReleaseInfo {
+    /// True when the release includes a direct binary or silent installer that can be applied
+    /// automatically without unexpectedly opening an external web browser.
+    pub fn can_auto_install(&self) -> bool {
+        let Some(ref url) = self.asset_url else {
+            return false;
+        };
+        if !is_trusted_update_url(url) {
+            return false;
+        }
+        let name = self
+            .asset_name
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        #[cfg(target_os = "windows")]
+        {
+            name.ends_with(".exe")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            !name.ends_with(".zip")
+        }
+    }
 }
 
 /// Compare two semantic version strings (ignoring leading `v`/`V` and pre-release suffixes).
@@ -100,7 +125,7 @@ pub fn pick_linux_release_asset(assets: &[(String, String)]) -> Option<(String, 
     None
 }
 
-/// Pick the best direct Windows x86_64 `.exe` or `.zip` asset from a GitHub Release asset list.
+/// Pick the best Windows x86_64 release asset, strictly preferring the `.exe` installer over `.zip`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn pick_windows_release_asset(assets: &[(String, String)]) -> Option<(String, String)> {
     let is_skip = |low: &str| {
@@ -114,23 +139,35 @@ pub fn pick_windows_release_asset(assets: &[(String, String)]) -> Option<(String
             || low.contains("arm64")
             || low.contains("aarch64")
     };
+    // Pass 1: Prefer the dedicated Windows `.exe` installer (supports silent in-place auto-updates).
     for (name, url) in assets {
         let low = name.to_ascii_lowercase();
         if is_skip(&low) {
             continue;
         }
-        if (low.contains("windows") || low.contains("win64") || low.contains("win32"))
-            && (low.ends_with(".exe") || low.ends_with(".zip"))
-        {
+        if low.ends_with(".exe") && (low.contains("setup") || low.contains("installer")) {
             return Some((name.clone(), url.clone()));
         }
     }
+    // Pass 2: Any other Windows `.exe` binary.
     for (name, url) in assets {
         let low = name.to_ascii_lowercase();
         if is_skip(&low) {
             continue;
         }
         if low.ends_with(".exe") {
+            return Some((name.clone(), url.clone()));
+        }
+    }
+    // Pass 3: Portable Windows `.zip` fallback.
+    for (name, url) in assets {
+        let low = name.to_ascii_lowercase();
+        if is_skip(&low) {
+            continue;
+        }
+        if (low.contains("windows") || low.contains("win64") || low.contains("win32"))
+            && low.ends_with(".zip")
+        {
             return Some((name.clone(), url.clone()));
         }
     }
@@ -405,9 +442,12 @@ fn verify_asset_sha256(
     Ok(())
 }
 
-/// Download, verify, and install a newer Exalted-UI release binary for the current OS.
+/// Download, verify, and install a newer Exalted-UI release binary or installer for Windows.
 #[cfg(target_os = "windows")]
 pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
     let safe_release_url = if is_trusted_release_page(&info.html_url) {
         info.html_url.as_str()
     } else {
@@ -428,7 +468,8 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
         info.asset_name.as_deref().unwrap_or("exalted-ui.exe"),
         "exalted-ui.exe",
     );
-    if safe_asset.to_ascii_lowercase().ends_with(".zip") {
+    let low_asset = safe_asset.to_ascii_lowercase();
+    if low_asset.ends_with(".zip") {
         let _ = open_url(safe_release_url);
         return Ok(format!(
             "Opened {} Windows ZIP release in browser — extract over your Exalted-UI folder to update!",
@@ -463,6 +504,41 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
     fs::write(&download_path, &bytes).map_err(|e| format!("Failed saving update file: {e}"))?;
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
+
+    if low_asset.contains("setup") || low_asset.contains("installer") {
+        let mut cmd = Command::new(&download_path);
+        cmd.args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+            "/SP-",
+        ]);
+        if let Some(parent) = current_exe.parent() {
+            if !parent.join("unins000.exe").exists() {
+                let probe = parent.join(".exalted-update-write-test");
+                if fs::write(&probe, b"ok").is_ok() {
+                    let _ = fs::remove_file(&probe);
+                    cmd.arg(format!("/DIR={}", parent.display()));
+                }
+            }
+        }
+        cmd.creation_flags(DETACHED_PROCESS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed launching update installer: {e}"))?;
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(650));
+            std::process::exit(0);
+        });
+        return Ok(format!(
+            "Installing Exalted-UI v{} — restarting automatically...",
+            info.version
+        ));
+    }
+
     let old_exe = current_exe.with_extension("old.exe");
     let _ = fs::remove_file(&old_exe);
     fs::rename(&current_exe, &old_exe)
@@ -473,8 +549,19 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
         return Err(format!("Failed installing updated executable: {e}"));
     }
     let _ = fs::remove_file(&download_path);
+    let relaunch_exe = current_exe.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(550));
+        let _ = Command::new(&relaunch_exe)
+            .creation_flags(DETACHED_PROCESS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        std::process::exit(0);
+    });
     Ok(format!(
-        "Installed Exalted-UI v{} — restart Exalted-UI to launch the new version!",
+        "Installed Exalted-UI v{} — restarting automatically...",
         info.version
     ))
 }
@@ -626,8 +713,20 @@ pub fn install_github_update(info: &UpdateReleaseInfo) -> std::result::Result<St
             info.version
         ))
     } else {
+        let relaunch_exe = current_exe.clone();
+        let relaunch_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(550));
+            let _ = Command::new(&relaunch_exe)
+                .args(&relaunch_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            std::process::exit(0);
+        });
         Ok(format!(
-            "Installed Exalted-UI v{} — restart Exalted-UI to launch the new version!",
+            "Installed Exalted-UI v{} — restarting automatically...",
             info.version
         ))
     }
@@ -935,6 +1034,24 @@ Note: ~price 5 exalted";
         assert_eq!(
             picked.map(|p| p.0).as_deref(),
             Some("exalted-ui-linux-x86_64.tar.gz")
+        );
+
+        let picked_win = pick_windows_release_asset(&[
+            ("Exalted-UI-windows-x86_64.zip".into(), "https://example.com/z".into()),
+            ("Exalted-UI-Setup-x86_64.exe.sha256".into(), "https://example.com/s".into()),
+            ("Exalted-UI-Setup-x86_64.exe".into(), "https://example.com/e".into()),
+        ]);
+        assert_eq!(
+            picked_win.map(|p| p.0).as_deref(),
+            Some("Exalted-UI-Setup-x86_64.exe")
+        );
+        let picked_win_zip = pick_windows_release_asset(&[
+            ("Exalted-UI-windows-x86_64.zip".into(), "https://example.com/z".into()),
+            ("exalted-ui-linux-x86_64.tar.gz".into(), "https://example.com/l".into()),
+        ]);
+        assert_eq!(
+            picked_win_zip.map(|p| p.0).as_deref(),
+            Some("Exalted-UI-windows-x86_64.zip")
         );
 
         // Security checks: untrusted URLs, userinfo spoofing, scheme validation, filename traversal

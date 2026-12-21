@@ -100,17 +100,35 @@ jobs:
             | xargs -I{} cp -u "{}" dist/Exalted-UI-windows-x86_64/
           ls -la dist/Exalted-UI-windows-x86_64/
 
-      - name: Compress portable Windows ZIP and checksum
+      - name: Build Windows .exe installer and portable ZIP with checksums
         shell: pwsh
         run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$version" "packaging\windows\exalted-ui.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed with exit code $LASTEXITCODE" }
+          Copy-Item "dist\Exalted-UI-Setup-x86_64.exe" "Exalted-UI-Setup-x86_64.exe" -Force
+          $setupHash = (Get-FileHash -Algorithm SHA256 -Path Exalted-UI-Setup-x86_64.exe).Hash.ToLower()
+          [System.IO.File]::WriteAllText("$PWD\Exalted-UI-Setup-x86_64.exe.sha256", "$setupHash  Exalted-UI-Setup-x86_64.exe`n")
+
           Compress-Archive -Path dist/Exalted-UI-windows-x86_64 -DestinationPath Exalted-UI-windows-x86_64.zip -Force
-          $hash = (Get-FileHash -Algorithm SHA256 -Path Exalted-UI-windows-x86_64.zip).Hash.ToLower()
-          [System.IO.File]::WriteAllText("$PWD\Exalted-UI-windows-x86_64.zip.sha256", "$hash  Exalted-UI-windows-x86_64.zip`n")
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path Exalted-UI-windows-x86_64.zip).Hash.ToLower()
+          [System.IO.File]::WriteAllText("$PWD\Exalted-UI-windows-x86_64.zip.sha256", "$zipHash  Exalted-UI-windows-x86_64.zip`n")
 
       - uses: actions/upload-artifact@v4
         with:
           name: Exalted-UI-windows-x86_64
           path: |
+            Exalted-UI-Setup-x86_64.exe
+            Exalted-UI-Setup-x86_64.exe.sha256
             Exalted-UI-windows-x86_64.zip
             Exalted-UI-windows-x86_64.zip.sha256
 

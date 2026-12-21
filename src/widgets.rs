@@ -75,6 +75,8 @@ pub struct WidgetsConfig {
     pub trade_whisper_enabled: bool,
     /// Appearance mode: `true` = Dark mode (default), `false` = Light mode
     pub dark_mode: bool,
+    /// Automatically check and install verified updates on startup (toggleable in Settings -> About)
+    pub auto_update_enabled: bool,
     /// Show clickable floating launcher bar at the top of PoE2 (no keyboard needed!)
     pub floating_tab_enabled: bool,
     /// When true, the minimized bar slides up leaving only a small clickable chevron sticking out
@@ -89,6 +91,8 @@ pub struct WidgetsConfig {
     /// Remembered minimized floating bar / pinned HUD screen position (draggable!)
     pub hud_pos_x: Option<i32>,
     pub hud_pos_y: Option<i32>,
+    /// Pinned HUD background transparency (0.20 = very transparent .. 1.00 = opaque)
+    pub hud_opacity: f64,
     /// Built-in PoE2 Campaign Rewards filter (0=All, 1=Act 1, 2=Act 2, 3=Act 3, 4=Act 4, 5=Interludes)
     pub sheet_act_filter: u8,
 
@@ -130,6 +134,7 @@ impl Default for WidgetsConfig {
             stash_scroll_enabled: true,
             trade_whisper_enabled: true,
             dark_mode: true,
+            auto_update_enabled: true,
             floating_tab_enabled: true,
             floating_bar_hidden: false,
             pinned_hud_collapsed: false,
@@ -139,6 +144,7 @@ impl Default for WidgetsConfig {
             window_pos_y: None,
             hud_pos_x: None,
             hud_pos_y: None,
+            hud_opacity: 0.92,
             sheet_act_filter: 0,
             xp_pinned: true,
             stopwatch_pinned: false,
@@ -224,6 +230,7 @@ pub fn load_widgets_config() -> WidgetsConfig {
     };
     cfg.window_width = cfg.window_width.clamp(680, 1280);
     cfg.window_height = cfg.window_height.clamp(480, 940);
+    cfg.hud_opacity = cfg.hud_opacity.clamp(0.20, 1.0);
     cfg.notepad_text = load_notes_from_drive(&cfg.notepad_text);
     let _ = save_widgets_config(&cfg);
     cfg

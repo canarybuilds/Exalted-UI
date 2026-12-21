@@ -1109,8 +1109,10 @@ mod windows_impl {
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_A, VK_C,
-        VK_CONTROL, VK_DELETE, VK_F, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_V,
+        GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_A, VK_C, VK_DELETE, VK_F,
+        VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RETURN, VK_RIGHT,
+        VK_RMENU, VK_RSHIFT, VK_V,
     };
 
     const CF_UNICODETEXT: u32 = 13;
@@ -1175,14 +1177,32 @@ mod windows_impl {
         Err(anyhow!("OpenClipboard failed on Windows"))
     }
 
+    fn vk_down(vk: u16) -> bool {
+        unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+    }
+
     fn send_vk(vk: u16, keyup: bool) {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
+        let is_ext = matches!(
+            vk,
+            v if v == VK_LEFT
+                || v == VK_RIGHT
+                || v == VK_HOME
+                || v == VK_DELETE
+                || v == VK_RCONTROL
+                || v == VK_RMENU
+        );
+        let mut flags = if keyup { KEYEVENTF_KEYUP } else { 0 };
+        if is_ext {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
         let inp = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
-                    dwFlags: if keyup { KEYEVENTF_KEYUP } else { 0 },
+                    wScan: scan,
+                    dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -1195,18 +1215,48 @@ mod windows_impl {
 
     fn tap_vk(vk: u16) {
         send_vk(vk, false);
-        thread::sleep(Duration::from_millis(12));
+        thread::sleep(Duration::from_millis(16));
         send_vk(vk, true);
     }
 
     fn send_ctrl_combo(vk: u16) {
-        send_vk(VK_CONTROL, false);
-        thread::sleep(Duration::from_millis(14));
+        send_vk(VK_LCONTROL, false);
+        thread::sleep(Duration::from_millis(16));
         send_vk(vk, false);
-        thread::sleep(Duration::from_millis(18));
+        thread::sleep(Duration::from_millis(22));
         send_vk(vk, true);
-        thread::sleep(Duration::from_millis(12));
-        send_vk(VK_CONTROL, true);
+        thread::sleep(Duration::from_millis(14));
+        send_vk(VK_LCONTROL, true);
+    }
+
+    /// Synthesize a reliable hardware-scancode `Ctrl + C` for Path of Exile 2 on Windows.
+    /// When the user is already holding `Ctrl` (e.g. during `Ctrl + D`), taps `C` without
+    /// breaking their held `Ctrl`; on retry (`force_fresh_ctrl`), sends a full `LCtrl + C`.
+    fn send_poe2_copy_ctrl_c(force_fresh_ctrl: bool) {
+        if vk_down(VK_LSHIFT) {
+            send_vk(VK_LSHIFT, true);
+        }
+        if vk_down(VK_RSHIFT) {
+            send_vk(VK_RSHIFT, true);
+        }
+        if force_fresh_ctrl {
+            if vk_down(VK_LMENU) {
+                send_vk(VK_LMENU, true);
+            }
+            if vk_down(VK_RMENU) {
+                send_vk(VK_RMENU, true);
+            }
+            send_ctrl_combo(VK_C);
+            return;
+        }
+        let user_held_ctrl = vk_down(VK_LCONTROL) || vk_down(VK_RCONTROL);
+        if user_held_ctrl {
+            send_vk(VK_C, false);
+            thread::sleep(Duration::from_millis(24));
+            send_vk(VK_C, true);
+        } else {
+            send_ctrl_combo(VK_C);
+        }
     }
 
     pub struct ClipboardHandle {
@@ -1247,18 +1297,25 @@ mod windows_impl {
                                     .unwrap_or(0);
                                 let sentinel = format!("__EXALTED_UI_FORCE_EMPTY_{ts}");
                                 let _ = write_windows_clipboard(&sentinel);
-                                thread::sleep(Duration::from_millis(18));
-                                send_ctrl_combo(VK_C);
+                                thread::sleep(Duration::from_millis(22));
+                                send_poe2_copy_ctrl_c(false);
 
-                                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                                let effective_timeout = timeout_ms.max(450);
+                                let deadline = Instant::now() + Duration::from_millis(effective_timeout);
+                                let retry_at = Instant::now() + Duration::from_millis(145);
+                                let mut retried = false;
                                 let mut found: Option<String> = None;
                                 while Instant::now() < deadline {
-                                    thread::sleep(Duration::from_millis(18));
+                                    thread::sleep(Duration::from_millis(16));
                                     if let Some(txt) = read_windows_clipboard_once() {
                                         if txt != sentinel && is_poe_clipboard_item(&txt) {
                                             found = Some(txt);
                                             break;
                                         }
+                                    }
+                                    if !retried && Instant::now() >= retry_at {
+                                        retried = true;
+                                        send_poe2_copy_ctrl_c(true);
                                     }
                                 }
                                 if let Some(orig) = prev {

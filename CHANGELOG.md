@@ -4,6 +4,23 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.2] - 2026-12-21
+
+### Added
+- **Windows `.exe` Installer (`Exalted-UI-Setup-x86_64.exe`):** Per-user Inno Setup installer (no admin prompt) with Start Menu & optional Desktop / auto-start shortcuts, uninstaller, and embedded multi-resolution golden Exalted-UI app icon.
+- **Automatic Verified Updates:** Silently checks GitHub Releases on startup, verifies SHA-256 checksums, installs updates in place, and relaunches automatically — enabled by default with a **✓ Auto-install updates** toggle in **Settings → About**.
+- **Online Only Filters & Status Indicators:** Green/gray Online/Offline indicators across Price Check, Market Results, and the Item Inspector, plus one-click **Online Only** filter toggles on both Price Check and Market Results.
+- **Pinned HUD Transparency Slider:** Smooth draggable opacity slider right on the HUD bar (20%–100%, saved across restarts).
+
+### Changed
+- **PoE2 Trade Style Single-Item Layout:** Moved single-item artwork in Price Check and Market Results to a tall uncropped frame on the left side of the properties and modifiers, below a full-width rarity banner.
+- **Minimalist Single-Line Pinned HUD:** Removed the `HUD ▴/▾` chevron menu from single-line indicator strips (Area / Level / XP / Runs); it now appears only when expandable Notes or Campaign Rewards panels are pinned.
+
+### Fixed
+- **Windows `Ctrl + D` Reliability:** Upgraded Windows hotkeys to an instant `WH_KEYBOARD_LL` hook with UIPI-safe fallback, accurate `POEWindowClass` game-window targeting, hardware-scancode `Ctrl + C` synthesis with retry, fast clipboard-first capture, automatic refocus from Exalted-UI, and a clear prompt if Path of Exile 2 is running elevated as Administrator.
+- **Windows Console, Native Fonts & Wiki Text:** Hid the background Windows CMD console window, mapped Linux fonts to native Windows `Segoe UI` and `Consolas`, and stripped inline MediaWiki hoverbox stat blobs from Info DB summaries.
+- **Missing Item Art:** Fixed canonical PoE2 item catalog lookup, static icon matching, MediaWiki MD5 URL decoding, parallel icon loading, and bounded LRU icon caching so item artwork loads reliably across all tabs.
+
 ## [0.0.1] - 2026-12-21
 
 ### Initial Open-Source Release

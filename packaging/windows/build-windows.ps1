@@ -43,3 +43,19 @@ if (Test-Path $Ldd) {
 $ZipPath = Join-Path $PSScriptRoot "..\..\dist\Exalted-UI-windows-x86_64.zip"
 Compress-Archive -Path $OutDir -DestinationPath $ZipPath -Force
 Write-Host "Done! Portable package ready at: $ZipPath" -ForegroundColor Green
+
+$Iscc = @(
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+    "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+    (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+
+if ($Iscc) {
+    $Version = (Select-String -Path (Join-Path $PSScriptRoot "..\..\Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+    $IssPath = Join-Path $PSScriptRoot "exalted-ui.iss"
+    & $Iscc "/DAppVersion=$Version" $IssPath
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed with exit code $LASTEXITCODE" }
+    Write-Host "Done! Windows installer ready at: dist\Exalted-UI-Setup-x86_64.exe" -ForegroundColor Green
+} else {
+    Write-Host "Note: Inno Setup 6 (ISCC.exe) not found; skipped .exe installer build." -ForegroundColor Yellow
+}

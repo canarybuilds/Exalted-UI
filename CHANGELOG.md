@@ -4,6 +4,11 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.4] - 2026-12-22
+
+### Added
+- **Custom Keyboard Shortcuts (`Settings → General`):** Click any of the 8 global shortcuts (**Price Check**, **Market Search**, **Item & Map Info**, **Open / Hide Menu**, **Gear Compare**, **Save Equipped**, **Run Start / Pause**, **End & Save Run**) to rebind live without restarting, press **Backspace**/**Delete** to unbind, or click **Reset Defaults**. Includes automatic conflict checks, safe-key guardrails, live hot-reload on both Windows and Linux, and dynamic shortcut hints across the UI.
+
 ## [0.0.3] - 2026-12-21
 
 ### Fixed

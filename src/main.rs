@@ -28,7 +28,7 @@ use clap::{Parser, Subcommand};
 use std::io::{self, BufRead};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -443,7 +443,14 @@ fn cmd_test_clipboard(cfg: &AppConfig, live_copy: bool) -> Result<()> {
 fn cmd_test_controller(cfg: &AppConfig, seconds: u64) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
-    spawn_input_listeners(tx, cfg.hold_ms, false, stop.clone())?;
+    spawn_input_listeners(
+        tx,
+        cfg.hold_ms,
+        false,
+        Arc::new(RwLock::new(crate::widgets::CustomHotkeys::default())),
+        Arc::new(AtomicBool::new(false)),
+        stop.clone(),
+    )?;
     println!(
         "Listening for Xbox controller Left Stick long-press ({}ms) for {}s...",
         cfg.hold_ms, seconds
@@ -688,18 +695,31 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
         "  Controller: Hold L3 {}ms Compare | LB+D-Pad Price/Info/Market/Run | LB+Menu Dashboard | LB+Back End Run | B hide",
         cfg.hold_ms
     );
+    let wcfg_init = load_widgets_config();
     if cfg.enable_keyboard_hotkeys {
-        println!("  Keyboard:   F9 Compare | F10 save | Ctrl+D Price | Ctrl+W Info/Waystone | Shift+Space Menu | Ctrl+S Market | F5/F6 Chat | F7/F8 Timer | Ctrl+Wheel Stash | Esc hide");
+        let hk = &wcfg_init.hotkeys;
+        println!(
+            "  Keyboard:   {} Compare | {} Save | {} Price | {} Info | {} Menu | {} Market | {}/{} Run | Ctrl+Wheel Stash | Esc hide",
+            hk.gear_compare.display_label(),
+            hk.save_equipped.display_label(),
+            hk.price_check.display_label(),
+            hk.item_info.display_label(),
+            hk.toggle_menu.display_label(),
+            hk.market_search.display_label(),
+            hk.run_toggle.display_label(),
+            hk.run_end.display_label(),
+        );
     }
     if load_api_key().is_none() {
         println!("  AI advisor: offline mode (deterministic gear comparison active; run `exalted-ui set-key` to enable optional AI advice)");
     }
 
-    let wcfg_init = load_widgets_config();
     let overlay = OverlayHandle::spawn(cfg.clone(), wcfg_init.dark_mode)?;
     let clipboard = ClipboardHandle::spawn()?;
     let mut stash_scroll_enabled = wcfg_init.stash_scroll_enabled;
     let mut trade_whisper_enabled = wcfg_init.trade_whisper_enabled;
+    let live_hotkeys = Arc::new(RwLock::new(wcfg_init.hotkeys.clone()));
+    let hotkey_recording = Arc::new(AtomicBool::new(false));
 
     let (ev_tx, ev_rx) = mpsc::channel::<DaemonEvent>();
     let (inp_tx, inp_rx) = mpsc::channel::<TriggerEvent>();
@@ -751,7 +771,14 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
         })?;
 
     let stop = Arc::new(AtomicBool::new(false));
-    spawn_input_listeners(inp_tx, cfg.hold_ms, cfg.enable_keyboard_hotkeys, stop.clone())?;
+    spawn_input_listeners(
+        inp_tx,
+        cfg.hold_ms,
+        cfg.enable_keyboard_hotkeys,
+        live_hotkeys.clone(),
+        hotkey_recording.clone(),
+        stop.clone(),
+    )?;
 
     let mut tracker = ClientLogTracker::new(&cfg);
     let llm = MercuryClient::new(&cfg, &profile);
@@ -873,6 +900,14 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                         DashboardEffect::ThemeModeChanged(dark) => {
                             overlay.send(OverlayCommand::SetDarkMode(dark));
                             trade_overlay.send(TradeOverlayCommand::SetDarkMode(dark));
+                        }
+                        DashboardEffect::HotkeysChanged(hk) => {
+                            if let Ok(mut guard) = live_hotkeys.write() {
+                                *guard = *hk;
+                            }
+                        }
+                        DashboardEffect::HotkeyRecording(active) => {
+                            hotkey_recording.store(active, Ordering::Relaxed);
                         }
                         DashboardEffect::FocusGameWindow => {}
                     }

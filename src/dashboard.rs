@@ -65,8 +65,9 @@ use crate::trade::{
 };
 use crate::widgets::{
     calc_xp_penalty, load_cheat_sheet_images, load_notes_from_drive, load_widgets_config,
-    notes_display_path, save_notes_to_drive, save_widgets_config, CheatSheetImage,
-    InfoDbHistoryEntry, ItemHistoryEntry, SavedMarketSearch, WidgetsConfig, POE2_ACT_REWARDS,
+    notes_display_path, save_notes_to_drive, save_widgets_config, CheatSheetImage, CustomHotkeys,
+    HotkeyAction, InfoDbHistoryEntry, ItemHistoryEntry, KeyBinding, SavedMarketSearch,
+    WidgetsConfig, POE2_ACT_REWARDS,
 };
 use crate::wiki_db::{
     InfoDbFilter, SourceCategory, WikiDbClient, WikiDbEntry, WikiDbSearchResult,
@@ -517,6 +518,8 @@ pub enum DashboardEffect {
     StashScrollToggle(bool),
     TradeWhisperToggle(bool),
     ThemeModeChanged(bool),
+    HotkeysChanged(Box<CustomHotkeys>),
+    HotkeyRecording(bool),
     FocusGameWindow,
 }
 
@@ -832,6 +835,8 @@ enum UiAction {
     CheckForUpdates,
     InstallUpdate,
     ToggleAutoUpdate,
+    StartRecordHotkey(HotkeyAction),
+    ResetHotkeys,
     CycleLeague,
     ToggleCoreCurrency,
     ToggleStashScroll,
@@ -918,6 +923,7 @@ pub struct DashboardState {
     pub cursor_visible: bool,
     pub guide_subtab: GuideSubTab,
     pub settings_subtab: SettingsSubTab,
+    pub recording_hotkey: Option<HotkeyAction>,
     pub update_status: UpdateCheckStatus,
     pub sheets: Vec<CheatSheetImage>,
     pub active_sheet_idx: usize,
@@ -1010,6 +1016,7 @@ impl DashboardState {
             cursor_visible: true,
             guide_subtab: GuideSubTab::CampaignRewards,
             settings_subtab: SettingsSubTab::General,
+            recording_hotkey: None,
             update_status: UpdateCheckStatus::Idle,
             sheets,
             active_sheet_idx: 0,
@@ -2777,6 +2784,10 @@ impl DashboardRuntime {
     }
 
     fn on_focus_out(&mut self) {
+        if self.state.recording_hotkey.is_some() {
+            self.cancel_hotkey_recording(false);
+            self.dirty = true;
+        }
         if self.state.text_focus != TextFocus::None {
             if self.state.text_focus == TextFocus::Notepad {
                 let _ = save_widgets_config(&self.state.widgets);
@@ -2784,6 +2795,68 @@ impl DashboardRuntime {
             self.state.text_focus = TextFocus::None;
             self.dirty = true;
         }
+    }
+
+    fn cancel_hotkey_recording(&mut self, show_msg: bool) {
+        if self.state.recording_hotkey.take().is_some() {
+            let _ = self.effect_tx.send(DashboardEffect::HotkeyRecording(false));
+            if show_msg {
+                self.state.status_banner = Some("Shortcut recording cancelled".to_string());
+            }
+        }
+    }
+
+    fn commit_recorded_hotkey(
+        &mut self,
+        action: HotkeyAction,
+        (ctrl, alt, shift): (bool, bool, bool),
+        key: Option<&str>,
+        is_escape: bool,
+        is_clear: bool,
+    ) {
+        if is_escape {
+            self.cancel_hotkey_recording(true);
+            return;
+        }
+        if is_clear && !ctrl && !alt && !shift {
+            self.state.widgets.hotkeys.set(action, KeyBinding::disabled());
+            let _ = save_widgets_config(&self.state.widgets);
+            let _ = self.effect_tx.send(DashboardEffect::HotkeysChanged(Box::new(
+                self.state.widgets.hotkeys.clone(),
+            )));
+            self.state.recording_hotkey = None;
+            let _ = self.effect_tx.send(DashboardEffect::HotkeyRecording(false));
+            self.state.status_banner = Some(format!("{} shortcut unbound", action.label()));
+            return;
+        }
+        let Some(key_name) = key else {
+            return;
+        };
+        let candidate = KeyBinding::new(ctrl, alt, shift, key_name);
+        if !candidate.is_safe_global_hotkey() {
+            self.state.status_banner = Some(
+                "Use Ctrl, Alt, or a Function key (F1–F12) so it won't interfere with typing"
+                    .to_string(),
+            );
+            return;
+        }
+        if let Some(conflict) = self.state.widgets.hotkeys.find_conflict(action, &candidate) {
+            self.state.status_banner = Some(format!(
+                "{} is already assigned to {} — pick another key or unbind it first",
+                candidate.display_label(),
+                conflict.label()
+            ));
+            return;
+        }
+        let label = candidate.display_label();
+        self.state.widgets.hotkeys.set(action, candidate);
+        let _ = save_widgets_config(&self.state.widgets);
+        let _ = self.effect_tx.send(DashboardEffect::HotkeysChanged(Box::new(
+            self.state.widgets.hotkeys.clone(),
+        )));
+        self.state.recording_hotkey = None;
+        let _ = self.effect_tx.send(DashboardEffect::HotkeyRecording(false));
+        self.state.status_banner = Some(format!("{} bound to {label}", action.label()));
     }
 
     fn on_mouse_move(&mut self, event_x: i32, event_y: i32, root_x: i32, root_y: i32) {
@@ -3253,6 +3326,9 @@ impl DashboardRuntime {
                 self.last_title_click = Some(now);
                 self.drag_offset = Some((event_x, event_y));
             }
+        } else if self.state.recording_hotkey.is_some() {
+            self.cancel_hotkey_recording(true);
+            self.dirty = true;
         } else if self.state.slot_picker_idx.is_some() {
             self.state.slot_picker_idx = None;
             self.state.slot_picker_query.clear();
@@ -3294,7 +3370,29 @@ impl DashboardRuntime {
                 root_x,
                 root_y,
             } if can_interact => self.on_left_mouse_down(x, y, root_x, root_y),
-            Win32Event::KeySym { keysym, shift } if self.state.interactive => {
+            Win32Event::RawKeyDown {
+                vk,
+                ctrl,
+                alt,
+                shift,
+            } if self.state.interactive && self.state.recording_hotkey.is_some() => {
+                if let Some(action) = self.state.recording_hotkey {
+                    let is_esc = vk == 0x1B;
+                    let is_clear = vk == 0x08 || vk == 0x2E;
+                    let key_name = crate::input::win_vk_to_key_name(vk);
+                    self.commit_recorded_hotkey(
+                        action,
+                        (ctrl, alt, shift),
+                        key_name,
+                        is_esc,
+                        is_clear,
+                    );
+                    self.dirty = true;
+                }
+            }
+            Win32Event::KeySym { keysym, shift }
+                if self.state.interactive && self.state.recording_hotkey.is_none() =>
+            {
                 self.handle_keypress(keysym, shift);
                 self.dirty = true;
             }
@@ -3320,14 +3418,30 @@ impl DashboardRuntime {
                 self.on_left_mouse_down(b.event_x as i32, b.event_y as i32, b.root_x as i32, b.root_y as i32);
             }
             Event::KeyPress(k) if self.state.interactive => {
-                let shift = (u16::from(k.state) & 1) != 0;
+                let st = u16::from(k.state);
+                let shift = (st & 1) != 0;
+                let ctrl = (st & 4) != 0;
+                let alt = (st & 8) != 0;
                 if let Some(&(sym_plain, sym_shift)) = self.keymap.get(&k.detail) {
-                    let sym = if shift && sym_shift != 0 {
-                        sym_shift
+                    if let Some(action) = self.state.recording_hotkey {
+                        let is_esc = sym_plain == 0xff1b;
+                        let is_clear = sym_plain == 0xff08 || sym_plain == 0xffff;
+                        let key_name = x11_keysym_to_key_name(sym_plain);
+                        self.commit_recorded_hotkey(
+                            action,
+                            (ctrl, alt, shift),
+                            key_name,
+                            is_esc,
+                            is_clear,
+                        );
                     } else {
-                        sym_plain
-                    };
-                    self.handle_keypress(sym, shift);
+                        let sym = if shift && sym_shift != 0 {
+                            sym_shift
+                        } else {
+                            sym_plain
+                        };
+                        self.handle_keypress(sym, shift);
+                    }
                     self.dirty = true;
                 }
             }
@@ -3528,6 +3642,11 @@ impl DashboardRuntime {
 
     fn execute_action(&mut self, action: UiAction) {
         self.state.status_banner = None;
+        if !matches!(action, UiAction::StartRecordHotkey(_))
+            && self.state.recording_hotkey.is_some()
+        {
+            self.cancel_hotkey_recording(false);
+        }
         match action {
             UiAction::CloseInteractive => {
                 self.state.interactive = false;
@@ -4518,6 +4637,30 @@ impl DashboardRuntime {
                 } else {
                     "Auto-install updates disabled (manual install only)".to_string()
                 });
+            }
+            UiAction::StartRecordHotkey(hk_action) => {
+                if self.state.recording_hotkey == Some(hk_action) {
+                    self.cancel_hotkey_recording(true);
+                } else {
+                    self.state.text_focus = TextFocus::None;
+                    self.state.recording_hotkey = Some(hk_action);
+                    let _ = self.effect_tx.send(DashboardEffect::HotkeyRecording(true));
+                    self.grab_keyboard_focus();
+                    self.state.status_banner = Some(format!(
+                        "Press new shortcut for {} (Esc cancels · Backspace unbinds)",
+                        hk_action.label()
+                    ));
+                }
+            }
+            UiAction::ResetHotkeys => {
+                self.cancel_hotkey_recording(false);
+                self.state.widgets.hotkeys = CustomHotkeys::default();
+                let _ = save_widgets_config(&self.state.widgets);
+                let _ = self.effect_tx.send(DashboardEffect::HotkeysChanged(Box::new(
+                    self.state.widgets.hotkeys.clone(),
+                )));
+                self.state.status_banner =
+                    Some("Keyboard shortcuts reset to defaults".to_string());
             }
             UiAction::InstallUpdate => {
                 match self.state.update_status.clone() {
@@ -5654,13 +5797,19 @@ fn render_interactive_dashboard_into(
                 && matches!(h.action, UiAction::StashSearch(_))
         })
     });
+    let default_foot = format!(
+        "{} Price · {} Info · {} Market · T Theme · Drag corner to resize",
+        state.widgets.hotkeys.price_check.display_label(),
+        state.widgets.hotkeys.item_info.display_label(),
+        state.widgets.hotkeys.market_search.display_label(),
+    );
     let foot = if hovering_stash {
         "Requires Stash open in Path of Exile 2 — focuses Stash filter (Ctrl+F) and highlights matching items"
     } else {
         state
             .status_banner
             .as_deref()
-            .unwrap_or("Ctrl+D Price · Ctrl+W Info · Ctrl+S Market · T Theme · Drag corner to resize")
+            .unwrap_or(&default_foot)
     };
     draw_text_exact(
         &cr,
@@ -5893,12 +6042,16 @@ fn render_tab_price_check(
     h: f64,
 ) -> Result<()> {
     let Some(ref pc) = state.price_check else {
+        let price_key = state.widgets.hotkeys.price_check.display_label();
+        let hint = format!(
+            "Hover any item in Path of Exile 2 and press {price_key} to price check, or click a recent item below."
+        );
         return render_item_history_card(
             cr,
             hitboxes,
             state,
             "Recent Price Checks",
-            "Hover any item in Path of Exile 2 and press Ctrl + D to price check, or click a recent item below.",
+            &hint,
             &state.widgets.price_history,
             state.price_history_scroll,
             x,
@@ -13309,70 +13462,123 @@ fn render_tab_settings(
         );
     }
 
-    // ── CARD 2: Shortcuts (Clean 2-column keycap grid — scannable in 1 second) ──
-    let hy = body_y + pref_h + 12.0;
-    let hh = (body_y + body_h - hy - 2.0).max(162.0);
+    // ── CARD 2: Customizable Keyboard Shortcuts (click any keycap to rebind live!) ──
+    let hy = body_y + pref_h + 10.0;
+    let hh = (body_y + body_h - hy - 2.0).max(182.0);
     draw_card_surface(cr, x, hy, w, hh, pal.surface, pal.line, 3.0)?;
     draw_text_exact(
         cr,
         x + pad,
-        hy + 13.0,
-        "Shortcuts",
+        hy + 12.0,
+        "Keyboard Shortcuts",
         "Cantarell Bold 9.4",
         pal.ink,
-        200,
+        160,
+    );
+    draw_text_single_line(
+        cr,
+        x + pad + 148.0,
+        hy + 13.5,
+        (inner_w - 260.0).max(120.0),
+        if state.recording_hotkey.is_some() {
+            "Press new key combo (Esc cancel · Backspace unbind)"
+        } else {
+            "Click any key to rebind · Backspace to unbind"
+        },
+        "Cantarell 7.8",
+        if state.recording_hotkey.is_some() {
+            pal.accent_strong
+        } else {
+            pal.ink_3
+        },
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - pad - 96.0,
+        hy + 9.0,
+        96.0,
+        22.0,
+        "Reset Defaults",
+        ButtonTone::Neutral,
+        UiAction::ResetHotkeys,
     );
 
-    let shortcuts: [(&str, &str); 6] = [
-        ("Ctrl+D · LB+↑", "Price Check"),
-        ("Ctrl+S · LB+↓", "Market Search"),
-        ("Ctrl+W · LB+→", "Item & Map Info"),
-        ("Shift+Spc · LB+Menu", "Open / Hide Menu"),
-        ("F9 · Hold L3", "Gear Compare"),
-        ("F7/F8 · LB+←/Back", "Run Start / End"),
-    ];
-    let keycap_w = 152.0;
+    let keycap_w = 116.0;
     let keycap_h = 24.0;
     let keycap_bg = if pal.is_dark() { pal.bg } else { pal.surface_subtle };
-    for (idx, (key, desc)) in shortcuts.into_iter().enumerate() {
+    for (idx, action) in HotkeyAction::ALL.into_iter().enumerate() {
         let col = idx % 2;
         let row = idx / 2;
         let sx = if col == 0 { c1_x } else { c2_x };
-        let sy = hy + 42.0 + row as f64 * 34.0;
-        if sy + keycap_h > hy + hh - 26.0 {
+        let sy = hy + 38.0 + row as f64 * 29.0;
+        if sy + keycap_h > hy + hh - 20.0 {
             break;
         }
-        draw_card_surface(cr, sx, sy, keycap_w, keycap_h, keycap_bg, pal.line_2, 3.0)?;
+        let binding = state.widgets.hotkeys.get(action);
+        let is_rec = state.recording_hotkey == Some(action);
+        let is_hov = state.hover_pos.is_some_and(|(mx, my)| {
+            mx >= sx && mx <= sx + keycap_w && my >= sy && my <= sy + keycap_h
+        });
+        let (bg, bd, kcol) = if is_rec {
+            (pal.accent, pal.accent_line, pal.cta_ink)
+        } else if is_hov {
+            (pal.hover, pal.line_hover, pal.ink)
+        } else if binding.is_unbound() {
+            (keycap_bg, pal.line, pal.ink_3)
+        } else {
+            (
+                keycap_bg,
+                pal.line_2,
+                if pal.is_dark() { pal.warn } else { pal.ink },
+            )
+        };
+        draw_card_surface(cr, sx, sy, keycap_w, keycap_h, bg, bd, 3.0)?;
+        let key_txt = if is_rec {
+            "Press keys...".to_string()
+        } else {
+            binding.display_label()
+        };
         let klay = pangocairo::functions::create_layout(cr);
-        klay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.5")));
-        klay.set_text(key);
+        klay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.6")));
+        klay.set_width(((keycap_w - 8.0) as i32) * pango::SCALE);
+        klay.set_ellipsize(pango::EllipsizeMode::End);
+        klay.set_text(&key_txt);
         let (kw, kh) = klay.pixel_size();
         cr.move_to(
-            sx + (keycap_w - kw as f64) / 2.0,
+            sx + ((keycap_w - kw as f64) / 2.0).max(4.0),
             sy + (keycap_h - kh as f64) / 2.0,
         );
-        let kcol = if pal.is_dark() { pal.warn } else { pal.ink };
         cr.set_source_rgba(kcol.0, kcol.1, kcol.2, 1.0);
         pangocairo::functions::show_layout(cr, &klay);
+
+        hitboxes.push(HitBox {
+            x: sx,
+            y: sy,
+            w: keycap_w,
+            h: keycap_h,
+            action: UiAction::StartRecordHotkey(action),
+        });
 
         draw_text_single_line(
             cr,
             sx + keycap_w + 10.0,
             sy + 4.5,
             (col_w - keycap_w - 12.0).max(80.0),
-            desc,
-            "Cantarell 8.5",
-            pal.ink_2,
+            action.label(),
+            "Cantarell 8.4",
+            if is_rec { pal.ink } else { pal.ink_2 },
         );
     }
 
     draw_text_single_line(
         cr,
         x + pad,
-        hy + hh - 24.0,
+        hy + hh - 21.0,
         inner_w,
-        "Controller: LB+Hold L3 Save Gear · RB+Hold L3 Price Check · B Hide · Drag edges to resize",
-        "Cantarell 8.0",
+        "Controller: LB+D-Pad Price/Info/Market/Run · LB+Menu Dashboard · Hold L3 Compare · B Hide",
+        "Cantarell 7.8",
         pal.ink_3,
     );
 
@@ -13919,6 +14125,79 @@ fn find_argb_visual(conn: &RustConnection, screen_num: usize) -> Option<Visualid
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn x11_keysym_to_key_name(sym: u32) -> Option<&'static str> {
+    Some(match sym {
+        0x0061 | 0x0041 => "A",
+        0x0062 | 0x0042 => "B",
+        0x0063 | 0x0043 => "C",
+        0x0064 | 0x0044 => "D",
+        0x0065 | 0x0045 => "E",
+        0x0066 | 0x0046 => "F",
+        0x0067 | 0x0047 => "G",
+        0x0068 | 0x0048 => "H",
+        0x0069 | 0x0049 => "I",
+        0x006a | 0x004a => "J",
+        0x006b | 0x004b => "K",
+        0x006c | 0x004c => "L",
+        0x006d | 0x004d => "M",
+        0x006e | 0x004e => "N",
+        0x006f | 0x004f => "O",
+        0x0070 | 0x0050 => "P",
+        0x0071 | 0x0051 => "Q",
+        0x0072 | 0x0052 => "R",
+        0x0073 | 0x0053 => "S",
+        0x0074 | 0x0054 => "T",
+        0x0075 | 0x0055 => "U",
+        0x0076 | 0x0056 => "V",
+        0x0077 | 0x0057 => "W",
+        0x0078 | 0x0058 => "X",
+        0x0079 | 0x0059 => "Y",
+        0x007a | 0x005a => "Z",
+        0x0030 => "0",
+        0x0031 => "1",
+        0x0032 => "2",
+        0x0033 => "3",
+        0x0034 => "4",
+        0x0035 => "5",
+        0x0036 => "6",
+        0x0037 => "7",
+        0x0038 => "8",
+        0x0039 => "9",
+        0xffbe => "F1",
+        0xffbf => "F2",
+        0xffc0 => "F3",
+        0xffc1 => "F4",
+        0xffc2 => "F5",
+        0xffc3 => "F6",
+        0xffc4 => "F7",
+        0xffc5 => "F8",
+        0xffc6 => "F9",
+        0xffc7 => "F10",
+        0xffc8 => "F11",
+        0xffc9 => "F12",
+        0x0020 => "Space",
+        0xff09 | 0xfe20 => "Tab",
+        0x0060 | 0x007e => "Backtick",
+        0x002d | 0x005f => "Minus",
+        0x003d | 0x002b => "Equal",
+        0x005b | 0x007b => "BracketLeft",
+        0x005d | 0x007d => "BracketRight",
+        0x003b | 0x003a => "Semicolon",
+        0x0027 | 0x0022 => "Quote",
+        0x002c | 0x003c => "Comma",
+        0x002e | 0x003e => "Period",
+        0x002f | 0x003f => "Slash",
+        0x005c | 0x007c => "Backslash",
+        0xff63 => "Insert",
+        0xff50 => "Home",
+        0xff57 => "End",
+        0xff55 => "PageUp",
+        0xff56 => "PageDown",
+        _ => return None,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -14562,8 +14841,19 @@ mod tests {
                 state.widgets.stopwatch_pinned = false;
                 state.widgets.image_strip_pinned = false;
 
-                // 6) Settings -> About & Updates (Idle + Update Available states!)
+                // 6) Settings -> General (custom keyboard shortcuts) & About & Updates
                 state.tab = DashboardTab::Settings;
+                state.settings_subtab = SettingsSubTab::General;
+                let (_, hbs_gen) = render_interactive_dashboard(&state, 0.93).unwrap();
+                assert!(hbs_gen.iter().any(|h| matches!(h.action, UiAction::ResetHotkeys)));
+                for act in HotkeyAction::ALL {
+                    assert!(
+                        hbs_gen
+                            .iter()
+                            .any(|h| matches!(h.action, UiAction::StartRecordHotkey(a) if a == act)),
+                        "missing hotkey button for {act:?}"
+                    );
+                }
                 state.settings_subtab = SettingsSubTab::About;
                 state.update_status = UpdateCheckStatus::Idle;
                 let (s_ab_idle, hbs_ab) = render_interactive_dashboard(&state, 0.93).unwrap();

@@ -25,8 +25,8 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, PROCESS_QUERY_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE,
-    VK_RETURN, VK_SHIFT, VK_TAB,
+    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
+    VK_ESCAPE, VK_F4, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -37,8 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MSG, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
     WM_APP, WM_CHAR, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -60,6 +60,7 @@ pub enum Win32Event {
     MouseLeave,
     MouseWheel { delta: i16, x: i32, y: i32 },
     KeySym { keysym: u32, shift: bool },
+    RawKeyDown { vk: u16, ctrl: bool, alt: bool, shift: bool },
     FocusOut,
     Paint,
 }
@@ -167,6 +168,14 @@ fn hiword_i16(v: isize) -> i32 {
 
 fn is_shift_down() -> bool {
     unsafe { (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 }
+}
+
+fn is_ctrl_down() -> bool {
+    unsafe { (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 }
+}
+
+fn is_alt_down() -> bool {
+    unsafe { (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 }
 }
 
 fn cursor_root_xy() -> (i32, i32) {
@@ -287,25 +296,36 @@ unsafe extern "system" fn overlay_wnd_proc(
             );
             return 0;
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam as u16;
-            let keysym = match vk {
-                v if v == VK_ESCAPE => Some(0xff1bu32),
-                v if v == VK_BACK => Some(0xff08u32),
-                v if v == VK_RETURN => Some(0xff0du32),
-                v if v == VK_TAB => Some(0xff09u32),
-                _ => None,
-            };
-            if let Some(ks) = keysym {
-                push_win32_event(
-                    hwnd,
-                    Win32Event::KeySym {
-                        keysym: ks,
-                        shift: is_shift_down(),
-                    },
-                );
+            let ctrl = is_ctrl_down();
+            let alt = is_alt_down() || msg == WM_SYSKEYDOWN;
+            let shift = is_shift_down();
+            push_win32_event(
+                hwnd,
+                Win32Event::RawKeyDown {
+                    vk,
+                    ctrl,
+                    alt,
+                    shift,
+                },
+            );
+            if msg == WM_KEYDOWN {
+                let keysym = match vk {
+                    v if v == VK_ESCAPE => Some(0xff1bu32),
+                    v if v == VK_BACK => Some(0xff08u32),
+                    v if v == VK_RETURN => Some(0xff0du32),
+                    v if v == VK_TAB => Some(0xff09u32),
+                    _ => None,
+                };
+                if let Some(ks) = keysym {
+                    push_win32_event(hwnd, Win32Event::KeySym { keysym: ks, shift });
+                }
+                return 0;
+            } else if vk != VK_F4 {
+                // Suppress Windows system-menu beep when recording Alt+<key> shortcuts.
+                return 0;
             }
-            return 0;
         }
         WM_CHAR => {
             let ch = wparam as u32;

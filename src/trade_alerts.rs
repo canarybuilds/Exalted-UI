@@ -4259,6 +4259,7 @@ mod windows_trade_overlay {
                         Win32Event::KeySym { keysym, .. } => {
                             self.handle_keypress(did, keysym);
                         }
+                        Win32Event::RawKeyDown { .. } => {}
                     }
                 }
 

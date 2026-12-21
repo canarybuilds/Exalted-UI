@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
 use std::thread;
@@ -21,6 +21,8 @@ use std::time::Duration;
 use x11rb::protocol::xproto::ConnectionExt as _;
 #[cfg(target_os = "linux")]
 use x11rb::rust_connection::RustConnection;
+
+use crate::widgets::{CustomHotkeys, HotkeyAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerEvent {
@@ -67,6 +69,167 @@ pub fn map_lb_gamepad_chord(key: GamepadChordKey) -> TriggerEvent {
         GamepadChordKey::Start => TriggerEvent::ToggleDashboard,
         GamepadChordKey::Select => TriggerEvent::StopwatchReset,
     }
+}
+
+pub fn trigger_for_hotkey_action(action: HotkeyAction) -> TriggerEvent {
+    match action {
+        HotkeyAction::PriceCheck => TriggerEvent::PriceCheck { locked: false },
+        HotkeyAction::MarketSearch => TriggerEvent::OpenItemSearch,
+        HotkeyAction::ItemInfo => TriggerEvent::ItemInfoCheck,
+        HotkeyAction::ToggleMenu => TriggerEvent::ToggleDashboard,
+        HotkeyAction::GearCompare => TriggerEvent::InspectItem,
+        HotkeyAction::SaveEquipped => TriggerEvent::SaveEquipped,
+        HotkeyAction::RunToggle => TriggerEvent::StopwatchToggle,
+        HotkeyAction::RunEnd => TriggerEvent::StopwatchReset,
+    }
+}
+
+/// Convert a standard Windows Virtual-Key code into a canonical cross-platform key name.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn win_vk_to_key_name(vk: u16) -> Option<&'static str> {
+    Some(match vk {
+        0x41 => "A",
+        0x42 => "B",
+        0x43 => "C",
+        0x44 => "D",
+        0x45 => "E",
+        0x46 => "F",
+        0x47 => "G",
+        0x48 => "H",
+        0x49 => "I",
+        0x4A => "J",
+        0x4B => "K",
+        0x4C => "L",
+        0x4D => "M",
+        0x4E => "N",
+        0x4F => "O",
+        0x50 => "P",
+        0x51 => "Q",
+        0x52 => "R",
+        0x53 => "S",
+        0x54 => "T",
+        0x55 => "U",
+        0x56 => "V",
+        0x57 => "W",
+        0x58 => "X",
+        0x59 => "Y",
+        0x5A => "Z",
+        0x30 => "0",
+        0x31 => "1",
+        0x32 => "2",
+        0x33 => "3",
+        0x34 => "4",
+        0x35 => "5",
+        0x36 => "6",
+        0x37 => "7",
+        0x38 => "8",
+        0x39 => "9",
+        0x70 => "F1",
+        0x71 => "F2",
+        0x72 => "F3",
+        0x73 => "F4",
+        0x74 => "F5",
+        0x75 => "F6",
+        0x76 => "F7",
+        0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
+        0x7A => "F11",
+        0x7B => "F12",
+        0x20 => "Space",
+        0x09 => "Tab",
+        0xC0 => "Backtick",
+        0xBD => "Minus",
+        0xBB => "Equal",
+        0xDB => "BracketLeft",
+        0xDD => "BracketRight",
+        0xBA => "Semicolon",
+        0xDE => "Quote",
+        0xBC => "Comma",
+        0xBE => "Period",
+        0xBF => "Slash",
+        0xDC => "Backslash",
+        0x2D => "Insert",
+        0x24 => "Home",
+        0x23 => "End",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        _ => return None,
+    })
+}
+
+/// Convert a canonical key name back into a Windows Virtual-Key code (for UIPI-tolerant polling).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn key_name_to_win_vk(name: &str) -> Option<u16> {
+    Some(match name.to_ascii_uppercase().as_str() {
+        "A" => 0x41,
+        "B" => 0x42,
+        "C" => 0x43,
+        "D" => 0x44,
+        "E" => 0x45,
+        "F" => 0x46,
+        "G" => 0x47,
+        "H" => 0x48,
+        "I" => 0x49,
+        "J" => 0x4A,
+        "K" => 0x4B,
+        "L" => 0x4C,
+        "M" => 0x4D,
+        "N" => 0x4E,
+        "O" => 0x4F,
+        "P" => 0x50,
+        "Q" => 0x51,
+        "R" => 0x52,
+        "S" => 0x53,
+        "T" => 0x54,
+        "U" => 0x55,
+        "V" => 0x56,
+        "W" => 0x57,
+        "X" => 0x58,
+        "Y" => 0x59,
+        "Z" => 0x5A,
+        "0" => 0x30,
+        "1" => 0x31,
+        "2" => 0x32,
+        "3" => 0x33,
+        "4" => 0x34,
+        "5" => 0x35,
+        "6" => 0x36,
+        "7" => 0x37,
+        "8" => 0x38,
+        "9" => 0x39,
+        "F1" => 0x70,
+        "F2" => 0x71,
+        "F3" => 0x72,
+        "F4" => 0x73,
+        "F5" => 0x74,
+        "F6" => 0x75,
+        "F7" => 0x76,
+        "F8" => 0x77,
+        "F9" => 0x78,
+        "F10" => 0x79,
+        "F11" => 0x7A,
+        "F12" => 0x7B,
+        "SPACE" => 0x20,
+        "TAB" => 0x09,
+        "BACKTICK" => 0xC0,
+        "MINUS" => 0xBD,
+        "EQUAL" => 0xBB,
+        "BRACKETLEFT" => 0xDB,
+        "BRACKETRIGHT" => 0xDD,
+        "SEMICOLON" => 0xBA,
+        "QUOTE" => 0xDE,
+        "COMMA" => 0xBC,
+        "PERIOD" => 0xBE,
+        "SLASH" => 0xBF,
+        "BACKSLASH" => 0xDC,
+        "INSERT" => 0x2D,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        "PAGEUP" => 0x21,
+        "PAGEDOWN" => 0x22,
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +523,8 @@ pub fn spawn_input_listeners(
     tx: Sender<TriggerEvent>,
     hold_ms: u64,
     enable_keyboard_hotkeys: bool,
+    hotkeys: Arc<RwLock<CustomHotkeys>>,
+    recording_hotkey: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let tx_pad = tx.clone();
@@ -396,6 +561,8 @@ pub fn spawn_input_listeners(
                             let tx_kb = tx_sup.clone();
                             let stop_kb = stop_sup.clone();
                             let mods_kb = mods.clone();
+                            let hotkeys_kb = hotkeys.clone();
+                            let rec_kb = recording_hotkey.clone();
                             let active_kb = active_keyboards.clone();
                             let path = kb.path.clone();
                             let name = kb.name.clone();
@@ -410,7 +577,16 @@ pub fn spawn_input_listeners(
                                     name.chars().take(12).collect::<String>()
                                 ))
                                 .spawn(move || {
-                                    keyboard_loop(dev_id, &path, &name, tx_kb, mods_kb, stop_kb);
+                                    keyboard_loop(
+                                        dev_id,
+                                        &path,
+                                        &name,
+                                        tx_kb,
+                                        mods_kb,
+                                        hotkeys_kb,
+                                        rec_kb,
+                                        stop_kb,
+                                    );
                                     if let Ok(mut set) = active_kb.lock() {
                                         set.remove(&path);
                                     }
@@ -615,12 +791,87 @@ fn gamepad_loop(tx: Sender<TriggerEvent>, hold_ms: u64, stop: Arc<AtomicBool>) {
     }
 }
 
+fn evdev_key_to_name(key: Key) -> Option<&'static str> {
+    Some(match key {
+        Key::KEY_A => "A",
+        Key::KEY_B => "B",
+        Key::KEY_C => "C",
+        Key::KEY_D => "D",
+        Key::KEY_E => "E",
+        Key::KEY_F => "F",
+        Key::KEY_G => "G",
+        Key::KEY_H => "H",
+        Key::KEY_I => "I",
+        Key::KEY_J => "J",
+        Key::KEY_K => "K",
+        Key::KEY_L => "L",
+        Key::KEY_M => "M",
+        Key::KEY_N => "N",
+        Key::KEY_O => "O",
+        Key::KEY_P => "P",
+        Key::KEY_Q => "Q",
+        Key::KEY_R => "R",
+        Key::KEY_S => "S",
+        Key::KEY_T => "T",
+        Key::KEY_U => "U",
+        Key::KEY_V => "V",
+        Key::KEY_W => "W",
+        Key::KEY_X => "X",
+        Key::KEY_Y => "Y",
+        Key::KEY_Z => "Z",
+        Key::KEY_0 => "0",
+        Key::KEY_1 => "1",
+        Key::KEY_2 => "2",
+        Key::KEY_3 => "3",
+        Key::KEY_4 => "4",
+        Key::KEY_5 => "5",
+        Key::KEY_6 => "6",
+        Key::KEY_7 => "7",
+        Key::KEY_8 => "8",
+        Key::KEY_9 => "9",
+        Key::KEY_F1 => "F1",
+        Key::KEY_F2 => "F2",
+        Key::KEY_F3 => "F3",
+        Key::KEY_F4 => "F4",
+        Key::KEY_F5 => "F5",
+        Key::KEY_F6 => "F6",
+        Key::KEY_F7 => "F7",
+        Key::KEY_F8 => "F8",
+        Key::KEY_F9 => "F9",
+        Key::KEY_F10 => "F10",
+        Key::KEY_F11 => "F11",
+        Key::KEY_F12 => "F12",
+        Key::KEY_SPACE => "Space",
+        Key::KEY_TAB => "Tab",
+        Key::KEY_GRAVE => "Backtick",
+        Key::KEY_MINUS => "Minus",
+        Key::KEY_EQUAL => "Equal",
+        Key::KEY_LEFTBRACE => "BracketLeft",
+        Key::KEY_RIGHTBRACE => "BracketRight",
+        Key::KEY_SEMICOLON => "Semicolon",
+        Key::KEY_APOSTROPHE => "Quote",
+        Key::KEY_COMMA => "Comma",
+        Key::KEY_DOT => "Period",
+        Key::KEY_SLASH => "Slash",
+        Key::KEY_BACKSLASH => "Backslash",
+        Key::KEY_INSERT => "Insert",
+        Key::KEY_HOME => "Home",
+        Key::KEY_END => "End",
+        Key::KEY_PAGEUP => "PageUp",
+        Key::KEY_PAGEDOWN => "PageDown",
+        _ => return None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn keyboard_loop(
     dev_id: usize,
     path: &Path,
     name: &str,
     tx: Sender<TriggerEvent>,
     mods: Arc<SharedModifiers>,
+    hotkeys: Arc<RwLock<CustomHotkeys>>,
+    recording_hotkey: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     let Ok(mut dev) = Device::open(path) else {
@@ -638,42 +889,22 @@ fn keyboard_loop(
                             continue;
                         }
                         if val == 1 {
-                            let (ctrl, shift, alt) = mods.snapshot();
-                            match key {
-                                // Gear Comparison & Save Equipped
-                                Key::KEY_F9 if !ctrl && !alt => {
-                                    let _ = tx.send(TriggerEvent::InspectItem);
+                            if recording_hotkey.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            if key == Key::KEY_ESC {
+                                let _ = tx.send(TriggerEvent::Dismiss);
+                                continue;
+                            }
+                            if let Some(key_name) = evdev_key_to_name(key) {
+                                let (ctrl, shift, alt) = mods.snapshot();
+                                let matched = hotkeys
+                                    .read()
+                                    .ok()
+                                    .and_then(|hk| hk.match_action(ctrl, alt, shift, key_name));
+                                if let Some(action) = matched {
+                                    let _ = tx.send(trigger_for_hotkey_action(action));
                                 }
-                                Key::KEY_F10 if !ctrl && !alt => {
-                                    let _ = tx.send(TriggerEvent::SaveEquipped);
-                                }
-                                // Price Check (Ctrl+D or Ctrl+Alt+D)
-                                Key::KEY_D if ctrl && !shift => {
-                                    let _ = tx.send(TriggerEvent::PriceCheck { locked: alt });
-                                }
-                                // Item Info / Waystone Check: Ctrl+W (primary, no Alt needed!) OR Alt+W
-                                Key::KEY_W if (ctrl ^ alt) && !shift => {
-                                    let _ = tx.send(TriggerEvent::ItemInfoCheck);
-                                }
-                                // Interactive Dashboard & Menu: Shift+Space
-                                Key::KEY_SPACE if shift && !ctrl && !alt => {
-                                    let _ = tx.send(TriggerEvent::ToggleDashboard);
-                                }
-                                // Market Search: Ctrl+S (no Alt needed!) OR Alt+S
-                                Key::KEY_S if (ctrl ^ alt) && !shift => {
-                                    let _ = tx.send(TriggerEvent::OpenItemSearch);
-                                }
-                                // Stopwatch hotkeys
-                                Key::KEY_F7 if !ctrl && !alt && !shift => {
-                                    let _ = tx.send(TriggerEvent::StopwatchToggle);
-                                }
-                                Key::KEY_F8 if !ctrl && !alt && !shift => {
-                                    let _ = tx.send(TriggerEvent::StopwatchReset);
-                                }
-                                Key::KEY_ESC => {
-                                    let _ = tx.send(TriggerEvent::Dismiss);
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -740,9 +971,8 @@ mod windows_input {
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_D, VK_ESCAPE, VK_F10, VK_F7, VK_F8, VK_F9, VK_LCONTROL,
-        VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_S, VK_SHIFT, VK_SPACE,
-        VK_W,
+        GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
+        VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XInputGetState, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN,
@@ -820,6 +1050,8 @@ mod windows_input {
 
     struct WinHookShared {
         tx: Mutex<Option<Sender<TriggerEvent>>>,
+        hotkeys: Mutex<Option<Arc<RwLock<CustomHotkeys>>>>,
+        recording: Mutex<Option<Arc<AtomicBool>>>,
         origin: Instant,
         last_ms: [AtomicU64; 10],
     }
@@ -829,9 +1061,20 @@ mod windows_input {
     fn shared_state() -> &'static WinHookShared {
         WIN_HOOK_SHARED.get_or_init(|| WinHookShared {
             tx: Mutex::new(None),
+            hotkeys: Mutex::new(None),
+            recording: Mutex::new(None),
             origin: Instant::now(),
             last_ms: std::array::from_fn(|_| AtomicU64::new(0)),
         })
+    }
+
+    fn is_recording_paused() -> bool {
+        shared_state()
+            .recording
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.load(Ordering::Relaxed)))
+            .unwrap_or(false)
     }
 
     /// Deduplicated trigger dispatch shared between the instant `WH_KEYBOARD_LL` hook
@@ -862,33 +1105,32 @@ mod windows_input {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if code >= 0 && (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize) {
+        if code >= 0
+            && (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize)
+            && !is_recording_paused()
+        {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
             if (kb.flags & LLKHF_INJECTED) == 0 {
                 let vk = kb.vkCode as u16;
-                let ctrl = ctrl_down();
-                let alt = alt_down();
-                let shift = shift_down();
-                let ev = match vk {
-                    v if v == VK_D && ctrl && !shift => Some(TriggerEvent::PriceCheck { locked: alt }),
-                    v if v == VK_W && (ctrl ^ alt) && !shift => Some(TriggerEvent::ItemInfoCheck),
-                    v if v == VK_S && (ctrl ^ alt) && !shift => Some(TriggerEvent::OpenItemSearch),
-                    v if v == VK_SPACE && shift && !ctrl && !alt => {
-                        Some(TriggerEvent::ToggleDashboard)
+                if vk == VK_ESCAPE {
+                    emit_deduped(TriggerEvent::Dismiss);
+                } else if let Some(key_name) = win_vk_to_key_name(vk) {
+                    let ctrl = ctrl_down();
+                    let alt = alt_down();
+                    let shift = shift_down();
+                    let matched = shared_state()
+                        .hotkeys
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .and_then(|arc| {
+                            arc.read()
+                                .ok()
+                                .and_then(|hk| hk.match_action(ctrl, alt, shift, key_name))
+                        });
+                    if let Some(action) = matched {
+                        emit_deduped(trigger_for_hotkey_action(action));
                     }
-                    v if v == VK_F9 && !ctrl && !alt => Some(TriggerEvent::InspectItem),
-                    v if v == VK_F10 && !ctrl && !alt => Some(TriggerEvent::SaveEquipped),
-                    v if v == VK_F7 && !ctrl && !alt && !shift => {
-                        Some(TriggerEvent::StopwatchToggle)
-                    }
-                    v if v == VK_F8 && !ctrl && !alt && !shift => {
-                        Some(TriggerEvent::StopwatchReset)
-                    }
-                    v if v == VK_ESCAPE => Some(TriggerEvent::Dismiss),
-                    _ => None,
-                };
-                if let Some(ev) = ev {
-                    emit_deduped(ev);
                 }
             }
         }
@@ -899,6 +1141,8 @@ mod windows_input {
         tx: Sender<TriggerEvent>,
         hold_ms: u64,
         enable_keyboard_hotkeys: bool,
+        hotkeys: Arc<RwLock<CustomHotkeys>>,
+        recording_hotkey: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
     ) -> Result<()> {
         // 1) XInput gamepad listener (Hold L3 + LB D-Pad/Start/Back shortcuts, 20ms poll)
@@ -1003,6 +1247,12 @@ mod windows_input {
             if let Ok(mut guard) = shared_state().tx.lock() {
                 *guard = Some(tx);
             }
+            if let Ok(mut guard) = shared_state().hotkeys.lock() {
+                *guard = Some(hotkeys.clone());
+            }
+            if let Ok(mut guard) = shared_state().recording.lock() {
+                *guard = Some(recording_hotkey.clone());
+            }
 
             let stop_hook = stop.clone();
             thread::Builder::new()
@@ -1029,47 +1279,46 @@ mod windows_input {
                 })?;
 
             let stop_kb = stop.clone();
+            let hotkeys_poll = hotkeys;
+            let rec_poll = recording_hotkey;
             thread::Builder::new()
                 .name("poe2-win-hotkeys".to_string())
                 .spawn(move || {
-                    let mut prev = [false; 9];
+                    let mut prev_actions = [false; 8];
+                    let mut prev_esc = false;
                     while !stop_kb.load(Ordering::Relaxed) {
+                        if rec_poll.load(Ordering::Relaxed) {
+                            prev_actions = [false; 8];
+                            prev_esc = false;
+                            thread::sleep(Duration::from_millis(25));
+                            continue;
+                        }
                         let ctrl = ctrl_down();
                         let alt = alt_down();
                         let shift = shift_down();
-                        let cur = [
-                            key_down(VK_D),
-                            key_down(VK_W),
-                            key_down(VK_S),
-                            key_down(VK_SPACE),
-                            key_down(VK_F9),
-                            key_down(VK_F10),
-                            key_down(VK_F7),
-                            key_down(VK_F8),
-                            key_down(VK_ESCAPE),
-                        ];
-                        let rising = |i: usize| cur[i] && !prev[i];
-
-                        if rising(0) && ctrl && !shift {
-                            emit_deduped(TriggerEvent::PriceCheck { locked: alt });
-                        } else if rising(1) && (ctrl ^ alt) && !shift {
-                            emit_deduped(TriggerEvent::ItemInfoCheck);
-                        } else if rising(2) && (ctrl ^ alt) && !shift {
-                            emit_deduped(TriggerEvent::OpenItemSearch);
-                        } else if rising(3) && shift && !ctrl && !alt {
-                            emit_deduped(TriggerEvent::ToggleDashboard);
-                        } else if rising(4) && !ctrl && !alt {
-                            emit_deduped(TriggerEvent::InspectItem);
-                        } else if rising(5) && !ctrl && !alt {
-                            emit_deduped(TriggerEvent::SaveEquipped);
-                        } else if rising(6) && !ctrl && !alt && !shift {
-                            emit_deduped(TriggerEvent::StopwatchToggle);
-                        } else if rising(7) && !ctrl && !alt && !shift {
-                            emit_deduped(TriggerEvent::StopwatchReset);
-                        } else if rising(8) {
+                        let esc_now = key_down(VK_ESCAPE);
+                        if esc_now && !prev_esc {
                             emit_deduped(TriggerEvent::Dismiss);
                         }
-                        prev = cur;
+                        prev_esc = esc_now;
+
+                        let snapshot = hotkeys_poll.read().ok().map(|hk| hk.clone());
+                        if let Some(hk) = snapshot {
+                            for (i, action) in HotkeyAction::ALL.into_iter().enumerate() {
+                                let b = hk.get(action);
+                                let down = key_name_to_win_vk(&b.key)
+                                    .is_some_and(key_down);
+                                if down
+                                    && !prev_actions[i]
+                                    && b.ctrl == ctrl
+                                    && b.alt == alt
+                                    && b.shift == shift
+                                {
+                                    emit_deduped(trigger_for_hotkey_action(action));
+                                }
+                                prev_actions[i] = down;
+                            }
+                        }
                         thread::sleep(Duration::from_millis(16));
                     }
                 })?;

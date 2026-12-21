@@ -7,6 +7,234 @@ use std::path::PathBuf;
 use crate::config::{config_dir, ensure_dirs};
 use crate::map_check::ModSeverity;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HotkeyAction {
+    PriceCheck,
+    MarketSearch,
+    ItemInfo,
+    ToggleMenu,
+    GearCompare,
+    SaveEquipped,
+    RunToggle,
+    RunEnd,
+}
+
+impl HotkeyAction {
+    pub const ALL: [HotkeyAction; 8] = [
+        Self::PriceCheck,
+        Self::MarketSearch,
+        Self::ItemInfo,
+        Self::ToggleMenu,
+        Self::GearCompare,
+        Self::SaveEquipped,
+        Self::RunToggle,
+        Self::RunEnd,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PriceCheck => "Price Check",
+            Self::MarketSearch => "Market Search",
+            Self::ItemInfo => "Item & Map Info",
+            Self::ToggleMenu => "Open / Hide Menu",
+            Self::GearCompare => "Gear Compare",
+            Self::SaveEquipped => "Save Equipped",
+            Self::RunToggle => "Run Start / Pause",
+            Self::RunEnd => "End & Save Run",
+        }
+    }
+}
+
+/// Cross-platform user-configurable keyboard shortcut (empty `key` means unbound/disabled).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyBinding {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub key: String,
+}
+
+impl KeyBinding {
+    pub fn new(ctrl: bool, alt: bool, shift: bool, key: &str) -> Self {
+        Self {
+            ctrl,
+            alt,
+            shift,
+            key: key.to_string(),
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    pub fn is_unbound(&self) -> bool {
+        self.key.trim().is_empty()
+    }
+
+    /// True if this binding is safe as a global game overlay hotkey (won't hijack plain typing/skills).
+    pub fn is_safe_global_hotkey(&self) -> bool {
+        let k = self.key.trim();
+        if k.is_empty() {
+            return true;
+        }
+        let is_fn_or_nav = matches!(
+            k,
+            "F1" | "F2"
+                | "F3"
+                | "F4"
+                | "F5"
+                | "F6"
+                | "F7"
+                | "F8"
+                | "F9"
+                | "F10"
+                | "F11"
+                | "F12"
+                | "Insert"
+                | "Home"
+                | "End"
+                | "PageUp"
+                | "PageDown"
+        );
+        if is_fn_or_nav {
+            return true;
+        }
+        if k.eq_ignore_ascii_case("Space") || k.eq_ignore_ascii_case("Tab") {
+            return self.ctrl || self.alt || self.shift;
+        }
+        self.ctrl || self.alt
+    }
+
+    pub fn matches(&self, ctrl: bool, alt: bool, shift: bool, key: &str) -> bool {
+        if self.key.is_empty() {
+            return false;
+        }
+        self.ctrl == ctrl
+            && self.alt == alt
+            && self.shift == shift
+            && self.key.eq_ignore_ascii_case(key)
+    }
+
+    pub fn display_label(&self) -> String {
+        let k = self.key.trim();
+        if k.is_empty() {
+            return "Unbound".to_string();
+        }
+        let nice_key = match k {
+            "Backtick" => "`",
+            "Minus" => "-",
+            "Equal" => "=",
+            "BracketLeft" => "[",
+            "BracketRight" => "]",
+            "Semicolon" => ";",
+            "Quote" => "'",
+            "Comma" => ",",
+            "Period" => ".",
+            "Slash" => "/",
+            "Backslash" => "\\",
+            "PageUp" => "PgUp",
+            "PageDown" => "PgDn",
+            "Insert" => "Ins",
+            other => other,
+        };
+        let mut parts: Vec<&str> = Vec::with_capacity(4);
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        parts.push(nice_key);
+        parts.join("+")
+    }
+}
+
+/// All customizable global keyboard shortcuts (saved in `widgets.json` and hot-reloaded live).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomHotkeys {
+    pub price_check: KeyBinding,
+    pub market_search: KeyBinding,
+    pub item_info: KeyBinding,
+    pub toggle_menu: KeyBinding,
+    pub gear_compare: KeyBinding,
+    pub save_equipped: KeyBinding,
+    pub run_toggle: KeyBinding,
+    pub run_end: KeyBinding,
+}
+
+impl Default for CustomHotkeys {
+    fn default() -> Self {
+        Self {
+            price_check: KeyBinding::new(true, false, false, "D"),
+            market_search: KeyBinding::new(true, false, false, "S"),
+            item_info: KeyBinding::new(true, false, false, "W"),
+            toggle_menu: KeyBinding::new(false, false, true, "Space"),
+            gear_compare: KeyBinding::new(false, false, false, "F9"),
+            save_equipped: KeyBinding::new(false, false, false, "F10"),
+            run_toggle: KeyBinding::new(false, false, false, "F7"),
+            run_end: KeyBinding::new(false, false, false, "F8"),
+        }
+    }
+}
+
+impl CustomHotkeys {
+    pub fn get(&self, action: HotkeyAction) -> &KeyBinding {
+        match action {
+            HotkeyAction::PriceCheck => &self.price_check,
+            HotkeyAction::MarketSearch => &self.market_search,
+            HotkeyAction::ItemInfo => &self.item_info,
+            HotkeyAction::ToggleMenu => &self.toggle_menu,
+            HotkeyAction::GearCompare => &self.gear_compare,
+            HotkeyAction::SaveEquipped => &self.save_equipped,
+            HotkeyAction::RunToggle => &self.run_toggle,
+            HotkeyAction::RunEnd => &self.run_end,
+        }
+    }
+
+    pub fn set(&mut self, action: HotkeyAction, binding: KeyBinding) {
+        match action {
+            HotkeyAction::PriceCheck => self.price_check = binding,
+            HotkeyAction::MarketSearch => self.market_search = binding,
+            HotkeyAction::ItemInfo => self.item_info = binding,
+            HotkeyAction::ToggleMenu => self.toggle_menu = binding,
+            HotkeyAction::GearCompare => self.gear_compare = binding,
+            HotkeyAction::SaveEquipped => self.save_equipped = binding,
+            HotkeyAction::RunToggle => self.run_toggle = binding,
+            HotkeyAction::RunEnd => self.run_end = binding,
+        }
+    }
+
+    pub fn find_conflict(&self, action: HotkeyAction, candidate: &KeyBinding) -> Option<HotkeyAction> {
+        if candidate.is_unbound() {
+            return None;
+        }
+        HotkeyAction::ALL.into_iter().find(|&other| {
+            other != action
+                && self
+                    .get(other)
+                    .matches(candidate.ctrl, candidate.alt, candidate.shift, &candidate.key)
+        })
+    }
+
+    pub fn match_action(
+        &self,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        key: &str,
+    ) -> Option<HotkeyAction> {
+        HotkeyAction::ALL
+            .into_iter()
+            .find(|&act| self.get(act).matches(ctrl, alt, shift, key))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StashSearchPreset {
     pub name: String,
@@ -77,6 +305,8 @@ pub struct WidgetsConfig {
     pub dark_mode: bool,
     /// Automatically check and install verified updates on startup (toggleable in Settings -> About)
     pub auto_update_enabled: bool,
+    /// User-customizable global keyboard shortcuts (hot-reloaded live with zero restart)
+    pub hotkeys: CustomHotkeys,
     /// Show clickable floating launcher bar at the top of PoE2 (no keyboard needed!)
     pub floating_tab_enabled: bool,
     /// When true, the minimized bar slides up leaving only a small clickable chevron sticking out
@@ -135,6 +365,7 @@ impl Default for WidgetsConfig {
             trade_whisper_enabled: true,
             dark_mode: true,
             auto_update_enabled: true,
+            hotkeys: CustomHotkeys::default(),
             floating_tab_enabled: true,
             floating_bar_hidden: false,
             pinned_hud_collapsed: false,
@@ -576,5 +807,44 @@ mod tests {
         let s3 = calc_xp_penalty(10, 20);
         assert!(s3.over_ideal < 0);
         assert!(s3.exp_multiplier_pct < 30.0);
+    }
+
+    #[test]
+    fn custom_hotkeys_validate_detect_conflicts_and_roundtrip() {
+        let mut hk = CustomHotkeys::default();
+        assert_eq!(hk.match_action(true, false, false, "D"), Some(HotkeyAction::PriceCheck));
+        assert_eq!(hk.match_action(false, false, true, "Space"), Some(HotkeyAction::ToggleMenu));
+        assert_eq!(hk.match_action(false, false, false, "F9"), Some(HotkeyAction::GearCompare));
+
+        // Bare letter/digit/space must be rejected so game skills/typing stay safe
+        assert!(!KeyBinding::new(false, false, false, "D").is_safe_global_hotkey());
+        assert!(!KeyBinding::new(false, false, true, "D").is_safe_global_hotkey());
+        assert!(!KeyBinding::new(false, false, false, "Space").is_safe_global_hotkey());
+        assert!(KeyBinding::new(false, true, false, "D").is_safe_global_hotkey());
+        assert!(KeyBinding::new(false, false, false, "F2").is_safe_global_hotkey());
+        assert!(KeyBinding::disabled().is_safe_global_hotkey());
+
+        // Duplicate conflict detection
+        assert_eq!(
+            hk.find_conflict(HotkeyAction::PriceCheck, &KeyBinding::new(true, false, false, "S")),
+            Some(HotkeyAction::MarketSearch)
+        );
+        assert_eq!(
+            hk.find_conflict(HotkeyAction::PriceCheck, &KeyBinding::new(false, true, false, "Q")),
+            None
+        );
+
+        // Rebind + unbind + JSON persistence roundtrip
+        hk.set(HotkeyAction::PriceCheck, KeyBinding::new(false, true, false, "Q"));
+        hk.set(HotkeyAction::RunEnd, KeyBinding::disabled());
+        assert_eq!(hk.price_check.display_label(), "Alt+Q");
+        assert_eq!(hk.run_end.display_label(), "Unbound");
+        assert_eq!(hk.match_action(true, false, false, "D"), None);
+        assert_eq!(hk.match_action(false, true, false, "Q"), Some(HotkeyAction::PriceCheck));
+        assert_eq!(hk.match_action(false, false, false, "F8"), None);
+
+        let raw = serde_json::to_string(&hk).unwrap();
+        let parsed: CustomHotkeys = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, hk);
     }
 }

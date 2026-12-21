@@ -57,11 +57,11 @@ use crate::theme::{
     draw_status_dot, draw_window_frame, rounded_rect, ButtonTone, Rgb, ThemePalette,
 };
 use crate::trade::{
-    fetch_and_cache_item_icon, icon_cache_key, listing_icon_cache_key, load_cached_item_icon,
-    pick_best_icon_url, search_stat_index, CorruptedFilter, EconomyDatabase, FilterPreset,
-    MarketCategory, MarketRarityFilter, MarketSearchQuery, MarketSort, MarketStatEntry,
-    MarketStatusFilter, PriceCheckState, PriceEstimate, TradeClient, TradeListing,
-    TradeSearchResult,
+    base_icon_cache_key, cache_item_icon_alias, fetch_and_cache_item_icon, icon_cache_key,
+    listing_icon_cache_key, load_cached_item_icon, pick_best_icon_url, search_stat_index,
+    CorruptedFilter, EconomyDatabase, FilterPreset, MarketCategory, MarketRarityFilter,
+    MarketSearchQuery, MarketSort, MarketStatEntry, MarketStatusFilter, PriceCheckState,
+    PriceEstimate, TradeClient, TradeListing, TradeSearchResult,
 };
 use crate::widgets::{
     calc_xp_penalty, load_cheat_sheet_images, load_notes_from_drive, load_widgets_config,
@@ -145,10 +145,6 @@ enum TradeWorkReq {
         div_to_ex: f64,
         div_to_chaos: f64,
     },
-    FetchItemIcon {
-        cache_key: String,
-        url: String,
-    },
     FetchExactItemIcon {
         cache_key: String,
         league: String,
@@ -167,11 +163,21 @@ enum TradeWorkReq {
     Shutdown,
 }
 
+enum IconWorkReq {
+    Fetch {
+        cache_key: String,
+        alias_key: Option<String>,
+        url: String,
+    },
+    Shutdown,
+}
+
 enum TradeWorkResp {
     EconomySynced {
         leagues: Vec<String>,
         economy: Option<EconomyDatabase>,
         stat_index: HashMap<String, String>,
+        static_icons: HashMap<String, String>,
         announce: bool,
     },
     TradeSearchDone {
@@ -190,24 +196,33 @@ enum TradeWorkResp {
         page_name: String,
         notes: Option<String>,
     },
-    ItemIconReady {
+    ItemIconDone {
         cache_key: String,
-        png_bytes: Vec<u8>,
+        alias_key: Option<String>,
+        png_bytes: Option<Vec<u8>>,
     },
     UpdateCheckDone(Result<Option<UpdateReleaseInfo>, String>),
     UpdateInstallDone(Result<String, String>),
 }
 
+const ICON_WORKER_THREADS: usize = 3;
+const MAX_ICON_SURFACES: usize = 256;
+
 fn spawn_trade_worker(
     wake_write_fd: WakeTarget,
 ) -> (
     mpsc::Sender<TradeWorkReq>,
+    mpsc::Sender<IconWorkReq>,
     mpsc::Receiver<TradeWorkResp>,
-    thread::JoinHandle<()>,
+    Vec<thread::JoinHandle<()>>,
 ) {
     let (req_tx, req_rx) = mpsc::channel::<TradeWorkReq>();
+    let (icon_tx, icon_rx) = mpsc::channel::<IconWorkReq>();
     let (resp_tx, resp_rx) = mpsc::channel::<TradeWorkResp>();
-    let join = thread::Builder::new()
+    let mut joins = Vec::with_capacity(1 + ICON_WORKER_THREADS);
+
+    let trade_resp_tx = resp_tx.clone();
+    let trade_join = thread::Builder::new()
         .name("exalted-ui-trade".to_string())
         .spawn(move || {
             let mut client = TradeClient::new();
@@ -221,10 +236,13 @@ fn spawn_trade_worker(
                         }
                         let _ = client.ensure_economy(&league, force);
                         client.ensure_stat_index();
-                        let _ = resp_tx.send(TradeWorkResp::EconomySynced {
+                        client.ensure_static_icons();
+                        client.ensure_item_catalog();
+                        let _ = trade_resp_tx.send(TradeWorkResp::EconomySynced {
                             leagues: client.leagues.clone(),
                             economy: client.economy.clone(),
                             stat_index: client.stat_index.clone(),
+                            static_icons: client.static_icons.clone(),
                             announce: force,
                         });
                         notify_fd(wake_write_fd);
@@ -260,7 +278,7 @@ fn spawn_trade_worker(
                         let res = client
                             .search_trade(&query_state)
                             .map_err(|e| format!("{e}"));
-                        let _ = resp_tx.send(TradeWorkResp::TradeSearchDone {
+                        let _ = trade_resp_tx.send(TradeWorkResp::TradeSearchDone {
                             request_id,
                             result: res,
                         });
@@ -276,7 +294,7 @@ fn spawn_trade_worker(
                         let res = client
                             .fetch_more_listings(&prev, &core_currency, div_to_ex, div_to_chaos)
                             .map_err(|e| format!("{e}"));
-                        let _ = resp_tx.send(TradeWorkResp::TradeSearchDone {
+                        let _ = trade_resp_tx.send(TradeWorkResp::TradeSearchDone {
                             request_id,
                             result: res,
                         });
@@ -287,7 +305,7 @@ fn spawn_trade_worker(
                         let res = client
                             .search_market(&query)
                             .map_err(|e| format!("{e}"));
-                        let _ = resp_tx.send(TradeWorkResp::MarketSearchDone {
+                        let _ = trade_resp_tx.send(TradeWorkResp::MarketSearchDone {
                             request_id,
                             result: res,
                         });
@@ -303,35 +321,25 @@ fn spawn_trade_worker(
                         let res = client
                             .fetch_more_listings(&prev, &core_currency, div_to_ex, div_to_chaos)
                             .map_err(|e| format!("{e}"));
-                        let _ = resp_tx.send(TradeWorkResp::MarketSearchDone {
+                        let _ = trade_resp_tx.send(TradeWorkResp::MarketSearchDone {
                             request_id,
                             result: res,
                         });
                         notify_fd(wake_write_fd);
-                    }
-                    TradeWorkReq::FetchItemIcon { cache_key, url } => {
-                        if let Some(png_bytes) = fetch_and_cache_item_icon(&cache_key, &url) {
-                            let _ = resp_tx.send(TradeWorkResp::ItemIconReady {
-                                cache_key,
-                                png_bytes,
-                            });
-                            notify_fd(wake_write_fd);
-                        }
                     }
                     TradeWorkReq::FetchExactItemIcon {
                         cache_key,
                         league,
                         item,
                     } => {
-                        if let Some(url) = client.fetch_exact_item_icon_url(&league, &item) {
-                            if let Some(png_bytes) = fetch_and_cache_item_icon(&cache_key, &url) {
-                                let _ = resp_tx.send(TradeWorkResp::ItemIconReady {
-                                    cache_key,
-                                    png_bytes,
-                                });
-                                notify_fd(wake_write_fd);
-                            }
-                        }
+                        let png_bytes =
+                            client.fetch_exact_item_icon_bytes(&league, &cache_key, &item);
+                        let _ = trade_resp_tx.send(TradeWorkResp::ItemIconDone {
+                            cache_key,
+                            alias_key: None,
+                            png_bytes,
+                        });
+                        notify_fd(wake_write_fd);
                     }
                     TradeWorkReq::SearchWikiDb {
                         request_id,
@@ -341,7 +349,7 @@ fn spawn_trade_worker(
                         let res = wiki_db
                             .search(&query, filter)
                             .map_err(|e| format!("{e}"));
-                        let _ = resp_tx.send(TradeWorkResp::WikiDbSearchDone {
+                        let _ = trade_resp_tx.send(TradeWorkResp::WikiDbSearchDone {
                             request_id,
                             result: res,
                         });
@@ -349,24 +357,65 @@ fn spawn_trade_worker(
                     }
                     TradeWorkReq::FetchWikiNotes { page_name } => {
                         let notes = wiki_db.fetch_page_notes(&page_name);
-                        let _ = resp_tx.send(TradeWorkResp::WikiNotesReady { page_name, notes });
+                        let _ = trade_resp_tx
+                            .send(TradeWorkResp::WikiNotesReady { page_name, notes });
                         notify_fd(wake_write_fd);
                     }
                     TradeWorkReq::CheckForUpdates => {
                         let res = check_for_github_update();
-                        let _ = resp_tx.send(TradeWorkResp::UpdateCheckDone(res));
+                        let _ = trade_resp_tx.send(TradeWorkResp::UpdateCheckDone(res));
                         notify_fd(wake_write_fd);
                     }
                     TradeWorkReq::InstallUpdate(info) => {
                         let res = install_github_update(&info);
-                        let _ = resp_tx.send(TradeWorkResp::UpdateInstallDone(res));
+                        let _ = trade_resp_tx.send(TradeWorkResp::UpdateInstallDone(res));
                         notify_fd(wake_write_fd);
                     }
                 }
             }
         })
         .expect("failed spawning exalted-ui trade worker");
-    (req_tx, resp_rx, join)
+    joins.push(trade_join);
+
+    // Parallel icon fetcher pool (separate from trade searches so CDN icons load fast & never stall queries).
+    let shared_icon_rx = std::sync::Arc::new(std::sync::Mutex::new(icon_rx));
+    for idx in 0..ICON_WORKER_THREADS {
+        let rx_clone = std::sync::Arc::clone(&shared_icon_rx);
+        let tx_clone = resp_tx.clone();
+        let j = thread::Builder::new()
+            .name(format!("exalted-ui-icon-{idx}"))
+            .spawn(move || loop {
+                let req = {
+                    let Ok(guard) = rx_clone.lock() else {
+                        break;
+                    };
+                    guard.recv().ok()
+                };
+                match req {
+                    Some(IconWorkReq::Fetch {
+                        cache_key,
+                        alias_key,
+                        url,
+                    }) => {
+                        let png_bytes = fetch_and_cache_item_icon(&cache_key, &url);
+                        if let (Some(ref alias), Some(ref bytes)) = (&alias_key, &png_bytes) {
+                            cache_item_icon_alias(alias, bytes);
+                        }
+                        let _ = tx_clone.send(TradeWorkResp::ItemIconDone {
+                            cache_key,
+                            alias_key,
+                            png_bytes,
+                        });
+                        notify_fd(wake_write_fd);
+                    }
+                    Some(IconWorkReq::Shutdown) | None => break,
+                }
+            })
+            .expect("failed spawning exalted-ui icon worker");
+        joins.push(j);
+    }
+
+    (req_tx, icon_tx, resp_rx, joins)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -878,7 +927,11 @@ pub struct DashboardState {
     pub notes_scroll: usize,
     pub sheet_scroll: usize,
     pub icon_surfaces: HashMap<String, ImageSurface>,
+    pub icon_last_used: HashMap<String, u64>,
+    pub icon_use_tick: u64,
     pub icon_pending: HashSet<String>,
+    pub icon_retry_after: HashMap<String, Instant>,
+    pub static_icons: HashMap<String, String>,
 }
 
 impl DashboardState {
@@ -965,8 +1018,47 @@ impl DashboardState {
             notes_scroll: 0,
             sheet_scroll: 0,
             icon_surfaces: HashMap::new(),
+            icon_last_used: HashMap::new(),
+            icon_use_tick: 0,
             icon_pending: HashSet::new(),
+            icon_retry_after: HashMap::new(),
+            static_icons: HashMap::new(),
         }
+    }
+
+    fn touch_icon(&mut self, key: &str) {
+        self.icon_use_tick = self.icon_use_tick.wrapping_add(1);
+        self.icon_last_used.insert(key.to_string(), self.icon_use_tick);
+    }
+
+    fn insert_icon_surface(&mut self, key: String, surf: ImageSurface) {
+        if self.icon_surfaces.len() >= MAX_ICON_SURFACES && !self.icon_surfaces.contains_key(&key) {
+            let mut order: Vec<(u64, String)> = self
+                .icon_surfaces
+                .keys()
+                .map(|k| (*self.icon_last_used.get(k).unwrap_or(&0), k.clone()))
+                .collect();
+            order.sort_by_key(|(tick, _)| *tick);
+            for (_, old_k) in order.into_iter().take(64) {
+                self.icon_surfaces.remove(&old_k);
+                self.icon_last_used.remove(&old_k);
+            }
+        }
+        self.icon_use_tick = self.icon_use_tick.wrapping_add(1);
+        self.icon_last_used.insert(key.clone(), self.icon_use_tick);
+        self.icon_surfaces.insert(key, surf);
+    }
+
+    fn can_queue_icon(&self, key: &str) -> bool {
+        if self.icon_surfaces.contains_key(key) || self.icon_pending.contains(key) {
+            return false;
+        }
+        if let Some(&until) = self.icon_retry_after.get(key) {
+            if Instant::now() < until {
+                return false;
+            }
+        }
+        true
     }
 
     fn has_any_pinned_hud(&self) -> bool {
@@ -1038,8 +1130,9 @@ struct DashboardRuntime {
     just_closed_to_game: Option<Instant>,
     effect_tx: mpsc::Sender<DashboardEffect>,
     trade_tx: mpsc::Sender<TradeWorkReq>,
+    icon_tx: mpsc::Sender<IconWorkReq>,
     trade_rx: mpsc::Receiver<TradeWorkResp>,
-    trade_join: Option<thread::JoinHandle<()>>,
+    worker_joins: Vec<thread::JoinHandle<()>>,
     stat_index: HashMap<String, String>,
     next_request_id: u64,
     cached_surface: Option<ImageSurface>,
@@ -1072,10 +1165,12 @@ impl DashboardRuntime {
         };
         let initial_trade = TradeClient::new();
         let stat_index = initial_trade.stat_index.clone();
+        let static_icons = initial_trade.static_icons.clone();
         let league_for_warmup = widgets.trade_league.clone();
         let mut state = DashboardState::new(widgets, initial_trade.leagues, initial_trade.economy);
         state.stat_index = stat_index.clone();
-        let (trade_tx, trade_rx, trade_join) = spawn_trade_worker(wake_target);
+        state.static_icons = static_icons;
+        let (trade_tx, icon_tx, trade_rx, worker_joins) = spawn_trade_worker(wake_target);
         let _ = trade_tx.send(TradeWorkReq::Warmup {
             league: league_for_warmup,
             force: false,
@@ -1104,8 +1199,9 @@ impl DashboardRuntime {
             just_closed_to_game: None,
             effect_tx,
             trade_tx,
+            icon_tx,
             trade_rx,
-            trade_join: Some(trade_join),
+            worker_joins,
             stat_index,
             next_request_id: 1,
             cached_surface: None,
@@ -1180,6 +1276,7 @@ impl DashboardRuntime {
         let keymap = build_x11_keymap(&conn);
         let initial_trade = TradeClient::new();
         let stat_index = initial_trade.stat_index.clone();
+        let static_icons = initial_trade.static_icons.clone();
         let league_for_warmup = widgets.trade_league.clone();
         let saved_pos = match (widgets.window_pos_x, widgets.window_pos_y) {
             (Some(px), Some(py)) => Some((px, py)),
@@ -1187,9 +1284,10 @@ impl DashboardRuntime {
         };
         let mut state = DashboardState::new(widgets, initial_trade.leagues, initial_trade.economy);
         state.stat_index = stat_index.clone();
+        state.static_icons = static_icons;
 
-        // Spawn lightweight non-blocking background Trade2 / Economy worker & warm up cache silently!
-        let (trade_tx, trade_rx, trade_join) = spawn_trade_worker(wake_write_fd);
+        // Spawn lightweight non-blocking background Trade2 / Economy / Icon workers & warm up caches silently!
+        let (trade_tx, icon_tx, trade_rx, worker_joins) = spawn_trade_worker(wake_write_fd);
         let _ = trade_tx.send(TradeWorkReq::Warmup {
             league: league_for_warmup,
             force: false,
@@ -1222,8 +1320,9 @@ impl DashboardRuntime {
             just_closed_to_game: None,
             effect_tx,
             trade_tx,
+            icon_tx,
             trade_rx,
-            trade_join: Some(trade_join),
+            worker_joins,
             stat_index,
             next_request_id: 1,
             cached_surface: None,
@@ -1381,10 +1480,7 @@ impl DashboardRuntime {
             };
             wait_for_messages(timeout_ms);
         }
-        let _ = self.trade_tx.send(TradeWorkReq::Shutdown);
-        if let Some(j) = self.trade_join.take() {
-            let _ = j.join();
-        }
+        self.shutdown_workers();
         self.unmap();
     }
 
@@ -1482,11 +1578,18 @@ impl DashboardRuntime {
                 }
             }
         }
+        self.shutdown_workers();
+        self.unmap();
+    }
+
+    fn shutdown_workers(&mut self) {
         let _ = self.trade_tx.send(TradeWorkReq::Shutdown);
-        if let Some(j) = self.trade_join.take() {
+        for _ in 0..ICON_WORKER_THREADS {
+            let _ = self.icon_tx.send(IconWorkReq::Shutdown);
+        }
+        for j in self.worker_joins.drain(..) {
             let _ = j.join();
         }
-        self.unmap();
     }
 
     fn handle_trade_response(&mut self, resp: TradeWorkResp) {
@@ -1495,6 +1598,7 @@ impl DashboardRuntime {
                 leagues,
                 economy,
                 stat_index,
+                static_icons,
                 announce,
             } => {
                 if !leagues.is_empty() {
@@ -1503,6 +1607,9 @@ impl DashboardRuntime {
                 if !stat_index.is_empty() {
                     self.state.stat_index = stat_index.clone();
                     self.stat_index = stat_index;
+                }
+                if !static_icons.is_empty() {
+                    self.state.static_icons = static_icons;
                 }
                 if let Some(db) = economy {
                     let count = db.items.len();
@@ -1549,25 +1656,6 @@ impl DashboardRuntime {
                                     self.state.price_listing_scroll =
                                         prev_len.saturating_sub(3);
                                 }
-                                let key = icon_cache_key(&pc.item);
-                                if !self.state.icon_surfaces.contains_key(&key)
-                                    && !self.state.icon_pending.contains(&key)
-                                {
-                                    self.state.icon_pending.insert(key.clone());
-                                    if let Some(url) = pick_best_icon_url(&pc.item, &res) {
-                                        let _ = self.trade_tx.send(TradeWorkReq::FetchItemIcon {
-                                            cache_key: key,
-                                            url,
-                                        });
-                                    } else {
-                                        let _ = self.trade_tx.send(TradeWorkReq::FetchExactItemIcon {
-                                            cache_key: key,
-                                            league: pc.league.clone(),
-                                            item: Box::new(pc.item.clone()),
-                                        });
-                                    }
-                                }
-                                let listings_snapshot = res.listings.clone();
                                 let est_summary = res.estimate.as_ref().map(|e| {
                                     format!(
                                         "Est {} · {} hits",
@@ -1608,29 +1696,47 @@ impl DashboardRuntime {
                                         let _ = save_widgets_config(&self.state.widgets);
                                     }
                                 }
-                                self.queue_listing_icons(&listings_snapshot);
                             }
                             Err(e) => {
                                 pc.error_message = Some(e);
                             }
                         }
+                        self.ensure_visible_icons_queued();
                         self.dirty = true;
                     }
                 }
             }
-            TradeWorkResp::ItemIconReady {
+            TradeWorkResp::ItemIconDone {
                 cache_key,
+                alias_key,
                 png_bytes,
             } => {
                 self.state.icon_pending.remove(&cache_key);
-                if let Ok(surf) = ImageSurface::create_from_png(&mut Cursor::new(png_bytes)) {
-                    if self.state.icon_surfaces.len() >= 64 {
-                        self.state.icon_surfaces.clear();
+                if let Some(bytes) = png_bytes {
+                    self.state.icon_retry_after.remove(&cache_key);
+                    if let Ok(surf) = ImageSurface::create_from_png(&mut Cursor::new(&bytes)) {
+                        self.state.insert_icon_surface(cache_key, surf);
+                        if let Some(alias) = alias_key {
+                            if !self.state.icon_surfaces.contains_key(&alias) {
+                                if let Ok(s2) =
+                                    ImageSurface::create_from_png(&mut Cursor::new(&bytes))
+                                {
+                                    self.state.insert_icon_surface(alias, s2);
+                                }
+                            }
+                        }
+                        if self.state.interactive {
+                            self.dirty = true;
+                        }
+                    } else {
+                        self.state
+                            .icon_retry_after
+                            .insert(cache_key, Instant::now() + Duration::from_secs(25));
                     }
-                    self.state.icon_surfaces.insert(cache_key, surf);
-                    if self.state.interactive {
-                        self.dirty = true;
-                    }
+                } else {
+                    self.state
+                        .icon_retry_after
+                        .insert(cache_key, Instant::now() + Duration::from_secs(25));
                 }
             }
             TradeWorkResp::MarketSearchDone { request_id, result } => {
@@ -1644,11 +1750,10 @@ impl DashboardRuntime {
                             } else {
                                 Some(prev_sel.unwrap_or(0).min(res.listings.len() - 1))
                             };
-                            let listings_snapshot = res.listings.clone();
                             self.state.market_result = Some(res);
                             self.state.market_selected_idx = next_sel;
                             self.state.market_error = None;
-                            self.queue_listing_icons(&listings_snapshot);
+                            self.ensure_visible_icons_queued();
                         }
                         Err(e) => {
                             self.state.market_error = Some(e);
@@ -1670,13 +1775,12 @@ impl DashboardRuntime {
                                 .map(|e| format!("{} · {}", e.source_category.badge(), e.source_short))
                                 .unwrap_or_else(|| "No matches".to_string());
                             let first_page = res.entries.first().map(|e| e.page_name.clone());
-                            let entries_snap = res.entries.clone();
                             let q_for_hist = res.query.clone();
                             let f_for_hist = res.filter;
                             self.state.info_db_result = Some(res);
                             self.state.info_db_selected_idx = next_sel;
                             self.state.info_db_error = None;
-                            self.queue_wiki_entry_icons(&entries_snap);
+                            self.ensure_visible_icons_queued();
                             if let Some(pg) = first_page {
                                 self.maybe_fetch_wiki_notes(&pg);
                             }
@@ -1758,43 +1862,218 @@ impl DashboardRuntime {
         }
     }
 
-    fn queue_listing_icons(&mut self, listings: &[TradeListing]) {
-        let mut queued_or_loaded = 0usize;
-        let mut seen: HashSet<String> = HashSet::new();
-        for l in listings {
-            if queued_or_loaded >= 30 {
-                break;
-            }
-            let key = listing_icon_cache_key(l);
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            if self.state.icon_surfaces.contains_key(&key) {
-                queued_or_loaded += 1;
-                continue;
-            }
-            if let Some(bytes) = load_cached_item_icon(&key) {
-                if let Ok(surf) = ImageSurface::create_from_png(&mut Cursor::new(bytes)) {
-                    if self.state.icon_surfaces.len() >= 96 {
-                        self.state.icon_surfaces.clear();
-                    }
-                    self.state.icon_surfaces.insert(key, surf);
-                    queued_or_loaded += 1;
-                    continue;
-                }
-            }
-            if !self.state.icon_pending.contains(&key) {
-                if let Some(ref url) = l.icon_url {
-                    if url.starts_with("https://") {
-                        self.state.icon_pending.insert(key.clone());
-                        let _ = self.trade_tx.send(TradeWorkReq::FetchItemIcon {
-                            cache_key: key,
-                            url: url.clone(),
-                        });
-                        queued_or_loaded += 1;
+    fn load_or_queue_icon_url(
+        &mut self,
+        key: String,
+        alias_key: Option<String>,
+        url: Option<&str>,
+    ) {
+        if self.state.icon_surfaces.contains_key(&key) {
+            self.state.touch_icon(&key);
+            return;
+        }
+        if let Some(bytes) = load_cached_item_icon(&key) {
+            if let Ok(surf) = ImageSurface::create_from_png(&mut Cursor::new(&bytes)) {
+                self.state.insert_icon_surface(key.clone(), surf);
+                if let Some(alias) = alias_key {
+                    cache_item_icon_alias(&alias, &bytes);
+                    if !self.state.icon_surfaces.contains_key(&alias) {
+                        if let Ok(s2) = ImageSurface::create_from_png(&mut Cursor::new(&bytes)) {
+                            self.state.insert_icon_surface(alias, s2);
+                        }
                     }
                 }
+                return;
             }
+        }
+        if !self.state.can_queue_icon(&key) {
+            return;
+        }
+        if let Some(u) = url.filter(|u| u.starts_with("https://")) {
+            self.state.icon_pending.insert(key.clone());
+            let _ = self.icon_tx.send(IconWorkReq::Fetch {
+                cache_key: key,
+                alias_key,
+                url: u.to_string(),
+            });
+        }
+    }
+
+    fn listing_base_alias(listing: &TradeListing) -> Option<String> {
+        if listing.rarity.eq_ignore_ascii_case("unique") || listing.base_type.trim().is_empty() {
+            return None;
+        }
+        Some(base_icon_cache_key(&listing.base_type))
+    }
+
+    /// Ensure every item currently visible (or just scrolled into view / selected / loaded via Load More)
+    /// has its real icon loaded from disk or queued on the parallel icon worker pool.
+    fn ensure_visible_icons_queued(&mut self) {
+        match self.state.tab {
+            DashboardTab::PriceCheck => {
+                // 1) Snapshot Price Check metadata first so borrows never conflict with LRU updates.
+                let pc_meta = self.state.price_check.as_ref().map(|pc| {
+                    let key = icon_cache_key(&pc.item);
+                    let primary = pc
+                        .item
+                        .name
+                        .split(" — ")
+                        .next()
+                        .unwrap_or(&pc.item.name)
+                        .trim()
+                        .to_ascii_lowercase();
+                    let base_low = pc
+                        .item
+                        .base_type
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let best_listing_url = pc
+                        .trade_result
+                        .as_ref()
+                        .and_then(|res| pick_best_icon_url(&pc.item, res));
+                    let mut targets: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+                    if let Some(ref res) = pc.trade_result {
+                        if let Some(sel) = self.state.price_selected_listing {
+                            if let Some(l) = res.listings.get(sel) {
+                                targets.push((
+                                    listing_icon_cache_key(l),
+                                    Self::listing_base_alias(l),
+                                    l.icon_url.clone(),
+                                ));
+                            }
+                        }
+                        let start = self.state.price_listing_scroll.saturating_sub(2);
+                        let end = (self.state.price_listing_scroll + 20).min(res.listings.len());
+                        for l in &res.listings[start.min(end)..end] {
+                            targets.push((
+                                listing_icon_cache_key(l),
+                                Self::listing_base_alias(l),
+                                l.icon_url.clone(),
+                            ));
+                        }
+                    }
+                    (
+                        key,
+                        primary,
+                        base_low,
+                        best_listing_url,
+                        pc.is_searching,
+                        pc.league.clone(),
+                        pc.item.clone(),
+                        targets,
+                    )
+                });
+
+                if let Some((
+                    key,
+                    primary,
+                    base_low,
+                    best_listing_url,
+                    is_searching,
+                    league,
+                    item,
+                    targets,
+                )) = pc_meta
+                {
+                    if self.state.icon_surfaces.contains_key(&key) {
+                        self.state.touch_icon(&key);
+                    } else if let Some(bytes) = load_cached_item_icon(&key) {
+                        if let Ok(surf) = ImageSurface::create_from_png(&mut Cursor::new(bytes)) {
+                            self.state.insert_icon_surface(key, surf);
+                        }
+                    } else if self.state.can_queue_icon(&key) {
+                        let static_url = self
+                            .state
+                            .static_icons
+                            .get(&primary)
+                            .or_else(|| self.state.static_icons.get(&base_low))
+                            .cloned();
+                        if let Some(url) = static_url {
+                            self.state.icon_pending.insert(key.clone());
+                            let _ = self.icon_tx.send(IconWorkReq::Fetch {
+                                cache_key: key,
+                                alias_key: None,
+                                url,
+                            });
+                        } else if let Some(url) = best_listing_url {
+                            self.state.icon_pending.insert(key.clone());
+                            let _ = self.icon_tx.send(IconWorkReq::Fetch {
+                                cache_key: key,
+                                alias_key: None,
+                                url,
+                            });
+                        } else if !is_searching {
+                            self.state.icon_pending.insert(key.clone());
+                            let _ = self.trade_tx.send(TradeWorkReq::FetchExactItemIcon {
+                                cache_key: key,
+                                league,
+                                item: Box::new(item),
+                            });
+                        }
+                    }
+
+                    for (k, alias, url) in targets {
+                        self.load_or_queue_icon_url(k, alias, url.as_deref());
+                    }
+                }
+            }
+            DashboardTab::ItemSearch => {
+                let mut targets: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+                if let Some(ref res) = self.state.market_result {
+                    if let Some(sel) = self.state.market_selected_idx {
+                        if let Some(l) = res.listings.get(sel) {
+                            targets.push((
+                                listing_icon_cache_key(l),
+                                Self::listing_base_alias(l),
+                                l.icon_url.clone(),
+                            ));
+                        }
+                    }
+                    let start = self.state.market_scroll.saturating_sub(2);
+                    let end = (self.state.market_scroll + 22).min(res.listings.len());
+                    for l in &res.listings[start.min(end)..end] {
+                        targets.push((
+                            listing_icon_cache_key(l),
+                            Self::listing_base_alias(l),
+                            l.icon_url.clone(),
+                        ));
+                    }
+                }
+                for (k, alias, url) in targets {
+                    self.load_or_queue_icon_url(k, alias, url.as_deref());
+                }
+            }
+            DashboardTab::ItemInfo => {
+                let mut targets: Vec<(String, Option<String>)> = Vec::new();
+                if let Some(ref res) = self.state.info_db_result {
+                    let pick_url = |e: &WikiDbEntry, static_icons: &HashMap<String, String>| {
+                        static_icons
+                            .get(&e.name.to_ascii_lowercase())
+                            .cloned()
+                            .or_else(|| e.icon_url.clone())
+                    };
+                    if let Some(sel) = self.state.info_db_selected_idx {
+                        if let Some(e) = res.entries.get(sel) {
+                            if let Some(ref key) = e.icon_cache_key {
+                                targets.push((key.clone(), pick_url(e, &self.state.static_icons)));
+                            }
+                        }
+                    }
+                    let start = self.state.info_db_scroll.saturating_sub(2);
+                    let end = (self.state.info_db_scroll + 16).min(res.entries.len());
+                    for e in &res.entries[start.min(end)..end] {
+                        if let Some(ref key) = e.icon_cache_key {
+                            targets.push((key.clone(), pick_url(e, &self.state.static_icons)));
+                        }
+                    }
+                }
+                for (k, url) in targets {
+                    self.load_or_queue_icon_url(k, None, url.as_deref());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1872,44 +2151,6 @@ impl DashboardRuntime {
             request_id: req_id,
             query: Box::new(self.state.market_query.clone()),
         });
-    }
-
-    fn queue_wiki_entry_icons(&mut self, entries: &[WikiDbEntry]) {
-        let mut queued_or_loaded = 0usize;
-        let mut seen: HashSet<String> = HashSet::new();
-        for e in entries {
-            if queued_or_loaded >= 16 {
-                break;
-            }
-            let (Some(ref key), Some(ref url)) = (&e.icon_cache_key, &e.icon_url) else {
-                continue;
-            };
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            if self.state.icon_surfaces.contains_key(key) {
-                queued_or_loaded += 1;
-                continue;
-            }
-            if let Some(bytes) = load_cached_item_icon(key) {
-                if let Ok(surf) = ImageSurface::create_from_png(&mut Cursor::new(bytes)) {
-                    if self.state.icon_surfaces.len() >= 96 {
-                        self.state.icon_surfaces.clear();
-                    }
-                    self.state.icon_surfaces.insert(key.clone(), surf);
-                    queued_or_loaded += 1;
-                    continue;
-                }
-            }
-            if !self.state.icon_pending.contains(key) && url.starts_with("https://") {
-                self.state.icon_pending.insert(key.clone());
-                let _ = self.trade_tx.send(TradeWorkReq::FetchItemIcon {
-                    cache_key: key.clone(),
-                    url: url.clone(),
-                });
-                queued_or_loaded += 1;
-            }
-        }
     }
 
     fn maybe_fetch_wiki_notes(&mut self, page_name: &str) {
@@ -2249,14 +2490,14 @@ impl DashboardRuntime {
                 self.state.equipped_store = load_equipped_store();
                 // Instant (<0.2ms) disk cache hit for the item's official PoE2 PNG icon!
                 let key = icon_cache_key(&item);
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    self.state.icon_surfaces.entry(key)
-                {
-                    if let Some(bytes) = load_cached_item_icon(slot.key()) {
+                if !self.state.icon_surfaces.contains_key(&key) {
+                    if let Some(bytes) = load_cached_item_icon(&key) {
                         if let Ok(surf) = ImageSurface::create_from_png(&mut Cursor::new(bytes)) {
-                            slot.insert(surf);
+                            self.state.insert_icon_surface(key, surf);
                         }
                     }
+                } else {
+                    self.state.touch_icon(&key);
                 }
                 // INSTANT (<5ms!) UI presentation with cached economy/sparkline + async Trade2 search!
                 let hist_summary = format!(
@@ -3613,17 +3854,8 @@ impl DashboardRuntime {
             }
             UiAction::InspectPriceListing(idx_opt) => {
                 self.state.price_selected_listing = idx_opt;
-                if let Some(idx) = idx_opt {
-                    if let Some(l) = self
-                        .state
-                        .price_check
-                        .as_ref()
-                        .and_then(|pc| pc.trade_result.as_ref())
-                        .and_then(|r| r.listings.get(idx))
-                        .cloned()
-                    {
-                        self.queue_listing_icons(&[l]);
-                    }
+                if idx_opt.is_some() {
+                    self.ensure_visible_icons_queued();
                 }
             }
             UiAction::CopyListingWhisper(txt) => {
@@ -3689,15 +3921,7 @@ impl DashboardRuntime {
             }
             UiAction::SelectMarketListing(idx) => {
                 self.state.market_selected_idx = Some(idx);
-                if let Some(l) = self
-                    .state
-                    .market_result
-                    .as_ref()
-                    .and_then(|r| r.listings.get(idx))
-                    .cloned()
-                {
-                    self.queue_listing_icons(&[l]);
-                }
+                self.ensure_visible_icons_queued();
             }
             UiAction::SetMarketRarity(rar) => {
                 self.state.market_query.rarity = rar;
@@ -4323,6 +4547,10 @@ impl DashboardRuntime {
         if !show_interactive && !show_hud {
             self.unmap();
             return Ok(());
+        }
+
+        if show_interactive {
+            self.ensure_visible_icons_queued();
         }
 
         let live_anchor = if self.anchor_stale || show_hud || self.last_anchor.is_none() {

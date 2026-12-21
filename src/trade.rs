@@ -1527,12 +1527,110 @@ pub fn compute_price_estimate(
     })
 }
 
+/// Canonical PoE2 item catalog loaded from `api/trade2/data/items` (cached 7 days on disk).
+/// Resolves all-caps OCR names (`RUSTED GREATHELM`), noisy prefixes (`NG ROUGH GREAVES`),
+/// and Magic affix wrappers (`Hale Torn Gloves of Success`) to exact Trade2 Title Case bases.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemCatalog {
+    pub fetched_epoch_s: u64,
+    pub bases_lower: HashMap<String, String>,
+    pub uniques_lower: HashMap<String, String>,
+    #[serde(skip)]
+    bases_by_len_desc: Vec<(String, String)>,
+}
+
+impl ItemCatalog {
+    fn rebuild_index(&mut self) {
+        let mut pairs: Vec<(String, String)> = self
+            .bases_lower
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        self.bases_by_len_desc = pairs;
+    }
+
+    fn is_fresh(&self) -> bool {
+        !self.bases_lower.is_empty()
+            && now_epoch_s().saturating_sub(self.fetched_epoch_s) < 7 * 86_400
+    }
+
+    pub fn resolve_unique(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if let Some(canon) = self.uniques_lower.get(&low) {
+            return Some(canon.clone());
+        }
+        // Check segments split on " — "
+        for seg in trimmed.split(" — ") {
+            let s = seg.trim().to_ascii_lowercase();
+            if let Some(canon) = self.uniques_lower.get(&s) {
+                return Some(canon.clone());
+            }
+        }
+        None
+    }
+
+    pub fn resolve_base(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // 1) Exact / cleaned candidates (including split segments like "HARDWOOD TARGE — TARGE")
+        let mut segments: Vec<&str> = vec![trimmed];
+        for seg in trimmed.split(" — ") {
+            let s = seg.trim();
+            if !s.is_empty() && !segments.contains(&s) {
+                segments.push(s);
+            }
+        }
+        for seg in &segments {
+            for cand in magic_base_candidates(seg) {
+                let low = cand.to_ascii_lowercase();
+                if let Some(canon) = self.bases_lower.get(&low) {
+                    return Some(canon.clone());
+                }
+            }
+        }
+        // 2) Whole-word substring / suffix match against longest known PoE2 base types
+        //    (recovers "NG ROUGH GREAVES" -> "Rough Greaves" & "Hale Torn Gloves of Success" -> "Torn Gloves")
+        if !self.bases_by_len_desc.is_empty() {
+            for seg in &segments {
+                let cleaned = clean_base_name(seg);
+                let no_suffix = strip_magic_of_suffix(cleaned);
+                let hay = format!(" {} ", no_suffix.to_ascii_lowercase());
+                for (low_base, canon) in &self.bases_by_len_desc {
+                    if low_base.len() < 4 {
+                        continue;
+                    }
+                    let needle = format!(" {low_base} ");
+                    if hay.contains(&needle) {
+                        return Some(canon.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StaticIconCache {
+    fetched_epoch_s: u64,
+    icons: HashMap<String, String>,
+}
+
 /// Official PoE2 Trade2 + Economy client with built-in rate-limit throttling & 60s query cache (zero async runtime).
 pub struct TradeClient {
     http: Agent,
     pub leagues: Vec<String>,
     pub economy: Option<EconomyDatabase>,
     pub stat_index: HashMap<String, String>,
+    pub static_icons: HashMap<String, String>,
+    pub item_catalog: ItemCatalog,
     query_cache: HashMap<String, (Instant, TradeSearchResult)>,
     last_search_at: Instant,
     min_gap: Duration,
@@ -1546,6 +1644,10 @@ impl TradeClient {
             .build();
         let economy = load_economy_cache();
         let stat_index = load_stat_index_cache().unwrap_or_default();
+        let static_icons = load_static_icons_cache()
+            .map(|c| c.icons)
+            .unwrap_or_default();
+        let item_catalog = load_item_catalog_cache().unwrap_or_default();
         Self {
             http,
             leagues: vec![
@@ -1556,6 +1658,8 @@ impl TradeClient {
             ],
             economy,
             stat_index,
+            static_icons,
+            item_catalog,
             query_cache: HashMap::new(),
             last_search_at: Instant::now() - Duration::from_secs(10),
             min_gap: Duration::from_millis(1050),
@@ -1723,6 +1827,111 @@ impl TradeClient {
         if !map.is_empty() {
             let _ = save_stat_index_cache(&map);
             self.stat_index = map;
+        }
+    }
+
+    /// Load or fetch official PoE2 Trade2 static PNG icons (673+ Currency, Runes, Soul Cores,
+    /// Fragments, Essences, Waystones, Omens) directly from `web.poecdn.com` with zero search rate limit.
+    pub fn ensure_static_icons(&mut self) {
+        if !self.static_icons.is_empty() {
+            return;
+        }
+        let Ok(resp) = self
+            .http
+            .get("https://www.pathofexile.com/api/trade2/data/static")
+            .call()
+        else {
+            return;
+        };
+        let Ok(v) = resp.into_json::<Value>() else {
+            return;
+        };
+        let mut map = HashMap::new();
+        if let Some(groups) = v.get("result").and_then(|r| r.as_array()) {
+            for grp in groups {
+                let Some(entries) = grp.get("entries").and_then(|e| e.as_array()) else {
+                    continue;
+                };
+                for e in entries {
+                    let Some(text) = e.get("text").and_then(|s| s.as_str()).map(str::trim) else {
+                        continue;
+                    };
+                    let Some(img) = e.get("image").and_then(|s| s.as_str()).map(str::trim) else {
+                        continue;
+                    };
+                    if text.is_empty() || img.is_empty() {
+                        continue;
+                    }
+                    let full_url = normalize_cdn_icon_url(img);
+                    if is_trusted_icon_url(&full_url) {
+                        map.entry(text.to_ascii_lowercase()).or_insert(full_url);
+                    }
+                }
+            }
+        }
+        if !map.is_empty() {
+            let _ = save_static_icons_cache(&StaticIconCache {
+                fetched_epoch_s: now_epoch_s(),
+                icons: map.clone(),
+            });
+            self.static_icons = map;
+        }
+    }
+
+    /// Load or fetch official PoE2 canonical item base & unique names (`trade2/data/items`).
+    pub fn ensure_item_catalog(&mut self) {
+        if self.item_catalog.is_fresh() {
+            return;
+        }
+        let Ok(resp) = self
+            .http
+            .get("https://www.pathofexile.com/api/trade2/data/items")
+            .call()
+        else {
+            return;
+        };
+        let Ok(v) = resp.into_json::<Value>() else {
+            return;
+        };
+        let mut cat = ItemCatalog {
+            fetched_epoch_s: now_epoch_s(),
+            bases_lower: HashMap::new(),
+            uniques_lower: HashMap::new(),
+            bases_by_len_desc: Vec::new(),
+        };
+        if let Some(groups) = v.get("result").and_then(|r| r.as_array()) {
+            for grp in groups {
+                let Some(entries) = grp.get("entries").and_then(|e| e.as_array()) else {
+                    continue;
+                };
+                for e in entries {
+                    if let Some(ty) = e.get("type").and_then(|s| s.as_str()).map(str::trim) {
+                        if !ty.is_empty() {
+                            cat.bases_lower
+                                .entry(ty.to_ascii_lowercase())
+                                .or_insert_with(|| ty.to_string());
+                        }
+                    }
+                    let is_unique = e
+                        .pointer("/flags/unique")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    if is_unique {
+                        if let Some(nm) = e.get("name").and_then(|s| s.as_str()).map(str::trim) {
+                            if !nm.is_empty() {
+                                cat.uniques_lower
+                                    .entry(nm.to_ascii_lowercase())
+                                    .or_insert_with(|| nm.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !cat.bases_lower.is_empty() {
+            cat.rebuild_index();
+            let _ = save_item_catalog_cache(&cat);
+            self.item_catalog = cat;
         }
     }
 
@@ -2129,8 +2338,8 @@ pub fn parse_trade2_fetch_entry(
     let icon_url = item
         .get("icon")
         .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with("https://"));
+        .map(normalize_cdn_icon_url)
+        .filter(|s| is_trusted_icon_url(s));
     let corrupted = item
         .get("corrupted")
         .and_then(|b| b.as_bool())
@@ -2270,15 +2479,65 @@ pub fn parse_trade2_fetch_entry(
     })
 }
 
-/// Strip quality/prefix adjectives (`Superior`, `Exceptional`) so base matching is 100% exact.
+/// Normalize relative PoE CDN icon paths (`/gen/image/...`) to full `https://web.poecdn.com/...` URLs.
+fn normalize_cdn_icon_url(raw: &str) -> String {
+    let s = raw.trim();
+    if s.starts_with('/') {
+        format!("https://web.poecdn.com{s}")
+    } else {
+        s.to_string()
+    }
+}
+
+/// Strip quality/prefix adjectives (`Superior`, `Exceptional`, `Synthesised`, case-insensitively).
 fn clean_base_name(raw: &str) -> &str {
     let mut s = raw.trim();
-    for pref in ["Superior ", "Exceptional ", "Synthesised "] {
-        if let Some(rest) = s.strip_prefix(pref) {
-            s = rest.trim();
+    loop {
+        let low = s.to_ascii_lowercase();
+        let mut stripped = false;
+        for pref in ["superior ", "exceptional ", "synthesised "] {
+            if low.starts_with(pref) {
+                s = s[pref.len()..].trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
         }
     }
     s
+}
+
+fn strip_magic_of_suffix(raw: &str) -> &str {
+    let low = raw.to_ascii_lowercase();
+    if let Some(idx) = low.find(" of ") {
+        raw[..idx].trim()
+    } else {
+        raw.trim()
+    }
+}
+
+/// Smart PoE2 Title Case fallback for all-caps OCR base names when the item catalog isn't cached yet
+/// (e.g. `RUSTED GREATHELM` -> `Rusted Greathelm`, `TOME OF THE DAMNED` -> `Tome of the Damned`).
+fn to_poe2_title_case(raw: &str) -> String {
+    let small = ["of", "the", "and", "in", "to", "from", "with", "for", "on", "at"];
+    raw.split_whitespace()
+        .enumerate()
+        .map(|(i, word)| {
+            let low = word.to_ascii_lowercase();
+            if i > 0 && small.contains(&low.as_str()) {
+                low
+            } else {
+                let mut chars = low.chars();
+                match chars.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn fnv1a_64_hex(s: &str) -> String {
@@ -2288,6 +2547,11 @@ fn fnv1a_64_hex(s: &str) -> String {
         h = h.wrapping_mul(0x100000001b3);
     }
     format!("{h:016x}")
+}
+
+/// Stable cache key for a non-unique item's base type (e.g. `Chain Mail` -> `b_chain_mail`).
+pub fn base_icon_cache_key(base_type: &str) -> String {
+    sanitize_icon_key(&format!("b_{}", clean_base_name(base_type)))
 }
 
 /// Stable filename-safe cache key for an item's official PoE2 icon PNG.
@@ -2344,27 +2608,35 @@ fn sanitize_icon_key(raw: &str) -> String {
     }
 }
 
-/// Candidate base-type strings for matching Magic / quality-prefixed items cleanly.
+/// Candidate base-type strings for matching Magic / OCR / quality-prefixed items cleanly.
 fn magic_base_candidates(raw: &str) -> Vec<String> {
-    let cleaned = clean_base_name(raw);
     let mut out = Vec::new();
-    if cleaned.is_empty() {
-        return out;
-    }
-    out.push(cleaned.to_string());
-    let no_suffix = cleaned
-        .split(" of ")
-        .next()
-        .unwrap_or(cleaned)
-        .trim();
-    if !no_suffix.is_empty() && !no_suffix.eq_ignore_ascii_case(cleaned) {
-        out.push(no_suffix.to_string());
-    }
-    // Strip a single Magic prefix word (e.g. "Robust Chain Mail" -> "Chain Mail")
-    if let Some((_, rest)) = no_suffix.split_once(' ') {
-        let rest = rest.trim();
-        if !rest.is_empty() && !out.iter().any(|c| c.eq_ignore_ascii_case(rest)) {
-            out.push(rest.to_string());
+    let mut push_unique = |s: &str| {
+        let t = s.trim();
+        if !t.is_empty() && !out.iter().any(|c: &String| c.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    };
+    for seg in raw.split(" — ") {
+        let cleaned = clean_base_name(seg);
+        if cleaned.is_empty() {
+            continue;
+        }
+        push_unique(cleaned);
+        let no_suffix = strip_magic_of_suffix(cleaned);
+        push_unique(no_suffix);
+        // Strip up to 2 leading Magic/OCR prefix words (e.g. "Robust Chain Mail" -> "Chain Mail")
+        let mut cur = no_suffix;
+        for _ in 0..2 {
+            if let Some((_, rest)) = cur.split_once(' ') {
+                let rest = rest.trim();
+                if rest.contains(' ') || !rest.is_empty() {
+                    push_unique(rest);
+                }
+                cur = rest;
+            } else {
+                break;
+            }
         }
     }
     out
@@ -2411,16 +2683,14 @@ pub fn pick_best_icon_url(item: &ParsedPoe2Item, res: &TradeSearchResult) -> Opt
         .base_type
         .as_deref()
         .unwrap_or_else(|| item.name.split(" — ").last().unwrap_or(&item.name));
-    let candidates = if item.rarity.eq_ignore_ascii_case("magic") {
-        magic_base_candidates(raw_base)
-    } else {
-        let cb = clean_base_name(raw_base);
-        if cb.is_empty() {
-            Vec::new()
-        } else {
-            vec![cb.to_string()]
+    let mut candidates = magic_base_candidates(raw_base);
+    if !item.name.eq_ignore_ascii_case(raw_base) {
+        for c in magic_base_candidates(&item.name) {
+            if !candidates.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
+                candidates.push(c);
+            }
         }
-    };
+    }
     if candidates.is_empty() {
         return None;
     }
@@ -2511,8 +2781,8 @@ impl TradeClient {
             let url = it
                 .get("icon")
                 .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| s.starts_with("https://"))?;
+                .map(normalize_cdn_icon_url)
+                .filter(|s| is_trusted_icon_url(s))?;
             let bt = it
                 .get("baseType")
                 .or_else(|| it.get("typeLine"))
@@ -2521,20 +2791,64 @@ impl TradeClient {
             let nm = it.get("name").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(want_nm) = unique_name {
                 if nm.eq_ignore_ascii_case(want_nm) {
-                    return Some(url.to_string());
+                    return Some(url);
                 }
             } else if clean_base_name(bt).eq_ignore_ascii_case(base_type) {
-                return Some(url.to_string());
+                return Some(url);
             }
         }
         None
     }
 
-    /// Query Trade2 strictly by exact base type (or Unique name + base) to fetch the 100% authentic
-    /// in-game icon URL whenever the general category search results didn't include that exact base!
-    pub fn fetch_exact_item_icon_url(&mut self, league: &str, item: &ParsedPoe2Item) -> Option<String> {
-        let is_unique = item.rarity.eq_ignore_ascii_case("unique");
+    /// Instant lookup in official `trade2/data/static` (`web.poecdn.com` PNG icons, 0 API calls).
+    pub fn lookup_static_icon_url(&self, item: &ParsedPoe2Item) -> Option<String> {
         let primary = item
+            .name
+            .split(" — ")
+            .next()
+            .unwrap_or(&item.name)
+            .trim();
+        if let Some(u) = self.static_icons.get(&primary.to_ascii_lowercase()) {
+            return Some(u.clone());
+        }
+        if let Some(ref bt) = item.base_type {
+            if let Some(u) = self.static_icons.get(&clean_base_name(bt).to_ascii_lowercase()) {
+                return Some(u.clone());
+            }
+            if let Some(canon) = self.item_catalog.resolve_base(bt) {
+                if let Some(u) = self.static_icons.get(&canon.to_ascii_lowercase()) {
+                    return Some(u.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Multi-tier guaranteed item icon resolver:
+    /// 0) Official static icon catalog (`web.poecdn.com`, zero search rate limit)
+    /// 1) Canonical Title-Case Trade2 lookup (fixes all-caps OCR, Magic affixes, noisy prefixes)
+    /// 2) Direct `poe2wiki.net` static PNG fallback (works even if 0 listings exist or Trade2 429s)
+    pub fn fetch_exact_item_icon_bytes(
+        &mut self,
+        league: &str,
+        cache_key: &str,
+        item: &ParsedPoe2Item,
+    ) -> Option<Vec<u8>> {
+        if let Some(cached) = load_cached_item_icon(cache_key) {
+            return Some(cached);
+        }
+        self.ensure_static_icons();
+        self.ensure_item_catalog();
+
+        // Tier 0: Official static icon map (Currency, Runes, Soul Cores, Fragments, Waystones, etc.)
+        if let Some(url) = self.lookup_static_icon_url(item) {
+            if let Some(bytes) = fetch_and_cache_item_icon(cache_key, &url) {
+                return Some(bytes);
+            }
+        }
+
+        let is_unique = item.rarity.eq_ignore_ascii_case("unique");
+        let raw_primary = item
             .name
             .split(" — ")
             .next()
@@ -2544,27 +2858,94 @@ impl TradeClient {
             .base_type
             .as_deref()
             .unwrap_or_else(|| item.name.split(" — ").last().unwrap_or(&item.name));
-        let want_base = clean_base_name(raw_base);
 
-        if is_unique {
-            if item.identified && !primary.is_empty() {
-                return self.query_icon_by_exact_spec(league, Some(primary), want_base, true);
-            } else if !want_base.is_empty() {
-                return self.query_icon_by_exact_spec(league, None, want_base, true);
+        let canon_unique = if is_unique && item.identified {
+            self.item_catalog
+                .resolve_unique(raw_primary)
+                .or_else(|| self.item_catalog.resolve_unique(&item.name))
+                .or_else(|| {
+                    if !raw_primary.is_empty() {
+                        Some(to_poe2_title_case(raw_primary))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+
+        let canon_base = self
+            .item_catalog
+            .resolve_base(raw_base)
+            .or_else(|| self.item_catalog.resolve_base(&item.name));
+
+        // Reuse an already-cached canonical base/unique PNG if OCR/Magic produced a noisy cache key!
+        let canon_alias = if is_unique {
+            canon_unique.as_deref().map(|u| sanitize_icon_key(&format!("u_{u}")))
+        } else {
+            canon_base.as_deref().map(|b| sanitize_icon_key(&format!("b_{b}")))
+        };
+        if let Some(ref alias) = canon_alias {
+            if let Some(bytes) = load_cached_item_icon(alias) {
+                write_icon_cache_atomic(cache_key, &bytes);
+                return Some(bytes);
             }
-            return None;
         }
 
-        let candidates = if item.rarity.eq_ignore_ascii_case("magic") {
-            magic_base_candidates(raw_base)
-        } else if !want_base.is_empty() {
-            vec![want_base.to_string()]
+        // Tier 1: Canonical Title-Case Trade2 exact lookup
+        let trade_url = if is_unique {
+            if let Some(ref u_nm) = canon_unique {
+                self.query_icon_by_exact_spec(
+                    league,
+                    Some(u_nm),
+                    canon_base.as_deref().unwrap_or(""),
+                    true,
+                )
+            } else if let Some(ref b_nm) = canon_base {
+                self.query_icon_by_exact_spec(league, None, b_nm, true)
+            } else {
+                None
+            }
+        } else if let Some(ref b_nm) = canon_base {
+            self.query_icon_by_exact_spec(league, None, b_nm, false)
         } else {
-            Vec::new()
+            let mut found = None;
+            for cand in magic_base_candidates(raw_base) {
+                let titled = to_poe2_title_case(&cand);
+                if let Some(u) = self.query_icon_by_exact_spec(league, None, &titled, false) {
+                    found = Some(u);
+                    break;
+                }
+            }
+            found
         };
-        for cand in candidates {
-            if let Some(url) = self.query_icon_by_exact_spec(league, None, &cand, false) {
-                return Some(url);
+
+        if let Some(url) = trade_url {
+            if let Some(bytes) = fetch_and_cache_item_icon(cache_key, &url) {
+                return Some(bytes);
+            }
+        }
+
+        // Tier 2: Direct `poe2wiki.net` static PNG fallback (zero Trade2 rate limit, works for quest/SSF/unlisted items!)
+        let fallback_primary = if is_unique {
+            canon_unique.as_deref()
+        } else {
+            None
+        };
+        let fallback_base_owned = canon_base.or_else(|| {
+            let cleaned = clean_base_name(raw_base);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(to_poe2_title_case(strip_magic_of_suffix(cleaned)))
+            }
+        });
+        for wiki_url in crate::wiki_db::poe2wiki_fallback_icon_urls(
+            fallback_primary,
+            fallback_base_owned.as_deref(),
+        ) {
+            if let Some(bytes) = fetch_and_cache_item_icon(cache_key, &wiki_url) {
+                return Some(bytes);
             }
         }
         None
@@ -2596,9 +2977,10 @@ fn is_trusted_icon_url(url: &str) -> bool {
         return false;
     }
     host.eq_ignore_ascii_case("web.poecdn.com")
+        || host.eq_ignore_ascii_case("cdn.poecdn.com")
         || host.eq_ignore_ascii_case("www.pathofexile.com")
         || (host.eq_ignore_ascii_case("www.poe2wiki.net")
-            && path.starts_with("wiki/Special:FilePath/"))
+            && (path.starts_with("images/") || path.starts_with("wiki/Special:FilePath/")))
 }
 
 /// Instant (<0.2ms) disk cache lookup for an already-cached PoE2 item PNG icon.
@@ -2612,7 +2994,83 @@ pub fn load_cached_item_icon(cache_key: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Download a PoE2 CDN or PoE2Wiki item icon PNG on the background worker thread and cache to disk.
+fn write_icon_cache_atomic(cache_key: &str, bytes: &[u8]) {
+    let Some(path) = icon_cache_path(cache_key) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("png.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Seed a secondary base-item cache alias (e.g. `b_chain_mail`) from an already-downloaded listing icon
+/// so future Price Checks on that exact base type hit disk in <0.2ms with zero extra network calls.
+pub fn cache_item_icon_alias(alias_key: &str, bytes: &[u8]) {
+    if !is_valid_png_bytes(bytes) || load_cached_item_icon(alias_key).is_some() {
+        return;
+    }
+    write_icon_cache_atomic(alias_key, bytes);
+}
+
+fn pace_wiki_icon_host() {
+    static LAST_WIKI_ICON: std::sync::OnceLock<std::sync::Mutex<Instant>> =
+        std::sync::OnceLock::new();
+    let lock = LAST_WIKI_ICON
+        .get_or_init(|| std::sync::Mutex::new(Instant::now() - Duration::from_secs(5)));
+    if let Ok(mut last) = lock.lock() {
+        let gap = Duration::from_millis(350);
+        let elapsed = last.elapsed();
+        if elapsed < gap {
+            std::thread::sleep(gap - elapsed);
+        }
+        *last = Instant::now();
+    }
+}
+
+fn download_png_with_retries(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
+    let is_wiki = url.starts_with("https://www.poe2wiki.net/");
+    for attempt in 0..3 {
+        if is_wiki {
+            pace_wiki_icon_host();
+        }
+        match agent
+            .get(url)
+            .set("Accept", "image/png,*/*;q=0.8")
+            .call()
+        {
+            Ok(resp) => {
+                let mut bytes = Vec::with_capacity(32_768);
+                use std::io::Read as _;
+                if resp
+                    .into_reader()
+                    .take(512 * 1024)
+                    .read_to_end(&mut bytes)
+                    .is_ok()
+                    && is_valid_png_bytes(&bytes)
+                {
+                    return Some(bytes);
+                }
+                return None;
+            }
+            Err(ureq::Error::Status(code, resp)) if (code == 429 || code == 503) && attempt < 2 => {
+                let wait_secs = resp
+                    .header("Retry-After")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(if code == 429 { 2 } else { 1 })
+                    .clamp(1, 4);
+                std::thread::sleep(Duration::from_secs(wait_secs));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Download a PoE2 CDN or PoE2Wiki item icon PNG on a background worker thread and cache to disk.
 pub fn fetch_and_cache_item_icon(cache_key: &str, url: &str) -> Option<Vec<u8>> {
     if let Some(cached) = load_cached_item_icon(cache_key) {
         return Some(cached);
@@ -2620,33 +3078,31 @@ pub fn fetch_and_cache_item_icon(cache_key: &str, url: &str) -> Option<Vec<u8>> 
     if !is_trusted_icon_url(url) {
         return None;
     }
-    // Reuse one shared HTTP agent across icon downloads to avoid rebuilding TLS roots per image.
     static ICON_HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     let agent = ICON_HTTP_AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(8))
             .user_agent(&format!(
                 "Exalted-UI/{} (native-rust-poe2-overlay)",
                 env!("CARGO_PKG_VERSION")
             ))
             .build()
     });
-    let resp = agent.get(url).call().ok()?;
-    let mut bytes = Vec::with_capacity(32_768);
-    use std::io::Read as _;
-    resp.into_reader()
-        .take(512 * 1024)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if !is_valid_png_bytes(&bytes) {
-        return None;
-    }
-    if let Some(path) = icon_cache_path(cache_key) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    let mut bytes = download_png_with_retries(agent, url);
+    // If a direct MediaWiki `/images/<h0>/<h01>/<Filename>` URL 404s (e.g. wiki file redirect),
+    // fall back once to `Special:FilePath/<Filename>`.
+    if bytes.is_none() {
+        if let Some(rest) = url.strip_prefix("https://www.poe2wiki.net/images/") {
+            if let Some(fname) = rest.rsplit('/').next().filter(|s| !s.is_empty()) {
+                let fallback = format!("https://www.poe2wiki.net/wiki/Special:FilePath/{fname}");
+                if is_trusted_icon_url(&fallback) {
+                    bytes = download_png_with_retries(agent, &fallback);
+                }
+            }
         }
-        let _ = std::fs::write(&path, &bytes);
     }
+    let bytes = bytes?;
+    write_icon_cache_atomic(cache_key, &bytes);
     Some(bytes)
 }
 
@@ -3256,6 +3712,14 @@ fn stat_index_cache_path() -> PathBuf {
     config_dir().join("trade2_stats.json")
 }
 
+fn static_icons_cache_path() -> PathBuf {
+    config_dir().join("trade2_static_icons.json")
+}
+
+fn item_catalog_cache_path() -> PathBuf {
+    config_dir().join("trade2_items.json")
+}
+
 fn load_economy_cache() -> Option<EconomyDatabase> {
     let raw = fs::read_to_string(economy_cache_path()).ok()?;
     serde_json::from_str(&raw).ok()
@@ -3275,6 +3739,40 @@ fn load_stat_index_cache() -> Option<HashMap<String, String>> {
 fn save_stat_index_cache(map: &HashMap<String, String>) -> Result<()> {
     ensure_dirs()?;
     fs::write(stat_index_cache_path(), serde_json::to_string(map)?)?;
+    Ok(())
+}
+
+fn load_static_icons_cache() -> Option<StaticIconCache> {
+    let raw = fs::read_to_string(static_icons_cache_path()).ok()?;
+    let parsed: StaticIconCache = serde_json::from_str(&raw).ok()?;
+    if !parsed.icons.is_empty() && now_epoch_s().saturating_sub(parsed.fetched_epoch_s) < 7 * 86_400
+    {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+fn save_static_icons_cache(cache: &StaticIconCache) -> Result<()> {
+    ensure_dirs()?;
+    fs::write(static_icons_cache_path(), serde_json::to_string(cache)?)?;
+    Ok(())
+}
+
+fn load_item_catalog_cache() -> Option<ItemCatalog> {
+    let raw = fs::read_to_string(item_catalog_cache_path()).ok()?;
+    let mut cat: ItemCatalog = serde_json::from_str(&raw).ok()?;
+    if cat.is_fresh() {
+        cat.rebuild_index();
+        Some(cat)
+    } else {
+        None
+    }
+}
+
+fn save_item_catalog_cache(cat: &ItemCatalog) -> Result<()> {
+    ensure_dirs()?;
+    fs::write(item_catalog_cache_path(), serde_json::to_string(cat)?)?;
     Ok(())
 }
 
@@ -3688,5 +4186,72 @@ Item Level: 4";
             listing_icon_cache_key(&right_res.listings[0]),
             listing_icon_cache_key(&right_res.listings[2])
         );
+    }
+
+    #[test]
+    fn resolves_all_caps_ocr_and_magic_base_names_via_catalog() {
+        let mut cat = ItemCatalog {
+            fetched_epoch_s: now_epoch_s(),
+            bases_lower: HashMap::new(),
+            uniques_lower: HashMap::new(),
+            bases_by_len_desc: Vec::new(),
+        };
+        for base in [
+            "Rusted Greathelm",
+            "Hardwood Targe",
+            "Rough Greaves",
+            "Torn Gloves",
+            "Chain Mail",
+        ] {
+            cat.bases_lower
+                .insert(base.to_ascii_lowercase(), base.to_string());
+        }
+        cat.rebuild_index();
+
+        assert_eq!(cat.resolve_base("RUSTED GREATHELM").as_deref(), Some("Rusted Greathelm"));
+        assert_eq!(cat.resolve_base("HARDWOOD TARGE — TARGE").as_deref(), Some("Hardwood Targe"));
+        assert_eq!(cat.resolve_base("NG ROUGH GREAVES").as_deref(), Some("Rough Greaves"));
+        assert_eq!(
+            cat.resolve_base("Hale Torn Gloves of Success").as_deref(),
+            Some("Torn Gloves")
+        );
+        assert_eq!(cat.resolve_base("SUPERIOR CHAIN MAIL").as_deref(), Some("Chain Mail"));
+
+        assert!(is_trusted_icon_url("https://web.poecdn.com/gen/image/abc.png"));
+        assert!(is_trusted_icon_url("https://cdn.poecdn.com/gen/image/abc.png"));
+        assert!(is_trusted_icon_url("https://www.poe2wiki.net/images/c/cd/Test.png"));
+        assert!(is_trusted_icon_url("https://www.poe2wiki.net/wiki/Special:FilePath/Test.png"));
+        assert!(!is_trusted_icon_url("https://evil.example/icon.png"));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_icon_resolution_smoke_for_ocr_magic_and_static_items() {
+        let mut client = TradeClient::new();
+        client.ensure_static_icons();
+        client.ensure_item_catalog();
+        assert!(client.static_icons.len() > 200, "expected static icons loaded");
+        assert!(client.item_catalog.bases_lower.len() > 500, "expected item catalog loaded");
+
+        let cases = [
+            ("RUSTED GREATHELM", Some("RUSTED GREATHELM"), "Normal"),
+            ("HARDWOOD TARGE — TARGE", Some("HARDWOOD TARGE — TARGE"), "Magic"),
+            ("VA, OBLIVION SPARK D — NG ROUGH GREAVES", Some("NG ROUGH GREAVES"), "Rare"),
+            ("Hale Torn Gloves of Success", Some("Hale Torn Gloves of Success"), "Magic"),
+            ("Divine Orb", Some("Divine Orb"), "Currency"),
+            ("Lesser Desert Rune", Some("Lesser Desert Rune"), "Currency"),
+        ];
+        for (name, base, rarity) in cases {
+            let mut item = parse_poe2_item(name, Some(rarity));
+            item.name = name.to_string();
+            item.base_type = base.map(|s| s.to_string());
+            item.rarity = rarity.to_string();
+            let key = icon_cache_key(&item);
+            let bytes = client
+                .fetch_exact_item_icon_bytes("Conquerors of Wraeclast", &key, &item)
+                .unwrap_or_else(|| panic!("expected real PNG icon for {name} (base={base:?})"));
+            assert!(is_valid_png_bytes(&bytes), "invalid PNG for {name}");
+            eprintln!("[LIVE ICON OK] {name} -> key={key} ({} bytes)", bytes.len());
+        }
     }
 }

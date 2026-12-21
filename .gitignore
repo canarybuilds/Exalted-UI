@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.key
+*.log
+*.png
+!assets/*.png
+!docs/*.png
+!docs/images/*.png
+.DS_Store
+debug/

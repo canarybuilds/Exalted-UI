@@ -1,0 +1,52 @@
+[package]
+name = "exalted-ui"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+homepage = "https://canarybuilds.com"
+repository = "https://github.com/canarybuilds/Exalted-UI"
+description = "Lightweight native Rust overlay for Path of Exile 2 on Linux (X11) and Windows (Win32) — live price checks, market search, item database, dungeon run tracker, trade chat, and controller shortcuts with zero memory reading"
+keywords = ["path-of-exile-2", "poe2", "overlay", "linux", "windows", "x11", "win32"]
+categories = ["games", "gui"]
+
+[dependencies]
+anyhow = "1.0"
+cairo-rs = { version = "0.20", features = ["png"] }
+chrono = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+dirs = "5.0"
+pango = "0.20"
+pangocairo = "0.20"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.12"
+libc = "0.2"
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+x11rb = { version = "0.13", features = ["xfixes", "xtest", "allow-unsafe-code"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ureq = { version = "2.12", default-features = false, features = ["native-tls", "json"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

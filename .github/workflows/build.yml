@@ -1,0 +1,132 @@
+name: Build Linux & Windows
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux (x86_64 X11)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Cairo & Pango build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2-dev libpango1.0-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run tests & strict clippy
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Linux tarball
+        run: |
+          mkdir -p dist/exalted-ui-linux-x86_64
+          cp target/release/exalted-ui dist/exalted-ui-linux-x86_64/
+          cp README.md LICENSE dist/exalted-ui-linux-x86_64/
+          tar -C dist -czf exalted-ui-linux-x86_64.tar.gz exalted-ui-linux-x86_64
+          sha256sum exalted-ui-linux-x86_64.tar.gz > exalted-ui-linux-x86_64.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exalted-ui-linux-x86_64
+          path: |
+            exalted-ui-linux-x86_64.tar.gz
+            exalted-ui-linux-x86_64.tar.gz.sha256
+
+  windows:
+    name: Windows (x86_64 Win32)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW64 (Cairo + Pango)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          suppress-deprecation-warnings: msystem-mingw64
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-cairo
+            mingw-w64-x86_64-pango
+
+      - name: Install Rust GNU toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu
+          rustup component add clippy --toolchain stable-x86_64-pc-windows-gnu
+          rustup default stable-x86_64-pc-windows-gnu
+          $cargoDir = Split-Path -Parent (Get-Command cargo).Source
+          "CARGO_BIN_WIN=$cargoDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run tests, clippy & build Windows release
+        run: |
+          export PATH="/mingw64/bin:$(cygpath -u "$CARGO_BIN_WIN"):$PATH"
+          export PKG_CONFIG_PATH="/mingw64/lib/pkgconfig"
+          cargo --version
+          cargo test --locked --target x86_64-pc-windows-gnu
+          cargo clippy --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+
+      - name: Collect Windows binary and runtime DLLs
+        run: |
+          mkdir -p dist/Exalted-UI-windows-x86_64
+          cp target/x86_64-pc-windows-gnu/release/exalted-ui.exe dist/Exalted-UI-windows-x86_64/
+          cp README.md LICENSE dist/Exalted-UI-windows-x86_64/
+          ldd dist/Exalted-UI-windows-x86_64/exalted-ui.exe \
+            | awk '/\/mingw64\/bin\// { print $3 }' \
+            | xargs -I{} cp -u "{}" dist/Exalted-UI-windows-x86_64/
+          ls -la dist/Exalted-UI-windows-x86_64/
+
+      - name: Compress portable Windows ZIP and checksum
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/Exalted-UI-windows-x86_64 -DestinationPath Exalted-UI-windows-x86_64.zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path Exalted-UI-windows-x86_64.zip).Hash.ToLower()
+          [System.IO.File]::WriteAllText("$PWD\Exalted-UI-windows-x86_64.zip.sha256", "$hash  Exalted-UI-windows-x86_64.zip`n")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Exalted-UI-windows-x86_64
+          path: |
+            Exalted-UI-windows-x86_64.zip
+            Exalted-UI-windows-x86_64.zip.sha256
+
+  release:
+    name: Publish GitHub Release
+    needs: [ linux, windows ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

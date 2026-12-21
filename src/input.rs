@@ -1,0 +1,1003 @@
+use anyhow::Result;
+#[cfg(target_os = "linux")]
+use evdev::{AbsoluteAxisType, Device, InputEventKind, Key, RelativeAxisType};
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
+#[cfg(target_os = "linux")]
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use x11rb::protocol::xproto::ConnectionExt as _;
+#[cfg(target_os = "linux")]
+use x11rb::rust_connection::RustConnection;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerEvent {
+    /// Long-press on Left Joystick (L3) or F9: capture highlighted item & compare/evaluate.
+    InspectItem,
+    /// LB + Long-press on Left Joystick (L3) or F10: capture & save item as currently equipped.
+    SaveEquipped,
+    /// Ctrl+D (or Ctrl+Alt+D locked): Exiled Exchange 2 live Price Check!
+    PriceCheck { locked: bool },
+    /// Alt+W: Exiled Exchange 2 Item Info, Waystone Danger Check & Quick Links (Wiki/PoE2DB/CoE/FilterBlade)!
+    ItemInfoCheck,
+    /// Shift+Space: Toggle Exiled Exchange 2 interactive Overlay Dashboard & Widget Bar!
+    ToggleDashboard,
+    /// Alt+S: Quick Item Search popup (fuzzy search uniques, currency, gems, runes)!
+    OpenItemSearch,
+    /// F7: Start/Pause Stopwatch widget.
+    StopwatchToggle,
+    /// F8: Reset Stopwatch widget.
+    StopwatchReset,
+    /// Ctrl + Mouse Wheel Up/Down: Flip stash tabs left/right (EE2 stashScroll!).
+    #[allow(dead_code)]
+    StashScroll { right: bool },
+    /// B button or Escape: dismiss visible overlay / exit interactive overlay mode.
+    Dismiss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadChordKey {
+    DpadUp,
+    DpadRight,
+    DpadDown,
+    DpadLeft,
+    Start,
+    Select,
+}
+
+/// Shared LB-chord mapping across both Linux (`evdev`) and Windows (`XInput`) controllers.
+pub fn map_lb_gamepad_chord(key: GamepadChordKey) -> TriggerEvent {
+    match key {
+        GamepadChordKey::DpadUp => TriggerEvent::PriceCheck { locked: false },
+        GamepadChordKey::DpadRight => TriggerEvent::ItemInfoCheck,
+        GamepadChordKey::DpadDown => TriggerEvent::OpenItemSearch,
+        GamepadChordKey::DpadLeft => TriggerEvent::StopwatchToggle,
+        GamepadChordKey::Start => TriggerEvent::ToggleDashboard,
+        GamepadChordKey::Select => TriggerEvent::StopwatchReset,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedDevice {
+    pub path: PathBuf,
+    pub name: String,
+    #[allow(dead_code)]
+    pub kind: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+pub fn discover_gamepads() -> Vec<DetectedDevice> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir("/dev/input") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("event") {
+            continue;
+        }
+        if let Ok(dev) = Device::open(&path) {
+            if let Some(keys) = dev.supported_keys() {
+                if keys.contains(Key::BTN_THUMBL) {
+                    let name = dev.name().unwrap_or("Unknown Gamepad").to_string();
+                    found.push(DetectedDevice {
+                        path,
+                        name,
+                        kind: "gamepad",
+                    });
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+#[cfg(target_os = "linux")]
+mod linux_input {
+    use super::*;
+
+pub fn discover_keyboards() -> Vec<DetectedDevice> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir("/dev/input") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("event") {
+            continue;
+        }
+        if let Ok(dev) = Device::open(&path) {
+            if let Some(keys) = dev.supported_keys() {
+                // Real keyboard: has F9, Escape, and A key, and is NOT a gamepad.
+                if keys.contains(Key::KEY_F9)
+                    && keys.contains(Key::KEY_ESC)
+                    && keys.contains(Key::KEY_A)
+                    && !keys.contains(Key::BTN_THUMBL)
+                {
+                    let name = dev.name().unwrap_or("Keyboard").to_string();
+                    found.push(DetectedDevice {
+                        path,
+                        name,
+                        kind: "keyboard",
+                    });
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+pub fn discover_mice() -> Vec<DetectedDevice> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir("/dev/input") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("event") {
+            continue;
+        }
+        if let Ok(dev) = Device::open(&path) {
+            let has_wheel = dev
+                .supported_relative_axes()
+                .map(|axes| axes.contains(RelativeAxisType::REL_WHEEL))
+                .unwrap_or(false);
+            let has_left_btn = dev
+                .supported_keys()
+                .map(|k| k.contains(Key::BTN_LEFT))
+                .unwrap_or(false);
+            if has_wheel && has_left_btn {
+                let name = dev.name().unwrap_or("Mouse").to_string();
+                found.push(DetectedDevice {
+                    path,
+                    name,
+                    kind: "mouse",
+                });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ModifierEvdevMap {
+    pub(super) shift_keys: Vec<u16>,
+    pub(super) ctrl_keys: Vec<u16>,
+    pub(super) alt_keys: Vec<u16>,
+}
+
+impl ModifierEvdevMap {
+    fn fallback_standard() -> Self {
+        Self {
+            shift_keys: vec![Key::KEY_LEFTSHIFT.code(), Key::KEY_RIGHTSHIFT.code()],
+            ctrl_keys: vec![Key::KEY_LEFTCTRL.code(), Key::KEY_RIGHTCTRL.code()],
+            alt_keys: vec![Key::KEY_LEFTALT.code(), Key::KEY_RIGHTALT.code()],
+        }
+    }
+
+    /// Parse X11 `GetModifierMapping` rows (0=Shift, 2=Control, 3=Mod1/Alt) into Linux evdev keycodes
+    /// (`evdev = x11_keycode - 8`). Automatically respects XKB options like `altwin:swap_alt_win`
+    /// and `ctrl:swapcaps` so Alt+W, Alt+S, Ctrl+D, and Shift+Space ALWAYS match the user's real keys!
+    pub(super) fn from_x11_mapping(kpm: usize, keycodes: &[u8]) -> Self {
+        let mut map = Self::fallback_standard();
+        if kpm == 0 || keycodes.len() < kpm * 4 {
+            return map;
+        }
+        let extract_row = |row: usize| -> Vec<u16> {
+            let mut out = Vec::new();
+            let start = row * kpm;
+            let end = (start + kpm).min(keycodes.len());
+            for &xkc in &keycodes[start..end] {
+                // Physical Linux evdev keycodes live in X11 range 8..200 (200+ are virtual XKB keysyms).
+                if (8..200).contains(&xkc) {
+                    let ev = (xkc - 8) as u16;
+                    if !out.contains(&ev) {
+                        out.push(ev);
+                    }
+                }
+            }
+            out
+        };
+        let sh = extract_row(0);
+        let ct = extract_row(2);
+        let al = extract_row(3);
+        if !sh.is_empty() {
+            map.shift_keys = sh;
+        }
+        if !ct.is_empty() {
+            map.ctrl_keys = ct;
+        }
+        if !al.is_empty() {
+            map.alt_keys = al;
+        }
+        map
+    }
+
+    fn resolve_live() -> Self {
+        if let Ok((conn, _)) = RustConnection::connect(None) {
+            if let Ok(cookie) = conn.get_modifier_mapping() {
+                if let Ok(reply) = cookie.reply() {
+                    let map = Self::from_x11_mapping(
+                        reply.keycodes_per_modifier() as usize,
+                        &reply.keycodes,
+                    );
+                    let std_alt = [Key::KEY_LEFTALT.code(), Key::KEY_RIGHTALT.code()];
+                    if map.alt_keys.as_slice() != std_alt {
+                        eprintln!(
+                            "[input] Detected remapped X11 modifiers: Alt=evdev{:?}, Ctrl=evdev{:?}",
+                            map.alt_keys, map.ctrl_keys
+                        );
+                    }
+                    return map;
+                }
+            }
+        }
+        Self::fallback_standard()
+    }
+}
+
+#[derive(Default)]
+struct SharedModState {
+    map: Option<ModifierEvdevMap>,
+    shift: HashSet<(usize, u16)>,
+    ctrl: HashSet<(usize, u16)>,
+    alt: HashSet<(usize, u16)>,
+}
+
+pub(super) struct SharedModifiers {
+    state: Mutex<SharedModState>,
+    ctrl_fast: AtomicBool,
+}
+
+impl SharedModifiers {
+    pub(super) fn new(map: ModifierEvdevMap) -> Self {
+        Self {
+            state: Mutex::new(SharedModState {
+                map: Some(map),
+                ..SharedModState::default()
+            }),
+            ctrl_fast: AtomicBool::new(false),
+        }
+    }
+
+    fn refresh_live_map(&self) {
+        let fresh = ModifierEvdevMap::resolve_live();
+        if let Ok(mut st) = self.state.lock() {
+            st.map = Some(fresh);
+        }
+    }
+
+    /// Update modifier state if `code` is a mapped Shift/Ctrl/Alt key. Returns `true` if handled.
+    pub(super) fn update_if_modifier(&self, dev_id: usize, code: u16, down: bool) -> bool {
+        if let Ok(mut st) = self.state.lock() {
+            let Some(ref map) = st.map else {
+                return false;
+            };
+            let is_shift = map.shift_keys.contains(&code);
+            let is_ctrl = map.ctrl_keys.contains(&code);
+            let is_alt = map.alt_keys.contains(&code);
+            if !is_shift && !is_ctrl && !is_alt {
+                return false;
+            }
+            let k = (dev_id, code);
+            if is_shift {
+                if down {
+                    st.shift.insert(k);
+                } else {
+                    st.shift.remove(&k);
+                }
+            }
+            if is_ctrl {
+                if down {
+                    st.ctrl.insert(k);
+                } else {
+                    st.ctrl.remove(&k);
+                }
+                self.ctrl_fast.store(!st.ctrl.is_empty(), Ordering::Relaxed);
+            }
+            if is_alt {
+                if down {
+                    st.alt.insert(k);
+                } else {
+                    st.alt.remove(&k);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn snapshot(&self) -> (bool, bool, bool) {
+        if let Ok(st) = self.state.lock() {
+            (!st.ctrl.is_empty(), !st.shift.is_empty(), !st.alt.is_empty())
+        } else {
+            (self.ctrl_fast.load(Ordering::Relaxed), false, false)
+        }
+    }
+
+    fn is_ctrl_down(&self) -> bool {
+        self.ctrl_fast.load(Ordering::Relaxed)
+    }
+
+    fn clear_device(&self, dev_id: usize) {
+        if let Ok(mut st) = self.state.lock() {
+            st.shift.retain(|&(d, _)| d != dev_id);
+            st.ctrl.retain(|&(d, _)| d != dev_id);
+            st.alt.retain(|&(d, _)| d != dev_id);
+            self.ctrl_fast.store(!st.ctrl.is_empty(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Spawn zero-CPU-idle blocking evdev listener threads for gamepad, keyboards, and mice
+/// (for Ctrl+Wheel stash tab scrolling). Automatically hotplug-reconnects keyboards, mice,
+/// and controllers whenever USB devices unplug, KVM-switch, or wake from sleep!
+pub fn spawn_input_listeners(
+    tx: Sender<TriggerEvent>,
+    hold_ms: u64,
+    enable_keyboard_hotkeys: bool,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    let tx_pad = tx.clone();
+    let stop_pad = stop.clone();
+    thread::Builder::new()
+        .name("poe2-gamepad".to_string())
+        .spawn(move || gamepad_loop(tx_pad, hold_ms, stop_pad))?;
+
+    if enable_keyboard_hotkeys {
+        // Resolve live X11 modifier keycodes (respects altwin:swap_alt_win, ctrl:swapcaps, etc.)
+        // and share active modifier state across all hotplugged keyboard & mouse endpoints!
+        let mods = Arc::new(SharedModifiers::new(ModifierEvdevMap::resolve_live()));
+        let active_keyboards = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+        let active_mice = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+        let next_dev_id = Arc::new(AtomicUsize::new(1));
+
+        let tx_sup = tx.clone();
+        let stop_sup = stop.clone();
+        thread::Builder::new()
+            .name("poe2-input-plug".to_string())
+            .spawn(move || {
+                let mut first_scan = true;
+                while !stop_sup.load(Ordering::Relaxed) {
+                    let keyboards = discover_keyboards();
+                    let mut newly_attached_kbd = false;
+                    for kb in keyboards {
+                        let should_spawn = active_keyboards
+                            .lock()
+                            .map(|mut set| set.insert(kb.path.clone()))
+                            .unwrap_or(false);
+                        if should_spawn {
+                            newly_attached_kbd = true;
+                            let dev_id = next_dev_id.fetch_add(1, Ordering::Relaxed);
+                            let tx_kb = tx_sup.clone();
+                            let stop_kb = stop_sup.clone();
+                            let mods_kb = mods.clone();
+                            let active_kb = active_keyboards.clone();
+                            let path = kb.path.clone();
+                            let name = kb.name.clone();
+                            eprintln!(
+                                "[input] Attached keyboard: {} ({})",
+                                name,
+                                path.display()
+                            );
+                            let _ = thread::Builder::new()
+                                .name(format!(
+                                    "poe2-kbd-{}",
+                                    name.chars().take(12).collect::<String>()
+                                ))
+                                .spawn(move || {
+                                    keyboard_loop(dev_id, &path, &name, tx_kb, mods_kb, stop_kb);
+                                    if let Ok(mut set) = active_kb.lock() {
+                                        set.remove(&path);
+                                    }
+                                });
+                        }
+                    }
+                    if newly_attached_kbd && !first_scan {
+                        mods.refresh_live_map();
+                    }
+
+                    let mice = discover_mice();
+                    for mouse in mice {
+                        let should_spawn = active_mice
+                            .lock()
+                            .map(|mut set| set.insert(mouse.path.clone()))
+                            .unwrap_or(false);
+                        if should_spawn {
+                            let tx_m = tx_sup.clone();
+                            let stop_m = stop_sup.clone();
+                            let mods_m = mods.clone();
+                            let active_m = active_mice.clone();
+                            let path = mouse.path.clone();
+                            let name = mouse.name.clone();
+                            let _ = thread::Builder::new()
+                                .name(format!(
+                                    "poe2-mouse-{}",
+                                    name.chars().take(10).collect::<String>()
+                                ))
+                                .spawn(move || {
+                                    mouse_loop(&path, tx_m, mods_m, stop_m);
+                                    if let Ok(mut set) = active_m.lock() {
+                                        set.remove(&path);
+                                    }
+                                });
+                        }
+                    }
+
+                    first_scan = false;
+                    // Sleep in short slices so clean shutdown never waits 2 seconds.
+                    for _ in 0..10 {
+                        if stop_sup.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            })?;
+    }
+
+    Ok(())
+}
+
+fn gamepad_loop(tx: Sender<TriggerEvent>, hold_ms: u64, stop: Arc<AtomicBool>) {
+    let hold_dur = Duration::from_millis(hold_ms.max(150));
+    let mut announced_missing = false;
+
+    while !stop.load(Ordering::Relaxed) {
+        let pads = discover_gamepads();
+        let Some(pad_info) = pads.into_iter().next() else {
+            if !announced_missing {
+                eprintln!("[input] Waiting for controller (Xbox/gamepad with Left Stick click)...");
+                announced_missing = true;
+            }
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+
+        announced_missing = false;
+        let Ok(mut dev) = Device::open(&pad_info.path) else {
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        eprintln!(
+            "[input] Connected to gamepad: {} ({}) — hold Left Stick {}ms to inspect item (LB + hold Left Stick to save equipped)",
+            pad_info.name,
+            pad_info.path.display(),
+            hold_ms
+        );
+
+        let press_gen = Arc::new(AtomicU64::new(0));
+        let thumbl_held = Arc::new(AtomicBool::new(false));
+        let lb_held = Arc::new(AtomicBool::new(false));
+        let rb_held = Arc::new(AtomicBool::new(false));
+        let mut prev_hat_x: i32 = 0;
+        let mut prev_hat_y: i32 = 0;
+
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match dev.fetch_events() {
+                Ok(events) => {
+                    for ev in events {
+                        match ev.kind() {
+                            InputEventKind::Key(key) => {
+                                let val = ev.value();
+                                match key {
+                                    Key::BTN_TL => {
+                                        lb_held.store(val != 0, Ordering::SeqCst);
+                                    }
+                                    Key::BTN_TR => {
+                                        rb_held.store(val != 0, Ordering::SeqCst);
+                                    }
+                                    Key::BTN_THUMBL => {
+                                        if val == 1 {
+                                            // Fresh press down: arm long-press timer.
+                                            thumbl_held.store(true, Ordering::SeqCst);
+                                            let gen = press_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                                            let tx_c = tx.clone();
+                                            let gen_c = press_gen.clone();
+                                            let held_c = thumbl_held.clone();
+                                            let lb_c = lb_held.clone();
+                                            let rb_c = rb_held.clone();
+                                            let stop_c = stop.clone();
+                                            let _ = thread::Builder::new()
+                                                .name("poe2-hold-timer".to_string())
+                                                .spawn(move || {
+                                                    thread::sleep(hold_dur);
+                                                    if stop_c.load(Ordering::Relaxed) {
+                                                        return;
+                                                    }
+                                                    if held_c.load(Ordering::SeqCst)
+                                                        && gen_c.load(Ordering::SeqCst) == gen
+                                                    {
+                                                        let event = if lb_c.load(Ordering::SeqCst) {
+                                                            TriggerEvent::SaveEquipped
+                                                        } else if rb_c.load(Ordering::SeqCst) {
+                                                            TriggerEvent::PriceCheck { locked: true }
+                                                        } else {
+                                                            TriggerEvent::InspectItem
+                                                        };
+                                                        let _ = tx_c.send(event);
+                                                    }
+                                                });
+                                        } else if val == 0 {
+                                            thumbl_held.store(false, Ordering::SeqCst);
+                                            press_gen.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                    }
+                                    Key::BTN_DPAD_UP if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                        let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadUp));
+                                    }
+                                    Key::BTN_DPAD_RIGHT if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                        let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadRight));
+                                    }
+                                    Key::BTN_DPAD_DOWN if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                        let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadDown));
+                                    }
+                                    Key::BTN_DPAD_LEFT if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                        let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadLeft));
+                                    }
+                                    Key::BTN_START if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                        let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::Start));
+                                    }
+                                    Key::BTN_SELECT if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                        let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::Select));
+                                    }
+                                    Key::BTN_EAST if val == 1 => {
+                                        let _ = tx.send(TriggerEvent::Dismiss);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            InputEventKind::AbsAxis(AbsoluteAxisType::ABS_HAT0X) => {
+                                let v = ev.value();
+                                if prev_hat_x == 0 && lb_held.load(Ordering::SeqCst) {
+                                    if v < 0 {
+                                        let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadLeft));
+                                    } else if v > 0 {
+                                        let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadRight));
+                                    }
+                                }
+                                prev_hat_x = v;
+                            }
+                            InputEventKind::AbsAxis(AbsoluteAxisType::ABS_HAT0Y) => {
+                                let v = ev.value();
+                                if prev_hat_y == 0 && lb_held.load(Ordering::SeqCst) {
+                                    if v < 0 {
+                                        let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadUp));
+                                    } else if v > 0 {
+                                        let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadDown));
+                                    }
+                                }
+                                prev_hat_y = v;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[input] Gamepad disconnected ({}); waiting to reconnect...",
+                        err
+                    );
+                    thumbl_held.store(false, Ordering::SeqCst);
+                    press_gen.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_secs(2));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn keyboard_loop(
+    dev_id: usize,
+    path: &Path,
+    name: &str,
+    tx: Sender<TriggerEvent>,
+    mods: Arc<SharedModifiers>,
+    stop: Arc<AtomicBool>,
+) {
+    let Ok(mut dev) = Device::open(path) else {
+        return;
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        match dev.fetch_events() {
+            Ok(events) => {
+                for ev in events {
+                    if let InputEventKind::Key(key) = ev.kind() {
+                        let val = ev.value();
+                        let down = val != 0;
+                        if mods.update_if_modifier(dev_id, key.code(), down) {
+                            continue;
+                        }
+                        if val == 1 {
+                            let (ctrl, shift, alt) = mods.snapshot();
+                            match key {
+                                // Gear Comparison & Save Equipped
+                                Key::KEY_F9 if !ctrl && !alt => {
+                                    let _ = tx.send(TriggerEvent::InspectItem);
+                                }
+                                Key::KEY_F10 if !ctrl && !alt => {
+                                    let _ = tx.send(TriggerEvent::SaveEquipped);
+                                }
+                                // Price Check (Ctrl+D or Ctrl+Alt+D)
+                                Key::KEY_D if ctrl && !shift => {
+                                    let _ = tx.send(TriggerEvent::PriceCheck { locked: alt });
+                                }
+                                // Item Info / Waystone Check: Ctrl+W (primary, no Alt needed!) OR Alt+W
+                                Key::KEY_W if (ctrl ^ alt) && !shift => {
+                                    let _ = tx.send(TriggerEvent::ItemInfoCheck);
+                                }
+                                // Interactive Dashboard & Menu: Shift+Space
+                                Key::KEY_SPACE if shift && !ctrl && !alt => {
+                                    let _ = tx.send(TriggerEvent::ToggleDashboard);
+                                }
+                                // Market Search: Ctrl+S (no Alt needed!) OR Alt+S
+                                Key::KEY_S if (ctrl ^ alt) && !shift => {
+                                    let _ = tx.send(TriggerEvent::OpenItemSearch);
+                                }
+                                // Stopwatch hotkeys
+                                Key::KEY_F7 if !ctrl && !alt && !shift => {
+                                    let _ = tx.send(TriggerEvent::StopwatchToggle);
+                                }
+                                Key::KEY_F8 if !ctrl && !alt && !shift => {
+                                    let _ = tx.send(TriggerEvent::StopwatchReset);
+                                }
+                                Key::KEY_ESC => {
+                                    let _ = tx.send(TriggerEvent::Dismiss);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                eprintln!(
+                    "[input] Keyboard disconnected: {} ({}); waiting for reconnect...",
+                    name,
+                    path.display()
+                );
+                mods.clear_device(dev_id);
+                break;
+            }
+        }
+    }
+}
+
+fn mouse_loop(
+    path: &Path,
+    tx: Sender<TriggerEvent>,
+    mods: Arc<SharedModifiers>,
+    stop: Arc<AtomicBool>,
+) {
+    let Ok(mut dev) = Device::open(path) else {
+        return;
+    };
+    while !stop.load(Ordering::Relaxed) {
+        match dev.fetch_events() {
+            Ok(events) => {
+                for ev in events {
+                    if let InputEventKind::RelAxis(RelativeAxisType::REL_WHEEL) = ev.kind() {
+                        if mods.is_ctrl_down() {
+                            let v = ev.value();
+                            if v > 0 {
+                                // Wheel up -> previous stash tab (ArrowLeft)
+                                let _ = tx.send(TriggerEvent::StashScroll { right: false });
+                            } else if v < 0 {
+                                // Wheel down -> next stash tab (ArrowRight)
+                                let _ = tx.send(TriggerEvent::StashScroll { right: true });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_secs(3));
+                break;
+            }
+        }
+    }
+}
+} // mod linux_input
+
+#[cfg(target_os = "linux")]
+pub use linux_input::{discover_keyboards, discover_mice, spawn_input_listeners};
+
+#[cfg(target_os = "windows")]
+mod windows_input {
+    use super::*;
+    use std::time::Instant;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_D, VK_ESCAPE, VK_F10, VK_F7, VK_F8, VK_F9, VK_MENU, VK_S,
+        VK_SHIFT, VK_SPACE, VK_W,
+    };
+    use windows_sys::Win32::UI::Input::XboxController::{
+        XInputGetState, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN,
+        XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP,
+        XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+        XINPUT_GAMEPAD_START, XINPUT_STATE,
+    };
+
+    pub fn discover_gamepads() -> Vec<DetectedDevice> {
+        let mut found = Vec::new();
+        for idx in 0..4u32 {
+            let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
+            if unsafe { XInputGetState(idx, &mut st) } == 0 {
+                found.push(DetectedDevice {
+                    path: PathBuf::from(format!("XInput#{idx}")),
+                    name: format!("Xbox / XInput Controller {}", idx + 1),
+                    kind: "gamepad",
+                });
+            }
+        }
+        found
+    }
+
+    pub fn discover_keyboards() -> Vec<DetectedDevice> {
+        vec![DetectedDevice {
+            path: PathBuf::from("Win32-Keyboard"),
+            name: "Windows Keyboard (Win32)".to_string(),
+            kind: "keyboard",
+        }]
+    }
+
+    pub fn discover_mice() -> Vec<DetectedDevice> {
+        vec![DetectedDevice {
+            path: PathBuf::from("Win32-Mouse"),
+            name: "Windows Mouse (Win32)".to_string(),
+            kind: "mouse",
+        }]
+    }
+
+    fn key_down(vk: u16) -> bool {
+        unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn spawn_input_listeners(
+        tx: Sender<TriggerEvent>,
+        hold_ms: u64,
+        enable_keyboard_hotkeys: bool,
+        stop: Arc<AtomicBool>,
+    ) -> Result<()> {
+        // 1) XInput gamepad listener (Hold L3 + LB D-Pad/Start/Back shortcuts, 20ms poll)
+        let tx_pad = tx.clone();
+        let stop_pad = stop.clone();
+        thread::Builder::new()
+            .name("poe2-win-gamepad".to_string())
+            .spawn(move || {
+                let mut l3_since: Option<Instant> = None;
+                let mut l3_fired = false;
+                let mut b_prev = false;
+                let mut prev_chord = [false; 6];
+                while !stop_pad.load(Ordering::Relaxed) {
+                    let mut any_l3 = false;
+                    let mut lb = false;
+                    let mut rb = false;
+                    let mut b_now = false;
+                    let mut cur_chord = [false; 6];
+                    for idx in 0..4u32 {
+                        let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
+                        if unsafe { XInputGetState(idx, &mut st) } == 0 {
+                            let btns = st.Gamepad.wButtons;
+                            if (btns & XINPUT_GAMEPAD_LEFT_THUMB) != 0 {
+                                any_l3 = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0 {
+                                lb = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0 {
+                                rb = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_B) != 0 {
+                                b_now = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_DPAD_UP) != 0 {
+                                cur_chord[0] = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_DPAD_RIGHT) != 0 {
+                                cur_chord[1] = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_DPAD_DOWN) != 0 {
+                                cur_chord[2] = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_DPAD_LEFT) != 0 {
+                                cur_chord[3] = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_START) != 0 {
+                                cur_chord[4] = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_BACK) != 0 {
+                                cur_chord[5] = true;
+                            }
+                        }
+                    }
+                    if b_now && !b_prev {
+                        let _ = tx_pad.send(TriggerEvent::Dismiss);
+                    }
+                    b_prev = b_now;
+
+                    if lb {
+                        let keys = [
+                            GamepadChordKey::DpadUp,
+                            GamepadChordKey::DpadRight,
+                            GamepadChordKey::DpadDown,
+                            GamepadChordKey::DpadLeft,
+                            GamepadChordKey::Start,
+                            GamepadChordKey::Select,
+                        ];
+                        for (i, ck) in keys.into_iter().enumerate() {
+                            if cur_chord[i] && !prev_chord[i] {
+                                let _ = tx_pad.send(map_lb_gamepad_chord(ck));
+                            }
+                        }
+                    }
+                    prev_chord = cur_chord;
+
+                    if any_l3 {
+                        let start = *l3_since.get_or_insert_with(Instant::now);
+                        if !l3_fired && start.elapsed() >= Duration::from_millis(hold_ms) {
+                            l3_fired = true;
+                            let ev = if lb {
+                                TriggerEvent::SaveEquipped
+                            } else if rb {
+                                TriggerEvent::PriceCheck { locked: false }
+                            } else {
+                                TriggerEvent::InspectItem
+                            };
+                            let _ = tx_pad.send(ev);
+                        }
+                    } else {
+                        l3_since = None;
+                        l3_fired = false;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            })?;
+
+        // 2) Lightweight global Win32 hotkey edge-detector (works even over borderless PoE2!)
+        if enable_keyboard_hotkeys {
+            let tx_kb = tx.clone();
+            let stop_kb = stop.clone();
+            thread::Builder::new()
+                .name("poe2-win-hotkeys".to_string())
+                .spawn(move || {
+                    let mut prev = [false; 9];
+                    while !stop_kb.load(Ordering::Relaxed) {
+                        let ctrl = key_down(VK_CONTROL);
+                        let alt = key_down(VK_MENU);
+                        let shift = key_down(VK_SHIFT);
+                        let cur = [
+                            key_down(VK_D),
+                            key_down(VK_W),
+                            key_down(VK_S),
+                            key_down(VK_SPACE),
+                            key_down(VK_F9),
+                            key_down(VK_F10),
+                            key_down(VK_F7),
+                            key_down(VK_F8),
+                            key_down(VK_ESCAPE),
+                        ];
+                        let rising = |i: usize| cur[i] && !prev[i];
+
+                        if rising(0) && ctrl {
+                            let _ = tx_kb.send(TriggerEvent::PriceCheck { locked: alt });
+                        } else if rising(1) && (ctrl || alt) {
+                            let _ = tx_kb.send(TriggerEvent::ItemInfoCheck);
+                        } else if rising(2) && (ctrl || alt) {
+                            let _ = tx_kb.send(TriggerEvent::OpenItemSearch);
+                        } else if rising(3) && shift && !ctrl && !alt {
+                            let _ = tx_kb.send(TriggerEvent::ToggleDashboard);
+                        } else if rising(4) {
+                            let _ = tx_kb.send(TriggerEvent::InspectItem);
+                        } else if rising(5) {
+                            let _ = tx_kb.send(TriggerEvent::SaveEquipped);
+                        } else if rising(6) {
+                            let _ = tx_kb.send(TriggerEvent::StopwatchToggle);
+                        } else if rising(7) {
+                            let _ = tx_kb.send(TriggerEvent::StopwatchReset);
+                        } else if rising(8) {
+                            let _ = tx_kb.send(TriggerEvent::Dismiss);
+                        }
+                        prev = cur;
+                        thread::sleep(Duration::from_millis(16));
+                    }
+                })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use windows_input::{
+    discover_gamepads, discover_keyboards, discover_mice, spawn_input_listeners,
+};
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::linux_input::*;
+    use super::*;
+
+    #[test]
+    fn resolves_swapped_alt_win_x11_modifier_mapping() {
+        // Real X11 GetModifierMapping with `altwin:swap_alt_win` (kpm = 4):
+        // Row 0 (Shift): 0x32 (50), 0x3e (62)
+        // Row 1 (Lock):  0x42 (66)
+        // Row 2 (Ctrl):  0x25 (37), 0x69 (105)
+        // Row 3 (Mod1):  0x85 (133 = KEY_LEFTMETA), 0x86 (134 = KEY_RIGHTMETA), 0xcc (virtual), 0xcd (virtual)
+        let keycodes = vec![
+            0x32, 0x3e, 0, 0,
+            0x42, 0, 0, 0,
+            0x25, 0x69, 0, 0,
+            0x85, 0x86, 0xcc, 0xcd,
+        ];
+        let map = ModifierEvdevMap::from_x11_mapping(4, &keycodes);
+        assert_eq!(map.shift_keys, vec![Key::KEY_LEFTSHIFT.code(), Key::KEY_RIGHTSHIFT.code()]);
+        assert_eq!(map.ctrl_keys, vec![Key::KEY_LEFTCTRL.code(), Key::KEY_RIGHTCTRL.code()]);
+        assert_eq!(map.alt_keys, vec![Key::KEY_LEFTMETA.code(), Key::KEY_RIGHTMETA.code()]);
+
+        let mods = SharedModifiers::new(map);
+        // Pressing raw KEY_LEFTALT (now Super) must NOT activate Alt!
+        assert!(!mods.update_if_modifier(0, Key::KEY_LEFTALT.code(), true));
+        assert_eq!(mods.snapshot(), (false, false, false));
+
+        // Pressing swapped Alt (KEY_LEFTMETA) MUST activate Alt across all devices!
+        assert!(mods.update_if_modifier(0, Key::KEY_LEFTMETA.code(), true));
+        assert_eq!(mods.snapshot(), (false, false, true));
+        assert!(mods.update_if_modifier(0, Key::KEY_LEFTMETA.code(), false));
+        assert_eq!(mods.snapshot(), (false, false, false));
+
+        // Controller LB-chord mapping verification
+        assert_eq!(
+            map_lb_gamepad_chord(GamepadChordKey::DpadUp),
+            TriggerEvent::PriceCheck { locked: false }
+        );
+        assert_eq!(
+            map_lb_gamepad_chord(GamepadChordKey::DpadRight),
+            TriggerEvent::ItemInfoCheck
+        );
+        assert_eq!(
+            map_lb_gamepad_chord(GamepadChordKey::DpadDown),
+            TriggerEvent::OpenItemSearch
+        );
+        assert_eq!(
+            map_lb_gamepad_chord(GamepadChordKey::DpadLeft),
+            TriggerEvent::StopwatchToggle
+        );
+        assert_eq!(
+            map_lb_gamepad_chord(GamepadChordKey::Start),
+            TriggerEvent::ToggleDashboard
+        );
+        assert_eq!(
+            map_lb_gamepad_chord(GamepadChordKey::Select),
+            TriggerEvent::StopwatchReset
+        );
+    }
+}

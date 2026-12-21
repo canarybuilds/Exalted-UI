@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Exalted-UI — Ultra-Lightweight Native Rust Overlay for Path of Exile 2</title>
+  <meta name="description" content="Ultra-lightweight native Rust overlay for Path of Exile 2 on Linux (X11) and Windows (Win32). Price check, live market search, item database, dungeon run tracker, trade chat, and full controller shortcuts with zero memory reading." />
+  <link rel="icon" type="image/png" href="icon.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="#">
+        <img src="icon.png" alt="Exalted-UI icon" />
+        <span>Exalted-UI</span>
+        <span class="ver">v0.0.1</span>
+      </a>
+      <nav class="nav-links">
+        <a class="hide-sm" href="#screenshots">Screenshots</a>
+        <a class="hide-sm" href="#features">Features</a>
+        <a class="hide-sm" href="#shortcuts">Shortcuts</a>
+        <a class="hide-sm" href="#install">Install</a>
+        <a href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://canarybuilds.com" target="_blank" rel="noopener">CanaryBuilds</a>
+        <button class="theme-btn" id="themeToggle" type="button" aria-label="Toggle theme">Light</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <div class="pill">● Native Rust · Zero Memory Reading · MIT Open Source</div>
+      <h1>The <span>ultra-lightweight</span> overlay for Path of Exile 2</h1>
+      <p>
+        Built from scratch in native Rust for Linux and Windows — live price checks, browser-free market search, item drop database, automatic dungeon run rankings, floating trade chat, and full controller shortcuts with zero bloat.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">Download v0.0.1</a>
+        <a class="btn" href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">View on GitHub</a>
+        <a class="btn" href="https://canarybuilds.com" target="_blank" rel="noopener">CanaryBuilds.com</a>
+      </div>
+    </section>
+
+    <div class="metrics" aria-label="Performance highlights">
+      <div class="metric">
+        <strong>~9–30 MB</strong>
+        <span>RAM vs. 100–600 MB typical overlays</span>
+      </div>
+      <div class="metric">
+        <strong>~6 MB</strong>
+        <span>Single native binary</span>
+      </div>
+      <div class="metric">
+        <strong>0% Idle</strong>
+        <span>Sleeps cleanly during combat</span>
+      </div>
+      <div class="metric">
+        <strong>100% ToS</strong>
+        <span>Zero memory reading or injection</span>
+      </div>
+    </div>
+
+    <section id="screenshots">
+      <div class="section-head">
+        <h2>Inside Exalted-UI</h2>
+        <p>Click any tab below to preview the real native overlay UI.</p>
+      </div>
+
+      <div class="tabs" role="tablist">
+        <button class="tab-btn active" type="button" data-img="images/price-check.png" data-cap="Live Price Check with outlier-trimmed estimates, 7-day trend graph, searchable Rune/Soul Core simulator, and custom stat filters.">Price Check</button>
+        <button class="tab-btn" type="button" data-img="images/market-search.png" data-cap="Browser-free Live Market Search with full PoE2 filters, side-by-side Equipped Gear Comparison, and 1-click in-game buy whispers.">Market Search</button>
+        <button class="tab-btn" type="button" data-img="images/info-database.png" data-cap="Live PoE2 Item Database showing exact quests, NPCs, bosses, monsters, zones, and drop area levels — plus Waystone danger checking.">Info Database</button>
+        <button class="tab-btn" type="button" data-img="images/runs-live.png" data-cap="Automatic Dungeon & Map Monitor: starts on zone entry, pauses in town/hideout, tracks XP efficiency, linked Waystones, and live loot value.">Live Runs</button>
+        <button class="tab-btn" type="button" data-img="images/runs-rankings.png" data-cap="Dungeon Farming Leaderboard automatically crowning your Best for Farming, Fastest Clear, and Best for XP zones.">Run Rankings</button>
+        <button class="tab-btn" type="button" data-img="images/trade-chat.png" data-cap="Independent trade-only chat windows with online/AFK dots, stash location, chat history, and 1-click Invite / Trade / Thanks / Kick buttons.">Trade Chat</button>
+        <button class="tab-btn" type="button" data-img="images/campaign-rewards.png" data-cap="Built-in Act 1–4 + Interlude permanent campaign rewards checklist alongside editable notes synced to your drive.">Campaign &amp; Notes</button>
+        <button class="tab-btn" type="button" data-img="images/settings.png" data-cap="Clean minimalist Settings with Dark/Light themes, pinned HUD toggles, keyboard & controller shortcuts, and verified updates.">Settings</button>
+      </div>
+
+      <div class="shot-frame">
+        <img id="shotImg" src="images/price-check.png" alt="Exalted-UI screenshot preview" />
+        <p class="shot-caption" id="shotCap">
+          Live Price Check with outlier-trimmed estimates, 7-day trend graph, searchable Rune/Soul Core simulator, and custom stat filters.
+        </p>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="section-head">
+        <h2>Everything you need in-game, nothing you don't</h2>
+        <p>Designed to feel instant and stay completely out of your way while mapping or leveling.</p>
+      </div>
+
+      <div class="grid">
+        <div class="card">
+          <h3>Price Check &amp; Augment Sim</h3>
+          <p>Outlier-trimmed median prices, 7-day price trend line graphs, 4,053+ searchable stat filters, and a searchable Rune / Soul Core &amp; Q20% simulator.</p>
+        </div>
+        <div class="card">
+          <h3>Browser-Free Live Market</h3>
+          <p>Search live listings, save reusable upgrade queries, compare seller items against your equipped gear, and whisper sellers directly in-game.</p>
+        </div>
+        <div class="card">
+          <h3>Item Database &amp; Waystones</h3>
+          <p>Find exact quests, NPCs, bosses, monsters, and zones for any PoE2 item, plus Hardcore Waystone danger alerts and safe-map stash regexes.</p>
+        </div>
+        <div class="card">
+          <h3>Automatic Dungeon Runs</h3>
+          <p>Auto-starts on dungeon entry, pauses in town/hideout, tracks XP efficiency and loot value per hour, and ranks your best farming zones.</p>
+        </div>
+        <div class="card">
+          <h3>Trade-Only Floating Chat</h3>
+          <p>Never lose a trade whisper in global chat. Independent per-player stacked pills with live online/AFK status, reply bar, and quick trade actions.</p>
+        </div>
+        <div class="card">
+          <h3>Controller &amp; Keyboard Ready</h3>
+          <p>Full gamepad support on Linux and Windows (Xbox, PlayStation, Steam Deck, 8BitDo), Dark/Light themes, resizable windows, and slide-up mini bar.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="shortcuts">
+      <div class="section-head">
+        <h2>Keyboard &amp; Controller Shortcuts</h2>
+        <p>Run Path of Exile 2 in Windowed Fullscreen or Windowed mode for seamless overlays.</p>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Action</th>
+              <th>Keyboard</th>
+              <th>Controller</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>Live Price Check</td><td><kbd>Ctrl + D</kbd></td><td><kbd>LB + D-Pad Up</kbd> or <kbd>RB + Hold L3</kbd></td></tr>
+            <tr><td>Live Market Search</td><td><kbd>Ctrl + S</kbd></td><td><kbd>LB + D-Pad Down</kbd></td></tr>
+            <tr><td>Item DB / Waystone Info</td><td><kbd>Ctrl + W</kbd></td><td><kbd>LB + D-Pad Right</kbd></td></tr>
+            <tr><td>Open / Hide Main Menu</td><td><kbd>Shift + Space</kbd></td><td><kbd>LB + Start (Menu)</kbd></td></tr>
+            <tr><td>Gear Compare / Evaluate</td><td><kbd>F9</kbd></td><td><kbd>Hold L3</kbd></td></tr>
+            <tr><td>Save Equipped Gear</td><td><kbd>F10</kbd></td><td><kbd>LB + Hold L3</kbd></td></tr>
+            <tr><td>Start / Pause Run Timer</td><td><kbd>F7</kbd></td><td><kbd>LB + D-Pad Left</kbd></td></tr>
+            <tr><td>End &amp; Save Dungeon Run</td><td><kbd>F8</kbd></td><td><kbd>LB + Select (Back)</kbd></td></tr>
+            <tr><td>Stash Tab Scroll</td><td><kbd>Ctrl + Wheel</kbd></td><td>—</td></tr>
+            <tr><td>Dismiss Hover Card</td><td><kbd>Esc</kbd></td><td><kbd>B</kbd> / <kbd>Circle</kbd></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="install">
+      <div class="section-head">
+        <h2>Quick Install</h2>
+        <p>Download a prebuilt release or compile directly from open-source Rust.</p>
+      </div>
+
+      <div class="install-grid">
+        <div class="card">
+          <h3>Windows (Win32)</h3>
+          <p>Download <strong>Exalted-UI-windows-x86_64.zip</strong> from GitHub Releases, extract anywhere, and run <code>exalted-ui.exe</code>.</p>
+          <p class="note">Unsigned open-source releases may trigger Windows SmartScreen on first launch — click <strong>More info → Run anyway</strong>.</p>
+        </div>
+        <div class="card">
+          <h3>Linux (X11)</h3>
+          <p>Download <strong>exalted-ui-linux-x86_64.tar.gz</strong> from GitHub Releases, or build locally:</p>
+          <pre>sudo apt install libcairo2-dev libpango1.0-dev pkg-config
+git clone https://github.com/canarybuilds/Exalted-UI.git
+cd Exalted-UI &amp;&amp; cargo build --release
+./target/release/exalted-ui</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <div class="foot-row">
+        <div><strong>Exalted-UI v0.0.1</strong> · Open source under the MIT License by <a href="https://canarybuilds.com" target="_blank" rel="noopener">CanaryBuilds</a></div>
+        <div class="foot-links">
+          <a href="https://canarybuilds.com" target="_blank" rel="noopener">CanaryBuilds</a>
+          <a href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="https://github.com/canarybuilds/Exalted-UI/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+          <a href="https://github.com/canarybuilds/Exalted-UI/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+        </div>
+      </div>
+      <div>
+        Path of Exile 2 is a registered trademark of Grinding Gear Games. Exalted-UI is an independent, unofficial community tool.
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const shotImg = document.getElementById('shotImg');
+    const shotCap = document.getElementById('shotCap');
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        shotImg.src = btn.dataset.img;
+        shotCap.textContent = btn.dataset.cap;
+      });
+    });
+
+    const themeBtn = document.getElementById('themeToggle');
+    const root = document.documentElement;
+    themeBtn.addEventListener('click', () => {
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      themeBtn.textContent = next === 'dark' ? 'Light' : 'Dark';
+    });
+  </script>
+</body>
+</html>

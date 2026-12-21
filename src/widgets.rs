@@ -1,0 +1,573 @@
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::config::{config_dir, ensure_dirs};
+use crate::map_check::ModSeverity;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StashSearchPreset {
+    pub name: String,
+    pub query: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemHistoryEntry {
+    pub title: String,
+    pub base_type: String,
+    pub rarity: String,
+    pub slot: String,
+    pub summary: String,
+    pub timestamp: String,
+    pub raw_text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InfoDbHistoryEntry {
+    pub query: String,
+    pub filter_id: String,
+    pub label: String,
+    pub summary: String,
+    pub timestamp: String,
+}
+
+pub type SavedCustomStat = (String, String, String, Option<f64>, Option<f64>);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedMarketSearch {
+    pub label: String,
+    pub timestamp: String,
+    pub name_query: String,
+    pub category_id: String,
+    pub rarity: String,
+    pub max_price: Option<f64>,
+    pub max_price_currency: String,
+    pub use_my_level: bool,
+    pub max_req_level: Option<u32>,
+    pub min_ilvl: Option<u32>,
+    pub min_sockets: Option<u32>,
+    pub min_dps: Option<f64>,
+    pub min_armour: Option<u32>,
+    pub min_evasion: Option<u32>,
+    pub min_es: Option<u32>,
+    pub instant_buyout_only: bool,
+    pub sort_id: String,
+    pub active_stats: Vec<(String, f64)>,
+    pub custom_stats: Vec<SavedCustomStat>,
+}
+
+/// Persistent state for Exalted-UI widgets (saved at `~/.config/exalted-ui/widgets.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WidgetsConfig {
+    /// Trade league for Price Check & Economy cache (auto-synced or editable in Settings).
+    pub trade_league: String,
+    /// Preferred core currency for prices: "exalted" or "chaos"
+    pub core_currency: String,
+    /// Enable `Ctrl + Mouse Wheel` stash tab scrolling
+    pub stash_scroll_enabled: bool,
+    /// Enable floating trade-only deal tracker window for incoming/outgoing trade whispers
+    pub trade_whisper_enabled: bool,
+    /// Appearance mode: `true` = Dark mode (default), `false` = Light mode
+    pub dark_mode: bool,
+    /// Show clickable floating launcher bar at the top of PoE2 (no keyboard needed!)
+    pub floating_tab_enabled: bool,
+    /// When true, the minimized bar slides up leaving only a small clickable chevron sticking out
+    pub floating_bar_hidden: bool,
+    /// When true, pinned HUD widgets (XP, Timer, Notes, Rewards) are collapsed until expanded again
+    pub pinned_hud_collapsed: bool,
+    /// Remembered interactive Dashboard window size & position (resizable and draggable!)
+    pub window_width: i32,
+    pub window_height: i32,
+    pub window_pos_x: Option<i32>,
+    pub window_pos_y: Option<i32>,
+    /// Remembered minimized floating bar / pinned HUD screen position (draggable!)
+    pub hud_pos_x: Option<i32>,
+    pub hud_pos_y: Option<i32>,
+    /// Built-in PoE2 Campaign Rewards filter (0=All, 1=Act 1, 2=Act 2, 3=Act 3, 4=Act 4, 5=Interludes)
+    pub sheet_act_filter: u8,
+
+    /// Pinned HUD toggles (visible click-through during gameplay!)
+    pub xp_pinned: bool,
+    pub stopwatch_pinned: bool,
+    pub notepad_pinned: bool,
+    pub stash_search_pinned: bool,
+    pub image_strip_pinned: bool,
+
+    /// XP Tracker manual level override (None = automatic from live Client.txt)
+    pub xp_manual_level: Option<u32>,
+
+    /// Overlay Notepad body & font size (0 = small, 1 = medium, 2 = large)
+    pub notepad_text: String,
+    pub notepad_font_size: u8,
+
+    /// Quick Stash Search preset buttons
+    pub stash_presets: Vec<StashSearchPreset>,
+
+    /// Custom Waystone/Map danger overrides (mod rule key -> Deadly / Caution / Good / Ignore)
+    pub waystone_rules: BTreeMap<String, ModSeverity>,
+
+    /// Saved browser-free Live Market upgrade searches for 1-click re-runs
+    pub saved_market_searches: Vec<SavedMarketSearch>,
+
+    /// Persistent recent history for Price Check, Info / Waystones, Info DB Search, and Market Search
+    pub price_history: Vec<ItemHistoryEntry>,
+    pub info_history: Vec<ItemHistoryEntry>,
+    pub info_db_history: Vec<InfoDbHistoryEntry>,
+    pub market_history: Vec<SavedMarketSearch>,
+}
+
+impl Default for WidgetsConfig {
+    fn default() -> Self {
+        Self {
+            trade_league: "Conquerors of Wraeclast".to_string(),
+            core_currency: "exalted".to_string(),
+            stash_scroll_enabled: true,
+            trade_whisper_enabled: true,
+            dark_mode: true,
+            floating_tab_enabled: true,
+            floating_bar_hidden: false,
+            pinned_hud_collapsed: false,
+            window_width: 760,
+            window_height: 560,
+            window_pos_x: None,
+            window_pos_y: None,
+            hud_pos_x: None,
+            hud_pos_y: None,
+            sheet_act_filter: 0,
+            xp_pinned: true,
+            stopwatch_pinned: false,
+            notepad_pinned: false,
+            stash_search_pinned: false,
+            image_strip_pinned: false,
+            xp_manual_level: None,
+            notepad_text: "PoE2 HC Checklist:\n• Cap Fire Res (Coal Stoker = 2× ele res!)\n• Lv 23: Cyclone + Fire Spell on Hit (Detonate Dead)\n• Never vendor Rares — Identify free -> Disenchant for Regal Shards\n• Salvage items with Sockets or Quality".to_string(),
+            notepad_font_size: 1,
+            stash_presets: vec![
+                StashSearchPreset { name: "Sockets".into(), query: "sockets".into() },
+                StashSearchPreset { name: "Quality".into(), query: "quality".into() },
+                StashSearchPreset { name: "Move Spd".into(), query: "movement speed".into() },
+                StashSearchPreset { name: "Fire Res".into(), query: "fire resistance".into() },
+                StashSearchPreset { name: "Max Life".into(), query: "maximum life".into() },
+                StashSearchPreset { name: "2H Sword".into(), query: "two hand sword".into() },
+                StashSearchPreset { name: "Rare".into(), query: "rarity: rare".into() },
+                StashSearchPreset { name: "Runes".into(), query: "rune".into() },
+                StashSearchPreset { name: "Charms".into(), query: "charm".into() },
+            ],
+            waystone_rules: BTreeMap::new(),
+            saved_market_searches: Vec::new(),
+            price_history: Vec::new(),
+            info_history: Vec::new(),
+            info_db_history: Vec::new(),
+            market_history: Vec::new(),
+        }
+    }
+}
+
+pub fn widgets_config_path() -> PathBuf {
+    config_dir().join("widgets.json")
+}
+
+pub fn images_dir() -> PathBuf {
+    config_dir().join("images")
+}
+
+/// Human-readable plain-text Notes file saved directly on the user's drive
+/// (`~/Documents/Exalted-UI/notes.txt`, falling back to config dir if Documents is unavailable).
+pub fn notes_file_path() -> PathBuf {
+    dirs::document_dir()
+        .unwrap_or_else(config_dir)
+        .join("Exalted-UI")
+        .join("notes.txt")
+}
+
+pub fn notes_display_path() -> String {
+    let path = notes_file_path();
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(rel) = path.strip_prefix(&home) {
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+pub fn save_notes_to_drive(text: &str) -> Result<PathBuf> {
+    let path = notes_file_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, text)?;
+    Ok(path)
+}
+
+pub fn load_notes_from_drive(fallback: &str) -> String {
+    let path = notes_file_path();
+    if let Ok(existing) = fs::read_to_string(&path) {
+        return existing;
+    }
+    // First run: seed the drive file cleanly from existing config notes so nothing is lost!
+    let _ = save_notes_to_drive(fallback);
+    fallback.to_string()
+}
+
+pub fn load_widgets_config() -> WidgetsConfig {
+    let path = widgets_config_path();
+    let mut cfg = if let Ok(raw) = fs::read_to_string(&path) {
+        serde_json::from_str::<WidgetsConfig>(&raw).unwrap_or_default()
+    } else {
+        WidgetsConfig::default()
+    };
+    cfg.window_width = cfg.window_width.clamp(680, 1280);
+    cfg.window_height = cfg.window_height.clamp(480, 940);
+    cfg.notepad_text = load_notes_from_drive(&cfg.notepad_text);
+    let _ = save_widgets_config(&cfg);
+    cfg
+}
+
+pub fn save_widgets_config(cfg: &WidgetsConfig) -> Result<()> {
+    ensure_dirs()?;
+    let _ = save_notes_to_drive(&cfg.notepad_text);
+    fs::write(widgets_config_path(), serde_json::to_string_pretty(cfg)?)?;
+    Ok(())
+}
+
+/// Exact Exiled Exchange 2 `WidgetXpTracker.vue` formulas!
+#[derive(Debug, Clone, Copy)]
+pub struct XpPenaltyStats {
+    pub player_level: u32,
+    pub area_level: u32,
+    pub safe_zone: i32,
+    pub over_ideal: i32,
+    pub exp_multiplier_pct: f64,
+    pub has_high_level_caveat: bool,
+}
+
+pub fn calc_xp_penalty(player_level: u32, area_level: u32) -> XpPenaltyStats {
+    let pl = player_level.clamp(1, 100) as i32;
+    let ml = area_level.clamp(1, 100) as i32;
+    let safe_zone = (pl / 16) + 3;
+    let over_ideal = safe_zone - (ml - pl);
+
+    // PoE2 safe zone `floor(level / 16) + 3` applies symmetrically around player level.
+    let effective_diff = ((ml - pl).abs() - safe_zone).max(0) as f64;
+    let pf = pl as f64;
+    let exp_mult = if effective_diff <= 0.0 {
+        1.0
+    } else {
+        ((pf + 5.0) / (pf + 5.0 + effective_diff.powf(2.5)))
+            .powf(1.3)
+            .max(0.01)
+    };
+    XpPenaltyStats {
+        player_level,
+        area_level,
+        safe_zone,
+        over_ideal,
+        exp_multiplier_pct: exp_mult * 100.0,
+        has_high_level_caveat: area_level > 70 || player_level >= 95,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CheatSheetImage {
+    pub name: String,
+    /// `None` = built-in live-themed PoE2 Campaign Act Rewards sheet; `Some(path)` = user PNG image.
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActRewardEntry {
+    pub zone: &'static str,
+    pub objective: &'static str,
+    pub reward: &'static str,
+    pub is_choice: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActRewardSection {
+    pub id: u8,
+    pub short_tab: &'static str,
+    pub title: &'static str,
+    pub summary: &'static str,
+    pub entries: &'static [ActRewardEntry],
+}
+
+pub const POE2_ACT_REWARDS: &[ActRewardSection] = &[
+    ActRewardSection {
+        id: 1,
+        short_tab: "Act 1",
+        title: "ACT 1 — CLEARFELL & OGHAM",
+        summary: "+4 Passives · +30 Spirit · +10% Cold Res · +20 Life",
+        entries: &[
+            ActRewardEntry {
+                zone: "Clearfell",
+                objective: "Kill Beira of the Rotten Pack",
+                reward: "+10% Cold Resistance",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Hunting Grounds",
+                objective: "Kill The Crowbell (Pit Arena)",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Freythorn",
+                objective: "Rituals & King in the Mists",
+                reward: "+30 Spirit (Gembloom Skull)",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Ogham Farmlands",
+                objective: "Return Una's Lute to Una",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Ogham Village",
+                objective: "Return Renly's Smithing Tools",
+                reward: "Unlocks Salvaging Bench",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Ogham Manor",
+                objective: "Kill Candlemass, The Living Rite",
+                reward: "+20 Maximum Life",
+                is_choice: false,
+            },
+        ],
+    },
+    ActRewardSection {
+        id: 2,
+        short_tab: "Act 2",
+        title: "ACT 2 — VASTIRI DESERT",
+        summary: "+4 Passives · +10% Lightning Res · +1 Charm Slot",
+        entries: &[
+            ActRewardEntry {
+                zone: "Keth",
+                objective: "Kill Kabala, Constrictor Queen",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Valley of the Titans",
+                objective: "Ancient Vows (Clan Relics)",
+                reward: "+1 Charm · +30% Charm Chg / +15% Mana",
+                is_choice: true,
+            },
+            ActRewardEntry {
+                zone: "Deshar",
+                objective: "The Final Letter (Deliver to Shambrin)",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Spires of Deshar",
+                objective: "Sisters of Garukhan Shrine",
+                reward: "+10% Lightning Resistance",
+                is_choice: false,
+            },
+        ],
+    },
+    ActRewardSection {
+        id: 3,
+        short_tab: "Act 3",
+        title: "ACT 3 — ZIGGURAT & VAAL",
+        summary: "+4 Passives · +30 Spirit · +10% Fire Res · Venom Buff",
+        entries: &[
+            ActRewardEntry {
+                zone: "Jungle Ruins",
+                objective: "Kill Mighty Silverfist",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "The Azak Bog",
+                objective: "Kill Ignagduk, The Bog Witch",
+                reward: "+30 Spirit (Gemcrust Skull)",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "The Venom Crypts",
+                objective: "Servi's Venom Draught",
+                reward: "Pick 1: +25% Stun / +30% Ailment / +25% Mana",
+                is_choice: true,
+            },
+            ActRewardEntry {
+                zone: "Jiquani's Machinarium",
+                objective: "Kill Blackjaw, The Remnant",
+                reward: "+10% Fire Resistance",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Aggorat",
+                objective: "Sacrificial Heart Altar",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+        ],
+    },
+    ActRewardSection {
+        id: 4,
+        short_tab: "Act 4",
+        title: "ACT 4 — KARUI ISLANDS (KINGSMARCH)",
+        summary: "+6 Passives · +5% Mana · Flask · Lesson · 3 Tattoos",
+        entries: &[
+            ActRewardEntry {
+                zone: "Journey's End",
+                objective: "Defeat Omniphobia (Dark Mists)",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Isle of Kin",
+                objective: "Slay The Blind Beast",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Eye of Hinekora",
+                objective: "Reach Navali's Rest",
+                reward: "+5% Increased Maximum Mana",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Abandoned Prison",
+                objective: "Goddess of Justice (Swappable)",
+                reward: "+30% Life OR Mana Flask Recovery",
+                is_choice: true,
+            },
+            ActRewardEntry {
+                zone: "Whakapanu Island",
+                objective: "Great White One (Tribal Med.)",
+                reward: "Kaom (+30% AR/EV/ES) OR Rakiata (Ele/ES)",
+                is_choice: true,
+            },
+            ActRewardEntry {
+                zone: "Halls of the Dead",
+                objective: "3 Ancestral Trials (Permanent)",
+                reward: "3× Pick: +5 Attr OR +5% Res (F/C/L)",
+                is_choice: true,
+            },
+            ActRewardEntry {
+                zone: "Trail of the Ancestors",
+                objective: "Yama the White & Hinekora",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+        ],
+    },
+    ActRewardSection {
+        id: 5,
+        short_tab: "Interludes",
+        title: "INTERLUDES — ACT 5 TRANSITIONS TO ENDGAME",
+        summary: "+6 Passives · +40 Spirit · +5% Max Life",
+        entries: &[
+            ActRewardEntry {
+                zone: "Wolvenhold (Interlude 1)",
+                objective: "Defeat Zone Boss",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Khari Crossing (Interlude 2)",
+                objective: "Molten One's Gift (Find Seals)",
+                reward: "+5% Increased Maximum Life",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Howling Caves (Interlude 3)",
+                objective: "Slay The Abominable Yeti",
+                reward: "+2 Weapon Set Passives",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "Blighted Crypt / Templar",
+                objective: "Complete Encounter (Gemcrust Skull)",
+                reward: "+40 Maximum Spirit (100 Total)",
+                is_choice: false,
+            },
+            ActRewardEntry {
+                zone: "The Hooded One",
+                objective: "Complete All 3 Interludes",
+                reward: "+2 Weapon Set Passives + Endgame Maps",
+                is_choice: false,
+            },
+        ],
+    },
+];
+
+/// Load the built-in live-themed PoE2 Campaign Act Rewards sheet first, followed by any custom
+/// user `.png` sheets placed in `~/.config/exalted-ui/images/`.
+pub fn load_cheat_sheet_images() -> Vec<CheatSheetImage> {
+    let dir = images_dir();
+    let _ = fs::create_dir_all(&dir);
+
+    // Clean up legacy outdated static brown PNG now replaced by our live-themed native sheet.
+    let legacy_png = dir.join("poe2-act-rewards-cheatsheet.png");
+    if legacy_png.exists() {
+        let _ = fs::remove_file(&legacy_png);
+    }
+
+    let mut out = vec![CheatSheetImage {
+        name: "Campaign Rewards".to_string(),
+        path: None,
+    }];
+    out.extend(list_pngs(&dir));
+    out
+}
+
+fn list_pngs(dir: &PathBuf) -> Vec<CheatSheetImage> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("png"))
+            .unwrap_or(false)
+        {
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Sheet")
+                .to_string();
+            out.push(CheatSheetImage {
+                name,
+                path: Some(p),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xp_penalty_matches_poe2_safe_zone_rules() {
+        // Lv 7 in Lv 6 zone -> safeZone = 3 -> 100.0% XP!
+        let s1 = calc_xp_penalty(7, 6);
+        assert_eq!(s1.safe_zone, 3);
+        assert!((s1.exp_multiplier_pct - 100.0).abs() < 0.01);
+
+        // Lv 20 in Lv 10 zone -> safeZone = 4, diff = 10, effective = 6 -> significant XP penalty!
+        let s2 = calc_xp_penalty(20, 10);
+        assert_eq!(s2.safe_zone, 4);
+        assert!(s2.exp_multiplier_pct < 40.0);
+
+        // Lv 10 in Lv 20 zone -> overIdeal = 4 - 10 = -6 (underleveled!)
+        let s3 = calc_xp_penalty(10, 20);
+        assert!(s3.over_ideal < 0);
+        assert!(s3.exp_multiplier_pct < 30.0);
+    }
+}

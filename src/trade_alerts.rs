@@ -5232,6 +5232,85 @@ mod tests {
                 ))
                 .unwrap();
                 stack_surf.write_to_png(&mut f).unwrap();
+
+                // 5) Full 760x420 showcase composite: Expanded Trade Chat (left) + 4-State Stacked Minimized Pills (right)!
+                let sc_w = 760;
+                let sc_h = 420;
+                let sc_surf = ImageSurface::create(Format::ARgb32, sc_w, sc_h).unwrap();
+                let sc_cr = CairoCtx::new(&sc_surf).unwrap();
+                let pal = ThemePalette::for_dark(dark);
+                let bg = if dark { (0.06, 0.065, 0.075) } else { (0.94, 0.95, 0.97) };
+                sc_cr.set_source_rgba(bg.0, bg.1, bg.2, 1.0);
+                sc_cr.paint().unwrap();
+
+                // Subtle frame divider & labels
+                let lx = 26.0;
+                let ly = ((sc_h - h1) as f64 / 2.0).max(28.0);
+                sc_cr.set_source_surface(&s1, lx, ly).unwrap();
+                sc_cr.paint().unwrap();
+
+                // Render the 4 stacked minimized pills right-aligned on the right half (matching in-game corner!)
+                let right_edge = sc_w as f64 - 28.0;
+                let stack_bottom = sc_h as f64 - 36.0;
+                let lbl_x = lx + w1 as f64 + 34.0;
+                draw_text_ellipsized(
+                    &sc_cr,
+                    lbl_x,
+                    ly + 8.0,
+                    right_edge - lbl_x,
+                    "STACKED MINIMIZED PILLS (UP TO 24)",
+                    "Cantarell Bold 8.0",
+                    pal.ink_3,
+                );
+                draw_text_ellipsized(
+                    &sc_cr,
+                    lbl_x,
+                    ly + 24.0,
+                    right_edge - lbl_x,
+                    "Auto-minimizes on send · Multi-column wrap",
+                    "Cantarell 7.8",
+                    pal.ink_2,
+                );
+                draw_text_ellipsized(
+                    &sc_cr,
+                    lbl_x,
+                    ly + 39.0,
+                    right_edge - lbl_x,
+                    "Purple = Party · Gold = Unread · Gray = Offline + ×",
+                    "Cantarell 7.8",
+                    pal.ink_2,
+                );
+
+                for (idx, deal) in stacked.deals.iter().enumerate() {
+                    let (pw, ph) = measure_trade_window_size(deal);
+                    let ps = ImageSurface::create(Format::ARgb32, pw, ph).unwrap();
+                    let mut phits = Vec::new();
+                    let mut pmax = 0.0;
+                    render_trade_surface(
+                        &ps,
+                        deal,
+                        "",
+                        false,
+                        false,
+                        true,
+                        0.0,
+                        pw,
+                        ph,
+                        0.97,
+                        dark,
+                        (-1.0, -1.0),
+                        &mut phits,
+                        &mut pmax,
+                    )
+                    .unwrap();
+                    let px = right_edge - pw as f64;
+                    let py = stack_bottom - ph as f64 - (idx as f64) * ((MINI_PILL_H + MINI_STACK_GAP) as f64);
+                    sc_cr.set_source_surface(&ps, px, py).unwrap();
+                    sc_cr.paint().unwrap();
+                }
+
+                let mut f_sc = std::fs::File::create(format!("{d}/{tag}_trade_showcase.png")).unwrap();
+                sc_surf.write_to_png(&mut f_sc).unwrap();
             }
         }
     }

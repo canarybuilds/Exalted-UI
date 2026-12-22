@@ -386,6 +386,10 @@ a {
   transition: background-color 140ms var(--ease);
 }
 
+.stage-canvas--wide {
+  aspect-ratio: 760 / 420;
+}
+
 .stage-canvas img {
   display: block;
   max-width: 100%;

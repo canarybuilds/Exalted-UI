@@ -51,14 +51,18 @@ Outlier-trimmed median estimates, 7-day price trend line graphs, custom stat fil
 | ![Price Check Dark](docs/images/price-check.png) | ![Price Check Light](docs/images/light/price-check.png) |
 
 ### Browser-Free Live Market Search & Equipped Gear Comparison
-Search live Trade2 listings directly inside the overlay, compare seller items against your equipped gear, save reusable upgrade queries, and whisper sellers in one click without alt-tabbing.
+Starts with a clean, search-first home bar and four basic options while tucking all 4,053+ Trade2 stat filters behind **Advanced Filters**. Search live listings directly inside the overlay, compare seller items against your equipped gear, save reusable upgrade queries, and whisper sellers in one click without alt-tabbing.
 
-| Dark Theme | Light Theme |
+| Market Home (Dark) | Market Home (Light) |
+| :---: | :---: |
+| ![Market Home Dark](docs/images/market-home.png) | ![Market Home Light](docs/images/light/market-home.png) |
+
+| Market Results (Dark) | Market Results (Light) |
 | :---: | :---: |
 | ![Market Search Dark](docs/images/market-search.png) | ![Market Search Light](docs/images/light/market-search.png) |
 
-### Live PoE2 Item Database & Waystone Checker (`Info` Tab)
-Search any item, quest, boss, or monster to see **where to find it** (specific quests, NPCs, bosses, monsters, zones, and minimum drop area levels), alongside instant Waystone danger checking (`Ctrl + W`).
+### PoE2 Search-Engine Info Database & Waystone Checker (`Info` Tab)
+Type any single keyword (including shorthand like `ring`, `ms`, `es`, `crit`, or `spirit`) to search across uniques, skills, gems, stats, bosses, quests, and monsters—complete with highlighted matching stats, `✦` match-reason snippets, **Where to Find** drop sources below stats, one-click **Shop Market →**, and instant Waystone danger checking (`Ctrl + W`).
 
 | Dark Theme | Light Theme |
 | :---: | :---: |
@@ -76,18 +80,22 @@ Detects dungeon and map entries automatically from `Client.txt`, pauses in town 
 | ![Dungeon Rankings Dark](docs/images/runs-rankings.png) | ![Dungeon Rankings Light](docs/images/light/runs-rankings.png) |
 
 ### Independent Trade-Only Floating Chat
-Extracts incoming and outgoing trade whispers into independent per-player floating windows with online/AFK indicators, chat history, stash location, stacked minimized pills, and one-click Invite / Trade / Thanks / Kick buttons.
+Extracts incoming and outgoing trade whispers into independent per-player windows with stash location, formatted chat history, and one-click Invite / Wait / Trade / Thanks / Kick buttons. Sending a reply auto-minimizes the window into a compact corner pill—supporting up to 24 active trades across multi-column stacks with **purple `PARTY`** invite/join alerts, **bright amber-gold** unread badges, and **grayish offline** pills with a direct `×` close button.
 
 | Dark Theme | Light Theme |
 | :---: | :---: |
 | ![Floating Trade Chat Dark](docs/images/trade-chat.png) | ![Floating Trade Chat Light](docs/images/light/trade-chat.png) |
 
-### Campaign Rewards, Notes & Settings
-Built-in Act 1–4 + Interlude permanent campaign reward checklist alongside local editable notes, plus clean settings for themes, pinned HUD widgets, shortcuts, and SHA-256 verified updates.
+### Campaign Rewards, Desktop Notes Editor & Settings
+Built-in Act 1–4 + Interlude permanent campaign reward checklist alongside a full desktop **My Notes** editor (arrow navigation, `Shift + Arrow` selection, `Ctrl + A/C/X/V/Z/Y`, mouse click & drag, saved directly to your drive), plus clean settings for themes, taskbar/system tray minimizing, pinned HUD widgets, custom shortcuts, and SHA-256 verified updates.
 
 | Campaign Rewards (Dark) | Campaign Rewards (Light) |
 | :---: | :---: |
 | ![Campaign Rewards Dark](docs/images/campaign-rewards.png) | ![Campaign Rewards Light](docs/images/light/campaign-rewards.png) |
+
+| My Notes Editor (Dark) | My Notes Editor (Light) |
+| :---: | :---: |
+| ![My Notes Editor Dark](docs/images/notes-editor.png) | ![My Notes Editor Light](docs/images/light/notes-editor.png) |
 
 | Settings (Dark) | Settings (Light) |
 | :---: | :---: |
@@ -99,11 +107,11 @@ Built-in Act 1–4 + Interlude permanent campaign reward checklist alongside loc
 
 - **Live Price Check (`Ctrl + D` / `LB + D-Pad Up`):** Outlier-trimmed fair value estimates, 7-day trend graphs, Smart/Strict/Base presets, custom stat filter autocomplete, lazy-loaded seller listings, and a searchable Augment & Q20% simulator.
 - **Browser-Free Live Market (`Ctrl + S` / `LB + D-Pad Down`):** Clean search bar & basic filters by default with 4,053+ PoE2 Trade2 stat modifiers tucked into one-click Advanced Filters, saved searches, search history, item comparison vs. equipped gear, and one-click in-game whisper.
-- **PoE2 Item Database & Waystone Checker (`Ctrl + W` / `LB + D-Pad Right`):** Live quest/NPC/boss/mob drop source search with cached official icons, plus Hardcore Waystone mod danger tagging and safe-map stash regex generation.
+- **PoE2 Search-Engine Info DB & Waystone Checker (`Ctrl + W` / `LB + D-Pad Right`):** One-keyword full-text search across uniques, skills, gems, stats, bosses, and quests with PoE2 shorthand expansion, highlighted stats, `✦` match snippets, cached official icons, one-click `Shop Market →`, and Hardcore Waystone danger tagging.
 - **Automatic Dungeon Run Tracker (`Runs` Tab):** Auto-starts on combat zone entry, auto-pauses in town/hideout or AFK, auto-resumes same portal instances, tracks XP efficiency, deaths, level-ups, linked Waystones, 1-click currency logging, and dungeon farming leaderboards.
-- **Trade-Only Floating Chat:** Strictly filters trade whispers only (zero global/public clutter), independent stacked minimized pills with online/AFK status dots, built-in reply bar, and full chat history.
-- **Campaign Rewards, Notes & Stash Scroll:** Complete Act 1–4 + Interlude permanent campaign reward checklist, drive-backed editable Notes, `Ctrl + Mouse Wheel` stash tab scrolling, and collapsible/hideable pinned HUD bar.
-- **Dark & Light Themes + Auto-Updates:** Instant theme switching (`T`), draggable & resizable windows, and built-in automatic updates with SHA-256 checksum verification (toggleable anytime in **Settings → About**).
+- **Trade-Only Floating Chat:** Strictly filters trade whispers only (zero global/public clutter), auto-minimizes on send into up to 24 multi-column stacked pills, with bright amber-gold unread alerts, purple `PARTY` invite/join notifications, grayish offline pills with direct `×` close, and full chat history.
+- **Campaign Rewards, Desktop Notes & Stash Scroll:** Complete Act 1–4 + Interlude permanent campaign reward checklist, drive-backed desktop Notes editor (arrows, selection, copy/paste, undo/redo), `Ctrl + Mouse Wheel` stash tab scrolling, and collapsible/hideable pinned HUD bar.
+- **Dark & Light Themes + Auto-Updates:** Instant theme switching (`T`), taskbar & system tray minimizing, click-blocking overlay windows, draggable & resizable layout, and built-in automatic updates with SHA-256 checksum verification (toggleable anytime in **Settings → About**).
 
 ---
 

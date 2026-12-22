@@ -17768,6 +17768,13 @@ mod tests {
                         );
                         let mut f = File::create(format!("{d}/{tag}_search_filters.png")).unwrap();
                         surf.write_to_png(&mut f).unwrap();
+                        let saved_mq = state.market_query.clone();
+                        state.market_query.reset_filters();
+                        let (clean_m, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+                        let mut fc =
+                            File::create(format!("{d}/{tag}_market_home_clean.png")).unwrap();
+                        clean_m.write_to_png(&mut fc).unwrap();
+                        state.market_query = saved_mq;
                         state.market_advanced_open = true;
                         let (adv_surf, _) = render_interactive_dashboard(&state, 0.93).unwrap();
                         let mut fa = File::create(format!("{d}/{tag}_search_advanced.png")).unwrap();
@@ -17792,7 +17799,84 @@ mod tests {
 
             state.tab = DashboardTab::ItemSearch;
             state.search_subtab = SearchSubTab::Results;
+            if std::env::var("EXALTED_UI_LOAD_REAL_ICONS").ok().as_deref() == Some("1") {
+                let belt_key = base_icon_cache_key("Linen Belt");
+                let sword_key = base_icon_cache_key("Expert Greatsword");
+                let icon_sources: &[(&str, &[&str])] = &[
+                    (belt_key.as_str(), &["Linen Belt inventory icon.png"]),
+                    (sword_key.as_str(), &["Iron Greatsword inventory icon.png"]),
+                    (
+                        "wiki_ingenuity",
+                        &["Ingenuity inventory icon.png", "Utility Belt inventory icon.png"],
+                    ),
+                    ("wiki_sacrificial", &["Sacrificial Heart inventory icon.png"]),
+                    (
+                        "wiki_hotg",
+                        &[
+                            "Hammer of the Gods skill icon.png",
+                            "Uncut Skill Gem inventory icon.png",
+                        ],
+                    ),
+                    (
+                        "wiki_decompose",
+                        &["Decompose skill icon.png", "Corpsewade inventory icon.png"],
+                    ),
+                    (
+                        "wiki_venom",
+                        &[
+                            "Venom Draught of Clarity inventory icon.png",
+                            "Venom Draught inventory icon.png",
+                        ],
+                    ),
+                ];
+                for &(cache_key, candidates) in icon_sources {
+                    if state.icon_surfaces.contains_key(cache_key) {
+                        continue;
+                    }
+                    for &fname in candidates {
+                        if let Some(url) = crate::wiki_db::poe2wiki_static_icon_url(fname) {
+                            if let Some(bytes) = fetch_and_cache_item_icon(cache_key, &url) {
+                                if let Ok(surf) =
+                                    ImageSurface::create_from_png(&mut Cursor::new(bytes))
+                                {
+                                    state.insert_icon_surface(cache_key.to_string(), surf);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref d) = preview_dir {
+                    state.tab = DashboardTab::PriceCheck;
+                    let (pc_real, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+                    let mut fp = File::create(format!("{d}/{tag}_price.png")).unwrap();
+                    pc_real.write_to_png(&mut fp).unwrap();
+                    state.tab = DashboardTab::ItemSearch;
+                    state.search_subtab = SearchSubTab::Results;
+                }
+            }
             let (res_surf, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+            if let Some(ref d) = preview_dir {
+                let prev_tab = state.tab;
+                let prev_sub = state.guide_subtab;
+                state.tab = DashboardTab::CampaignNotes;
+                state.guide_subtab = GuideSubTab::MyNotes;
+                state.text_focus = TextFocus::Notepad;
+                let sample_note = &state.widgets.notepad_text;
+                let mid_s = sample_note.find('\n').map(|i| i + 1).unwrap_or(0);
+                let mid_e = (mid_s + 60).min(sample_note.len());
+                state.note_editor.anchor =
+                    Some(NoteEditorState::snap_boundary(sample_note, mid_s));
+                state.note_editor.cursor = NoteEditorState::snap_boundary(sample_note, mid_e);
+                state.cursor_visible = true;
+                let (s_n_both, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+                let mut fn_ed = File::create(format!("{d}/{tag}_notes_editing.png")).unwrap();
+                s_n_both.write_to_png(&mut fn_ed).unwrap();
+                state.note_editor.clear_selection();
+                state.text_focus = TextFocus::None;
+                state.tab = prev_tab;
+                state.guide_subtab = prev_sub;
+            }
 
             // Render Augment & Quality Simulator previews on Body Armour (default hidden slots -> picker -> 3 slots!)
             if dark {
@@ -18124,9 +18208,9 @@ mod tests {
                 idb_home.write_to_png(&mut f).unwrap();
             }
 
-            state.info_db_query = "Sacrificial".into();
+            state.info_db_query = "ring".into();
             state.info_db_result = Some(WikiDbSearchResult {
-                query: "Sacrificial".into(),
+                query: "ring".into(),
                 filter: InfoDbFilter::All,
                 elapsed_ms: 142,
                 from_cache: false,
@@ -18150,7 +18234,7 @@ mod tests {
                                 .into(),
                         ),
                         icon_url: None,
-                        icon_cache_key: None,
+                        icon_cache_key: Some("wiki_sacrificial".into()),
                         wiki_url: "https://www.poe2wiki.net/wiki/Sacrificial_Heart".into(),
                         poe2db_url: "https://poe2db.tw/us/Sacrificial_Heart".into(),
                         extra_notes: Some(
@@ -18180,7 +18264,7 @@ mod tests {
                         ],
                         help_text: None,
                         icon_url: None,
-                        icon_cache_key: None,
+                        icon_cache_key: Some("wiki_ingenuity".into()),
                         wiki_url: "https://www.poe2wiki.net/wiki/Ingenuity".into(),
                         poe2db_url: "https://poe2db.tw/us/Ingenuity".into(),
                         extra_notes: None,
@@ -18207,7 +18291,7 @@ mod tests {
                         ],
                         help_text: None,
                         icon_url: None,
-                        icon_cache_key: None,
+                        icon_cache_key: Some("wiki_hotg".into()),
                         wiki_url: "https://www.poe2wiki.net/wiki/Hammer_of_the_Gods".into(),
                         poe2db_url: "https://poe2db.tw/us/Hammer_of_the_Gods".into(),
                         extra_notes: None,
@@ -18260,7 +18344,7 @@ mod tests {
                         ],
                         help_text: None,
                         icon_url: None,
-                        icon_cache_key: None,
+                        icon_cache_key: Some("wiki_decompose".into()),
                         wiki_url: "https://www.poe2wiki.net/wiki/Decompose".into(),
                         poe2db_url: "https://poe2db.tw/us/Decompose".into(),
                         extra_notes: None,
@@ -18305,7 +18389,7 @@ mod tests {
                         stat_lines: vec!["25% increased Mana Regeneration Rate (permanent)".into()],
                         help_text: Some("Right-click to drink and permanently gain the bonus.".into()),
                         icon_url: None,
-                        icon_cache_key: None,
+                        icon_cache_key: Some("wiki_venom".into()),
                         wiki_url: "https://www.poe2wiki.net/wiki/Venom_Draught_of_Clarity".into(),
                         poe2db_url: "https://poe2db.tw/us/Venom_Draught_of_Clarity".into(),
                         extra_notes: None,
@@ -18363,6 +18447,9 @@ mod tests {
             state.info_subtab = InfoSubTab::Search;
 
             // Exercise rebuilt `Runs` Dungeon Tracker (Live Run, Rankings Leaderboard, Completed History!)
+            state.live_level = 78;
+            state.live_area_level = 79;
+            state.widgets.xp_manual_level = Some(78);
             state.runs = DungeonRunTracker::new_in_memory(crate::runs::RunHistoryStore {
                 auto_detect: true,
                 auto_log_price_checks: true,

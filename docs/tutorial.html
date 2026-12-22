@@ -129,22 +129,22 @@
         <section class="guide-section" id="info-db">
           <div class="guide-head">
             <span class="guide-step">04</span>
-            <h2>Item drop database &amp; Waystone checker</h2>
+            <h2>Search-engine Info database &amp; Waystone checker</h2>
           </div>
-          <p>Look up where uniques, quest items, gems, or currency drop—or inspect Waystones for Hardcore danger mods.</p>
+          <p>Discover items, gems, skills, bosses, or quest rewards from a single keyword—or inspect Waystones for Hardcore danger mods.</p>
           <ol class="guide-steps">
             <li><strong>Inspect a hovered item or Waystone:</strong> Hover it in Path of Exile 2 and press <kbd>Ctrl</kbd> + <kbd>W</kbd> (or <kbd>LB</kbd> + <kbd>D-Pad Right</kbd>).</li>
-            <li><strong>Search the database directly:</strong> Open the <strong>Info</strong> tab, type an item, gem, skill, quest, boss, or monster name, and filter by <strong>Unique</strong>, <strong>Quest</strong>, <strong>Boss / Mob</strong>, <strong>Gems / Skills</strong>, or <strong>Currency</strong>.</li>
+            <li><strong>One-keyword search engine:</strong> Open the <strong>Info</strong> tab and type any word, stat, boss, or PoE2 shorthand (for example <code>ring</code>, <code>ms</code>, <code>es</code>, <code>crit</code>, <code>spirit</code>, or <code>armor</code>). Results show a <strong>✦</strong> match-reason snippet, highlight matching stats directly inside the card, and let you jump straight to live listings with <strong>Shop Market →</strong>.</li>
             <li><strong>Read stats, gem levels &amp; drop sources:</strong> Gems show a clean spec box with their exact uncut gem level or Support tier, required character level, Spirit reservation or cost multiplier, weapon requirements, and tags. Granted skills clearly show whether they come from a Jewel, Unique item, base weapon, or Ascendancy, with <strong>Stats &amp; Effects</strong> above the <strong>Where to Find</strong> box.</li>
             <li><strong>Hardcore Waystones:</strong> When checking a Waystone, deadly and caution mods are flagged first. Click any modifier to customize its warning level, and use the generated stash regex to highlight safe maps.</li>
           </ol>
           <figure class="guide-figure">
             <div class="stage">
               <div class="stage-canvas">
-                <img data-shot="info-database.png" src="images/info-database.png" width="760" height="560" loading="lazy" alt="Exalted-UI Info Database showing Ingenuity stats and effects above the Where to Find boss drop box" />
+                <img data-shot="info-database.png" src="images/info-database.png" width="760" height="560" loading="lazy" alt="Exalted-UI Info Database search engine matching the keyword ring across Ingenuity with highlighted stats, match snippets, Where to Find drop details, and Shop Market button" />
               </div>
             </div>
-            <figcaption>Info Database showing Stats &amp; Effects on top and Where to Find drop details cleanly underneath.</figcaption>
+            <figcaption>Info search engine showing one-keyword discovery, highlighted matching stats, Where to Find drop details below, and one-click Shop Market handoff.</figcaption>
           </figure>
         </section>
 
@@ -153,20 +153,20 @@
             <span class="guide-step">05</span>
             <h2>Trade-only floating chat windows</h2>
           </div>
-          <p>Never miss a buyer or seller whisper buried under global chat while mapping or leveling.</p>
+          <p>Never miss a buyer whisper, seller reply, or party invite buried under global chat while mapping or leveling.</p>
           <ol class="guide-steps">
-            <li><strong>Strict trade filtering:</strong> Exalted-UI watches your local <code>Client.txt</code> and surfaces only trade whispers—global, trade channel, local, and unrelated chatter are ignored.</li>
-            <li><strong>Independent per-player windows:</strong> Each buyer or seller opens in its own compact window showing online/AFK status, item &amp; price, stash tab location, and formatted chat history.</li>
-            <li><strong>One-click actions &amp; reply bar:</strong> Use <strong>Invite</strong>, <strong>Trade</strong>, <strong>Thanks</strong>, or <strong>Kick</strong>, or type a reply directly in the window to send it through in-game chat.</li>
-            <li><strong>Minimize to stacked pills:</strong> Minimize active trades into small corner pills displaying the player name, buy/sell badge, online dot, and unread count.</li>
+            <li><strong>Strict trade filtering:</strong> Exalted-UI watches your local <code>Client.txt</code> and surfaces only trade whispers and trade-partner party events—global, trade channel, local, and unrelated chatter are ignored.</li>
+            <li><strong>Independent per-player windows:</strong> Each buyer or seller opens in its own compact window showing online/AFK/hideout status, item &amp; price, stash tab location, formatted chat history, and one-click <strong>Invite</strong>, <strong>Wait</strong>, <strong>Trade</strong>, <strong>Thanks</strong>, and <strong>Kick</strong> buttons.</li>
+            <li><strong>Auto-minimize on send:</strong> Type a reply and press <kbd>Enter</kbd> or click <strong>Send</strong>—the message goes cleanly to in-game chat and the window automatically minimizes out of your way.</li>
+            <li><strong>Clear status pills (up to 24 active trades):</strong> Minimized trades stack cleanly across columns so you never lose older deals. <strong>Purple <code>PARTY</code></strong> pills alert you when a trade partner invites or adds you to a party, <strong>bright amber-gold</strong> pills flag unread replies, <strong>emerald <code>HO</code></strong> pills show when a buyer enters your hideout, and <strong>grayish offline</strong> pills include a direct <strong>×</strong> button to close them without reopening.</li>
           </ol>
           <figure class="guide-figure">
             <div class="stage">
-              <div class="stage-canvas">
-                <img data-shot="trade-chat.png" src="images/trade-chat.png" width="760" height="560" loading="lazy" alt="Exalted-UI floating trade chat window with buyer details, whisper history, and quick action buttons" />
+              <div class="stage-canvas stage-canvas--wide">
+                <img data-shot="trade-chat.png" src="images/trade-chat.png" width="760" height="420" loading="lazy" alt="Exalted-UI expanded trade chat window next to stacked minimized pills showing purple PARTY invite alert, grayish offline pill with direct close button, bright amber-gold unread reply, and emerald hideout badge" />
               </div>
             </div>
-            <figcaption>Floating trade chat window for a single trade deal with quick actions and reply bar.</figcaption>
+            <figcaption>Expanded trade window alongside all four stacked minimized pill states: Party alert, Offline with direct close, Unread reply, and In Hideout.</figcaption>
           </figure>
         </section>
 
@@ -199,13 +199,31 @@
           </div>
           <div class="guide-grid-2">
             <div class="guide-card">
-              <h3>Campaign Rewards &amp; Notes</h3>
-              <p>Open <strong>Campaign &amp; Notes</strong> for the complete Act 1–4 and Interludes permanent reward checklist (Passives, Spirit, Resistances, Life, and Charm Slot). Switch to <strong>My Notes</strong> and click <strong>Edit</strong> to jot build reminders—notes save as plain text directly on your drive and stay read-only unless editing so they never steal focus.</p>
+              <h3>Campaign Rewards &amp; Desktop Notes</h3>
+              <p>Open <strong>Campaign &amp; Notes</strong> for the complete Act 1–4 and Interludes permanent reward checklist (Passives, Spirit, Resistances, Life, and Charm Slot). Switch to <strong>My Notes</strong> and click <strong>Edit</strong> for a full desktop text editor—arrow keys, <kbd>Shift</kbd> + Arrows, <kbd>Ctrl</kbd> + <kbd>A/C/X/V/Z/Y</kbd>, mouse click &amp; drag selection, and live line/column indicator—saved directly to your drive.</p>
             </div>
             <div class="guide-card">
               <h3>Pinned Overlay HUD</h3>
               <p>In <strong>Settings → General</strong>, toggle <strong>Floating Bar</strong>, <strong>XP</strong>, <strong>Runs</strong>, <strong>Notes</strong>, <strong>Rewards</strong>, or <strong>Trade Chat</strong>. Drag the HUD bar anywhere on screen, adjust its <strong>opacity slider</strong>, collapse expandable panels, or click the hide arrow to slide the bar up into a small corner chevron.</p>
             </div>
+          </div>
+          <div class="guide-grid-2">
+            <figure class="guide-figure">
+              <div class="stage">
+                <div class="stage-canvas">
+                  <img data-shot="campaign-rewards.png" src="images/campaign-rewards.png" width="760" height="560" loading="lazy" alt="Exalted-UI Campaign Rewards checklist for Acts 1 to 4 and Interludes showing permanent passive, spirit, life, and resistance rewards" />
+                </div>
+              </div>
+              <figcaption>Act 1–4 &amp; Interludes permanent reward checklist with act filters and pin-to-HUD toggle.</figcaption>
+            </figure>
+            <figure class="guide-figure">
+              <div class="stage">
+                <div class="stage-canvas">
+                  <img data-shot="notes-editor.png" src="images/notes-editor.png" width="760" height="560" loading="lazy" alt="Exalted-UI My Notes desktop text editor showing highlighted selection, caret cursor, font size toggles, and line/column status bar" />
+                </div>
+              </div>
+              <figcaption>My Notes desktop editor with selection highlighting, full shortcuts, and local file sync.</figcaption>
+            </figure>
           </div>
         </section>
 

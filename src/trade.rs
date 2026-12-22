@@ -1588,7 +1588,7 @@ impl ItemCatalog {
         self.bases_by_len_desc = pairs;
     }
 
-    fn is_fresh(&self) -> bool {
+    pub fn is_fresh(&self) -> bool {
         !self.bases_lower.is_empty()
             && now_epoch_s().saturating_sub(self.fetched_epoch_s) < 7 * 86_400
     }
@@ -1661,6 +1661,145 @@ struct StaticIconCache {
     icons: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone)]
+struct TradeRateBucket {
+    next_allowed_at: Instant,
+    min_gap: Duration,
+    last_call_at: Instant,
+}
+
+impl TradeRateBucket {
+    fn new(min_gap: Duration) -> Self {
+        let past = Instant::now() - Duration::from_secs(30);
+        Self {
+            next_allowed_at: past,
+            min_gap,
+            last_call_at: past,
+        }
+    }
+
+    fn update_from_headers(
+        &mut self,
+        limit_hdr: Option<&str>,
+        state_hdr: Option<&str>,
+        retry_after_hdr: Option<&str>,
+    ) {
+        let now = Instant::now();
+        let wait = compute_ggg_rate_limit_wait(limit_hdr, state_hdr, retry_after_hdr);
+        if !wait.is_zero() {
+            let until = now + wait;
+            if until > self.next_allowed_at {
+                self.next_allowed_at = until;
+            }
+        }
+    }
+
+    fn wait_or_fail_fast(&mut self) -> std::result::Result<(), u64> {
+        let now = Instant::now();
+        if self.next_allowed_at > now {
+            let rem = self.next_allowed_at.duration_since(now);
+            if rem > Duration::from_secs(6) {
+                return Err(rem.as_secs().max(1));
+            }
+            std::thread::sleep(rem);
+        }
+        let since = self.last_call_at.elapsed();
+        if since < self.min_gap {
+            std::thread::sleep(self.min_gap - since);
+        }
+        self.last_call_at = Instant::now();
+        Ok(())
+    }
+}
+
+/// Parse GGG's `X-Rate-Limit-Ip` (`max:period:penalty,...`), `X-Rate-Limit-Ip-State`
+/// (`cur:period:active_penalty,...`), and `Retry-After` headers into a safe pacing wait.
+fn compute_ggg_rate_limit_wait(
+    limit_hdr: Option<&str>,
+    state_hdr: Option<&str>,
+    retry_after_hdr: Option<&str>,
+) -> Duration {
+    let mut wait_secs: f64 = 0.0;
+    if let Some(ra) = retry_after_hdr {
+        if let Ok(sec) = ra.trim().parse::<u64>() {
+            wait_secs = wait_secs.max(sec.clamp(1, 120) as f64);
+        }
+    }
+    if let (Some(lim), Some(st)) = (limit_hdr, state_hdr) {
+        for (l_part, s_part) in lim.split(',').zip(st.split(',')) {
+            let l_nums: Vec<u64> = l_part
+                .trim()
+                .split(':')
+                .filter_map(|p| p.parse::<u64>().ok())
+                .collect();
+            let s_nums: Vec<u64> = s_part
+                .trim()
+                .split(':')
+                .filter_map(|p| p.parse::<u64>().ok())
+                .collect();
+            if l_nums.len() >= 2 && s_nums.len() >= 3 {
+                let max_hits = l_nums[0];
+                let period_secs = l_nums[1];
+                let cur_hits = s_nums[0];
+                let active_penalty = s_nums[2];
+                if active_penalty > 0 {
+                    wait_secs = wait_secs.max(active_penalty.min(120) as f64);
+                } else if max_hits >= 2 && cur_hits >= max_hits.saturating_sub(1) {
+                    let pace = if period_secs <= 12 {
+                        (period_secs as f64 / max_hits as f64).clamp(1.6, 3.2)
+                    } else {
+                        ((period_secs as f64 / max_hits as f64) * 0.75).clamp(2.0, 5.0)
+                    };
+                    wait_secs = wait_secs.max(pace);
+                }
+            }
+        }
+    }
+    Duration::from_secs_f64(wait_secs)
+}
+
+/// Convert raw HTTP / Winsock / transport errors into clear everyday messages for players.
+pub fn format_friendly_trade_error(
+    code: Option<u16>,
+    retry_after_secs: Option<u64>,
+    detail: &str,
+) -> String {
+    if let Some(429) = code {
+        return match retry_after_secs.filter(|&s| s > 0) {
+            Some(s) => format!(
+                "PoE2 Trade rate limit reached — ready again in {s}s. Wait a moment and click Retry."
+            ),
+            None => "PoE2 Trade rate limit reached — please wait a few seconds and click Retry."
+                .to_string(),
+        };
+    }
+    if let Some(c @ 502..=504) = code {
+        return format!(
+            "PoE2 Trade servers are temporarily busy (HTTP {c}). Please click Retry in a moment."
+        );
+    }
+    if let Some(403) = code {
+        return "PoE2 Trade temporarily paused this request (HTTP 403). Please wait a few seconds and click Retry."
+            .to_string();
+    }
+    if let Some(c) = code {
+        return format!("PoE2 Trade returned an error (HTTP {c}). Click Retry to try again.");
+    }
+    let low = detail.to_ascii_lowercase();
+    if low.contains("10060")
+        || low.contains("timed out")
+        || low.contains("did not properly respond")
+        || low.contains("timeout")
+    {
+        "Connection to PoE2 Trade timed out — servers or your network responded slowly. Click Retry to try again."
+            .to_string()
+    } else if low.contains("dns") || low.contains("resolve") || low.contains("no such host") {
+        "Could not reach PoE2 Trade — check your internet connection and click Retry.".to_string()
+    } else {
+        "Connection to PoE2 Trade was interrupted. Click Retry to try again.".to_string()
+    }
+}
+
 /// Official PoE2 Trade2 + Economy client with built-in rate-limit throttling & 60s query cache (zero async runtime).
 pub struct TradeClient {
     http: Agent,
@@ -1670,14 +1809,14 @@ pub struct TradeClient {
     pub static_icons: HashMap<String, String>,
     pub item_catalog: ItemCatalog,
     query_cache: HashMap<String, (Instant, TradeSearchResult)>,
-    last_search_at: Instant,
-    min_gap: Duration,
+    search_bucket: TradeRateBucket,
+    fetch_bucket: TradeRateBucket,
 }
 
 impl TradeClient {
     pub fn new() -> Self {
         let http = crate::actions::http_agent_builder()
-            .timeout(Duration::from_secs(9))
+            .timeout(Duration::from_secs(12))
             .user_agent(USER_AGENT)
             .build();
         let economy = load_economy_cache();
@@ -1699,8 +1838,8 @@ impl TradeClient {
             static_icons,
             item_catalog,
             query_cache: HashMap::new(),
-            last_search_at: Instant::now() - Duration::from_secs(10),
-            min_gap: Duration::from_millis(1050),
+            search_bucket: TradeRateBucket::new(Duration::from_millis(1250)),
+            fetch_bucket: TradeRateBucket::new(Duration::from_millis(650)),
         }
     }
 
@@ -2047,45 +2186,79 @@ impl TradeClient {
             }
         }
 
-        // Respect token-bucket cooldown so we never trigger 429 rate-limits.
-        let since = self.last_search_at.elapsed();
-        if since < self.min_gap {
-            std::thread::sleep(self.min_gap - since);
+        // Respect proactive GGG search rate-limit bucket (auto-paces short gaps; fails fast on long bans).
+        if let Err(wait_s) = self.search_bucket.wait_or_fail_fast() {
+            return Err(anyhow!(format_friendly_trade_error(
+                Some(429),
+                Some(wait_s),
+                ""
+            )));
         }
-        self.last_search_at = Instant::now();
 
         let search_url = format!("https://www.pathofexile.com/api/trade2/search/poe2/{enc_league}");
-        let text = match self
-            .http
-            .post(&search_url)
-            .set("Content-Type", "application/json")
-            .send_json(&query_body)
-        {
-            Ok(resp) => {
-                if let Some(retry) = resp.header("retry-after") {
-                    if let Ok(sec) = retry.parse::<u64>() {
-                        self.min_gap = Duration::from_secs(sec.clamp(2, 15));
-                    }
+        let mut text_opt: Option<String> = None;
+        for attempt in 0..2 {
+            let mut req = self
+                .http
+                .post(&search_url)
+                .set("Content-Type", "application/json");
+            if attempt > 0 {
+                req = req.set("Connection", "close");
+            }
+            match req.send_json(&query_body) {
+                Ok(resp) => {
+                    self.search_bucket.update_from_headers(
+                        resp.header("x-rate-limit-ip"),
+                        resp.header("x-rate-limit-ip-state"),
+                        resp.header("retry-after"),
+                    );
+                    text_opt = Some(resp.into_string().unwrap_or_default());
+                    break;
                 }
-                resp.into_string().unwrap_or_default()
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                if let Some(retry) = resp.header("retry-after") {
-                    if let Ok(sec) = retry.parse::<u64>() {
-                        self.min_gap = Duration::from_secs(sec.clamp(2, 15));
+                Err(ureq::Error::Status(code, resp)) => {
+                    let retry_s = resp
+                        .header("retry-after")
+                        .and_then(|v| v.trim().parse::<u64>().ok());
+                    self.search_bucket.update_from_headers(
+                        resp.header("x-rate-limit-ip"),
+                        resp.header("x-rate-limit-ip-state"),
+                        resp.header("retry-after"),
+                    );
+                    if code == 429 && attempt == 0 {
+                        let wait_s = retry_s.unwrap_or(3);
+                        if wait_s <= 6 {
+                            std::thread::sleep(Duration::from_secs(wait_s));
+                            self.search_bucket.last_call_at = Instant::now();
+                            continue;
+                        }
                     }
+                    if matches!(code, 502..=504) && attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(700));
+                        continue;
+                    }
+                    let body = resp.into_string().unwrap_or_default();
+                    return Err(anyhow!(format_friendly_trade_error(
+                        Some(code),
+                        retry_s,
+                        &body
+                    )));
                 }
-                let body = resp.into_string().unwrap_or_default();
-                return Err(anyhow!(
-                    "Trade2 API HTTP {} ({})",
-                    code,
-                    body.chars().take(120).collect::<String>()
-                ));
+                Err(ureq::Error::Transport(t)) => {
+                    if attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(550));
+                        continue;
+                    }
+                    return Err(anyhow!(format_friendly_trade_error(
+                        None,
+                        None,
+                        &t.to_string()
+                    )));
+                }
             }
-            Err(ureq::Error::Transport(t)) => {
-                return Err(anyhow!("failed querying PoE2 Trade2 search API: {t}"));
-            }
-        };
+        }
+        let text = text_opt.ok_or_else(|| {
+            anyhow!(format_friendly_trade_error(None, None, "empty response"))
+        })?;
 
         let root: Value = serde_json::from_str(&text)?;
         let query_id = root
@@ -2168,23 +2341,78 @@ impl TradeClient {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let since = self.last_search_at.elapsed();
-        if since < Duration::from_millis(650) {
-            std::thread::sleep(Duration::from_millis(650) - since);
+        if let Err(wait_s) = self.fetch_bucket.wait_or_fail_fast() {
+            return Err(anyhow!(format_friendly_trade_error(
+                Some(429),
+                Some(wait_s),
+                ""
+            )));
         }
-        self.last_search_at = Instant::now();
 
         let fetch_url = format!(
             "https://www.pathofexile.com/api/trade2/fetch/{}?query={}&realm=poe2",
             ids.join(","),
             url_encode(query_id)
         );
-        let fresp = self
-            .http
-            .get(&fetch_url)
-            .call()
-            .map_err(|e| anyhow!("failed fetching PoE2 listings: {e}"))?;
-        let fv = fresp.into_json::<Value>()?;
+        let mut fv_opt: Option<Value> = None;
+        for attempt in 0..2 {
+            let mut req = self.http.get(&fetch_url);
+            if attempt > 0 {
+                req = req.set("Connection", "close");
+            }
+            match req.call() {
+                Ok(fresp) => {
+                    self.fetch_bucket.update_from_headers(
+                        fresp.header("x-rate-limit-ip"),
+                        fresp.header("x-rate-limit-ip-state"),
+                        fresp.header("retry-after"),
+                    );
+                    fv_opt = Some(fresp.into_json::<Value>()?);
+                    break;
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let retry_s = resp
+                        .header("retry-after")
+                        .and_then(|v| v.trim().parse::<u64>().ok());
+                    self.fetch_bucket.update_from_headers(
+                        resp.header("x-rate-limit-ip"),
+                        resp.header("x-rate-limit-ip-state"),
+                        resp.header("retry-after"),
+                    );
+                    if code == 429 && attempt == 0 {
+                        let wait_s = retry_s.unwrap_or(2);
+                        if wait_s <= 6 {
+                            std::thread::sleep(Duration::from_secs(wait_s));
+                            self.fetch_bucket.last_call_at = Instant::now();
+                            continue;
+                        }
+                    }
+                    if matches!(code, 502..=504) && attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(600));
+                        continue;
+                    }
+                    return Err(anyhow!(format_friendly_trade_error(
+                        Some(code),
+                        retry_s,
+                        ""
+                    )));
+                }
+                Err(ureq::Error::Transport(t)) => {
+                    if attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                    return Err(anyhow!(format_friendly_trade_error(
+                        None,
+                        None,
+                        &t.to_string()
+                    )));
+                }
+            }
+        }
+        let fv = fv_opt.ok_or_else(|| {
+            anyhow!(format_friendly_trade_error(None, None, "empty fetch"))
+        })?;
         let mut out = Vec::new();
         if let Some(arr) = fv.get("result").and_then(|r| r.as_array()) {
             for entry in arr {
@@ -2782,19 +3010,34 @@ impl TradeClient {
         let trade_league = map_ssf_to_trade_league(league);
         let enc_league = url_encode(&trade_league);
         let search_url = format!("https://www.pathofexile.com/api/trade2/search/poe2/{enc_league}");
-        let since = self.last_search_at.elapsed();
-        if since < self.min_gap {
-            std::thread::sleep(self.min_gap - since);
+        if self.search_bucket.wait_or_fail_fast().is_err() {
+            return None;
         }
-        self.last_search_at = Instant::now();
-        let search_val: Value = self
+        let sresp = match self
             .http
             .post(&search_url)
             .set("Content-Type", "application/json")
             .send_json(payload)
-            .ok()?
-            .into_json()
-            .ok()?;
+        {
+            Ok(r) => {
+                self.search_bucket.update_from_headers(
+                    r.header("x-rate-limit-ip"),
+                    r.header("x-rate-limit-ip-state"),
+                    r.header("retry-after"),
+                );
+                r
+            }
+            Err(ureq::Error::Status(_, r)) => {
+                self.search_bucket.update_from_headers(
+                    r.header("x-rate-limit-ip"),
+                    r.header("x-rate-limit-ip-state"),
+                    r.header("retry-after"),
+                );
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let search_val: Value = sresp.into_json().ok()?;
 
         let qid = search_val.get("id")?.as_str()?;
         let ids: Vec<String> = search_val
@@ -2808,11 +3051,33 @@ impl TradeClient {
             return None;
         }
 
+        if self.fetch_bucket.wait_or_fail_fast().is_err() {
+            return None;
+        }
         let fetch_url = format!(
             "https://www.pathofexile.com/api/trade2/fetch/{}?query={qid}&realm=poe2",
             ids.join(",")
         );
-        let fetch_val: Value = self.http.get(&fetch_url).call().ok()?.into_json().ok()?;
+        let fresp = match self.http.get(&fetch_url).call() {
+            Ok(r) => {
+                self.fetch_bucket.update_from_headers(
+                    r.header("x-rate-limit-ip"),
+                    r.header("x-rate-limit-ip-state"),
+                    r.header("retry-after"),
+                );
+                r
+            }
+            Err(ureq::Error::Status(_, r)) => {
+                self.fetch_bucket.update_from_headers(
+                    r.header("x-rate-limit-ip"),
+                    r.header("x-rate-limit-ip-state"),
+                    r.header("retry-after"),
+                );
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let fetch_val: Value = fresp.into_json().ok()?;
         let entries = fetch_val.get("result").and_then(|v| v.as_array())?;
         for entry in entries {
             let it = entry.get("item")?;
@@ -2930,7 +3195,31 @@ impl TradeClient {
             }
         }
 
-        // Tier 1: Canonical Title-Case Trade2 exact lookup
+        // Tier 1: Direct `poe2wiki.net` static PNG FIRST (ZERO Trade2 search rate-limit usage,
+        // prevents Price Check artwork from ever triggering GGG HTTP 429 bans!)
+        let fallback_primary = if is_unique {
+            canon_unique.as_deref()
+        } else {
+            None
+        };
+        let fallback_base_owned = canon_base.clone().or_else(|| {
+            let cleaned = clean_base_name(raw_base);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(to_poe2_title_case(strip_magic_of_suffix(cleaned)))
+            }
+        });
+        for wiki_url in crate::wiki_db::poe2wiki_fallback_icon_urls(
+            fallback_primary,
+            fallback_base_owned.as_deref(),
+        ) {
+            if let Some(bytes) = fetch_and_cache_item_icon(cache_key, &wiki_url) {
+                return Some(bytes);
+            }
+        }
+
+        // Tier 2: Canonical Title-Case Trade2 fallback (only if wiki didn't have the PNG)
         let trade_url = if is_unique {
             if let Some(ref u_nm) = canon_unique {
                 self.query_icon_by_exact_spec(
@@ -2960,29 +3249,6 @@ impl TradeClient {
 
         if let Some(url) = trade_url {
             if let Some(bytes) = fetch_and_cache_item_icon(cache_key, &url) {
-                return Some(bytes);
-            }
-        }
-
-        // Tier 2: Direct `poe2wiki.net` static PNG fallback (zero Trade2 rate limit, works for quest/SSF/unlisted items!)
-        let fallback_primary = if is_unique {
-            canon_unique.as_deref()
-        } else {
-            None
-        };
-        let fallback_base_owned = canon_base.or_else(|| {
-            let cleaned = clean_base_name(raw_base);
-            if cleaned.is_empty() {
-                None
-            } else {
-                Some(to_poe2_title_case(strip_magic_of_suffix(cleaned)))
-            }
-        });
-        for wiki_url in crate::wiki_db::poe2wiki_fallback_icon_urls(
-            fallback_primary,
-            fallback_base_owned.as_deref(),
-        ) {
-            if let Some(bytes) = fetch_and_cache_item_icon(cache_key, &wiki_url) {
                 return Some(bytes);
             }
         }
@@ -3075,11 +3341,11 @@ fn download_png_with_retries(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> 
         if is_wiki {
             pace_wiki_icon_host();
         }
-        match agent
-            .get(url)
-            .set("Accept", "image/png,*/*;q=0.8")
-            .call()
-        {
+        let mut req = agent.get(url).set("Accept", "image/png,*/*;q=0.8");
+        if attempt > 0 {
+            req = req.set("Connection", "close");
+        }
+        match req.call() {
             Ok(resp) => {
                 let mut bytes = Vec::with_capacity(32_768);
                 use std::io::Read as _;
@@ -3102,6 +3368,9 @@ fn download_png_with_retries(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> 
                     .clamp(1, 4);
                 std::thread::sleep(Duration::from_secs(wait_secs));
             }
+            Err(ureq::Error::Transport(_)) if attempt < 1 => {
+                std::thread::sleep(Duration::from_millis(350));
+            }
             Err(_) => return None,
         }
     }
@@ -3119,7 +3388,9 @@ pub fn fetch_and_cache_item_icon(cache_key: &str, url: &str) -> Option<Vec<u8>> 
     static ICON_HTTP_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     let agent = ICON_HTTP_AGENT.get_or_init(|| {
         crate::actions::http_agent_builder()
-            .timeout(Duration::from_secs(8))
+            .timeout_connect(Duration::from_secs(4))
+            .timeout_read(Duration::from_secs(6))
+            .timeout(Duration::from_secs(9))
             .user_agent(&format!(
                 "Exalted-UI/{} (native-rust-poe2-overlay)",
                 env!("CARGO_PKG_VERSION")
@@ -4282,6 +4553,38 @@ Item Level: 4";
         assert!(is_trusted_icon_url("https://www.poe2wiki.net/images/c/cd/Test.png"));
         assert!(is_trusted_icon_url("https://www.poe2wiki.net/wiki/Special:FilePath/Test.png"));
         assert!(!is_trusted_icon_url("https://evil.example/icon.png"));
+    }
+
+    #[test]
+    fn parses_ggg_rate_limits_and_formats_friendly_errors() {
+        // Proactive pacing right before hitting GGG's 5-per-10s bucket
+        let w1 = compute_ggg_rate_limit_wait(
+            Some("5:10:60,15:60:300"),
+            Some("4:10:0,4:60:0"),
+            None,
+        );
+        assert!(w1 >= Duration::from_millis(1500) && w1 <= Duration::from_secs(4));
+
+        // Active penalty or Retry-After header respected cleanly
+        let w2 = compute_ggg_rate_limit_wait(
+            Some("5:10:60"),
+            Some("5:10:42"),
+            Some("45"),
+        );
+        assert_eq!(w2, Duration::from_secs(45));
+
+        // Friendly errors NEVER leak raw JSON or Windows Winsock error codes!
+        let e429 = format_friendly_trade_error(Some(429), Some(18), "{\"error\":{\"code\":3}}");
+        assert!(e429.contains("rate limit") && e429.contains("18s"));
+        assert!(!e429.contains("code\":3"));
+
+        let e10060 = format_friendly_trade_error(
+            None,
+            None,
+            "Network Error: A connection attempt failed... (os error 10060)",
+        );
+        assert!(e10060.contains("timed out") && e10060.contains("Retry"));
+        assert!(!e10060.contains("10060"));
     }
 
     #[test]

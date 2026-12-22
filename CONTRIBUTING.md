@@ -17,6 +17,12 @@ Before submitting code, please make sure your contribution follows all four core
 4. **Privacy & Security Hygiene:**
    - Never commit personal hostnames, usernames, local IP addresses, API keys, or secrets.
    - Validate external URLs, sanitize filesystem cache keys, and never invoke shell interpreters (`cmd /C`, `sh -c`) with untrusted input.
+5. **Zero Feature Regressions (Additive-Only Contract):**
+   - Never remove, hide, or downgrade existing features, tabs, history views, item artwork layouts, or settings without explicit approval.
+   - Read [AGENTS.md](AGENTS.md) for the complete protected feature inventory and ensure `regression_guard_all_features_and_options_preserved` passes on every PR.
+6. **Documentation, Website, Tutorial & Dual-Changelog Sync:**
+   - Keep **`CHANGELOG.md`** technically detailed for GitHub releases while keeping **`docs/changelog.html`** written in plain, player-friendly language for website visitors.
+   - Whenever any user-facing feature, setting, shortcut, or UI view changes, update **`docs/tutorial.html`**, **`docs/index.html`**, **`README.md`**, and both dark & light screenshots (`docs/images/` and `docs/images/light/`) in the same PR/release, preserving clean mobile responsiveness across all website pages.
 
 ---
 

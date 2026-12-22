@@ -150,6 +150,14 @@ pub fn poe2_support_gem_tier_note(tier: u32) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantedSkillInfo {
+    /// Clean display header, e.g. `"Grants Skill: Level (1-20) Candlemaker's Incinerate"`
+    pub header: String,
+    /// Concise summary of what the granted skill does (resolved from the `skill` table)
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WikiDbEntry {
     pub page_name: String,
@@ -162,6 +170,8 @@ pub struct WikiDbEntry {
     pub source_category: SourceCategory,
     pub source_short: String,
     pub where_to_find: Vec<String>,
+    pub equipment_props: Vec<String>,
+    pub granted_skills: Vec<GrantedSkillInfo>,
     pub stat_lines: Vec<String>,
     pub help_text: Option<String>,
     pub icon_url: Option<String>,
@@ -244,6 +254,8 @@ pub struct WikiDbClient {
     detail_cache: HashMap<String, (Instant, String)>,
     skill_source_cache: HashMap<String, (Instant, Vec<String>)>,
     gem_enrich_cache: HashMap<String, (Instant, GemEnrichRecord)>,
+    equip_enrich_cache: HashMap<String, (Instant, EquipEnrichRecord)>,
+    skill_meta_cache: HashMap<String, (Instant, (String, Option<String>))>,
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +263,17 @@ struct GemEnrichRecord {
     gem_row: Option<Value>,
     skill_row: Option<Value>,
     level0_row: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+struct EquipEnrichRecord {
+    inherent_row: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EquipmentDetailProps {
+    pub equipment_props: Vec<String>,
+    pub granted_skills: Vec<GrantedSkillInfo>,
 }
 
 impl WikiDbClient {
@@ -268,6 +291,8 @@ impl WikiDbClient {
             detail_cache: HashMap::new(),
             skill_source_cache: HashMap::new(),
             gem_enrich_cache: HashMap::new(),
+            equip_enrich_cache: HashMap::new(),
+            skill_meta_cache: HashMap::new(),
         }
     }
 
@@ -300,7 +325,7 @@ impl WikiDbClient {
 
         let t0 = Instant::now();
         let tokens = tokenize_search_query(q);
-        let fields = "_pageName=page,name,class,rarity,base_item,drop_enabled,is_drop_restricted,drop_level,required_level,drop_text,help_text,stat_text,flavour_text,inventory_icon";
+        let fields = "_pageName=page,name,class,rarity,base_item,drop_enabled,is_drop_restricted,drop_level,required_level,required_strength,required_dexterity,required_intelligence,drop_text,help_text,stat_text,flavour_text,inventory_icon";
 
         let mut all_item_rows: Vec<Value> = Vec::new();
         let mut skill_rows: Vec<Value> = Vec::new();
@@ -382,13 +407,35 @@ impl WikiDbClient {
             if search_skills && gem_count < 6 {
                 let w_gem_tags = build_gem_tags_join_where(&tokens, true);
                 if !w_gem_tags.is_empty() {
-                    let gem_join_fields = "items._pageName=page,items.name=name,items.class=class,items.rarity=rarity,items.base_item=base_item,items.drop_enabled=drop_enabled,items.is_drop_restricted=is_drop_restricted,items.drop_level=drop_level,items.required_level=required_level,items.drop_text=drop_text,items.help_text=help_text,items.stat_text=stat_text,items.flavour_text=flavour_text,items.inventory_icon=inventory_icon";
+                    let gem_join_fields = "items._pageName=page,items.name=name,items.class=class,items.rarity=rarity,items.base_item=base_item,items.drop_enabled=drop_enabled,items.is_drop_restricted=is_drop_restricted,items.drop_level=drop_level,items.required_level=required_level,items.required_strength=required_strength,items.required_dexterity=required_dexterity,items.required_intelligence=required_intelligence,items.drop_text=drop_text,items.help_text=help_text,items.stat_text=stat_text,items.flavour_text=flavour_text,items.inventory_icon=inventory_icon";
                     if let Ok(rows) = self.cargo_query(
                         "skill_gems,items",
                         Some("skill_gems._pageID=items._pageID"),
                         gem_join_fields,
                         &w_gem_tags,
                         20,
+                    ) {
+                        all_item_rows.extend(rows);
+                    }
+                }
+            }
+
+            // Also discover armours/weapons/uniques whose `inherent_skills` grant a skill matching
+            // the query (e.g. searching `incinerate`, `herald`, `decompose`, `solar orb`, `flamewalker`)
+            // ONLY when few equipment hits surfaced already (keeps poe2wiki request count ultra-lean!).
+            if matches!(filter, InfoDbFilter::All | InfoDbFilter::Unique)
+                && tokens.len() <= 2
+                && all_item_rows.len() < 16
+            {
+                let w_inh = build_inherent_skills_join_where(&tokens, filter);
+                if !w_inh.is_empty() {
+                    let inh_join_fields = "items._pageName=page,items.name=name,items.class=class,items.rarity=rarity,items.base_item=base_item,items.drop_enabled=drop_enabled,items.is_drop_restricted=is_drop_restricted,items.drop_level=drop_level,items.required_level=required_level,items.required_strength=required_strength,items.required_dexterity=required_dexterity,items.required_intelligence=required_intelligence,items.drop_text=drop_text,items.help_text=help_text,items.stat_text=stat_text,items.flavour_text=flavour_text,items.inventory_icon=inventory_icon";
+                    if let Ok(rows) = self.cargo_query(
+                        "inherent_skills,items",
+                        Some("inherent_skills._pageID=items._pageID"),
+                        inh_join_fields,
+                        &w_inh,
+                        15,
                     ) {
                         all_item_rows.extend(rows);
                     }
@@ -416,7 +463,11 @@ impl WikiDbClient {
         // Enrich all returned Skill/Spirit/Support/Meta gems with uncut gem tier, char level, Spirit & tags!
         self.enrich_gem_entries(&mut entries);
 
-        // Re-annotate any gem entries that gained descriptions/tags during enrichment
+        // Enrich all returned Armours, Weapons & Equipment with granted skills (`inherent_skills`)
+        // plus base Armour/Evasion/ES/DPS/Spirit properties so granted skills are NEVER missing!
+        self.enrich_equipment_entries(&mut entries);
+
+        // Re-annotate any entries that gained granted skills, equipment props, or gem details during enrichment
         if !tokens.is_empty() {
             for e in &mut entries {
                 if e.match_reason.is_none() {
@@ -578,6 +629,269 @@ impl WikiDbClient {
         }
 
         apply_batched_gem_enrichment(entries, &gem_rows, &skill_rows, &level0_rows);
+    }
+
+    /// Enrich top returned armours, weapons, shields, jewellery, and uniques with their granted
+    /// skills (`inherent_skills` + resolved `skill` descriptions) using ONLY 1 lean batched query
+    /// (and never caching on transient HTTP/429 errors!). Base Armour/Evasion/ES/Weapon DPS props
+    /// are loaded lazily on-demand for the inspected item via `fetch_equipment_base_props` so
+    /// searching stays snappy and never triggers `poe2wiki.net` 429 rate-limits.
+    fn enrich_equipment_entries(&mut self, entries: &mut [WikiDbEntry]) {
+        let equip_pages: Vec<String> = entries
+            .iter()
+            .filter(|e| !e.is_gem_or_skill() && is_equipment_item_class(&e.item_class))
+            .take(16)
+            .map(|e| e.page_name.clone())
+            .collect();
+        if equip_pages.is_empty() {
+            return;
+        }
+
+        let mut inherent_rows: Vec<Value> = Vec::new();
+        let mut missing_pages: Vec<String> = Vec::new();
+
+        for page in &equip_pages {
+            let key = page.to_ascii_lowercase();
+            if let Some((ts, rec)) = self.equip_enrich_cache.get(&key) {
+                if ts.elapsed() < Duration::from_secs(900) {
+                    if let Some(ref r) = rec.inherent_row {
+                        inherent_rows.push(r.clone());
+                    }
+                    continue;
+                }
+            }
+            missing_pages.push(page.clone());
+        }
+
+        if !missing_pages.is_empty() {
+            let in_list = build_cargo_in_list(&missing_pages);
+            if !in_list.is_empty() {
+                let where_in = format!("_pageName IN ({in_list})");
+                if let Ok(f_inh) = self.cargo_query(
+                    "inherent_skills",
+                    None,
+                    "_pageName=page,inherent_skills_ids,inherent_skills_text",
+                    &where_in,
+                    40,
+                ) {
+                    if self.equip_enrich_cache.len() >= 220 {
+                        self.equip_enrich_cache.clear();
+                    }
+                    let now = Instant::now();
+                    for page in &missing_pages {
+                        let pk = page.to_ascii_lowercase();
+                        let ir = f_inh
+                            .iter()
+                            .find(|r| {
+                                r.pointer("/title/page")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|p| p.eq_ignore_ascii_case(page))
+                            })
+                            .cloned();
+                        self.equip_enrich_cache
+                            .insert(pk, (now, EquipEnrichRecord { inherent_row: ir }));
+                    }
+                    inherent_rows.extend(f_inh);
+                }
+            }
+        }
+
+        let skill_meta = self.resolve_skill_ids_metadata(&inherent_rows);
+        apply_batched_equipment_enrichment(entries, &inherent_rows, &[], &[], &skill_meta);
+    }
+
+    fn resolve_skill_ids_metadata(
+        &mut self,
+        inherent_rows: &[Value],
+    ) -> HashMap<String, (String, Option<String>)> {
+        let mut skill_meta: HashMap<String, (String, Option<String>)> = HashMap::new();
+        let mut missing_skill_ids: Vec<String> = Vec::new();
+        for row in inherent_rows {
+            if let Some(t) = row.get("title").and_then(|v| v.as_object()) {
+                let ids_raw = cargo_str(t, "inherent skills ids");
+                for raw_id in ids_raw.split(',') {
+                    let sid = raw_id.trim();
+                    if sid.is_empty() {
+                        continue;
+                    }
+                    let lk = sid.to_ascii_lowercase();
+                    if skill_meta.contains_key(&lk) {
+                        continue;
+                    }
+                    if let Some((ts, cached)) = self.skill_meta_cache.get(&lk) {
+                        if ts.elapsed() < Duration::from_secs(900) {
+                            skill_meta.insert(lk, cached.clone());
+                            continue;
+                        }
+                    }
+                    if !missing_skill_ids.iter().any(|x| x.eq_ignore_ascii_case(sid)) {
+                        missing_skill_ids.push(sid.to_string());
+                    }
+                }
+            }
+        }
+
+        if !missing_skill_ids.is_empty() {
+            let in_ids = build_cargo_in_list(&missing_skill_ids);
+            if !in_ids.is_empty() {
+                let where_sk = format!("skill_id IN ({in_ids})");
+                if let Ok(rows) = self.cargo_query(
+                    "skill",
+                    None,
+                    "_pageName=page,skill_id,active_skill_name,description",
+                    &where_sk,
+                    40,
+                ) {
+                    if self.skill_meta_cache.len() >= 200 {
+                        self.skill_meta_cache.clear();
+                    }
+                    let now = Instant::now();
+                    for row in rows {
+                        if let Some(t) = row.get("title").and_then(|v| v.as_object()) {
+                            let sid = cargo_str(t, "skill id");
+                            if sid.is_empty() {
+                                continue;
+                            }
+                            let active = cargo_str(t, "active skill name");
+                            let page = cargo_str(t, "page");
+                            let nm = if !active.is_empty() { active } else { page };
+                            let desc = t
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .map(clean_poe2wiki_markup)
+                                .filter(|s| !s.is_empty());
+                            if !nm.is_empty() {
+                                let lk = sid.to_ascii_lowercase();
+                                let pair = (nm, desc);
+                                self.skill_meta_cache.insert(lk.clone(), (now, pair.clone()));
+                                skill_meta.insert(lk, pair);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        skill_meta
+    }
+
+    /// Lazily fetch base Armour/Evasion/ES/Move Speed or Weapon DPS/APS/Crit/Spirit (plus retry
+    /// `inherent_skills` if needed) for ONE selected equipment item!
+    pub fn fetch_equipment_detail_props(
+        &mut self,
+        page_name: &str,
+        item_class: &str,
+        needs_granted_skills: bool,
+    ) -> EquipmentDetailProps {
+        let mut out = EquipmentDetailProps::default();
+        if page_name.trim().is_empty() || !is_equipment_item_class(item_class) {
+            return out;
+        }
+        let in_list = build_cargo_in_list(&[page_name.to_string()]);
+        if in_list.is_empty() {
+            return out;
+        }
+        let where_in = format!("_pageName IN ({in_list})");
+        let cls_low = item_class.to_ascii_lowercase();
+        let is_armour = cls_low.contains("armour")
+            || cls_low.contains("gloves")
+            || cls_low.contains("boots")
+            || cls_low.contains("helmet")
+            || cls_low.contains("shield")
+            || cls_low.contains("buckler")
+            || cls_low.contains("focus");
+        let is_weapon = !is_armour
+            && !cls_low.contains("ring")
+            && !cls_low.contains("amulet")
+            && !cls_low.contains("belt")
+            && !cls_low.contains("quiver")
+            && !cls_low.contains("jewel");
+
+        if is_armour {
+            if let Ok(rows) = self.cargo_query(
+                "armours",
+                None,
+                "_pageName=page,armour_range_text,evasion_range_text,energy_shield_range_text,movement_speed",
+                &where_in,
+                4,
+            ) {
+                if let Some(t) = rows
+                    .first()
+                    .and_then(|r| r.get("title"))
+                    .and_then(|v| v.as_object())
+                {
+                    let ar = cargo_str(t, "armour range text");
+                    let ev = cargo_str(t, "evasion range text");
+                    let es = cargo_str(t, "energy shield range text");
+                    let ms = cargo_str(t, "movement speed");
+                    if is_nonzero_stat_str(&ar) {
+                        out.equipment_props.push(format!("Armour {ar}"));
+                    }
+                    if is_nonzero_stat_str(&ev) {
+                        out.equipment_props.push(format!("Evasion {ev}"));
+                    }
+                    if is_nonzero_stat_str(&es) {
+                        out.equipment_props.push(format!("ES {es}"));
+                    }
+                    if is_nonzero_stat_str(&ms) {
+                        let pct = if ms.ends_with('%') { ms } else { format!("{ms}%") };
+                        out.equipment_props.push(format!("Move {pct}"));
+                    }
+                }
+            }
+        } else if is_weapon {
+            if let Ok(rows) = self.cargo_query(
+                "weapons",
+                None,
+                "_pageName=page,dps_range_text,attack_speed,critical_strike_chance,spirit_range_text",
+                &where_in,
+                4,
+            ) {
+                if let Some(t) = rows
+                    .first()
+                    .and_then(|r| r.get("title"))
+                    .and_then(|v| v.as_object())
+                {
+                    let dps = cargo_str(t, "dps range text");
+                    let aps = cargo_str(t, "attack speed");
+                    let crit = cargo_str(t, "critical strike chance");
+                    let sp = cargo_str(t, "spirit range text");
+                    if is_nonzero_stat_str(&dps) {
+                        out.equipment_props.push(format!("DPS {dps}"));
+                    }
+                    if is_nonzero_stat_str(&aps) {
+                        out.equipment_props.push(format!("APS {aps}"));
+                    }
+                    if is_nonzero_stat_str(&crit) {
+                        let pct = if crit.ends_with('%') { crit } else { format!("{crit}%") };
+                        out.equipment_props.push(format!("Crit {pct}"));
+                    }
+                    if is_nonzero_stat_str(&sp) {
+                        out.equipment_props.push(format!("Spirit {sp}"));
+                    }
+                }
+            }
+        }
+
+        if needs_granted_skills {
+            if let Ok(inh_rows) = self.cargo_query(
+                "inherent_skills",
+                None,
+                "_pageName=page,inherent_skills_ids,inherent_skills_text",
+                &where_in,
+                4,
+            ) {
+                let skill_meta = self.resolve_skill_ids_metadata(&inh_rows);
+                if let Some(t) = inh_rows
+                    .first()
+                    .and_then(|r| r.get("title"))
+                    .and_then(|v| v.as_object())
+                {
+                    out.granted_skills = parse_granted_skills_from_row(t, &skill_meta);
+                }
+            }
+        }
+
+        out
     }
 
     /// Resolve exact grant sources for a Skill or Gem (Jewels, Unique Items, Base Weapons,
@@ -1057,6 +1371,40 @@ fn build_gem_tags_join_where(tokens: &[SearchTokenGroup], require_all: bool) -> 
     format!("items.is_in_game=1 AND ({})", clauses.join(joiner))
 }
 
+fn build_inherent_skills_join_where(
+    tokens: &[SearchTokenGroup],
+    filter: InfoDbFilter,
+) -> String {
+    let mut clauses: Vec<String> = Vec::new();
+    for g in tokens {
+        let mut alts: Vec<String> = Vec::new();
+        for v in &g.variants {
+            let safe = escape_cargo_like(v);
+            if safe.is_empty() {
+                continue;
+            }
+            alts.push(format!(
+                "inherent_skills.inherent_skills_text LIKE '%{safe}%'"
+            ));
+            alts.push(format!(
+                "inherent_skills.inherent_skills_ids LIKE '%{safe}%'"
+            ));
+        }
+        if !alts.is_empty() {
+            clauses.push(format!("({})", alts.join(" OR ")));
+        }
+    }
+    if clauses.is_empty() {
+        return String::new();
+    }
+    let mut parts = vec!["items.is_in_game=1".to_string()];
+    if filter == InfoDbFilter::Unique {
+        parts.push("items.rarity='Unique'".to_string());
+    }
+    parts.push(format!("({})", clauses.join(" AND ")));
+    parts.join(" AND ")
+}
+
 fn build_cargo_where_tiered(
     query: &str,
     filter: InfoDbFilter,
@@ -1511,6 +1859,23 @@ fn parse_and_merge_cargo_rows(rows: &[Value]) -> Vec<WikiDbEntry> {
         let is_drop_restricted = get_s("is drop restricted") == "1";
         let drop_level = get_s("drop level").parse::<u32>().ok();
         let required_level = get_s("required level").parse::<u32>().ok().filter(|&v| v > 1);
+        let req_str = get_s("required strength").parse::<u32>().ok().filter(|&v| v > 0);
+        let req_dex = get_s("required dexterity").parse::<u32>().ok().filter(|&v| v > 0);
+        let req_int = get_s("required intelligence").parse::<u32>().ok().filter(|&v| v > 0);
+        let mut equipment_props: Vec<String> = Vec::new();
+        let mut req_bits: Vec<String> = Vec::new();
+        if let Some(v) = req_str {
+            req_bits.push(format!("{v} Str"));
+        }
+        if let Some(v) = req_dex {
+            req_bits.push(format!("{v} Dex"));
+        }
+        if let Some(v) = req_int {
+            req_bits.push(format!("{v} Int"));
+        }
+        if !req_bits.is_empty() {
+            equipment_props.push(format!("Req: {}", req_bits.join(" · ")));
+        }
         let raw_drop = t
             .get("drop text")
             .and_then(|v| v.as_str())
@@ -1586,6 +1951,8 @@ fn parse_and_merge_cargo_rows(rows: &[Value]) -> Vec<WikiDbEntry> {
             source_category,
             source_short,
             where_to_find,
+            equipment_props,
+            granted_skills: Vec::new(),
             stat_lines,
             help_text,
             icon_url,
@@ -1744,6 +2111,8 @@ fn merge_standalone_skill_rows(entries: &mut Vec<WikiDbEntry>, skill_rows: &[Val
                 "Granted skill (not cut from an uncut gem) — loading exact Jewel, Item, Weapon, or Ascendancy sources..."
                     .to_string(),
             ],
+            equipment_props: Vec::new(),
+            granted_skills: Vec::new(),
             stat_lines,
             help_text: None,
             icon_url,
@@ -2004,11 +2373,266 @@ fn truncate_snippet(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn is_equipment_item_class(cls: &str) -> bool {
+    let low = cls.to_ascii_lowercase();
+    !low.contains("gem")
+        && !low.contains("currency")
+        && !low.contains("quest")
+        && !low.contains("omen")
+        && !low.contains("waystone")
+        && !low.contains("tablet")
+        && !low.contains("map")
+        && !low.contains("rune")
+        && !low.contains("soul core")
+        && !low.contains("augment")
+        && !low.contains("socketable")
+        && !low.contains("flask")
+        && !low.contains("charm")
+}
+
+/// Convert an internal PoE2 skill ID like `CandlemakersIncineratePlayer` or `FlamewalkerPlayer`
+/// into a clean human-readable skill name if the wiki template had a broken module link.
+fn humanize_skill_id(raw_id: &str) -> String {
+    let mut s = raw_id.trim();
+    for suffix in ["Player", "Skill", "Triggered", "Unique"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            if !stripped.is_empty() {
+                s = stripped;
+            }
+        }
+    }
+    for prefix in ["UniqueBreach", "Unique"] {
+        if let Some(stripped) = s.strip_prefix(prefix) {
+            if !stripped.is_empty() {
+                s = stripped;
+            }
+        }
+    }
+    let mut out = String::with_capacity(s.len() + 6);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && ch.is_ascii_uppercase() {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_granted_skills_from_row(
+    t: &serde_json::Map<String, Value>,
+    skill_meta: &HashMap<String, (String, Option<String>)>,
+) -> Vec<GrantedSkillInfo> {
+    let ids_raw = cargo_str(t, "inherent skills ids");
+    let skill_ids: Vec<&str> = ids_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let raw_text = t
+        .get("inherent skills text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let cleaned_lines: Vec<String> = clean_poe2wiki_markup(raw_text)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let mut out: Vec<GrantedSkillInfo> = Vec::new();
+    let count = cleaned_lines.len().max(skill_ids.len());
+    for i in 0..count {
+        let sid_opt = skill_ids.get(i).copied();
+        let meta = sid_opt.and_then(|sid| skill_meta.get(&sid.to_ascii_lowercase()));
+        let line_opt = cleaned_lines.get(i).map(String::as_str);
+
+        let header = match line_opt {
+            Some(line) if !line.contains("Module Error") && !line.contains("broken skill links") => {
+                line.to_string()
+            }
+            Some(broken_line) => {
+                // Wiki Lua template failed (e.g. Candlemaker / Birth of Fury): keep level prefix
+                // and substitute the real skill name from `skill` table or humanized skill_id!
+                let prefix = broken_line
+                    .split("Module Error")
+                    .next()
+                    .unwrap_or("Grants Skill:")
+                    .trim()
+                    .trim_end_matches(':')
+                    .trim();
+                let resolved_name = meta
+                    .map(|(nm, _)| nm.clone())
+                    .or_else(|| sid_opt.map(humanize_skill_id))
+                    .unwrap_or_else(|| "Inherent Skill".to_string());
+                if prefix.is_empty() || prefix.eq_ignore_ascii_case("Grants Skill") {
+                    format!("Grants Skill: {resolved_name}")
+                } else {
+                    format!("{prefix} {resolved_name}")
+                }
+            }
+            None => {
+                let resolved_name = meta
+                    .map(|(nm, _)| nm.clone())
+                    .or_else(|| sid_opt.map(humanize_skill_id))
+                    .unwrap_or_default();
+                if resolved_name.is_empty() {
+                    continue;
+                }
+                format!("Grants Skill: {resolved_name}")
+            }
+        };
+
+        let description = meta.and_then(|(_, d)| d.clone());
+        if !out
+            .iter()
+            .any(|g| g.header.eq_ignore_ascii_case(&header))
+        {
+            out.push(GrantedSkillInfo {
+                header,
+                description,
+            });
+        }
+    }
+    out
+}
+
+fn is_nonzero_stat_str(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t != "0" && t != "0.0" && t != "0%"
+}
+
+/// Apply batched `inherent_skills`, `armours`, and `weapons` Cargo rows onto returned equipment entries.
+fn apply_batched_equipment_enrichment(
+    entries: &mut [WikiDbEntry],
+    inherent_rows: &[Value],
+    armour_rows: &[Value],
+    weapon_rows: &[Value],
+    skill_meta: &HashMap<String, (String, Option<String>)>,
+) {
+    let mut inh_by_page: HashMap<String, &serde_json::Map<String, Value>> = HashMap::new();
+    for r in inherent_rows {
+        if let Some(t) = r.get("title").and_then(|v| v.as_object()) {
+            let p = cargo_str(t, "page").to_ascii_lowercase();
+            if !p.is_empty() {
+                inh_by_page.insert(p, t);
+            }
+        }
+    }
+    let mut arm_by_page: HashMap<String, &serde_json::Map<String, Value>> = HashMap::new();
+    for r in armour_rows {
+        if let Some(t) = r.get("title").and_then(|v| v.as_object()) {
+            let p = cargo_str(t, "page").to_ascii_lowercase();
+            if !p.is_empty() {
+                arm_by_page.insert(p, t);
+            }
+        }
+    }
+    let mut weap_by_page: HashMap<String, &serde_json::Map<String, Value>> = HashMap::new();
+    for r in weapon_rows {
+        if let Some(t) = r.get("title").and_then(|v| v.as_object()) {
+            let p = cargo_str(t, "page").to_ascii_lowercase();
+            if !p.is_empty() {
+                weap_by_page.insert(p, t);
+            }
+        }
+    }
+
+    for entry in entries.iter_mut() {
+        if entry.is_gem_or_skill() {
+            continue;
+        }
+        let pk = entry.page_name.to_ascii_lowercase();
+
+        // 1) Granted skills (`inherent_skills`)
+        if let Some(it) = inh_by_page.get(&pk) {
+            let parsed = parse_granted_skills_from_row(it, skill_meta);
+            for gs in parsed {
+                if !entry
+                    .granted_skills
+                    .iter()
+                    .any(|x| x.header.eq_ignore_ascii_case(&gs.header))
+                {
+                    entry.granted_skills.push(gs);
+                }
+            }
+        }
+
+        // 2) Base Armour / Evasion / ES / Move Speed + Weapon DPS / APS / Crit / Spirit
+        let mut combat_props: Vec<String> = Vec::new();
+        if let Some(at) = arm_by_page.get(&pk) {
+            let ar = cargo_str(at, "armour range text");
+            let ev = cargo_str(at, "evasion range text");
+            let es = cargo_str(at, "energy shield range text");
+            let ms = cargo_str(at, "movement speed");
+            if is_nonzero_stat_str(&ar) {
+                combat_props.push(format!("Armour {ar}"));
+            }
+            if is_nonzero_stat_str(&ev) {
+                combat_props.push(format!("Evasion {ev}"));
+            }
+            if is_nonzero_stat_str(&es) {
+                combat_props.push(format!("ES {es}"));
+            }
+            if is_nonzero_stat_str(&ms) {
+                let pct = if ms.ends_with('%') {
+                    ms
+                } else {
+                    format!("{ms}%")
+                };
+                combat_props.push(format!("Move {pct}"));
+            }
+        }
+        if let Some(wt) = weap_by_page.get(&pk) {
+            let dps = cargo_str(wt, "dps range text");
+            let aps = cargo_str(wt, "attack speed");
+            let crit = cargo_str(wt, "critical strike chance");
+            let sp = cargo_str(wt, "spirit range text");
+            if is_nonzero_stat_str(&dps) {
+                combat_props.push(format!("DPS {dps}"));
+            }
+            if is_nonzero_stat_str(&aps) {
+                combat_props.push(format!("APS {aps}"));
+            }
+            if is_nonzero_stat_str(&crit) {
+                let pct = if crit.ends_with('%') {
+                    crit
+                } else {
+                    format!("{crit}%")
+                };
+                combat_props.push(format!("Crit {pct}"));
+            }
+            if is_nonzero_stat_str(&sp) {
+                combat_props.push(format!("Spirit {sp}"));
+            }
+        }
+        if !combat_props.is_empty() {
+            let existing = std::mem::take(&mut entry.equipment_props);
+            for p in existing {
+                if !combat_props.iter().any(|x| x == &p) {
+                    combat_props.push(p);
+                }
+            }
+            entry.equipment_props = combat_props;
+        }
+    }
+}
+
 /// Build a concise "why it matched" snippet for the results list (e.g., matching stat mod,
-/// boss/quest source, or skill tag/effect) so 1-keyword searches show instant context!
+/// granted skill, boss/quest source, or skill tag/effect) so 1-keyword searches show instant context!
 fn build_match_reason_snippet(e: &WikiDbEntry, tokens: &[SearchTokenGroup]) -> Option<String> {
     if tokens.is_empty() {
         return None;
+    }
+    // 0) Matching granted skill on an armour/weapon/unique!
+    for gs in &e.granted_skills {
+        let low = format!(
+            "{} {}",
+            gs.header,
+            gs.description.as_deref().unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        if tokens.iter().any(|g| token_hits_text(g, &low)) {
+            return Some(truncate_snippet(&gs.header, 56));
+        }
     }
     // 1) Best matching stat line (huge UX win for `spirit`, `ms`, `thorns`, `ignite`, `crit`, `fire`!)
     let mut best_stat: Option<(usize, &str)> = None;
@@ -2074,7 +2698,14 @@ fn score_search_entry(e: &WikiDbEntry, ql: &str, tokens: &[SearchTokenGroup]) ->
         .unwrap_or_default();
     let rar_low = e.rarity.to_ascii_lowercase();
     let drop_low = e.where_to_find.join(" ").to_ascii_lowercase();
-    let stat_low = e.stat_lines.join(" ").to_ascii_lowercase();
+    let granted_low = e
+        .granted_skills
+        .iter()
+        .map(|g| format!("{} {}", g.header, g.description.as_deref().unwrap_or("")))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let stat_low = format!("{} {}", e.stat_lines.join(" "), granted_low).to_ascii_lowercase();
     let help_low = e
         .help_text
         .as_deref()
@@ -2526,6 +3157,114 @@ mod tests {
     }
 
     #[test]
+    fn enriches_armours_and_weapons_with_granted_skills_and_base_defences() {
+        let item_rows = vec![
+            serde_json::json!({
+                "title": {
+                    "page": "The Coming Calamity",
+                    "name": "The Coming Calamity",
+                    "class": "Body Armour",
+                    "rarity": "Unique",
+                    "base item": "Heroic Armour",
+                    "required level": "52",
+                    "required strength": "60",
+                    "required dexterity": "60",
+                    "stat text": "+(30-40)% to all [[Elemental]] [[Resistances]]<br>[[Herald]] Skills deal (50-100)% increased Damage",
+                    "drop enabled": "1"
+                }
+            }),
+            serde_json::json!({
+                "title": {
+                    "page": "Candlemaker",
+                    "name": "Candlemaker",
+                    "class": "Gloves",
+                    "rarity": "Unique",
+                    "base item": "Sombre Gloves",
+                    "stat text": "(50-80)% increased [[Energy Shield]]<br>(20-40)% increased [[Fire]] Damage",
+                    "drop enabled": "1"
+                }
+            }),
+        ];
+        let mut entries = parse_and_merge_cargo_rows(&item_rows);
+        let inherent_rows = vec![
+            serde_json::json!({
+                "title": {
+                    "page": "The Coming Calamity",
+                    "inherent skills ids": "HeraldOfAshPlayer,HeraldOfIcePlayer,HeraldOfThunderPlayer",
+                    "inherent skills text": "Grants Skill: Level (14-20) [[Herald of Ash|Herald of Ash]]<br>Grants Skill: Level (14-20) [[Herald of Ice|Herald of Ice]]<br>Grants Skill: Level (14-20) [[Herald of Thunder|Herald of Thunder]]"
+                }
+            }),
+            serde_json::json!({
+                "title": {
+                    "page": "Candlemaker",
+                    "inherent skills ids": "CandlemakersIncineratePlayer",
+                    "inherent skills text": "Grants Skill: Level (1-20) <strong class=\"error\"><span class=\"module-error\">Module Error: No skills found with q_where = skill.skill_id=\"CandlemakersIncineratePlayer\"[[Category:Pages with broken skill links]]</span></strong>"
+                }
+            }),
+        ];
+        let armour_rows = vec![
+            serde_json::json!({
+                "title": {
+                    "page": "The Coming Calamity",
+                    "armour range text": "257",
+                    "evasion range text": "234",
+                    "energy shield range text": "0",
+                    "movement speed": "-4"
+                }
+            }),
+            serde_json::json!({
+                "title": {
+                    "page": "Candlemaker",
+                    "armour range text": "0",
+                    "evasion range text": "0",
+                    "energy shield range text": "(22-27)",
+                    "movement speed": "0"
+                }
+            }),
+        ];
+        let mut skill_meta = HashMap::new();
+        skill_meta.insert(
+            "candlemakersincinerateplayer".to_string(),
+            (
+                "Candlemaker's Incinerate".to_string(),
+                Some("Conjure a torrent of Fire from your hand, Igniting enemies in front of you.".to_string()),
+            ),
+        );
+
+        apply_batched_equipment_enrichment(&mut entries, &inherent_rows, &armour_rows, &[], &skill_meta);
+
+        let cal = entries.iter().find(|e| e.name == "The Coming Calamity").unwrap();
+        assert_eq!(cal.granted_skills.len(), 3);
+        assert!(cal.granted_skills[0].header.contains("Herald of Ash"));
+        assert!(cal.granted_skills[1].header.contains("Herald of Ice"));
+        assert!(cal.granted_skills[2].header.contains("Herald of Thunder"));
+        assert!(cal.equipment_props.iter().any(|p| p == "Armour 257"));
+        assert!(cal.equipment_props.iter().any(|p| p == "Evasion 234"));
+        assert!(cal.equipment_props.iter().any(|p| p == "Move -4%"));
+        assert!(cal.equipment_props.iter().any(|p| p.contains("60 Str")));
+
+        let cm = entries.iter().find(|e| e.name == "Candlemaker").unwrap();
+        assert_eq!(cm.granted_skills.len(), 1);
+        assert_eq!(
+            cm.granted_skills[0].header,
+            "Grants Skill: Level (1-20) Candlemaker's Incinerate"
+        );
+        assert!(!cm.granted_skills[0].header.contains("Module Error"));
+        assert!(cm.granted_skills[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("torrent of Fire"));
+        assert!(cm.equipment_props.iter().any(|p| p == "ES (22-27)"));
+
+        let toks = tokenize_search_query("incinerate");
+        assert_eq!(
+            build_match_reason_snippet(cm, &toks).as_deref(),
+            Some("Grants Skill: Level (1-20) Candlemaker's Incinerate")
+        );
+    }
+
+    #[test]
     #[ignore]
     fn live_poe2wiki_smoke() {
         let mut client = WikiDbClient::new();
@@ -2536,14 +3275,50 @@ mod tests {
             ("fire ring", InfoDbFilter::All),
             ("ignite", InfoDbFilter::All),
             ("Ingenuity", InfoDbFilter::All),
+            ("Candlemaker", InfoDbFilter::All),
+            ("The Coming Calamity", InfoDbFilter::All),
             ("Hammer of the Gods", InfoDbFilter::Gems),
             ("Fire Spell on Hit", InfoDbFilter::Gems),
         ] {
+            std::thread::sleep(Duration::from_millis(900));
             let res = client.search(q, filter).expect("live poe2wiki query failed");
             assert!(
                 !res.entries.is_empty(),
                 "expected matches for query={q} filter={filter:?}"
             );
+            if q == "Candlemaker" {
+                let cm = res
+                    .entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case("Candlemaker"))
+                    .expect("expected Candlemaker entry");
+                assert!(
+                    cm.granted_skills
+                        .iter()
+                        .any(|g| g.header.contains("Incinerate") && !g.header.contains("Module Error")),
+                    "expected Candlemaker to show clean Candlemaker's Incinerate granted skill, got {:?}",
+                    cm.granted_skills
+                );
+                let det = client.fetch_equipment_detail_props(&cm.page_name, &cm.item_class, false);
+                assert!(
+                    det.equipment_props.iter().any(|p| p.contains("ES")),
+                    "expected Candlemaker ES defence prop, got {:?}",
+                    det.equipment_props
+                );
+            }
+            if q == "The Coming Calamity" {
+                let cal = res
+                    .entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case("The Coming Calamity"))
+                    .expect("expected The Coming Calamity entry");
+                assert!(
+                    cal.granted_skills.len() >= 3
+                        && cal.granted_skills.iter().any(|g| g.header.contains("Herald of Ash")),
+                    "expected The Coming Calamity to show all 3 granted Heralds, got {:?}",
+                    cal.granted_skills
+                );
+            }
             let top3: Vec<String> = res
                 .entries
                 .iter()

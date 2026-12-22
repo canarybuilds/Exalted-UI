@@ -189,12 +189,17 @@ pub fn pick_windows_release_asset(assets: &[(String, String)]) -> Option<(String
 /// `native-tls` feature on Windows is never wired as a default backend unless `.tls_connector(...)`
 /// is explicitly attached to the `AgentBuilder`.
 pub fn http_agent_builder() -> ureq::AgentBuilder {
+    // Tight connect/read timeouts prevent Windows Winsock (os error 10060) or stale keep-alive
+    // sockets from stalling background requests for minutes.
+    let builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(10))
+        .timeout_write(Duration::from_secs(6));
     #[cfg(target_os = "windows")]
     {
         static WIN_TLS: std::sync::OnceLock<
             Option<std::sync::Arc<ureq::native_tls::TlsConnector>>,
         > = std::sync::OnceLock::new();
-        let builder = ureq::AgentBuilder::new();
         if let Some(tls) = WIN_TLS.get_or_init(|| match ureq::native_tls::TlsConnector::new() {
             Ok(c) => Some(std::sync::Arc::new(c)),
             Err(e) => {
@@ -208,7 +213,7 @@ pub fn http_agent_builder() -> ureq::AgentBuilder {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        ureq::AgentBuilder::new()
+        builder
     }
 }
 

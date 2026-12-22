@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>What's New — Exalted-UI Changelog</title>
+  <meta name="description" content="Plain-English release notes and updates for Exalted-UI, the lightweight native Path of Exile 2 overlay for Linux and Windows." />
+  <link rel="icon" type="image/png" href="icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="index.html">
+        <img src="icon.png" alt="Exalted-UI icon" width="24" height="24" />
+        <span class="brand-name">Exalted-UI</span>
+        <span class="brand-ver">0.0.10</span>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <a href="index.html">Home</a>
+        <a href="tutorial.html">Tutorial</a>
+        <a class="nav-active" href="changelog.html" aria-current="page">Changelog</a>
+        <a href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">GitHub</a>
+        <button class="theme-toggle" id="themeToggle" type="button" aria-label="Switch color theme">Light</button>
+      </nav>
+      <div class="topbar-controls">
+        <button class="theme-toggle" id="mobileThemeToggle" type="button" aria-label="Switch color theme">Light</button>
+        <button class="mobile-menu-btn" id="mobileMenuBtn" type="button" aria-expanded="false" aria-controls="mobileDrawer">Menu</button>
+      </div>
+    </div>
+    <nav class="mobile-drawer" id="mobileDrawer" aria-label="Mobile navigation">
+      <a href="index.html">Home</a>
+      <a href="tutorial.html">Tutorial</a>
+      <a class="nav-active" href="changelog.html" aria-current="page">Changelog</a>
+      <a href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">Download Releases</a>
+      <a href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <main class="wrap">
+    <section class="guide-hero">
+      <h1>What's new in Exalted-UI</h1>
+      <p class="lead">
+        Clear, player-friendly highlights of every update. Looking for full technical details? Read the
+        <a class="text-link" href="https://github.com/canarybuilds/Exalted-UI/blob/main/CHANGELOG.md" target="_blank" rel="noopener">technical changelog on GitHub</a>.
+      </p>
+    </section>
+
+    <div class="cl-list">
+      <article class="cl-release cl-release--latest" id="v0-0-10">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.10</span>
+            <h2>Custom Top Bar, System Tray Menu, Orange Trade Chat &amp; Faster Loading</h2>
+          </div>
+          <span class="cl-date">December 22, 2026</span>
+        </div>
+        <p class="cl-summary">
+          A major quality-of-life update bringing a resizable horizontal or vertical top bar, an always-on system tray icon with right-click shortcuts, warmer orange trade chat with friend and party banners, granted skills on items in Info DB, and much faster, smoother loading without rate-limit errors.
+        </p>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Resizable &amp; customizable Top Bar:</strong> Drag any edge or corner of the floating bar to resize it, or open <strong>Settings → Top Bar &amp; Tray</strong> to switch between Horizontal and Vertical dock layouts, pick size presets, adjust opacity, and choose exactly which buttons and readouts appear.</span></li>
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Always-on system tray icon &amp; taskbar option:</strong> Exalted-UI now stays cleanly in your system tray while running with right-click shortcuts to open tabs, toggle the top bar, check for updates, or exit. By default, the taskbar entry only shows while the window is open — tick <strong>Show in taskbar always</strong> in Settings if you prefer it pinned.</span></li>
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Party &amp; Friend requests inside Trade Chat:</strong> When a player you're trading with sends a party invite or friend request, a highlighted banner appears right inside their chat history, and their minimized pill turns <strong>Purple (PARTY)</strong> or <strong>Cyan (FRIEND)</strong> so you can tell it apart from normal replies at a glance.</span></li>
+          <li><span class="cl-tag cl-tag--improved">Improved</span><span><strong>Trade chat starts open in warm Trade Orange:</strong> Trade windows now open and stay open until you minimize them, styled in warm orange with clearly visible unread badges both in the open header and on glowing orange minimized pills.</span></li>
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Granted skills, large artwork &amp; History tab in Info:</strong> Armours, gloves, boots, and weapons now display their granted skills and base defences beside large item artwork, and your search &amp; inspect history now has its own dedicated <strong>History</strong> tab.</span></li>
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>In-app Changelog viewer &amp; smooth skeleton loaders:</strong> Click <strong>Changelog</strong> in <strong>Settings → About</strong> to read release notes right inside the overlay. Replaced old hollow placeholders with smooth animated skeletons and added a clear <em>"Taking longer than usual…"</em> notice if game servers are slow.</span></li>
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>No more rate-limit errors, 6-minute stalls, or missing currency icons:</strong> Searches now pace requests automatically, never wait behind background updates, retry smoothly on server hiccups with a one-click <strong>Retry</strong> button, and load missing icons like Divine Orbs reliably.</span></li>
+        </ul>
+      </article>
+
+      <article class="cl-release" id="v0-0-9">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.9</span>
+            <h2>Up to 24 Stacked Trade Chats &amp; Instant Offline Dismissal</h2>
+          </div>
+          <span class="cl-date">December 22, 2026</span>
+        </div>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Up to 24 active trade chats:</strong> Minimized chat pills now wrap neatly into extra columns instead of dropping older trades after 8.</span></li>
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>One-click offline dismissal:</strong> Sellers who go offline turn muted gray and show a direct <strong>×</strong> button on their minimized pill so you can close them without reopening.</span></li>
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>Live offline detection:</strong> Correctly catches Path of Exile 2's offline whisper notices right away.</span></li>
+        </ul>
+      </article>
+
+      <article class="cl-release" id="v0-0-8">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.8</span>
+            <h2>One-Keyword Info Search Engine &amp; Clean Whisper Sending</h2>
+          </div>
+          <span class="cl-date">December 22, 2026</span>
+        </div>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Search-engine Info tab:</strong> Search any single word or PoE2 shorthand like <em>spirit</em>, <em>ms</em>, <em>es</em>, <em>crit</em>, or <em>fire ring</em> to discover uniques, gems, skills, bosses, and quests with match highlights and one-click <strong>Shop Market</strong> handoff.</span></li>
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>Clean trade whispers:</strong> Fixed a bug where sending multiple whispers could stack previous player names in PoE2 chat.</span></li>
+        </ul>
+      </article>
+
+      <article class="cl-release" id="v0-0-7">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.7</span>
+            <h2>Full Desktop Notes Editor, Click-Blocking &amp; Rich Gem Info</h2>
+          </div>
+          <span class="cl-date">December 22, 2026</span>
+        </div>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Real text editor for My Notes:</strong> Full arrow-key navigation, Shift selection, copy/paste, undo/redo, and drag selection saved directly to your drive.</span></li>
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Richer Gem &amp; Skill cards:</strong> Shows uncut gem level, Support tier, character requirements, Spirit cost, tags, and where granted skills come from.</span></li>
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Single-instance protection &amp; clean installs:</strong> Prevents duplicate copies from running and cleanly replaces old files on reinstall while keeping your settings and notes safe.</span></li>
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>Overlay blocks clicks to the game:</strong> Clicking inside Exalted-UI no longer clicks items or the ground behind it, and <strong>Ctrl + A</strong> works in every search and text field.</span></li>
+        </ul>
+      </article>
+
+      <article class="cl-release" id="v0-0-6">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.6</span>
+            <h2>Cleaner Minimal Market &amp; Clear Shortcut Prompts</h2>
+          </div>
+          <span class="cl-date">December 22, 2026</span>
+        </div>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--improved">Improved</span><span><strong>Minimalist Market home:</strong> Focused the Market screen on a clean search bar and core options, tucking deep stats and modifiers neatly under <strong>Advanced Filters</strong>.</span></li>
+          <li><span class="cl-tag cl-tag--improved">Improved</span><span><strong>Clear shortcut hints:</strong> Added full-width shortcut reminder bars on Price and Info tabs so you always know which key checks hovered items.</span></li>
+        </ul>
+      </article>
+
+      <article class="cl-release" id="v0-0-5">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.5</span>
+            <h2>Silent Background Updates &amp; Full Instant Buyout Coverage</h2>
+          </div>
+          <span class="cl-date">December 22, 2026</span>
+        </div>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Silent background updates:</strong> Downloads and verifies new versions quietly while you play, then shows a small refresh icon to restart whenever you're ready.</span></li>
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>Full Market &amp; Price results:</strong> Switched default searches to include Merchant's Tab Instant Buyout listings alongside online sellers so popular uniques return full results.</span></li>
+        </ul>
+      </article>
+
+      <article class="cl-release" id="v0-0-4">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.4</span>
+            <h2>Live-Rebindable Keyboard Shortcuts</h2>
+          </div>
+          <span class="cl-date">December 22, 2026</span>
+        </div>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Custom shortcuts in Settings:</strong> Click any shortcut in <strong>Settings → General</strong> to rebind it live with no restart, unbind with Backspace, or restore defaults in one click.</span></li>
+        </ul>
+      </article>
+
+      <article class="cl-release" id="v0-0-3">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.3</span>
+            <h2>Windows Secure Connection Fix</h2>
+          </div>
+          <span class="cl-date">December 21, 2026</span>
+        </div>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>Windows live searches:</strong> Fixed a secure connection error that prevented Price Check, Market, and Info lookups from loading on Windows.</span></li>
+        </ul>
+      </article>
+
+      <article class="cl-release" id="v0-0-2">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.2</span>
+            <h2>Windows Installer, PoE2 Trade Artwork Layout &amp; HUD Opacity</h2>
+          </div>
+          <span class="cl-date">December 21, 2026</span>
+        </div>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Windows installer &amp; auto-updates:</strong> Added a one-click Windows setup installer, Online Only toggles with green/gray dots, and a smooth HUD transparency slider.</span></li>
+          <li><span class="cl-tag cl-tag--improved">Improved</span><span><strong>PoE2 Trade item layout:</strong> Placed tall item artwork cleanly on the left side of stats and modifiers just like the official trade site.</span></li>
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>Windows hotkeys &amp; clean window launch:</strong> Improved Ctrl + D reliability on Windows, hid the background command window, and fixed missing item artwork.</span></li>
+        </ul>
+      </article>
+
+      <article class="cl-release" id="v0-0-1">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.1</span>
+            <h2>First Open-Source Release</h2>
+          </div>
+          <span class="cl-date">December 21, 2026</span>
+        </div>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--new">New</span><span><strong>Everything in one ultra-light native overlay:</strong> Instant Price Checks with 7-day trends &amp; Augment Simulator, browser-free Market Search, Info &amp; Waystone Checker, automatic Dungeon Run Tracker &amp; Rankings, Trade-only Chat windows, Campaign Rewards checklist, Notes, Dark/Light themes, and native Controller support for Linux and Windows.</span></li>
+        </ul>
+      </article>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <div class="footer-meta">
+        <span>Exalted-UI 0.0.10 · MIT License</span>
+        <span class="footer-legal">Path of Exile 2 is a registered trademark of Grinding Gear Games. Independent community tool.</span>
+      </div>
+      <div class="footer-links">
+        <a href="index.html">Home</a>
+        <a href="tutorial.html">Tutorial</a>
+        <a href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/canarybuilds/Exalted-UI/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Technical Changelog</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const root = document.documentElement;
+    const themeBtns = [document.getElementById('themeToggle'), document.getElementById('mobileThemeToggle')].filter(Boolean);
+    const menuBtn = document.getElementById('mobileMenuBtn');
+    const drawer = document.getElementById('mobileDrawer');
+
+    try {
+      const saved = localStorage.getItem('exalted-ui-theme');
+      if (saved === 'light' || saved === 'dark') root.setAttribute('data-theme', saved);
+    } catch (_) {}
+
+    function syncTheme() {
+      const isLight = root.getAttribute('data-theme') === 'light';
+      themeBtns.forEach(btn => { btn.textContent = isLight ? 'Dark' : 'Light'; });
+    }
+
+    themeBtns.forEach(btn => btn.addEventListener('click', () => {
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      try { localStorage.setItem('exalted-ui-theme', next); } catch (_) {}
+      syncTheme();
+    }));
+
+    if (menuBtn && drawer) {
+      menuBtn.addEventListener('click', () => {
+        const open = drawer.classList.toggle('open');
+        menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        menuBtn.textContent = open ? 'Close' : 'Menu';
+      });
+      drawer.querySelectorAll('a').forEach(a => a.addEventListener('click', () => {
+        drawer.classList.remove('open');
+        menuBtn.setAttribute('aria-expanded', 'false');
+        menuBtn.textContent = 'Menu';
+      }));
+    }
+
+    syncTheme();
+  </script>
+</body>
+</html>

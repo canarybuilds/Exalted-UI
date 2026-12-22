@@ -289,6 +289,90 @@ pub struct SavedMarketSearch {
     pub custom_stats: Vec<SavedCustomStat>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HudOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HudBarButtonKind {
+    Brand,
+    LeagueRate,
+    Price,
+    Info,
+    Market,
+    Runs,
+    Notes,
+    Settings,
+    Menu,
+    OpacitySlider,
+    HideButton,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HudBarPreset {
+    Minimal,
+    Trader,
+    FullDock,
+}
+
+/// Customizable elements & shortcut buttons displayed on the floating Top Bar / HUD Tray.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudBarButtons {
+    pub show_brand: bool,
+    pub show_league_rate: bool,
+    pub show_price_btn: bool,
+    pub show_info_btn: bool,
+    pub show_market_btn: bool,
+    pub show_runs_btn: bool,
+    pub show_notes_btn: bool,
+    pub show_settings_btn: bool,
+    pub show_menu_btn: bool,
+    pub show_opacity_slider: bool,
+    pub show_hide_btn: bool,
+}
+
+impl Default for HudBarButtons {
+    fn default() -> Self {
+        Self {
+            show_brand: true,
+            show_league_rate: false,
+            show_price_btn: false,
+            show_info_btn: false,
+            show_market_btn: false,
+            show_runs_btn: false,
+            show_notes_btn: false,
+            show_settings_btn: false,
+            show_menu_btn: true,
+            show_opacity_slider: true,
+            show_hide_btn: true,
+        }
+    }
+}
+
+impl HudBarButtons {
+    pub fn toggle(&mut self, kind: HudBarButtonKind) -> bool {
+        let field = match kind {
+            HudBarButtonKind::Brand => &mut self.show_brand,
+            HudBarButtonKind::LeagueRate => &mut self.show_league_rate,
+            HudBarButtonKind::Price => &mut self.show_price_btn,
+            HudBarButtonKind::Info => &mut self.show_info_btn,
+            HudBarButtonKind::Market => &mut self.show_market_btn,
+            HudBarButtonKind::Runs => &mut self.show_runs_btn,
+            HudBarButtonKind::Notes => &mut self.show_notes_btn,
+            HudBarButtonKind::Settings => &mut self.show_settings_btn,
+            HudBarButtonKind::Menu => &mut self.show_menu_btn,
+            HudBarButtonKind::OpacitySlider => &mut self.show_opacity_slider,
+            HudBarButtonKind::HideButton => &mut self.show_hide_btn,
+        };
+        *field = !*field;
+        *field
+    }
+}
+
 /// Persistent state for Exalted-UI widgets (saved at `~/.config/exalted-ui/widgets.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -307,6 +391,8 @@ pub struct WidgetsConfig {
     pub auto_update_enabled: bool,
     /// When true, hiding Exalted-UI minimizes it into the system tray instead of keeping a taskbar entry
     pub minimize_to_tray: bool,
+    /// When true, always keep Exalted-UI visible in the taskbar even when the main window is hidden (default: false = only show in taskbar while window is open)
+    pub show_in_taskbar_always: bool,
     /// User-customizable global keyboard shortcuts (hot-reloaded live with zero restart)
     pub hotkeys: CustomHotkeys,
     /// Show clickable floating launcher bar at the top of PoE2 (no keyboard needed!)
@@ -325,6 +411,15 @@ pub struct WidgetsConfig {
     pub hud_pos_y: Option<i32>,
     /// Pinned HUD background transparency (0.20 = very transparent .. 1.00 = opaque)
     pub hud_opacity: f64,
+    /// Top Bar / floating tray orientation (Horizontal or Vertical)
+    pub hud_orientation: HudOrientation,
+    /// Top Bar / floating tray scale factor (0.75 ..= 1.60, default 1.0)
+    pub hud_scale: f64,
+    /// Optional user-resized custom width & height for the floating Top Bar
+    pub hud_custom_width: Option<i32>,
+    pub hud_custom_height: Option<i32>,
+    /// Customizable quick-launch buttons and controls displayed on the Top Bar
+    pub hud_buttons: HudBarButtons,
     /// Built-in PoE2 Campaign Rewards filter (0=All, 1=Act 1, 2=Act 2, 3=Act 3, 4=Act 4, 5=Interludes)
     pub sheet_act_filter: u8,
 
@@ -368,6 +463,7 @@ impl Default for WidgetsConfig {
             dark_mode: true,
             auto_update_enabled: true,
             minimize_to_tray: false,
+            show_in_taskbar_always: false,
             hotkeys: CustomHotkeys::default(),
             floating_tab_enabled: true,
             floating_bar_hidden: false,
@@ -379,6 +475,11 @@ impl Default for WidgetsConfig {
             hud_pos_x: None,
             hud_pos_y: None,
             hud_opacity: 0.92,
+            hud_orientation: HudOrientation::Horizontal,
+            hud_scale: 1.0,
+            hud_custom_width: None,
+            hud_custom_height: None,
+            hud_buttons: HudBarButtons::default(),
             sheet_act_filter: 0,
             xp_pinned: true,
             stopwatch_pinned: false,

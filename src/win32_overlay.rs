@@ -40,7 +40,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
     GWL_USERDATA, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDI_APPLICATION, MA_ACTIVATE,
-    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, QS_ALLINPUT, SC_MAXIMIZE, SC_RESTORE,
+    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, QS_ALLINPUT, SC_MAXIMIZE,
+    SC_RESTORE,
     SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS,
@@ -60,14 +61,20 @@ pub const WM_EXALTED_SHOW_EXISTING: u32 = WM_APP + 10;
 const TASKBAR_HOST_CLASS: &str = "ExaltedUITaskbarHost";
 const TRAY_ICON_UID: u32 = 1;
 const TRAY_CMD_OPEN: usize = 1001;
-const TRAY_CMD_TASKBAR: usize = 1002;
-const TRAY_CMD_EXIT: usize = 1003;
+const TRAY_CMD_TOGGLE_BAR: usize = 1002;
+const TRAY_CMD_PRICE: usize = 1003;
+const TRAY_CMD_MARKET: usize = 1004;
+const TRAY_CMD_INFO: usize = 1005;
+const TRAY_CMD_SETTINGS: usize = 1006;
+const TRAY_CMD_TASKBAR_ALWAYS: usize = 1007;
+const TRAY_CMD_UPDATES: usize = 1008;
+const TRAY_CMD_EXIT: usize = 1009;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Win32InputMode {
     ClickThrough,
     FullWindow,
-    TopBar(i32),
+    TopBarRect(i32, i32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,7 +91,10 @@ pub enum Win32Event {
     Paint,
     TaskbarRestore,
     TrayRestore,
-    TrayShowTaskbar,
+    TrayToggleTopBar,
+    TrayOpenTab(u8),
+    TrayToggleShowInTaskbar,
+    TrayCheckUpdates,
     TaskbarClose,
 }
 
@@ -95,6 +105,7 @@ thread_local! {
     static WIN32_TASKBAR_CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
     static WIN32_TASKBAR_CREATED_MSG: RefCell<u32> = const { RefCell::new(0) };
     static WIN32_TRAY_ACTIVE: RefCell<bool> = const { RefCell::new(false) };
+    static WIN32_TRAY_SHOW_TASKBAR_ALWAYS: RefCell<bool> = const { RefCell::new(false) };
     static WIN32_TRAY_ICON_HANDLE: RefCell<HICON> = const { RefCell::new(ptr::null_mut()) };
     static WIN32_LAST_TASKBAR_RESTORE: RefCell<Option<std::time::Instant>> = const { RefCell::new(None) };
 }
@@ -225,7 +236,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             // GWL_USERDATA encodes input mode:
             //  0 = FullWindow (HTCLIENT everywhere)
             // -1 = ClickThrough (HTTRANSPARENT everywhere)
-            // >0 = TopBar height in pixels (HTCLIENT for y < h, HTTRANSPARENT below!)
+            // >0 = packed TopBarRect `(w << 16) | h` (HTCLIENT inside `0..w x 0..h`, HTTRANSPARENT outside!)
             let mode = GetWindowLongPtrW(hwnd, GWL_USERDATA);
             if mode < 0 {
                 return HTTRANSPARENT as LRESULT;
@@ -238,9 +249,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                     bottom: 0,
                 };
                 GetWindowRect(hwnd, &mut rc);
+                let sx = loword_i16(lparam);
                 let sy = hiword_i16(lparam);
+                let local_x = sx - rc.left;
                 let local_y = sy - rc.top;
-                if local_y >= 0 && local_y < mode as i32 {
+                let rect_w = ((mode >> 16) & 0x7fff) as i32;
+                let rect_h = (mode & 0xffff) as i32;
+                if local_x >= 0 && local_x < rect_w && local_y >= 0 && local_y < rect_h {
                     return HTCLIENT as LRESULT;
                 }
                 return HTTRANSPARENT as LRESULT;
@@ -545,7 +560,11 @@ impl Win32LayeredWindow {
             let user_val: isize = match mode {
                 Win32InputMode::FullWindow => 0,
                 Win32InputMode::ClickThrough => -1,
-                Win32InputMode::TopBar(h) => h.max(1) as isize,
+                Win32InputMode::TopBarRect(w, h) => {
+                    let pw = w.clamp(1, 32767) as isize;
+                    let ph = h.clamp(1, 32767) as isize;
+                    (pw << 16) | ph
+                }
             };
             SetWindowLongPtrW(self.hwnd, GWL_USERDATA, user_val);
             let mut ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
@@ -553,7 +572,7 @@ impl Win32LayeredWindow {
                 Win32InputMode::FullWindow => {
                     ex &= !(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
                 }
-                Win32InputMode::TopBar(_) => {
+                Win32InputMode::TopBarRect(_, _) => {
                     ex = (ex & !WS_EX_TRANSPARENT) | WS_EX_NOACTIVATE;
                 }
                 Win32InputMode::ClickThrough => {
@@ -920,10 +939,30 @@ unsafe extern "system" fn taskbar_host_wnd_proc(
                 let menu = CreatePopupMenu();
                 if !menu.is_null() {
                     let open_lbl = wide_null("Open Exalted-UI");
-                    let taskbar_lbl = wide_null("Show in Taskbar");
+                    let bar_lbl = wide_null("Show / Hide Top Bar");
+                    let price_lbl = wide_null("Price Check");
+                    let market_lbl = wide_null("Market Search");
+                    let info_lbl = wide_null("Item Info DB");
+                    let settings_lbl = wide_null("Settings");
+                    let taskbar_lbl = wide_null("Show in Taskbar Always");
+                    let updates_lbl = wide_null("Check for Updates");
                     let exit_lbl = wide_null("Exit Exalted-UI");
+                    let tb_checked = WIN32_TRAY_SHOW_TASKBAR_ALWAYS.with(|b| *b.borrow());
+                    let tb_flags = if tb_checked {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
                     AppendMenuW(menu, MF_STRING, TRAY_CMD_OPEN, open_lbl.as_ptr());
-                    AppendMenuW(menu, MF_STRING, TRAY_CMD_TASKBAR, taskbar_lbl.as_ptr());
+                    AppendMenuW(menu, MF_STRING, TRAY_CMD_TOGGLE_BAR, bar_lbl.as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                    AppendMenuW(menu, MF_STRING, TRAY_CMD_PRICE, price_lbl.as_ptr());
+                    AppendMenuW(menu, MF_STRING, TRAY_CMD_MARKET, market_lbl.as_ptr());
+                    AppendMenuW(menu, MF_STRING, TRAY_CMD_INFO, info_lbl.as_ptr());
+                    AppendMenuW(menu, MF_STRING, TRAY_CMD_SETTINGS, settings_lbl.as_ptr());
+                    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                    AppendMenuW(menu, tb_flags, TRAY_CMD_TASKBAR_ALWAYS, taskbar_lbl.as_ptr());
+                    AppendMenuW(menu, MF_STRING, TRAY_CMD_UPDATES, updates_lbl.as_ptr());
                     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
                     AppendMenuW(menu, MF_STRING, TRAY_CMD_EXIT, exit_lbl.as_ptr());
                     let mut pt = POINT { x: 0, y: 0 };
@@ -942,7 +981,15 @@ unsafe extern "system" fn taskbar_host_wnd_proc(
                     DestroyMenu(menu);
                     match chosen as usize {
                         TRAY_CMD_OPEN => push_win32_event(hwnd, Win32Event::TrayRestore),
-                        TRAY_CMD_TASKBAR => push_win32_event(hwnd, Win32Event::TrayShowTaskbar),
+                        TRAY_CMD_TOGGLE_BAR => push_win32_event(hwnd, Win32Event::TrayToggleTopBar),
+                        TRAY_CMD_PRICE => push_win32_event(hwnd, Win32Event::TrayOpenTab(0)),
+                        TRAY_CMD_INFO => push_win32_event(hwnd, Win32Event::TrayOpenTab(1)),
+                        TRAY_CMD_MARKET => push_win32_event(hwnd, Win32Event::TrayOpenTab(2)),
+                        TRAY_CMD_SETTINGS => push_win32_event(hwnd, Win32Event::TrayOpenTab(3)),
+                        TRAY_CMD_TASKBAR_ALWAYS => {
+                            push_win32_event(hwnd, Win32Event::TrayToggleShowInTaskbar)
+                        }
+                        TRAY_CMD_UPDATES => push_win32_event(hwnd, Win32Event::TrayCheckUpdates),
                         TRAY_CMD_EXIT => push_win32_event(hwnd, Win32Event::TaskbarClose),
                         _ => {}
                     }
@@ -955,18 +1002,18 @@ unsafe extern "system" fn taskbar_host_wnd_proc(
     }
 }
 
-/// Lightweight Win32 Taskbar + System Tray presence host.
-/// Keeps a real golden-icon `Exalted-UI` entry in the Windows Taskbar while running (taking 0
-/// screen pixels and never stealing Path of Exile 2 focus), and cleanly switches to a native
-/// `Shell_NotifyIconW` tray icon when minimized to tray.
+/// Lightweight Win32 System Tray notification icon + optional Taskbar presence host.
+/// Always keeps a golden-icon notification entry in the Windows System Tray with right-click
+/// options while running, and shows/hides the Windows Taskbar entry dynamically (by default
+/// only while the main window is open, or always when `Show in taskbar always` is checked).
 pub struct Win32TaskbarTrayHost {
     hwnd: HWND,
     hicon: HICON,
-    in_tray: bool,
+    taskbar_visible: bool,
 }
 
 impl Win32TaskbarTrayHost {
-    pub fn create(start_in_tray: bool) -> Result<Self> {
+    pub fn create(show_taskbar: bool, show_in_taskbar_always: bool) -> Result<Self> {
         let class_name = wide_null(TASKBAR_HOST_CLASS);
         let hinst = unsafe { GetModuleHandleW(ptr::null()) };
         let hicon = unsafe {
@@ -1025,36 +1072,38 @@ impl Win32TaskbarTrayHost {
             return Err(anyhow!("CreateWindowExW failed for Exalted-UI taskbar host"));
         }
         WIN32_TRAY_ICON_HANDLE.with(|i| *i.borrow_mut() = hicon);
+        WIN32_TRAY_ACTIVE.with(|a| *a.borrow_mut() = true);
+        WIN32_TRAY_SHOW_TASKBAR_ALWAYS.with(|b| *b.borrow_mut() = show_in_taskbar_always);
 
-        let mut host = Self {
-            hwnd,
-            hicon,
-            in_tray: false,
-        };
-        if start_in_tray {
-            host.set_tray_mode(true);
-        } else {
-            unsafe {
-                ShowWindow(host.hwnd, SW_SHOWMINNOACTIVE);
+        // Always keep the notification icon visible in the Windows System Tray while running!
+        unsafe {
+            let nid = build_notify_icon_data(hwnd, hicon);
+            Shell_NotifyIconW(NIM_ADD, &nid);
+            if show_taskbar {
+                ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            } else {
+                ShowWindow(hwnd, SW_HIDE);
             }
         }
-        Ok(host)
+
+        Ok(Self {
+            hwnd,
+            hicon,
+            taskbar_visible: show_taskbar,
+        })
     }
 
-    pub fn set_tray_mode(&mut self, in_tray: bool) {
-        if self.hwnd.is_null() {
+    pub fn set_taskbar_visible(&mut self, visible: bool, show_in_taskbar_always: bool) {
+        WIN32_TRAY_SHOW_TASKBAR_ALWAYS.with(|b| *b.borrow_mut() = show_in_taskbar_always);
+        if self.hwnd.is_null() || self.taskbar_visible == visible {
             return;
         }
-        self.in_tray = in_tray;
-        WIN32_TRAY_ACTIVE.with(|a| *a.borrow_mut() = in_tray);
+        self.taskbar_visible = visible;
         unsafe {
-            let nid = build_notify_icon_data(self.hwnd, self.hicon);
-            if in_tray {
-                ShowWindow(self.hwnd, SW_HIDE);
-                Shell_NotifyIconW(NIM_ADD, &nid);
-            } else {
-                Shell_NotifyIconW(NIM_DELETE, &nid);
+            if visible {
                 ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE);
+            } else {
+                ShowWindow(self.hwnd, SW_HIDE);
             }
         }
     }
@@ -1065,10 +1114,8 @@ impl Drop for Win32TaskbarTrayHost {
         WIN32_TRAY_ACTIVE.with(|a| *a.borrow_mut() = false);
         unsafe {
             if !self.hwnd.is_null() {
-                if self.in_tray {
-                    let nid = build_notify_icon_data(self.hwnd, self.hicon);
-                    Shell_NotifyIconW(NIM_DELETE, &nid);
-                }
+                let nid = build_notify_icon_data(self.hwnd, self.hicon);
+                Shell_NotifyIconW(NIM_DELETE, &nid);
                 DestroyWindow(self.hwnd);
                 self.hwnd = ptr::null_mut();
             }

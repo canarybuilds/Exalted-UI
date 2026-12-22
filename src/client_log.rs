@@ -135,6 +135,8 @@ impl IncrementalLogReader {
                         || l.contains(" has joined the area.")
                         || l.contains(" has left the area.")
                         || l.contains(" party.")
+                        || l.contains("friend")
+                        || l.contains("invited you")
                 })
                 .map(|l| l.to_string())
                 .collect();

@@ -4,6 +4,36 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.10] - 2026-12-22
+
+### Added
+- **Resizable & Customizable Floating Top Bar (`Settings → Top Bar & Tray`):**
+  - Directly resize the floating top bar by dragging its right edge, bottom edge, or bottom-right corner (double-click the corner to reset).
+  - Switch between **Horizontal** and **Vertical** dock orientations with pixel-accurate X11 `XFixes` and Win32 `WM_NCHITTEST` `TopBarRect(w, h)` click-through regions around pinned Notes and Campaign Rewards.
+  - Customize bar size (`S` 85% / `M` 100% / `L` 120% / `XL` 140% or `−`/`+` 5% steps from `75%` to `160%`), opacity slider, one-click presets (**Minimal**, **Trader**, **Full Dock**), and 14 individual toggleable buttons & readouts (`Icon`, `Menu`, `Price`, `Info`, `Market`, `Runs`, `Notes`, `Settings`, `Div Rate`, `XP`, `Timer`, `Opacity`, `Hide`, `Rewards`).
+- **Always-On System Tray Notification Icon & Taskbar Visibility Control:**
+  - Keeps a native notification icon docked in the system tray at all times while running (`Shell_NotifyIconW` on Windows with `TaskbarCreated` recovery; XEmbed `_NET_SYSTEM_TRAY` with native Cairo right-click context menu on Linux).
+  - Right-click tray menu includes **Open Exalted-UI**, **Show / Hide Top Bar**, **Price Check**, **Market Search**, **Item Info DB**, **Settings**, **Show in Taskbar Always** (live checkmark), **Check for Updates**, and **Exit Exalted-UI**.
+  - Added **Show in taskbar always** checkbox in **Settings → Top Bar & Tray** (defaults to unchecked: taskbar entry appears only while the main overlay window is open and hides cleanly back into the system tray when closed).
+- **Friend Request & Expanded Party Alerts in Trade Chat:**
+  - Parses Path of Exile 2 `Client.txt` friend request / friend add events (including `#1234` account discriminator normalization) and expanded party request/invite lines strictly for active/recent trade contacts.
+  - Renders highlighted **Purple** (`MessageKind::PartyEvent`) and **Cyan** (`MessageKind::FriendEvent`) banner cards right inside chat history and switches minimized pills to distinct colors (**Purple `PARTY`**, **Cyan `FRIEND`**) separate from bright orange unread replies.
+- **In-App Changelog Modal (`Settings → About → Changelog`):** Embeds `CHANGELOG.md` directly into the binary with scrollable dark/light modal viewer (`Up`/`Down`/`PageUp`/`PageDown`/wheel/`Esc`) and a direct **GitHub Releases** button.
+- **Info DB Granted Skills, Base Defences, Large Artwork & Dedicated `History` Tab:** Enriches armours, gloves, boots, weapons, and uniques from PoE2 Wiki Cargo (`inherent_skills`, `skill`, `armours`, `weapons`) even when wiki Lua hover templates error, renders large left-side PoE2 artwork matching Market Results, and adds a dedicated **`History`** sub-tab alongside recent history on `Search` home.
+- **Slow-Loading Notices & Modern Skeleton Loaders:** Displays live elapsed **"Taking longer than usual (Xs)…"** banners after 4 seconds on Price, Market, Info, and background artwork downloads (preserving 0.0% idle CPU via conditional `280ms` wakeups only during active loading), and replaces all hollow diamond/wireframe placeholders with rounded animated shimmer skeleton loaders.
+- **Automated Anti-Regression & Docs-Sync Guard (`AGENTS.md` + `regression_guard_all_features_and_options_preserved`):** Enforces zero feature regressions across all tabs/settings/HUD states and verifies `CHANGELOG.md`, `README.md`, `docs/index.html`, `docs/tutorial.html`, and `docs/changelog.html` remain synchronized with `Cargo.toml`.
+
+### Changed
+- **Trade Chat Starts Open + Warm Trade Orange Styling:** Restored open-by-default trade chat windows on outgoing buy whispers, incoming buyer whispers, and sent replies (manual minimize via `−`). Styled expanded trade windows, incoming messages, and online minimized pills in warm **Trade Orange** with visible **`N new`** unread badges in both open headers and bright glowing orange minimized pills.
+- **Dedicated Website Player Changelog (`docs/changelog.html`) & Mobile Website Fixes:** Added plain-English release notes on the project website while keeping GitHub changelogs technically detailed, and overhauled responsive CSS (mobile menu drawer, stacked shortcut cards, zero horizontal overflow at `360px–430px`).
+
+### Fixed
+- **HTTP 429 Rate-Limit Errors & 6-Minute Windows Load Stalls (`os error 10060`):**
+  - Replaced single background worker serialization with `TradeWorkRouter` isolating interactive Trade2 queries (`exalted-ui-trade`), parallelized 5-way `Warmup` + `WikiDb` (`exalted-ui-bg`), update checks/downloads (`exalted-ui-updater`), and a 4-thread icon worker pool (`ICON_WORKER_THREADS = 4`).
+  - Added `TradeRateBucket` parsing GGG `X-Rate-Limit-Ip`, `X-Rate-Limit-Ip-State`, and `Retry-After` headers for proactive pacing, automatic retries on short `429` (`<= 6s`) / `502..=504` / transient socket drops (with `Connection: close`), tight connect/read/write HTTP timeouts (`5s`/`10s`/`6s`), and `poe2wiki.net`-first exact icon lookups to halve Trade2 search quota usage.
+  - Replaced raw JSON / Winsock error strings with friendly plain-English error cards and 1-click **↻ Retry** buttons across Price, Market, and Info.
+- **Missing Currency & Listing Icons (e.g. `Divine Orb`):** Added fallback icon resolution through `static_icons` and PoE2 Wiki URLs when listing CDN icons fail, queued visible icons immediately upon `EconomySynced`, and shortened failed-icon retry cooldown from `25s` to `6s` with automatic event-loop retries.
+
 ## [0.0.9] - 2026-12-22
 
 ### Added

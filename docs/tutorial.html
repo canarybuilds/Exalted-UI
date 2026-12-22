@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Tutorial — Exalted-UI for Path of Exile 2</title>
-  <meta name="description" content="Step-by-step guide to installing and using Exalted-UI for Path of Exile 2: price checks, live market search, item drop database, trade chat, dungeon run tracking, and custom shortcuts." />
+  <meta name="description" content="Step-by-step guide to installing and using Exalted-UI for Path of Exile 2: price checks, live market search, item drop database, orange trade chat, resizable top bar, system tray, dungeon run tracking, and custom shortcuts." />
   <link rel="icon" type="image/png" href="icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -17,22 +17,34 @@
       <a class="brand" href="index.html">
         <img src="icon.png" alt="Exalted-UI icon" width="24" height="24" />
         <span class="brand-name">Exalted-UI</span>
-        <span class="brand-ver">0.0.9</span>
+        <span class="brand-ver">0.0.10</span>
       </a>
       <nav class="nav" aria-label="Primary">
         <a href="index.html">Home</a>
         <a class="nav-active" href="tutorial.html" aria-current="page">Tutorial</a>
+        <a href="changelog.html">Changelog</a>
         <a href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">GitHub</a>
         <button class="theme-toggle" id="themeToggle" type="button" aria-label="Switch color theme">Light</button>
       </nav>
+      <div class="topbar-controls">
+        <button class="theme-toggle" id="mobileThemeToggle" type="button" aria-label="Switch color theme">Light</button>
+        <button class="mobile-menu-btn" id="mobileMenuBtn" type="button" aria-expanded="false" aria-controls="mobileDrawer">Menu</button>
+      </div>
     </div>
+    <nav class="mobile-drawer" id="mobileDrawer" aria-label="Mobile navigation">
+      <a href="index.html">Home</a>
+      <a class="nav-active" href="tutorial.html" aria-current="page">Tutorial</a>
+      <a href="changelog.html">What's New (Changelog)</a>
+      <a href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">Download Releases</a>
+      <a href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">GitHub</a>
+    </nav>
   </header>
 
   <main class="wrap">
     <section class="guide-hero">
       <h1>Getting started with Exalted-UI</h1>
       <p class="lead">
-        A practical walkthrough covering game setup, price checking, browser-free market searches, item drop lookups, trade chat, dungeon run tracking, and shortcut customization.
+        A practical walkthrough covering game setup, system tray &amp; top bar customization, price checking, browser-free market searches, item drop lookups, orange trade chat, dungeon run tracking, and shortcut customization.
       </p>
     </section>
 
@@ -40,13 +52,13 @@
       <aside class="guide-toc" aria-label="Tutorial contents">
         <p class="guide-toc-label">Contents</p>
         <ol class="guide-toc-list">
-          <li><a href="#setup"><span class="guide-toc-num">01</span><span>Install &amp; game setup</span></a></li>
+          <li><a href="#setup"><span class="guide-toc-num">01</span><span>Install &amp; system tray</span></a></li>
           <li><a href="#price-check"><span class="guide-toc-num">02</span><span>Price checking</span></a></li>
           <li><a href="#market"><span class="guide-toc-num">03</span><span>Live market search</span></a></li>
           <li><a href="#info-db"><span class="guide-toc-num">04</span><span>Item info &amp; Waystones</span></a></li>
           <li><a href="#trade-chat"><span class="guide-toc-num">05</span><span>Trade chat windows</span></a></li>
           <li><a href="#runs"><span class="guide-toc-num">06</span><span>Dungeon run tracker</span></a></li>
-          <li><a href="#campaign-hud"><span class="guide-toc-num">07</span><span>Campaign, notes &amp; HUD</span></a></li>
+          <li><a href="#campaign-hud"><span class="guide-toc-num">07</span><span>Top bar, campaign &amp; notes</span></a></li>
           <li><a href="#shortcuts-updates"><span class="guide-toc-num">08</span><span>Shortcuts, gear diff &amp; updates</span></a></li>
           <li><a href="#troubleshooting"><span class="guide-toc-num">09</span><span>Troubleshooting</span></a></li>
         </ol>
@@ -56,14 +68,14 @@
         <section class="guide-section" id="setup">
           <div class="guide-head">
             <span class="guide-step">01</span>
-            <h2>Install &amp; game setup</h2>
+            <h2>Install, game setup &amp; system tray</h2>
           </div>
           <p>Exalted-UI draws over Path of Exile 2 using native Windows (Win32) or Linux (X11) windows. Before launching, make sure the game is not locked in Exclusive Fullscreen.</p>
           <ol class="guide-steps">
             <li><strong>Set Path of Exile 2 display mode:</strong> In-game, open <strong>Options → Graphics</strong> and select <strong>Windowed Fullscreen</strong> (recommended) or <strong>Windowed</strong>.</li>
             <li><strong>Install on Windows:</strong> Download <code>Exalted-UI-Setup-x86_64.exe</code> from <a class="text-link" href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">GitHub Releases</a> and run it. If an earlier version is installed, the installer closes it and clears old files automatically while keeping your config, custom shortcuts, saved searches, and notes.</li>
             <li><strong>Install on Linux:</strong> Download <code>exalted-ui-linux-x86_64.tar.gz</code>, extract it, and run <code>./install.sh</code>. It stops any running copy, cleans old files, and installs the binary and desktop icon cleanly.</li>
-            <li><strong>Open or hide anytime:</strong> Exalted-UI adds an icon to your taskbar while running without stealing focus from the game. Click the taskbar icon or press <kbd>Shift</kbd> + <kbd>Space</kbd> to toggle the main window. Click <strong>Tray</strong> in the top-right corner (or switch <strong>Minimize → System Tray</strong> in Settings) to tuck it into the system tray.</li>
+            <li><strong>Always-on system tray &amp; taskbar behavior:</strong> Exalted-UI keeps a notification icon in your system tray at all times while running. Left-click the tray icon or press <kbd>Shift</kbd> + <kbd>Space</kbd> to open the overlay, or right-click the tray icon for quick actions (<strong>Open</strong>, <strong>Show / Hide Top Bar</strong>, <strong>Price</strong>, <strong>Market</strong>, <strong>Info</strong>, <strong>Settings</strong>, <strong>Show in Taskbar Always</strong>, <strong>Check for Updates</strong>, and <strong>Exit</strong>). By default, the taskbar entry only shows while the main window is open; tick <strong>Show in taskbar always</strong> in <strong>Settings → Top Bar &amp; Tray</strong> if you want it pinned permanently.</li>
           </ol>
           <div class="guide-note">
             <strong>Single-instance protection:</strong> Only one copy of Exalted-UI runs at a time. Launching the shortcut again simply brings up your existing window. On Windows, run Path of Exile 2 normally (not as Administrator) so global shortcuts are never blocked by Windows privilege isolation.
@@ -81,7 +93,7 @@
             <li><strong>Read the estimate:</strong> The top-right panel shows the 7-day market trend and an outlier-trimmed median estimate across <strong>Buyout + Online</strong> listings, along with green/gray online dots and an <strong>Online Only</strong> toggle.</li>
             <li><strong>Tune stat filters:</strong> Toggle individual modifier checkboxes on the left, adjust minimum rolls with <strong>- / +</strong>, switch between <strong>Smart / Strict / Base</strong> presets, or click <strong>+ Add</strong> to search any of the 4,053+ official PoE2 stats.</li>
             <li><strong>Simulate Quality &amp; Augments:</strong> Toggle <strong>Q20%</strong> or click <strong>+ Add Slots</strong> to preview Runes and Soul Cores before spending currency.</li>
-            <li><strong>Inspect any listing:</strong> Click a seller row to view full mods, compare against your equipped gear, or click <strong>Whisper Seller</strong> directly in-game.</li>
+            <li><strong>Smooth loading &amp; rate-limit protection:</strong> Requests pace automatically against PoE2 Trade limits, display clean skeleton loaders (and a <em>"Taking longer than usual…"</em> notice if servers are slow), and offer a one-click <strong>Retry</strong> button if a server hiccup occurs.</li>
           </ol>
           <figure class="guide-figure">
             <div class="stage">
@@ -135,38 +147,39 @@
           <ol class="guide-steps">
             <li><strong>Inspect a hovered item or Waystone:</strong> Hover it in Path of Exile 2 and press <kbd>Ctrl</kbd> + <kbd>W</kbd> (or <kbd>LB</kbd> + <kbd>D-Pad Right</kbd>).</li>
             <li><strong>One-keyword search engine:</strong> Open the <strong>Info</strong> tab and type any word, stat, boss, or PoE2 shorthand (for example <code>ring</code>, <code>ms</code>, <code>es</code>, <code>crit</code>, <code>spirit</code>, or <code>armor</code>). Results show a <strong>✦</strong> match-reason snippet, highlight matching stats directly inside the card, and let you jump straight to live listings with <strong>Shop Market →</strong>.</li>
-            <li><strong>Read stats, gem levels &amp; drop sources:</strong> Gems show a clean spec box with their exact uncut gem level or Support tier, required character level, Spirit reservation or cost multiplier, weapon requirements, and tags. Granted skills clearly show whether they come from a Jewel, Unique item, base weapon, or Ascendancy, with <strong>Stats &amp; Effects</strong> above the <strong>Where to Find</strong> box.</li>
+            <li><strong>Read granted skills, defences, gem levels &amp; drop sources:</strong> Every Info result displays full left-side item artwork alongside base Armour/Evasion/ES/DPS/Spirit stats and a dedicated <strong>Grants Skill</strong> box whenever an armour, gloves, boots, amulet, or weapon grants inherent skills. Gems show exact uncut gem levels or Support tiers, required character levels, Spirit reservation, and tags, with <strong>Stats &amp; Effects</strong> cleanly above <strong>Where to Find</strong>.</li>
+            <li><strong>Instant Search &amp; Inspect History:</strong> Every database search and <kbd>Ctrl</kbd> + <kbd>W</kbd> item check is saved automatically and always reachable from both the <strong>Search</strong> home view and the dedicated <strong>History</strong> sub-tab.</li>
             <li><strong>Hardcore Waystones:</strong> When checking a Waystone, deadly and caution mods are flagged first. Click any modifier to customize its warning level, and use the generated stash regex to highlight safe maps.</li>
           </ol>
           <figure class="guide-figure">
             <div class="stage">
               <div class="stage-canvas">
-                <img data-shot="info-database.png" src="images/info-database.png" width="760" height="560" loading="lazy" alt="Exalted-UI Info Database search engine matching the keyword ring across Ingenuity with highlighted stats, match snippets, Where to Find drop details, and Shop Market button" />
+                <img data-shot="info-database.png" src="images/info-database.png" width="760" height="560" loading="lazy" alt="Exalted-UI Info Database showing The Coming Calamity with large left-side artwork, Armour and Evasion strip, Grants Skill box for all three Heralds, highlighted matching stat, Where to Find drop card, and History tab" />
               </div>
             </div>
-            <figcaption>Info search engine showing one-keyword discovery, highlighted matching stats, Where to Find drop details below, and one-click Shop Market handoff.</figcaption>
+            <figcaption>Info search engine showing large item artwork, base defences, Granted Skills on armours and weapons, Where to Find details below, and dedicated History tab.</figcaption>
           </figure>
         </section>
 
         <section class="guide-section" id="trade-chat">
           <div class="guide-head">
             <span class="guide-step">05</span>
-            <h2>Trade-only floating chat windows</h2>
+            <h2>Orange trade-only floating chat windows</h2>
           </div>
-          <p>Never miss a buyer whisper, seller reply, or party invite buried under global chat while mapping or leveling.</p>
+          <p>Never miss a buyer whisper, seller reply, party invite, or friend request buried under global chat while mapping or leveling.</p>
           <ol class="guide-steps">
-            <li><strong>Strict trade filtering:</strong> Exalted-UI watches your local <code>Client.txt</code> and surfaces only trade whispers and trade-partner party events—global, trade channel, local, and unrelated chatter are ignored.</li>
-            <li><strong>Independent per-player windows:</strong> Each buyer or seller opens in its own compact window showing online/AFK/hideout status, item &amp; price, stash tab location, formatted chat history, and one-click <strong>Invite</strong>, <strong>Wait</strong>, <strong>Trade</strong>, <strong>Thanks</strong>, and <strong>Kick</strong> buttons.</li>
-            <li><strong>Auto-minimize on send:</strong> Type a reply and press <kbd>Enter</kbd> or click <strong>Send</strong>—the message goes cleanly to in-game chat and the window automatically minimizes out of your way.</li>
-            <li><strong>Clear status pills (up to 24 active trades):</strong> Minimized trades stack cleanly across columns so you never lose older deals. <strong>Purple <code>PARTY</code></strong> pills alert you when a trade partner invites or adds you to a party, <strong>bright amber-gold</strong> pills flag unread replies, <strong>emerald <code>HO</code></strong> pills show when a buyer enters your hideout, and <strong>grayish offline</strong> pills include a direct <strong>×</strong> button to close them without reopening.</li>
+            <li><strong>Strict trade filtering:</strong> Exalted-UI watches your local <code>Client.txt</code> and surfaces only trade whispers plus party and friend events from active trade contacts—global, trade channel, local, and unrelated chatter are ignored.</li>
+            <li><strong>Starts open in warm Trade Orange:</strong> Every new trade (buying or selling) opens immediately in its own orange window showing online/AFK/hideout status, item &amp; price, stash tab location, formatted chat history, and one-click <strong>Invite</strong>, <strong>Wait</strong>, <strong>Trade</strong>, <strong>Thanks</strong>, and <strong>Kick</strong> buttons. Click <strong>−</strong> anytime to minimize it out of the way.</li>
+            <li><strong>Visible unread replies:</strong> When a player replies, a bright orange <strong><code>1 new</code></strong> badge appears in the open header (and glows bright orange with a counter on minimized pills) until you click or reply.</li>
+            <li><strong>Party &amp; Friend alerts inside chat + distinct pill colors (up to 24 trades):</strong> Party invites/requests appear as <strong>Purple</strong> banner cards in chat and turn minimized pills <strong>Purple <code>PARTY</code></strong>. Friend requests appear as <strong>Cyan</strong> banner cards in chat and turn minimized pills <strong>Cyan <code>FRIEND</code></strong>—clearly distinct from <strong>Bright Orange</strong> unread replies, <strong>Emerald <code>HO</code></strong> hideout arrivals, and <strong>Gray offline</strong> pills with a direct <strong>×</strong> close button.</li>
           </ol>
           <figure class="guide-figure">
             <div class="stage">
               <div class="stage-canvas stage-canvas--wide">
-                <img data-shot="trade-chat.png" src="images/trade-chat.png" width="760" height="420" loading="lazy" alt="Exalted-UI expanded trade chat window next to stacked minimized pills showing purple PARTY invite alert, grayish offline pill with direct close button, bright amber-gold unread reply, and emerald hideout badge" />
+                <img data-shot="trade-chat.png" src="images/trade-chat.png" width="760" height="420" loading="lazy" alt="Exalted-UI orange Trade Chat window showing unread badge, purple party invite banner, and cyan friend request banner alongside stacked minimized pills for Friend, Party, Online, Offline, Unread, and Hideout" />
               </div>
             </div>
-            <figcaption>Expanded trade window alongside all four stacked minimized pill states: Party alert, Offline with direct close, Unread reply, and In Hideout.</figcaption>
+            <figcaption>Open orange trade window with Party &amp; Friend banners alongside all six stacked minimized pill states.</figcaption>
           </figure>
         </section>
 
@@ -195,18 +208,26 @@
         <section class="guide-section" id="campaign-hud">
           <div class="guide-head">
             <span class="guide-step">07</span>
-            <h2>Campaign rewards, notes &amp; pinned HUD</h2>
+            <h2>Resizable Top Bar, campaign rewards &amp; notes</h2>
           </div>
           <div class="guide-grid-2">
+            <div class="guide-card">
+              <h3>Resizable Horizontal &amp; Vertical Top Bar</h3>
+              <p>Open <strong>Settings → Top Bar &amp; Tray</strong> to switch between a top <strong>Horizontal</strong> bar and a side <strong>Vertical</strong> dock, choose size presets (<strong>S / M / L / XL</strong> or fine <strong>− / +</strong> steps), apply quick presets (<strong>Minimal</strong>, <strong>Trader</strong>, <strong>Full Dock</strong>), or toggle individual buttons and live readouts. You can also drag the bar's grip to move it, drag its right or bottom edge to resize it live, and double-click the resize corner to reset.</p>
+            </div>
             <div class="guide-card">
               <h3>Campaign Rewards &amp; Desktop Notes</h3>
               <p>Open <strong>Campaign &amp; Notes</strong> for the complete Act 1–4 and Interludes permanent reward checklist (Passives, Spirit, Resistances, Life, and Charm Slot). Switch to <strong>My Notes</strong> and click <strong>Edit</strong> for a full desktop text editor—arrow keys, <kbd>Shift</kbd> + Arrows, <kbd>Ctrl</kbd> + <kbd>A/C/X/V/Z/Y</kbd>, mouse click &amp; drag selection, and live line/column indicator—saved directly to your drive.</p>
             </div>
-            <div class="guide-card">
-              <h3>Pinned Overlay HUD</h3>
-              <p>In <strong>Settings → General</strong>, toggle <strong>Floating Bar</strong>, <strong>XP</strong>, <strong>Runs</strong>, <strong>Notes</strong>, <strong>Rewards</strong>, or <strong>Trade Chat</strong>. Drag the HUD bar anywhere on screen, adjust its <strong>opacity slider</strong>, collapse expandable panels, or click the hide arrow to slide the bar up into a small corner chevron.</p>
-            </div>
           </div>
+          <figure class="guide-figure">
+            <div class="stage">
+              <div class="stage-canvas">
+                <img data-shot="topbar-settings.png" src="images/topbar-settings.png" width="760" height="560" loading="lazy" alt="Exalted-UI Settings Top Bar and Tray view showing Horizontal or Vertical layout, bar size presets, opacity slider, customizable buttons, and Show in taskbar always checkbox" />
+              </div>
+            </div>
+            <figcaption>Settings → Top Bar &amp; Tray: Horizontal/Vertical layout, size scaling, customizable buttons, presets, and Show in taskbar always.</figcaption>
+          </figure>
           <div class="guide-grid-2">
             <figure class="guide-figure">
               <div class="stage">
@@ -235,16 +256,15 @@
           <ol class="guide-steps">
             <li><strong>Rebind any shortcut live:</strong> Open <strong>Settings → General</strong>, click any keycap under <strong>Keyboard Shortcuts</strong>, and press your preferred key combination. Press <kbd>Backspace</kbd> to unbind or <strong>Reset Defaults</strong> to restore original keys. Changes apply immediately with no restart.</li>
             <li><strong>Compare gear against equipped items:</strong> Hover your currently equipped item in PoE2 and press <kbd>F10</kbd> (or <kbd>LB</kbd> + <kbd>Hold L3</kbd>) to save a snapshot for that slot. Hover any new drop, vendor item, or stash piece and press <kbd>F9</kbd> (or <kbd>Hold L3</kbd>) for a clear gain/loss stat breakdown.</li>
-            <li><strong>Taskbar or System Tray:</strong> Under <strong>Settings → General → Minimize</strong>, choose <strong>Taskbar</strong> (default) to keep Exalted-UI in the taskbar when hidden, or <strong>System Tray</strong> to hide it into the notification tray automatically.</li>
-            <li><strong>Silent verified updates:</strong> When a new release ships, Exalted-UI downloads and SHA-256 verifies it quietly in the background without interrupting gameplay. A small green <strong>Refresh</strong> icon appears in the top bar—click it whenever you are ready to restart and apply (toggleable in <strong>Settings → About</strong>).</li>
+            <li><strong>In-app Changelog &amp; silent verified updates:</strong> When a new release ships, Exalted-UI downloads and SHA-256 verifies it quietly in the background without interrupting gameplay, then displays a small green <strong>Refresh</strong> icon to restart whenever you're ready. Open <strong>Settings → About</strong> to toggle auto-updates or click <strong>Changelog</strong> to browse release notes right inside the app (or view the <a class="text-link" href="changelog.html">player-friendly web changelog</a>).</li>
           </ol>
           <figure class="guide-figure">
             <div class="stage">
               <div class="stage-canvas">
-                <img data-shot="settings.png" src="images/settings.png" width="760" height="560" loading="lazy" alt="Exalted-UI Settings General tab showing League, Theme, Currency, Minimize to Taskbar or System Tray, Pinned Widgets, and live-rebindable Keyboard Shortcuts" />
+                <img data-shot="settings.png" src="images/settings.png" width="760" height="560" loading="lazy" alt="Exalted-UI Settings General tab showing League, Theme, Currency, Minimize options, Pinned Widgets, and live-rebindable Keyboard Shortcuts" />
               </div>
             </div>
-            <figcaption>Settings → General: league, light/dark theme, taskbar vs. system tray minimizing, pinned widgets, and live shortcut rebinding.</figcaption>
+            <figcaption>Settings → General: league, light/dark theme, pinned widgets, and live shortcut rebinding.</figcaption>
           </figure>
         </section>
 
@@ -279,11 +299,12 @@
   <footer class="footer">
     <div class="wrap footer-inner">
       <div class="footer-meta">
-        <span>Exalted-UI 0.0.9 · MIT License</span>
+        <span>Exalted-UI 0.0.10 · MIT License</span>
         <span class="footer-legal">Path of Exile 2 is a registered trademark of Grinding Gear Games. Independent community tool.</span>
       </div>
       <div class="footer-links">
         <a href="index.html">Home</a>
+        <a href="changelog.html">Changelog</a>
         <a href="https://github.com/canarybuilds/Exalted-UI" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">Releases</a>
         <a href="https://github.com/canarybuilds/Exalted-UI/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
@@ -294,7 +315,9 @@
 
   <script>
     const root = document.documentElement;
-    const themeBtn = document.getElementById('themeToggle');
+    const themeBtns = [document.getElementById('themeToggle'), document.getElementById('mobileThemeToggle')].filter(Boolean);
+    const menuBtn = document.getElementById('mobileMenuBtn');
+    const drawer = document.getElementById('mobileDrawer');
     const shots = Array.from(document.querySelectorAll('img[data-shot]'));
 
     try {
@@ -304,19 +327,32 @@
 
     function syncTheme() {
       const isLight = root.getAttribute('data-theme') === 'light';
-      themeBtn.textContent = isLight ? 'Dark' : 'Light';
+      themeBtns.forEach(btn => { btn.textContent = isLight ? 'Dark' : 'Light'; });
       const prefix = isLight ? 'images/light/' : 'images/';
       shots.forEach(img => {
         img.src = prefix + img.dataset.shot;
       });
     }
 
-    themeBtn.addEventListener('click', () => {
+    themeBtns.forEach(btn => btn.addEventListener('click', () => {
       const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
       root.setAttribute('data-theme', next);
       try { localStorage.setItem('exalted-ui-theme', next); } catch (_) {}
       syncTheme();
-    });
+    }));
+
+    if (menuBtn && drawer) {
+      menuBtn.addEventListener('click', () => {
+        const open = drawer.classList.toggle('open');
+        menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        menuBtn.textContent = open ? 'Close' : 'Menu';
+      });
+      drawer.querySelectorAll('a').forEach(a => a.addEventListener('click', () => {
+        drawer.classList.remove('open');
+        menuBtn.setAttribute('aria-expanded', 'false');
+        menuBtn.textContent = 'Menu';
+      }));
+    }
 
     syncTheme();
   </script>

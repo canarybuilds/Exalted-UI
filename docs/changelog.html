@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=0.0.10-2" />
 </head>
 <body>
   <header class="topbar">
@@ -31,7 +31,7 @@
         <button class="mobile-menu-btn" id="mobileMenuBtn" type="button" aria-expanded="false" aria-controls="mobileDrawer">Menu</button>
       </div>
     </div>
-    <nav class="mobile-drawer" id="mobileDrawer" aria-label="Mobile navigation">
+    <nav class="mobile-drawer" id="mobileDrawer" aria-label="Mobile navigation" hidden>
       <a href="index.html">Home</a>
       <a href="tutorial.html">Tutorial</a>
       <a class="nav-active" href="changelog.html" aria-current="page">Changelog</a>
@@ -243,11 +243,13 @@
     if (menuBtn && drawer) {
       menuBtn.addEventListener('click', () => {
         const open = drawer.classList.toggle('open');
+        drawer.hidden = !open;
         menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
         menuBtn.textContent = open ? 'Close' : 'Menu';
       });
       drawer.querySelectorAll('a').forEach(a => a.addEventListener('click', () => {
         drawer.classList.remove('open');
+        drawer.hidden = true;
         menuBtn.setAttribute('aria-expanded', 'false');
         menuBtn.textContent = 'Menu';
       }));

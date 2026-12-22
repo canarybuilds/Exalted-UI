@@ -84,7 +84,7 @@ Whenever a change adds, updates, renames, or fixes any user-facing feature, UI l
    - Refresh matching **Dark & Light screenshots** under `docs/images/` and `docs/images/light/` whenever UI tabs, overlays, or trade windows visually change.
    - Keep `docs/index.html`, `docs/tutorial.html`, `docs/changelog.html`, `README.md`, and `CHANGELOG.md` strictly synchronized with the current `Cargo.toml` version (`APP_VERSION` — enforced automatically by `regression_guard_all_features_and_options_preserved`).
 3. **Mobile-First Website Hygiene:**
-   - Every page under `docs/` (`index.html`, `tutorial.html`, `changelog.html`) MUST stay cleanly usable on mobile viewports (`360px–430px`) with zero horizontal page overflow, responsive navigation, readable stacked tables/cards, and touch-friendly controls.
+   - Every page under `docs/` (`index.html`, `tutorial.html`, `changelog.html`) MUST stay cleanly usable on mobile viewports (`360px–430px`) with zero horizontal page overflow, unbroken sticky scrolling (never apply `overflow-x: clip` to `html` or `body` — keep it on `main` only), cache-busted `style.css?v=...` links whenever CSS changes, responsive navigation, readable stacked tables/cards, and touch-friendly controls.
 
 ## 4. Quality, Performance & Compliance Gates
 

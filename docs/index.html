@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=0.0.10-2" />
 </head>
 <body>
   <header class="topbar">
@@ -34,7 +34,7 @@
         <button class="mobile-menu-btn" id="mobileMenuBtn" type="button" aria-expanded="false" aria-controls="mobileDrawer">Menu</button>
       </div>
     </div>
-    <nav class="mobile-drawer" id="mobileDrawer" aria-label="Mobile navigation">
+    <nav class="mobile-drawer" id="mobileDrawer" aria-label="Mobile navigation" hidden>
       <a href="#screenshots">Preview</a>
       <a href="#capabilities">Capabilities</a>
       <a href="#shortcuts">Shortcuts</a>
@@ -165,16 +165,16 @@
             </tr>
           </thead>
           <tbody>
-            <tr><td>Price check hovered item</td><td data-label="Keyboard"><kbd>Ctrl</kbd> + <kbd>D</kbd></td><td data-label="Controller"><kbd>LB</kbd> + <kbd>D-Pad Up</kbd> or <kbd>RB</kbd> + <kbd>Hold L3</kbd></td></tr>
-            <tr><td>Open live market search</td><td data-label="Keyboard"><kbd>Ctrl</kbd> + <kbd>S</kbd></td><td data-label="Controller"><kbd>LB</kbd> + <kbd>D-Pad Down</kbd></td></tr>
-            <tr><td>Item database and Waystone info</td><td data-label="Keyboard"><kbd>Ctrl</kbd> + <kbd>W</kbd></td><td data-label="Controller"><kbd>LB</kbd> + <kbd>D-Pad Right</kbd></td></tr>
-            <tr><td>Toggle main window</td><td data-label="Keyboard"><kbd>Shift</kbd> + <kbd>Space</kbd></td><td data-label="Controller"><kbd>LB</kbd> + <kbd>Start</kbd></td></tr>
-            <tr><td>Compare or evaluate item</td><td data-label="Keyboard"><kbd>F9</kbd></td><td data-label="Controller"><kbd>Hold L3</kbd></td></tr>
-            <tr><td>Save equipped gear snapshot</td><td data-label="Keyboard"><kbd>F10</kbd></td><td data-label="Controller"><kbd>LB</kbd> + <kbd>Hold L3</kbd></td></tr>
-            <tr><td>Start or pause dungeon run timer</td><td data-label="Keyboard"><kbd>F7</kbd></td><td data-label="Controller"><kbd>LB</kbd> + <kbd>D-Pad Left</kbd></td></tr>
-            <tr><td>End and save dungeon run</td><td data-label="Keyboard"><kbd>F8</kbd></td><td data-label="Controller"><kbd>LB</kbd> + <kbd>Select</kbd></td></tr>
-            <tr><td>Scroll stash tabs</td><td data-label="Keyboard"><kbd>Ctrl</kbd> + <kbd>Wheel</kbd></td><td data-label="Controller"><span class="muted">Keyboard only</span></td></tr>
-            <tr><td>Dismiss hover card</td><td data-label="Keyboard"><kbd>Esc</kbd></td><td data-label="Controller"><kbd>B</kbd> / <kbd>Circle</kbd></td></tr>
+            <tr><td>Price check hovered item</td><td data-label="Keyboard"><span class="key-combo"><kbd>Ctrl</kbd> + <kbd>D</kbd></span></td><td data-label="Controller"><span class="key-combo"><kbd>LB</kbd> + <kbd>D-Pad Up</kbd> or <kbd>RB</kbd> + <kbd>Hold L3</kbd></span></td></tr>
+            <tr><td>Open live market search</td><td data-label="Keyboard"><span class="key-combo"><kbd>Ctrl</kbd> + <kbd>S</kbd></span></td><td data-label="Controller"><span class="key-combo"><kbd>LB</kbd> + <kbd>D-Pad Down</kbd></span></td></tr>
+            <tr><td>Item database and Waystone info</td><td data-label="Keyboard"><span class="key-combo"><kbd>Ctrl</kbd> + <kbd>W</kbd></span></td><td data-label="Controller"><span class="key-combo"><kbd>LB</kbd> + <kbd>D-Pad Right</kbd></span></td></tr>
+            <tr><td>Toggle main window</td><td data-label="Keyboard"><span class="key-combo"><kbd>Shift</kbd> + <kbd>Space</kbd></span></td><td data-label="Controller"><span class="key-combo"><kbd>LB</kbd> + <kbd>Start</kbd></span></td></tr>
+            <tr><td>Compare or evaluate item</td><td data-label="Keyboard"><span class="key-combo"><kbd>F9</kbd></span></td><td data-label="Controller"><span class="key-combo"><kbd>Hold L3</kbd></span></td></tr>
+            <tr><td>Save equipped gear snapshot</td><td data-label="Keyboard"><span class="key-combo"><kbd>F10</kbd></span></td><td data-label="Controller"><span class="key-combo"><kbd>LB</kbd> + <kbd>Hold L3</kbd></span></td></tr>
+            <tr><td>Start or pause dungeon run timer</td><td data-label="Keyboard"><span class="key-combo"><kbd>F7</kbd></span></td><td data-label="Controller"><span class="key-combo"><kbd>LB</kbd> + <kbd>D-Pad Left</kbd></span></td></tr>
+            <tr><td>End and save dungeon run</td><td data-label="Keyboard"><span class="key-combo"><kbd>F8</kbd></span></td><td data-label="Controller"><span class="key-combo"><kbd>LB</kbd> + <kbd>Select</kbd></span></td></tr>
+            <tr><td>Scroll stash tabs</td><td data-label="Keyboard"><span class="key-combo"><kbd>Ctrl</kbd> + <kbd>Wheel</kbd></span></td><td data-label="Controller"><span class="key-combo"><span class="muted">Keyboard only</span></span></td></tr>
+            <tr><td>Dismiss hover card</td><td data-label="Keyboard"><span class="key-combo"><kbd>Esc</kbd></span></td><td data-label="Controller"><span class="key-combo"><kbd>B</kbd> / <kbd>Circle</kbd></span></td></tr>
           </tbody>
         </table>
       </div>
@@ -288,11 +288,13 @@ cd Exalted-UI &amp;&amp; cargo build --release
     if (menuBtn && drawer) {
       menuBtn.addEventListener('click', () => {
         const open = drawer.classList.toggle('open');
+        drawer.hidden = !open;
         menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
         menuBtn.textContent = open ? 'Close' : 'Menu';
       });
       drawer.querySelectorAll('a').forEach(a => a.addEventListener('click', () => {
         drawer.classList.remove('open');
+        drawer.hidden = true;
         menuBtn.setAttribute('aria-expanded', 'false');
         menuBtn.textContent = 'Menu';
       }));

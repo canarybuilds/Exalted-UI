@@ -127,10 +127,14 @@ impl IncrementalLogReader {
                 .map(|l| l.trim_end_matches('\r'))
                 .filter(|l| {
                     l.contains("] @")
+                        || l.contains("] %")
                         || l.contains("] : Failed to send whisper")
                         || l.contains("] : Trade accepted.")
+                        || l.contains("] : Trade cancelled.")
+                        || l.contains(" is not online.")
                         || l.contains(" has joined the area.")
                         || l.contains(" has left the area.")
+                        || l.contains(" party.")
                 })
                 .map(|l| l.to_string())
                 .collect();

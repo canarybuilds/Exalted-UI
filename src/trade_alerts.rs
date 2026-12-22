@@ -44,7 +44,38 @@ const MINI_PILL_MIN_W: i32 = 122;
 const MINI_PILL_MAX_W: i32 = 238;
 const MINI_PILL_H: i32 = 28;
 const MINI_STACK_GAP: i32 = 8;
-const MAX_ACTIVE_DEALS: usize = 8;
+const MAX_ACTIVE_DEALS: usize = 24;
+
+/// Compute neatly stacked bottom-right coordinates for minimized pills, automatically wrapping
+/// into a second/third column to the left if there are more pills than fit vertically!
+fn compute_minimized_stack_pos(
+    anchor: Option<GameWindowInfo>,
+    sw: i32,
+    sh: i32,
+    w: i32,
+    h: i32,
+    min_stack_idx: usize,
+) -> (i32, i32) {
+    let (left_bound, top_bound, right_edge, bottom_edge) = if let Some(a) = anchor {
+        (
+            a.x as i32 + 8,
+            a.y as i32 + 64,
+            a.x as i32 + a.width as i32 - 18,
+            a.y as i32 + a.height as i32 - 18,
+        )
+    } else {
+        (8, 64, sw - 20, sh - 20)
+    };
+    let step_y = MINI_PILL_H + MINI_STACK_GAP;
+    let avail_h = (bottom_edge - top_bound).max(step_y * 6);
+    let max_per_col = (avail_h / step_y).max(6) as usize;
+    let col = (min_stack_idx / max_per_col) as i32;
+    let row = (min_stack_idx % max_per_col) as i32;
+    let col_stride = MINI_PILL_MAX_W + 10;
+    let x = (right_edge - w - col * col_stride).max(left_bound);
+    let y = (bottom_edge - h - row * step_y).max(top_bound);
+    (x, y)
+}
 const MAX_DORMANT_DEALS: usize = 16;
 const MAX_MESSAGES_PER_DEAL: usize = 100;
 const CHAT_SECTION_HEADER_H: f64 = 19.0;
@@ -87,6 +118,7 @@ pub enum TradeDirection {
 pub enum DealStatus {
     Pending,
     Invited,
+    PartyInvite,
     Arrived,
     Traded,
     Left,
@@ -241,7 +273,7 @@ impl TradeDeal {
             self.messages.drain(0..overflow);
         }
         self.last_activity = now;
-        if count_unread && kind == MessageKind::Incoming {
+        if count_unread && matches!(kind, MessageKind::Incoming | MessageKind::System) {
             self.unread_count = self.unread_count.saturating_add(1);
         }
     }
@@ -284,6 +316,13 @@ pub enum TradeLogEvent {
         message: String,
         timestamp: Option<String>,
     },
+    /// Trade contact invited you to party, joined party, or spoke in party chat (only matched for active/recent trade contacts!).
+    PartyNotification {
+        player: String,
+        message: String,
+        is_chat_message: bool,
+        timestamp: Option<String>,
+    },
     PlayerJoinedArea {
         player: String,
         timestamp: Option<String>,
@@ -293,6 +332,9 @@ pub enum TradeLogEvent {
         timestamp: Option<String>,
     },
     TradeAccepted {
+        timestamp: Option<String>,
+    },
+    TradeCancelled {
         timestamp: Option<String>,
     },
     WhisperFailed {
@@ -370,6 +412,21 @@ impl TradeDealBook {
         self.dormant_deals.push(deal);
     }
 
+    fn evict_one_for_capacity(&mut self) {
+        if self.deals.len() < MAX_ACTIVE_DEALS {
+            return;
+        }
+        // Prefer evicting the oldest Offline or Traded deal before touching active Online chats!
+        let evict_idx = self
+            .deals
+            .iter()
+            .position(|d| d.presence == PlayerPresence::Offline && d.unread_count == 0)
+            .or_else(|| self.deals.iter().position(|d| d.status == DealStatus::Traded))
+            .unwrap_or(0);
+        let evicted = self.deals.remove(evict_idx);
+        self.store_dormant(evicted);
+    }
+
     fn wake_dormant_for_player(&mut self, player: &str, open_minimized: bool) -> Option<usize> {
         let pos = self
             .dormant_deals
@@ -379,10 +436,7 @@ impl TradeDealBook {
         deal.id = self.alloc_id();
         deal.unread_count = 0;
         deal.minimized = open_minimized;
-        if self.deals.len() >= MAX_ACTIVE_DEALS {
-            let evicted = self.deals.remove(0);
-            self.store_dormant(evicted);
-        }
+        self.evict_one_for_capacity();
         self.deals.push(deal);
         Some(self.deals.len() - 1)
     }
@@ -450,7 +504,8 @@ impl TradeDealBook {
             if matches!(deal.status, DealStatus::Traded | DealStatus::Left) {
                 deal.status = DealStatus::Pending;
             }
-            deal.minimized = false;
+            // Sending an outgoing whisper auto-minimizes the window cleanly into the corner stack!
+            deal.minimized = direct.direction == TradeDirection::Buying;
             deal.unread_count = 0;
             deal.push_message(msg_kind, initial_line, None, false);
             self.last_active_id = Some(deal.id);
@@ -458,6 +513,7 @@ impl TradeDealBook {
         }
 
         let id = self.alloc_id();
+        let auto_min = direct.direction == TradeDirection::Buying;
         let mut deal = TradeDeal {
             id,
             direction: direct.direction,
@@ -468,17 +524,14 @@ impl TradeDealBook {
             stash_pos,
             status: DealStatus::Pending,
             presence: direct.presence,
-            minimized: false,
+            minimized: auto_min,
             created_at: now,
             last_activity: now,
             unread_count: 0,
             messages: Vec::new(),
         };
         deal.push_message(msg_kind, initial_line, None, false);
-        if self.deals.len() >= MAX_ACTIVE_DEALS {
-            let evicted = self.deals.remove(0);
-            self.store_dormant(evicted);
-        }
+        self.evict_one_for_capacity();
         self.deals.push(deal);
         self.last_active_id = Some(id);
         true
@@ -511,10 +564,10 @@ impl TradeDealBook {
                 } else {
                     MessageKind::Incoming
                 };
-                // If another deal is already open/stacked, incoming whispers spawn neatly as a
-                // minimized stacked pill with an unread badge so combat stays unobstructed!
-                let spawn_minimized =
-                    direction == TradeDirection::Selling && !self.deals.is_empty();
+                // Outgoing buy whispers auto-minimize cleanly so combat stays unobstructed;
+                // incoming sell whispers also spawn minimized when another deal is already active.
+                let spawn_minimized = direction == TradeDirection::Buying
+                    || (direction == TradeDirection::Selling && !self.deals.is_empty());
 
                 let existing_pos = self
                     .deals
@@ -524,6 +577,10 @@ impl TradeDealBook {
 
                 if let Some(pos) = existing_pos {
                     let deal = &mut self.deals[pos];
+                    if direction == TradeDirection::Buying {
+                        deal.minimized = true;
+                        deal.unread_count = 0;
+                    }
                     let count_unread = msg_kind == MessageKind::Incoming && deal.minimized;
                     deal.direction = direction;
                     deal.item_name = item_name;
@@ -572,10 +629,7 @@ impl TradeDealBook {
                     messages: Vec::new(),
                 };
                 deal.push_message(msg_kind, raw_message, timestamp, false);
-                if self.deals.len() >= MAX_ACTIVE_DEALS {
-                    let evicted = self.deals.remove(0);
-                    self.store_dormant(evicted);
-                }
+                self.evict_one_for_capacity();
                 self.deals.push(deal);
                 if !spawn_minimized {
                     self.last_active_id = Some(id);
@@ -609,8 +663,42 @@ impl TradeDealBook {
                 if !from_me {
                     deal.presence = PlayerPresence::Online;
                 } else {
+                    deal.minimized = true;
+                    deal.unread_count = 0;
                     self.last_active_id = Some(deal.id);
                 }
+                deal.push_message(kind, message, timestamp, count_unread);
+                true
+            }
+            TradeLogEvent::PartyNotification {
+                player,
+                message,
+                is_chat_message,
+                timestamp,
+            } => {
+                // STRICT TRADE-ONLY RULE: only trigger for players who already have an active or recent trade deal!
+                let wake_minimized = !self.deals.is_empty();
+                let pos = match self
+                    .deals
+                    .iter()
+                    .rposition(|d| d.player.eq_ignore_ascii_case(&player))
+                    .or_else(|| self.wake_dormant_for_player(&player, wake_minimized))
+                {
+                    Some(p) => p,
+                    None => return false,
+                };
+                let deal = &mut self.deals[pos];
+                deal.presence = PlayerPresence::Online;
+                if !matches!(deal.status, DealStatus::Arrived | DealStatus::Traded) {
+                    deal.status = DealStatus::PartyInvite;
+                }
+                deal.last_activity = now;
+                let count_unread = deal.minimized;
+                let kind = if is_chat_message {
+                    MessageKind::Incoming
+                } else {
+                    MessageKind::System
+                };
                 deal.push_message(kind, message, timestamp, count_unread);
                 true
             }
@@ -638,7 +726,10 @@ impl TradeDealBook {
                 let mut changed = false;
                 for deal in &mut self.deals {
                     if deal.player.eq_ignore_ascii_case(&player)
-                        && matches!(deal.status, DealStatus::Arrived | DealStatus::Invited)
+                        && matches!(
+                            deal.status,
+                            DealStatus::Arrived | DealStatus::Invited | DealStatus::PartyInvite
+                        )
                     {
                         deal.status = DealStatus::Left;
                         deal.last_activity = now;
@@ -676,6 +767,28 @@ impl TradeDealBook {
                         );
                         return true;
                     }
+                }
+                false
+            }
+            TradeLogEvent::TradeCancelled { timestamp } => {
+                let target = self
+                    .deals
+                    .iter()
+                    .rposition(|d| matches!(d.status, DealStatus::Arrived | DealStatus::PartyInvite))
+                    .or_else(|| {
+                        self.last_active_id
+                            .and_then(|lid| self.deals.iter().position(|d| d.id == lid))
+                    });
+                if let Some(pos) = target {
+                    let deal = &mut self.deals[pos];
+                    deal.last_activity = now;
+                    deal.push_message(
+                        MessageKind::System,
+                        "Trade cancelled".to_string(),
+                        timestamp,
+                        false,
+                    );
+                    return true;
                 }
                 false
             }
@@ -717,6 +830,9 @@ impl TradeDealBook {
     pub fn record_local_reply_for(&mut self, id: u64, text: String) {
         if let Some(d) = self.deal_by_id_mut(id) {
             d.push_message(MessageKind::Outgoing, text, None, false);
+            // Automatically minimize the chat window after sending a message!
+            d.minimized = true;
+            d.unread_count = 0;
             self.last_active_id = Some(id);
         }
     }
@@ -866,11 +982,14 @@ pub fn parse_trade_log_line(line: &str) -> Option<TradeLogEvent> {
         return None;
     }
 
-    // 1) Area join / leave / trade accepted / whisper error notifications start with `: `
+    // 1) Area join / leave / trade accepted / party / whisper error notifications start with `: `
     if let Some(sys_msg) = payload.strip_prefix(": ") {
         let s = sys_msg.trim();
         if s.eq_ignore_ascii_case("Trade accepted.") {
             return Some(TradeLogEvent::TradeAccepted { timestamp });
+        }
+        if s.eq_ignore_ascii_case("Trade cancelled.") {
+            return Some(TradeLogEvent::TradeCancelled { timestamp });
         }
         if let Some(rest) = s.strip_prefix("Failed to send whisper to ") {
             if let Some((who, reason)) = rest.split_once(" because: ") {
@@ -886,6 +1005,8 @@ pub fn parse_trade_log_line(line: &str) -> Option<TradeLogEvent> {
             }
         }
         if s.eq_ignore_ascii_case("That player is not online.")
+            || s.eq_ignore_ascii_case("That character is not online.")
+            || s.eq_ignore_ascii_case("The specified character is not online.")
             || s.starts_with("This player is AFK")
             || s.starts_with("This player is in DND")
         {
@@ -894,6 +1015,60 @@ pub fn parse_trade_log_line(line: &str) -> Option<TradeLogEvent> {
                 reason: s.to_string(),
                 timestamp,
             });
+        }
+        // Real PoE2 offline line: `: <PlayerName> is not online.`
+        if let Some(name) = s.strip_suffix(" is not online.") {
+            let player = name.trim();
+            if !player.is_empty() && !player.contains(' ') {
+                return Some(TradeLogEvent::WhisperFailed {
+                    player: Some(player.to_string()),
+                    reason: format!("{player} is not online."),
+                    timestamp,
+                });
+            }
+        }
+        // Party invite / party join system notifications (if emitted by client)
+        for suffix in [
+            " has invited you to a party.",
+            " has invited you to join their party.",
+            " invited you to a party.",
+        ] {
+            if let Some(name) = s.strip_suffix(suffix) {
+                let player = name.trim();
+                if !player.is_empty() && !player.contains(' ') {
+                    return Some(TradeLogEvent::PartyNotification {
+                        player: player.to_string(),
+                        message: format!("{player} invited you to a party!"),
+                        is_chat_message: false,
+                        timestamp,
+                    });
+                }
+            }
+        }
+        if let Some(name) = s.strip_suffix(" has joined the party.") {
+            let player = name.trim();
+            if !player.is_empty() && !player.contains(' ') {
+                return Some(TradeLogEvent::PartyNotification {
+                    player: player.to_string(),
+                    message: format!("{player} joined the party"),
+                    is_chat_message: false,
+                    timestamp,
+                });
+            }
+        }
+        if let Some(rest) = s
+            .strip_prefix("You have joined ")
+            .and_then(|r| r.strip_suffix("'s party."))
+        {
+            let player = rest.trim();
+            if !player.is_empty() && !player.contains(' ') {
+                return Some(TradeLogEvent::PartyNotification {
+                    player: player.to_string(),
+                    message: format!("Joined {player}'s party"),
+                    is_chat_message: false,
+                    timestamp,
+                });
+            }
         }
         if let Some(name) = s.strip_suffix(" has joined the area.") {
             let player = name.trim();
@@ -916,7 +1091,28 @@ pub fn parse_trade_log_line(line: &str) -> Option<TradeLogEvent> {
         return None;
     }
 
-    // 2) Explicitly ignore Global (#), Trade channel ($), Party (%), Guild (&), and local chat!
+    // 2) Party chat (`%Player: msg`) — ONLY attached in `TradeDealBook::apply_event` if `Player`
+    //    already has an active or recent trade deal (unrelated party chatter is strictly ignored!).
+    if let Some(rest) = payload.strip_prefix('%') {
+        let colon_idx = rest.find(": ")?;
+        let raw_sender = rest[..colon_idx].trim();
+        let message = rest[colon_idx + 2..].trim();
+        if raw_sender.is_empty() || message.is_empty() {
+            return None;
+        }
+        let (_guild, player) = split_guild_and_player(raw_sender);
+        if player.is_empty() {
+            return None;
+        }
+        return Some(TradeLogEvent::PartyNotification {
+            player,
+            message: format!("[Party] {message}"),
+            is_chat_message: true,
+            timestamp,
+        });
+    }
+
+    // 3) Explicitly ignore Global (#), Trade channel ($), Guild (&), and local chat!
     if !payload.starts_with('@') {
         return None;
     }
@@ -1648,18 +1844,8 @@ impl TradeOverlayRuntime {
                     my.clamp(8, (sh - h - 8).max(8)),
                 );
             }
-            // Stack independent minimized pills neatly vertically from bottom-right with clean 8px margin!
-            let stack_offset = (min_stack_idx as i32) * (MINI_PILL_H + MINI_STACK_GAP);
-            if let Some(a) = self.anchor {
-                let x = (a.x as i32 + a.width as i32 - w - 18).max(a.x as i32 + 8);
-                let y = (a.y as i32 + a.height as i32 - h - 18 - stack_offset)
-                    .max(a.y as i32 + 8);
-                return (x, y);
-            }
-            return (
-                (sw - w - 20).max(8),
-                (sh - h - 20 - stack_offset).max(8),
-            );
+            // Stack independent minimized pills cleanly from bottom-right, auto-wrapping columns!
+            return compute_minimized_stack_pos(self.anchor, sw, sh, w, h, min_stack_idx);
         }
         if let Some((cx, cy)) = dw.custom_pos {
             return (
@@ -2006,6 +2192,18 @@ impl TradeOverlayRuntime {
             return;
         };
         if is_min {
+            let clicked_dismiss = self.windows.get(&deal_id).is_some_and(|dw| {
+                dw.hitboxes
+                    .iter()
+                    .rev()
+                    .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
+                    .is_some_and(|h| matches!(h.action, TradeButtonAction::DismissDeal))
+            });
+            if clicked_dismiss {
+                self.book.dismiss_by_id(deal_id);
+                self.sync_and_redraw_all();
+                return;
+            }
             if let Some(dw) = self.windows.get_mut(&deal_id) {
                 dw.min_drag = Some((root_x, root_y, dw.win_x, dw.win_y, false));
             }
@@ -2597,6 +2795,7 @@ fn measure_chat_layout(cr: &CairoCtx, deal: &TradeDeal, chat_w: f64) -> (f64, f6
 
 fn measure_minimized_pill_width(deal: &TradeDeal) -> i32 {
     let arrived = deal.status == DealStatus::Arrived;
+    let party_inv = deal.status == DealStatus::PartyInvite;
     let name_w = ImageSurface::create(Format::ARgb32, 1, 1)
         .ok()
         .and_then(|s| CairoCtx::new(&s).ok())
@@ -2610,13 +2809,15 @@ fn measure_minimized_pill_width(deal: &TradeDeal) -> i32 {
 
     let right_extra = if arrived {
         30.0
+    } else if party_inv {
+        44.0
     } else if deal.unread_count > 0 {
         26.0
     } else {
         match deal.presence {
             PlayerPresence::Online => 28.0,
             PlayerPresence::Afk => 32.0,
-            PlayerPresence::Offline => 28.0,
+            PlayerPresence::Offline => 49.0, // `[Off]` badge + direct `×` close button
         }
     };
     // 6px left pad + 18px [B]/[S] badge + 14px presence dot area + player name + gap + right status badge + 10px pad
@@ -2672,18 +2873,59 @@ fn render_trade_surface(
     if deal.minimized {
         let unread = deal.unread_count;
         let arrived = deal.status == DealStatus::Arrived;
+        let party_inv = deal.status == DealStatus::PartyInvite;
+        let offline = deal.presence == PlayerPresence::Offline;
         let is_hov = hover.0 >= 0.0
             && hover.0 <= width as f64
             && hover.1 >= 0.0
             && hover.1 <= height as f64;
         let (fill, border, txt_col) = if arrived {
             (pal.good_soft, pal.good, pal.good)
+        } else if party_inv {
+            // Vivid violet-purple notification when trade partner invites/joins party!
+            if pal.is_dark() {
+                (
+                    if is_hov { (0.31, 0.19, 0.52) } else { (0.24, 0.14, 0.42) },
+                    (0.76, 0.56, 1.00),
+                    (0.98, 0.96, 1.00),
+                )
+            } else {
+                (
+                    if is_hov { (0.89, 0.84, 1.00) } else { (0.94, 0.90, 1.00) },
+                    (0.49, 0.25, 0.86),
+                    (0.18, 0.08, 0.36),
+                )
+            }
         } else if unread > 0 {
-            (
-                if pal.is_dark() { pal.surface } else { pal.accent_soft },
-                pal.accent_strong,
-                pal.ink,
-            )
+            // High-visibility luminous amber-gold unread reply alert (impossible to miss in combat!)
+            if pal.is_dark() {
+                (
+                    if is_hov { (0.42, 0.27, 0.05) } else { (0.34, 0.21, 0.04) },
+                    (0.99, 0.76, 0.22),
+                    (1.00, 0.97, 0.88),
+                )
+            } else {
+                (
+                    if is_hov { (1.00, 0.90, 0.64) } else { (1.00, 0.94, 0.76) },
+                    (0.86, 0.54, 0.04),
+                    (0.20, 0.12, 0.01),
+                )
+            }
+        } else if offline {
+            // Clearly muted grayish appearance when the player is offline
+            if pal.is_dark() {
+                (
+                    if is_hov { (0.20, 0.205, 0.22) } else { (0.145, 0.15, 0.16) },
+                    (0.35, 0.37, 0.40),
+                    (0.58, 0.60, 0.64),
+                )
+            } else {
+                (
+                    if is_hov { (0.84, 0.85, 0.88) } else { (0.89, 0.90, 0.92) },
+                    (0.68, 0.70, 0.74),
+                    (0.45, 0.47, 0.51),
+                )
+            }
         } else if is_hov {
             (pal.hover, pal.line_hover, pal.ink)
         } else {
@@ -2691,20 +2933,51 @@ fn render_trade_surface(
         };
         let r = 3.0;
         rounded_rect(&cr, 1.0, 1.0, width as f64 - 2.0, height as f64 - 2.0, r);
-        cr.set_source_rgba(fill.0, fill.1, fill.2, opacity.clamp(0.93, 0.99));
+        cr.set_source_rgba(fill.0, fill.1, fill.2, opacity.clamp(0.94, 0.99));
         cr.fill_preserve()?;
-        cr.set_source_rgba(border.0, border.1, border.2, 0.96);
-        cr.set_line_width(if arrived || unread > 0 { 1.35 } else { 1.1 });
+        cr.set_source_rgba(border.0, border.1, border.2, 0.98);
+        cr.set_line_width(if arrived || party_inv || unread > 0 { 1.75 } else { 1.1 });
         cr.stroke()?;
 
-        // Compact `B` (Buy) / `S` (Sell) badge
-        let (badge_lbl, badge_bg, badge_bd, badge_txt) = match deal.direction {
-            TradeDirection::Buying => ("B", pal.accent_soft, pal.accent_line, pal.accent_strong),
-            TradeDirection::Selling => ("S", pal.warn_soft, pal.warn_line, pal.warn),
-        };
+        // Bold left glow bar on party invites & unread replies so they catch peripheral vision immediately!
+        if (party_inv || unread > 0) && !arrived {
+            let bar_col = if party_inv {
+                if pal.is_dark() {
+                    (0.80, 0.60, 1.00)
+                } else {
+                    (0.50, 0.24, 0.88)
+                }
+            } else if pal.is_dark() {
+                (1.00, 0.78, 0.24)
+            } else {
+                (0.90, 0.55, 0.04)
+            };
+            cr.rectangle(1.5, 2.5, 3.0, height as f64 - 5.0);
+            cr.set_source_rgba(bar_col.0, bar_col.1, bar_col.2, 1.0);
+            cr.fill()?;
+        }
+
+        // Compact `B` (Buy) / `S` (Sell) badge (muted grayish when offline)
+        let (badge_lbl, badge_bg, badge_bd, badge_txt) =
+            if offline && unread == 0 && !arrived && !party_inv {
+                let lbl = match deal.direction {
+                    TradeDirection::Buying => "B",
+                    TradeDirection::Selling => "S",
+                };
+                if pal.is_dark() {
+                    (lbl, (0.22, 0.23, 0.25), (0.38, 0.40, 0.44), (0.62, 0.64, 0.68))
+                } else {
+                    (lbl, (0.82, 0.83, 0.86), (0.66, 0.68, 0.72), (0.44, 0.46, 0.50))
+                }
+            } else {
+                match deal.direction {
+                    TradeDirection::Buying => ("B", pal.accent_soft, pal.accent_line, pal.accent_strong),
+                    TradeDirection::Selling => ("S", pal.warn_soft, pal.warn_line, pal.warn),
+                }
+            };
         let badge_w = 18.0;
         let badge_h = 17.0;
-        let badge_x = 6.0;
+        let badge_x = if (party_inv || unread > 0) && !arrived { 7.5 } else { 6.0 };
         let badge_y = (height as f64 - badge_h) / 2.0;
         draw_pill_fixed(
             &cr,
@@ -2719,8 +2992,18 @@ fn render_trade_surface(
             "Cantarell Bold 7.8",
         )?;
 
-        // Right compact status badge: HO / Unread Count / Presence (`On`, `AFK`, `Off`)
-        let mut right_used = 7.0;
+        // Base hitbox: clicking anywhere else on the pill expands the chat window.
+        // Specific buttons (like offline `×` close) are pushed after so reverse lookup hits them first!
+        hits.push(HitRect {
+            x: 0.0,
+            y: 0.0,
+            w: width as f64,
+            h: height as f64,
+            action: TradeButtonAction::ToggleMinimize,
+        });
+
+        // Right compact status badge: HO / Unread Count / Presence (`On`, `AFK`, `Off` + direct `×` close)
+        let mut right_used = 6.0;
         if arrived {
             let sw = 24.0;
             let sh = 16.0;
@@ -2737,10 +3020,36 @@ fn render_trade_surface(
                 "Cantarell Bold 7.0",
             )?;
             right_used += sw + 6.0;
+        } else if party_inv {
+            let sw = 38.0;
+            let sh = 17.0;
+            let (pbg, pbd, ptxt) = if pal.is_dark() {
+                ((0.68, 0.44, 0.98), (0.86, 0.72, 1.00), (0.09, 0.04, 0.16))
+            } else {
+                ((0.48, 0.24, 0.85), (0.38, 0.16, 0.74), (1.00, 1.00, 1.00))
+            };
+            draw_pill_fixed(
+                &cr,
+                width as f64 - right_used - sw,
+                (height as f64 - sh) / 2.0,
+                sw,
+                sh,
+                "PARTY",
+                pbg,
+                pbd,
+                ptxt,
+                "Cantarell Bold 6.8",
+            )?;
+            right_used += sw + 6.0;
         } else if unread > 0 {
             let ulbl = format!("{unread}");
-            let sw = measure_pill_width(&cr, &ulbl, "JetBrains Mono Bold 7.2").max(18.0);
-            let sh = 16.0;
+            let sw = measure_pill_width(&cr, &ulbl, "JetBrains Mono Bold 7.4").max(20.0);
+            let sh = 17.0;
+            let (ubg, ubd, utxt) = if pal.is_dark() {
+                ((0.97, 0.70, 0.14), (1.00, 0.86, 0.44), (0.09, 0.06, 0.01))
+            } else {
+                ((0.88, 0.52, 0.04), (0.76, 0.44, 0.02), (1.00, 1.00, 1.00))
+            };
             draw_pill_fixed(
                 &cr,
                 width as f64 - right_used - sw,
@@ -2748,17 +3057,61 @@ fn render_trade_surface(
                 sw,
                 sh,
                 &ulbl,
-                pal.accent_soft,
-                pal.accent_line,
-                pal.accent_strong,
-                "JetBrains Mono Bold 7.2",
+                ubg,
+                ubd,
+                utxt,
+                "JetBrains Mono Bold 7.4",
             )?;
             right_used += sw + 6.0;
         } else {
+            if offline {
+                // Direct `×` close button on offline minimized pill (dismisses without opening!)
+                let cw_btn = 17.0;
+                let ch_btn = 17.0;
+                let cx = width as f64 - right_used - cw_btn;
+                let cy = (height as f64 - ch_btn) / 2.0;
+                let close_hov = hover.0 >= cx
+                    && hover.0 <= cx + cw_btn
+                    && hover.1 >= cy
+                    && hover.1 <= cy + ch_btn;
+                let (cbg, cbd, ctxt) = if close_hov {
+                    (pal.bad_soft, pal.bad_line, pal.bad)
+                } else if pal.is_dark() {
+                    ((0.22, 0.23, 0.25), (0.38, 0.40, 0.44), (0.70, 0.72, 0.76))
+                } else {
+                    ((0.82, 0.83, 0.86), (0.66, 0.68, 0.72), (0.38, 0.40, 0.44))
+                };
+                draw_pill_fixed(
+                    &cr,
+                    cx,
+                    cy,
+                    cw_btn,
+                    ch_btn,
+                    "×",
+                    cbg,
+                    cbd,
+                    ctxt,
+                    "Cantarell Bold 8.4",
+                )?;
+                hits.push(HitRect {
+                    x: cx - 1.0,
+                    y: 0.0,
+                    w: cw_btn + right_used + 1.0,
+                    h: height as f64,
+                    action: TradeButtonAction::DismissDeal,
+                });
+                right_used += cw_btn + 4.0;
+            }
             let (plbl, pbg, pbd, ptxt) = match deal.presence {
                 PlayerPresence::Online => ("On", pal.good_soft, pal.good_line, pal.good),
                 PlayerPresence::Afk => ("AFK", pal.warn_soft, pal.warn_line, pal.warn),
-                PlayerPresence::Offline => ("Off", pal.bad_soft, pal.bad_line, pal.bad),
+                PlayerPresence::Offline => {
+                    if pal.is_dark() {
+                        ("Off", (0.22, 0.23, 0.25), (0.38, 0.40, 0.44), (0.62, 0.64, 0.68))
+                    } else {
+                        ("Off", (0.82, 0.83, 0.86), (0.66, 0.68, 0.72), (0.42, 0.44, 0.48))
+                    }
+                }
             };
             let sw = measure_pill_width(&cr, plbl, "Cantarell Bold 6.9").max(22.0);
             let sh = 16.0;
@@ -2777,7 +3130,7 @@ fn render_trade_surface(
             right_used += sw + 6.0;
         }
 
-        // Unmistakable Online / AFK / Offline colored status dot right beside `[B]`/`[S]`!
+        // Unmistakable Online (green) / AFK (amber) / Offline (gray) status dot right beside `[B]`/`[S]`!
         let dot_cx = badge_x + badge_w + 7.5;
         let dot_cy = height as f64 / 2.0;
         match deal.presence {
@@ -2798,13 +3151,15 @@ fn render_trade_surface(
                 cr.fill()?;
             }
             PlayerPresence::Offline => {
+                let gray = if pal.is_dark() {
+                    (0.52, 0.54, 0.58)
+                } else {
+                    (0.56, 0.58, 0.62)
+                };
                 cr.new_sub_path();
                 cr.arc(dot_cx, dot_cy, 3.0, 0.0, std::f64::consts::TAU);
-                cr.set_source_rgba(pal.bad_soft.0, pal.bad_soft.1, pal.bad_soft.2, 0.9);
-                cr.fill_preserve()?;
-                cr.set_source_rgba(pal.bad.0, pal.bad.1, pal.bad.2, 0.98);
-                cr.set_line_width(1.4);
-                cr.stroke()?;
+                cr.set_source_rgba(gray.0, gray.1, gray.2, 0.95);
+                cr.fill()?;
             }
         }
 
@@ -2821,21 +3176,24 @@ fn render_trade_surface(
         cr.move_to(name_x, ((height as f64 - th as f64) / 2.0).max(2.0));
         cr.set_source_rgba(txt_col.0, txt_col.1, txt_col.2, 1.0);
         pangocairo::functions::show_layout(&cr, &lay);
-
-        hits.push(HitRect {
-            x: 0.0,
-            y: 0.0,
-            w: width as f64,
-            h: height as f64,
-            action: TradeButtonAction::ToggleMinimize,
-        });
         return Ok(());
     }
 
     // ── EXPANDED MODE: Independent Per-User Private Trade Dialogue (ZERO tabs!) ──
+    let is_offline = deal.presence == PlayerPresence::Offline;
     let border_rgb = match deal.status {
         DealStatus::Arrived => Some(pal.good),
+        DealStatus::PartyInvite => Some(if pal.is_dark() {
+            (0.76, 0.56, 1.00)
+        } else {
+            (0.49, 0.25, 0.86)
+        }),
         DealStatus::Traded => Some(pal.good_line),
+        _ if is_offline => Some(if pal.is_dark() {
+            (0.38, 0.40, 0.44)
+        } else {
+            (0.66, 0.68, 0.72)
+        }),
         _ => None,
     };
     draw_window_frame(
@@ -2865,13 +3223,25 @@ fn render_trade_surface(
     let right_ctrl_w = 44.0;
     let (st_lbl, st_bg, st_bd, st_txt) = if deal.status == DealStatus::Arrived {
         ("● In HO", pal.good_soft, pal.good_line, pal.good)
+    } else if deal.status == DealStatus::PartyInvite {
+        if pal.is_dark() {
+            ("★ Party", (0.28, 0.17, 0.48), (0.76, 0.56, 1.00), (0.92, 0.84, 1.00))
+        } else {
+            ("★ Party", (0.93, 0.89, 1.00), (0.55, 0.32, 0.90), (0.36, 0.16, 0.72))
+        }
     } else if deal.status == DealStatus::Traded {
         ("✓ Traded", pal.good_soft, pal.good_line, pal.good)
     } else {
         match deal.presence {
             PlayerPresence::Online => ("● Online", pal.good_soft, pal.good_line, pal.good),
             PlayerPresence::Afk => ("● AFK", pal.warn_soft, pal.warn_line, pal.warn),
-            PlayerPresence::Offline => ("○ Offline", pal.bad_soft, pal.bad_line, pal.bad),
+            PlayerPresence::Offline => {
+                if pal.is_dark() {
+                    ("● Offline", (0.22, 0.23, 0.25), (0.38, 0.40, 0.44), (0.64, 0.66, 0.70))
+                } else {
+                    ("● Offline", (0.83, 0.84, 0.87), (0.66, 0.68, 0.72), (0.42, 0.44, 0.48))
+                }
+            }
         }
     };
     let st_w = measure_pill_width(&cr, st_lbl, "Cantarell Bold 7.2");
@@ -2891,6 +3261,15 @@ fn render_trade_surface(
     let status_pill_w = st_w + 7.0;
 
     let name_max_w = (w - pad - right_ctrl_w - status_pill_w - hx - 6.0).max(54.0);
+    let header_name_col = if is_offline {
+        if pal.is_dark() {
+            (0.62, 0.64, 0.68)
+        } else {
+            (0.45, 0.47, 0.51)
+        }
+    } else {
+        pal.ink
+    };
     draw_text_ellipsized(
         &cr,
         hx,
@@ -2898,7 +3277,7 @@ fn render_trade_surface(
         name_max_w,
         &format!("{} · {}", deal.player, deal.age_label()),
         "Cantarell Bold 8.8",
-        pal.ink,
+        header_name_col,
     );
 
     // Minimize (`−`) button -> collapses ONLY this player's chat into the bottom-right stack!
@@ -3755,14 +4134,7 @@ mod windows_trade_overlay {
                 if let Some((mx, my)) = dw.min_pos {
                     return (mx.clamp(8, (sw - w - 8).max(8)), my.clamp(8, (sh - h - 8).max(8)));
                 }
-                let stack_offset = (min_stack_idx as i32) * (MINI_PILL_H + MINI_STACK_GAP);
-                if let Some(a) = self.anchor {
-                    let x = (a.x as i32 + a.width as i32 - w - 18).max(a.x as i32 + 8);
-                    let y = (a.y as i32 + a.height as i32 - h - 18 - stack_offset)
-                        .max(a.y as i32 + 8);
-                    return (x, y);
-                }
-                return ((sw - w - 20).max(8), (sh - h - 20 - stack_offset).max(8));
+                return compute_minimized_stack_pos(self.anchor, sw, sh, w, h, min_stack_idx);
             }
             if let Some((cx, cy)) = dw.custom_pos {
                 return (cx.clamp(8, (sw - w - 8).max(8)), cy.clamp(8, (sh - h - 8).max(8)));
@@ -4021,6 +4393,18 @@ mod windows_trade_overlay {
                 return;
             };
             if is_min {
+                let clicked_dismiss = self.windows.get(&deal_id).is_some_and(|dw| {
+                    dw.hitboxes
+                        .iter()
+                        .rev()
+                        .find(|h| px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)
+                        .is_some_and(|h| matches!(h.action, TradeButtonAction::DismissDeal))
+                });
+                if clicked_dismiss {
+                    self.book.dismiss_by_id(deal_id);
+                    self.sync_and_redraw_all();
+                    return;
+                }
                 if let Some(dw) = self.windows.get_mut(&deal_id) {
                     dw.min_drag = Some((root_x, root_y, dw.win.x, dw.win.y, false));
                 }
@@ -4495,10 +4879,26 @@ mod tests {
         });
         assert_eq!(book.deals[0].messages.len(), 1);
         assert_eq!(book.deals[0].presence, PlayerPresence::Online);
+        assert!(
+            book.deals[0].minimized,
+            "outgoing buy whisper must auto-minimize cleanly"
+        );
         assert!(book.deals[0].messages[0]
             .text
             .starts_with("Hi, I would like to buy your Plague Edge"));
         assert_eq!(book.deals[0].stash_pos, Some((1, 4)));
+
+        // Expanding and sending a local reply must also auto-minimize the window!
+        let deal0_id = book.deals[0].id;
+        book.set_minimized(deal0_id, false);
+        assert!(!book.deals[0].minimized);
+        book.record_local_reply_for(deal0_id, "on my way!".to_string());
+        assert!(
+            book.deals[0].minimized,
+            "sending a reply must automatically minimize the chat window"
+        );
+        assert_eq!(book.deals[0].messages.len(), 2);
+        book.deals[0].messages.pop(); // keep message index baseline clean for echo deduplication check below
 
         // Identical Client.txt echo arrives 1s later -> MUST deduplicate (still 1 message!)
         assert!(book.ingest_log_line(
@@ -4555,6 +4955,70 @@ mod tests {
         assert_eq!(book.deals[1].messages.len(), 5);
         assert_eq!(book.deals[1].messages[3].kind, MessageKind::System);
         assert_eq!(book.deals[1].messages[4].kind, MessageKind::System);
+    }
+
+    #[test]
+    fn supports_more_than_8_minimized_chats_real_poe2_offline_and_party_alerts() {
+        let mut book = TradeDealBook::new();
+        for i in 1..=12 {
+            book.open_direct_deal(DirectTradeDeal {
+                direction: TradeDirection::Buying,
+                player: format!("Seller{i}"),
+                item_name: "Cloak of Flame".to_string(),
+                price: Some("10 ex".to_string()),
+                stash_tab: None,
+                stash_pos: None,
+                raw_whisper: Some(format!("@Seller{i} Hi, I would like to buy your Cloak of Flame")),
+                presence: PlayerPresence::Online,
+            });
+        }
+        assert_eq!(book.deals.len(), 12, "must not drop minimized chats after 8!");
+        assert!(book.deals.iter().all(|d| d.minimized));
+
+        // Real PoE2 offline line: `: Seller3 is not online.`
+        assert!(book.ingest_log_line(
+            "2026/12/22 09:33:49 123 1 [INFO Client 1] : Seller3 is not online."
+        ));
+        assert_eq!(book.deals[2].presence, PlayerPresence::Offline);
+
+        // Real PoE2 generic offline line: `: That character is not online.` -> hits last whispered (`Seller12`)
+        assert!(book.ingest_log_line(
+            "2026/12/22 09:33:50 124 1 [INFO Client 1] : That character is not online."
+        ));
+        assert_eq!(book.deals[11].presence, PlayerPresence::Offline);
+
+        // Party invite or party chat from an active trade contact triggers PartyInvite + unread alert!
+        assert!(book.ingest_log_line(
+            "2026/12/22 09:34:00 125 1 [INFO Client 1] : Seller5 has invited you to a party."
+        ));
+        assert_eq!(book.deals[4].status, DealStatus::PartyInvite);
+        assert_eq!(book.deals[4].unread_count, 1);
+
+        assert!(book.ingest_log_line(
+            "2026/12/22 09:34:05 126 1 [INFO Client 1] %Seller6: come to my hideout!"
+        ));
+        assert_eq!(book.deals[5].status, DealStatus::PartyInvite);
+        assert_eq!(book.deals[5].unread_count, 1);
+
+        // Unrelated party chat from a non-trade friend is STILL strictly rejected!
+        assert!(!book.ingest_log_line(
+            "2026/12/22 09:34:10 127 1 [INFO Client 1] %RandomBuddy: nice drop!"
+        ));
+
+        // Multi-column wrapping on a 1280x720 window puts later pills neatly into column 2 (never off-screen!)
+        let anchor = GameWindowInfo {
+            window: 1,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            focused: true,
+        };
+        let (x0, y0) = compute_minimized_stack_pos(Some(anchor), 1280, 720, 180, MINI_PILL_H, 0);
+        let (x_wrap, y_wrap) =
+            compute_minimized_stack_pos(Some(anchor), 1280, 720, 180, MINI_PILL_H, 20);
+        assert!(x_wrap < x0, "column 2 must wrap to the left of column 1: x0={x0}, x_wrap={x_wrap}");
+        assert!(y_wrap >= 64 && y_wrap <= y0, "wrapped y must stay cleanly on screen: y_wrap={y_wrap}");
     }
 
     #[test]
@@ -4691,9 +5155,21 @@ mod tests {
                 ss.write_to_png(&mut f).unwrap();
             }
 
-            // 4) Stacked independent minimized pills (3 users stacked vertically with exact 8px margin!)
+            // 4) Stacked independent minimized pills (all 4 visual states: Offline+×, Unread gold, Party purple, Arrived green!)
             let mut stacked = TradeDealBook::new();
             stacked.load_demo_deals();
+            stacked.open_direct_deal(DirectTradeDeal {
+                direction: TradeDirection::Buying,
+                player: "PartyHost".to_string(),
+                item_name: "Cloak of Flame".to_string(),
+                price: Some("10 ex".to_string()),
+                stash_tab: None,
+                stash_pos: None,
+                raw_whisper: Some("@PartyHost Hi".to_string()),
+                presence: PlayerPresence::Online,
+            });
+            stacked.deals[3].status = DealStatus::PartyInvite;
+            stacked.deals[3].unread_count = 1;
             for d in &mut stacked.deals {
                 d.minimized = true;
             }
@@ -4733,7 +5209,17 @@ mod tests {
                     &mut pmax,
                 )
                 .unwrap();
-                assert_eq!(phits.len(), 1);
+                if deal.presence == PlayerPresence::Offline
+                    && deal.unread_count == 0
+                    && deal.status != DealStatus::Arrived
+                {
+                    assert_eq!(phits.len(), 2);
+                    assert!(phits
+                        .iter()
+                        .any(|h| matches!(h.action, TradeButtonAction::DismissDeal)));
+                } else {
+                    assert_eq!(phits.len(), 1);
+                }
                 let px = (canvas_w - pw - 12) as f64;
                 let py = (canvas_h - ph - 12 - (idx as i32) * (MINI_PILL_H + MINI_STACK_GAP))
                     as f64;

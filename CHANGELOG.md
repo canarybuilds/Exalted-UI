@@ -4,6 +4,17 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.9] - 2026-12-22
+
+### Added
+- **Auto-Minimize Trade Chat on Send:** Sending an outgoing buy whisper, replying inside Trade Chat, clicking quick-reply buttons (*One sec* / *Thanks*), or sending a whisper in-game automatically minimizes that player's chat window cleanly into the corner pill stack so your screen stays clear during gameplay.
+- **High-Visibility Unread Reply Alerts & Party Notifications:** Minimized pills with unread replies now stand out in bright luminous amber-gold with a left glow bar and solid counter badge (in both Dark & Light themes). Active trade contacts who invite/join party in logs or message in Party Chat light up in vivid violet-purple with a **PARTY** badge (unrelated party chatter remains ignored).
+- **Grayish Offline Styling + Direct `×` Close Button:** Offline trade players fade to a clean muted gray (pill, dot, `Off` / `Offline` badge, and dimmed name) and include a direct **×** button right on the minimized pill so you can dismiss them in one click without opening the chat window.
+- **Up to 24 Simultaneous Trade Chats with Multi-Column Stacking:** Raised the active trade chat cap from 8 to 24 with automatic multi-column wrapping from the bottom-right so minimized chats never disappear after 8 (and prioritizes clearing old offline/finished trades before active online ones).
+
+### Fixed
+- **Live PoE2 Offline Detection (`<Player> is not online.` & `That character is not online.`):** Added detection for Path of Exile 2's exact offline whisper error log formats so offline sellers immediately turn gray with the direct **×** close button.
+
 ## [0.0.8] - 2026-12-22
 
 ### Added

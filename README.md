@@ -9,7 +9,7 @@
 **Instant price checks, browser-free live market search, search-engine item & skill lookups, automatic dungeon run tracking, and trade-only floating chat — built from scratch in pure Rust for zero bloat and razor-sharp visuals.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4a64a.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.0.10-2f6feb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.0.11-2f6feb.svg)](CHANGELOG.md)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20X11%20%7C%20Windows%20Win32-2ea043.svg)](#installation)
 [![ToS Compliant](https://img.shields.io/badge/PoE2%20ToS-Zero%20Memory%20Reading-2ea043.svg)](SECURITY.md)
 
@@ -51,8 +51,8 @@ Most game overlays ship an entire embedded web browser just to draw a popup wind
 
 ## Everything You Need In-Game — Without Alt-Tabbing
 
-### Instant Price Checks, 7-Day Trends & Augment Simulator (`Ctrl + D`)
-Price check any hovered item in milliseconds with outlier-trimmed fair value estimates, 7-day trend line graphs, 4,053+ searchable stat filters, online-only filtering, lazy-loaded seller listings, and a live Quality 20% + Rune/Soul Core simulator.
+### Instant Price Checks, 7-Day Trends, Augment Simulator & Market Handoff (`Ctrl + D`)
+Price check any hovered item in milliseconds with outlier-trimmed fair value estimates, 7-day trend line graphs, 4,053+ searchable stat filters, online-only filtering, lazy-loaded seller listings, a live Quality 20% + Rune/Soul Core simulator, and one-click **Shop Market →** handoff carrying your active filters straight into live Market search.
 
 | Dark Theme | Light Theme |
 | :---: | :---: |
@@ -94,8 +94,8 @@ Filters strictly trade whispers and active trade-partner party/friend events int
 | :---: | :---: |
 | ![Floating Trade Chat Dark](docs/images/trade-chat.png) | ![Floating Trade Chat Light](docs/images/light/trade-chat.png) |
 
-### Resizable Horizontal/Vertical Top Bar, Always-On System Tray & Clean Settings
-Customize your floating Top Bar in **Settings → Top Bar & Tray** (drag edges to resize live, switch Horizontal/Vertical dock layouts, pick size presets & buttons), access quick tabs and actions anytime from the always-on system tray icon (with optional **Show in taskbar always** tick box, unchecked by default), track permanent Act 1–4 + Interlude campaign rewards, write drive-backed notes in a full desktop **My Notes** editor, browse the in-app **Changelog**, and stay current with SHA-256 verified silent background updates.
+### Slim Horizontal/Vertical Top Bar, Live Preview, Always-On System Tray & Clean Settings
+Customize your floating Top Bar in **Settings → Top Bar & Tray** (drag edges to resize live, switch between Horizontal and true slim bottom-to-top Vertical layouts with a real vertical opacity slider, tick **Preview** to watch changes live on your actual bar on screen, and pick size presets & buttons), access quick tabs and actions anytime from the always-on system tray icon (with optional **Show in taskbar always** tick box, unchecked by default), track permanent Act 1–4 + Interlude campaign rewards, write drive-backed notes in a full desktop **My Notes** editor, browse the in-app **Changelog**, and stay current with SHA-256 verified silent background updates.
 
 | Top Bar & Tray Customization (Dark) | Top Bar & Tray Customization (Light) |
 | :---: | :---: |

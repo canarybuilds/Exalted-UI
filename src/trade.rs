@@ -898,6 +898,151 @@ impl MarketSearchQuery {
             self.max_req_level.filter(|&l| l > 0)
         }
     }
+
+    /// Populate this Market search from an active Price Check item and its currently enabled filters.
+    /// Returns the text to place in the Market search bar (`name_query`).
+    pub fn apply_from_price_check(
+        &mut self,
+        pc: &PriceCheckState,
+        stat_index: &HashMap<String, String>,
+    ) -> String {
+        self.reset_filters();
+
+        if !pc.league.trim().is_empty() {
+            self.league = pc.league.clone();
+        }
+        if !pc.core_currency.trim().is_empty() {
+            self.core_currency = pc.core_currency.clone();
+        }
+        self.divine_to_exalted = pc.divine_to_exalted;
+        self.divine_to_chaos = pc.divine_to_chaos;
+        self.corrupted = pc.corrupted_filter;
+        self.instant_buyout_only = pc.instant_buyout_only;
+        self.status = if pc.instant_buyout_only {
+            MarketStatusFilter::InstantBuyout
+        } else if pc.online_only {
+            MarketStatusFilter::Online
+        } else {
+            MarketStatusFilter::Available
+        };
+
+        if pc.filter_ilvl {
+            self.min_ilvl = pc.min_ilvl.filter(|&v| v > 0);
+        }
+        if pc.filter_sockets {
+            self.min_sockets = pc.min_sockets.filter(|&v| v > 0);
+        }
+        if pc.filter_dps {
+            self.min_dps = pc.min_dps.filter(|&v| v > 0.0);
+        }
+
+        let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for f in pc.stat_filters.iter().filter(|f| f.enabled) {
+            if self.custom_stats.len() >= 8 {
+                break;
+            }
+            let Some(ref tid) = f.trade_stat_id else {
+                continue;
+            };
+            if !used_ids.insert(tid.clone()) {
+                continue;
+            }
+            let group = match tid.split('.').next().unwrap_or("explicit") {
+                "pseudo" => "PSEUDO",
+                "implicit" => "IMPLICIT",
+                _ => "EXPLICIT",
+            }
+            .to_string();
+
+            let label = stat_index
+                .iter()
+                .find(|(_, v)| v.as_str() == tid.as_str())
+                .and_then(|(k, _)| k.split_once(':').map(|(_, body)| prettify_stat_label(body)))
+                .unwrap_or_else(|| {
+                    if f.is_custom {
+                        f.label.clone()
+                    } else {
+                        f.label
+                            .split_once(": ")
+                            .map(|(head, _)| head.trim().to_string())
+                            .unwrap_or_else(|| f.label.clone())
+                    }
+                });
+
+            self.custom_stats.push(MarketStatEntry {
+                trade_stat_id: tid.clone(),
+                group,
+                label,
+                min_value: f.min_value,
+                max_value: f.max_value,
+                enabled: true,
+            });
+        }
+
+        let primary_name = pc
+            .item
+            .name
+            .split(" — ")
+            .next()
+            .unwrap_or(&pc.item.name)
+            .trim()
+            .to_string();
+        let base_type = pc
+            .item
+            .base_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let is_unique = pc.item.rarity.eq_ignore_ascii_case("unique");
+        if is_unique {
+            self.rarity = MarketRarityFilter::Unique;
+            self.name_query = primary_name;
+        } else if matches!(pc.item.category, ItemCategory::Currency | ItemCategory::SkillGem) {
+            self.name_query = primary_name;
+        } else if pc.item.category == ItemCategory::Waystone {
+            self.category = MarketCategory::Waystone;
+            if let Some(bt) = base_type {
+                self.name_query = bt;
+            } else if !pc.item.rarity.eq_ignore_ascii_case("rare") {
+                self.name_query = primary_name;
+            }
+        } else {
+            let is_non_shield_offhand = pc.item.slot == "Shield / Offhand"
+                && (pc.item.item_class.as_deref().is_some_and(|c| {
+                    let lc = c.to_ascii_lowercase();
+                    lc.contains("focus") || lc.contains("foci") || lc.contains("quiver")
+                }) || base_type.as_deref().is_some_and(|b| {
+                    let lb = b.to_ascii_lowercase();
+                    lb.contains("focus") || lb.contains("quiver")
+                }));
+            let mapped_cat = if is_non_shield_offhand {
+                MarketCategory::Any
+            } else {
+                item_to_trade2_category(&pc.item)
+                    .map(MarketCategory::from_id)
+                    .unwrap_or(MarketCategory::Any)
+            };
+            self.category = mapped_cat;
+
+            let has_mod_or_stat_filters =
+                !self.custom_stats.is_empty() || self.min_dps.is_some();
+
+            if mapped_cat == MarketCategory::Any || !has_mod_or_stat_filters {
+                if let Some(bt) = base_type {
+                    self.name_query = bt;
+                } else if !pc.item.rarity.eq_ignore_ascii_case("rare") {
+                    self.name_query = primary_name;
+                }
+            }
+            if has_mod_or_stat_filters {
+                self.rarity = MarketRarityFilter::NonUnique;
+            }
+        }
+
+        self.name_query.clone()
+    }
 }
 
 /// Fast fuzzy search over all ~4,053 official Path of Exile 2 Trade2 stats for the
@@ -4585,6 +4730,90 @@ Item Level: 4";
         );
         assert!(e10060.contains("timed out") && e10060.contains("Retry"));
         assert!(!e10060.contains("10060"));
+    }
+
+    #[test]
+    fn market_query_handoff_from_price_check_preserves_item_and_filters() {
+        let mut stat_index = HashMap::new();
+        stat_index.insert(
+            "pseudo:+# total maximum life".to_string(),
+            "pseudo.pseudo_total_life".to_string(),
+        );
+        stat_index.insert(
+            "pseudo:+#% total to cold resistance".to_string(),
+            "pseudo.pseudo_total_cold_resistance".to_string(),
+        );
+
+        // 1) Rare armour with active stat filters + iLvl -> searches Body Armour (Non-Unique) with stats, NOT random Rare name
+        let raw_rare = "Item Class: Body Armours\nRarity: Rare\nHavoc Curtain\nWyrmscale Coat\n--------\nItem Level: 82\n--------\n+120 to maximum Life\n+33% to Cold Resistance";
+        let rare_item = parse_poe2_item(raw_rare, None);
+        let mut pc_rare = PriceCheckState::build(
+            raw_rare.to_string(),
+            rare_item,
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            None,
+            &stat_index,
+        );
+        pc_rare.filter_ilvl = true;
+        pc_rare.online_only = true;
+
+        let mut mq = MarketSearchQuery::default_for(
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            Some(80),
+        );
+        let q_rare = mq.apply_from_price_check(&pc_rare, &stat_index);
+        assert!(q_rare.is_empty(), "Rare stat search should not put random rare name in search bar");
+        assert_eq!(mq.category, MarketCategory::BodyArmour);
+        assert_eq!(mq.rarity, MarketRarityFilter::NonUnique);
+        assert_eq!(mq.min_ilvl, Some(82));
+        assert_eq!(mq.status, MarketStatusFilter::Online);
+        assert_eq!(mq.custom_stats.len(), 2);
+        assert!(mq.custom_stats.iter().all(|s| s.enabled && s.min_value.is_some()));
+
+        // 2) Base-only preset -> puts canonical base type in Market search bar
+        pc_rare.apply_preset(FilterPreset::BaseOnly);
+        let q_base = mq.apply_from_price_check(&pc_rare, &stat_index);
+        assert_eq!(q_base, "Wyrmscale Coat");
+        assert_eq!(mq.category, MarketCategory::BodyArmour);
+        assert_eq!(mq.rarity, MarketRarityFilter::Any);
+        assert!(mq.custom_stats.is_empty());
+
+        // 3) Unique item -> searches exact Unique name + Unique rarity
+        let raw_unique = "Item Class: Body Armours\nRarity: Unique\nPragmatism\nMaji Platemail\n--------\nItem Level: 75\n--------\n+17% to Chaos Resistance";
+        let unique_item = parse_poe2_item(raw_unique, None);
+        let pc_unique = PriceCheckState::build(
+            raw_unique.to_string(),
+            unique_item,
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            None,
+            &stat_index,
+        );
+        let q_unique = mq.apply_from_price_check(&pc_unique, &stat_index);
+        assert_eq!(q_unique, "Pragmatism");
+        assert_eq!(mq.rarity, MarketRarityFilter::Unique);
+        assert_eq!(mq.category, MarketCategory::Any);
+
+        // 4) Non-shield offhand (Focus) -> never misclassified as Shield
+        let mut focus_item = parse_poe2_item(
+            "Item Class: Foci\nRarity: Rare\nMind Ward\nSiphoning Focus\n--------\nItem Level: 80",
+            None,
+        );
+        focus_item.slot = "Shield / Offhand".to_string();
+        focus_item.base_type = Some("Siphoning Focus".to_string());
+        let pc_focus = PriceCheckState::build(
+            String::new(),
+            focus_item,
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            None,
+            &stat_index,
+        );
+        let q_focus = mq.apply_from_price_check(&pc_focus, &stat_index);
+        assert_eq!(q_focus, "Siphoning Focus");
+        assert_eq!(mq.category, MarketCategory::Any);
     }
 
     #[test]

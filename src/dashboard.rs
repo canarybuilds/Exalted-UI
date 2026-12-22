@@ -896,7 +896,12 @@ enum UiAction {
     OpenFromFloatingTab(Option<DashboardTab>),
     ToggleHideFloatingBar,
     ToggleCollapsePinnedHud,
-    HudOpacitySlider { x: f64, w: f64 },
+    HudOpacitySlider {
+        origin: f64,
+        span: f64,
+        vertical: bool,
+    },
+    ToggleHudPreview,
     SelectTab(DashboardTab),
     // Price Check & History actions
     OpenPriceHistoryItem(usize),
@@ -1005,6 +1010,7 @@ enum UiAction {
     RunSavedMarketSearch(usize),
     DeleteSavedMarketSearch(usize),
     ShopCatalogItemLive(String),
+    ShopPriceCheckInMarket,
     // External links & stash search
     OpenUrl(String),
     StashSearch(String),
@@ -1063,6 +1069,7 @@ enum UiAction {
     ToggleStashScroll,
     ToggleTradeWhispers,
     ToggleFloatingTab,
+    SetFloatingTab(bool),
     SetHudOrientation(HudOrientation),
     SetHudScale(f64),
     NudgeHudScale(f64),
@@ -1941,6 +1948,7 @@ pub struct DashboardState {
     pub cursor_visible: bool,
     pub guide_subtab: GuideSubTab,
     pub settings_subtab: SettingsSubTab,
+    pub hud_preview_enabled: bool,
     pub recording_hotkey: Option<HotkeyAction>,
     pub update_status: UpdateCheckStatus,
     pub sheets: Vec<CheatSheetImage>,
@@ -2046,6 +2054,7 @@ impl DashboardState {
             cursor_visible: true,
             guide_subtab: GuideSubTab::CampaignRewards,
             settings_subtab: SettingsSubTab::General,
+            hud_preview_enabled: false,
             recording_hotkey: None,
             update_status: UpdateCheckStatus::Idle,
             sheets,
@@ -2862,10 +2871,28 @@ struct DashboardRuntime {
     keymap: HashMap<u8, (u32, u32)>,
     #[cfg(target_os = "linux")]
     linux_taskbar: Option<LinuxTaskbarTrayHost>,
+    #[cfg(target_os = "linux")]
+    preview_win: Option<Window>,
+    #[cfg(target_os = "linux")]
+    preview_gc: Option<u32>,
+    #[cfg(target_os = "linux")]
+    preview_depth: u8,
+    #[cfg(target_os = "linux")]
+    preview_visual: Visualid,
+    #[cfg(target_os = "linux")]
+    preview_colormap: Option<u32>,
+    #[cfg(target_os = "linux")]
+    preview_w: u16,
+    #[cfg(target_os = "linux")]
+    preview_h: u16,
     #[cfg(target_os = "windows")]
     win: crate::win32_overlay::Win32LayeredWindow,
     #[cfg(target_os = "windows")]
     taskbar_host: Option<crate::win32_overlay::Win32TaskbarTrayHost>,
+    #[cfg(target_os = "windows")]
+    preview_win: Option<crate::win32_overlay::Win32LayeredWindow>,
+    preview_mapped: bool,
+    preview_surface: Option<ImageSurface>,
     in_tray: bool,
     mapped: bool,
     input_shape: InputShape,
@@ -2881,7 +2908,7 @@ struct DashboardRuntime {
     custom_pos: Option<(i32, i32)>,
     drag_offset: Option<(i32, i32)>,
     hud_drag: Option<(i32, i32, i32, i32, Option<UiAction>, bool)>, // (start_rx, start_ry, start_wx, start_wy, pending_action, moved)
-    hud_opacity_drag: Option<(f64, f64)>, // (slider_x, slider_w)
+    hud_opacity_drag: Option<(f64, f64, bool)>, // (origin, span, vertical)
     hud_resize_drag: Option<(ResizeEdge, i32, i32, i32, i32, f64)>, // (edge, start_rx, start_ry, start_bw, start_bh, start_scale)
     last_hud_grip_click: Option<Instant>,
     last_hud_resize_click: Option<Instant>,
@@ -2950,6 +2977,9 @@ impl DashboardRuntime {
         Ok(Self {
             win,
             taskbar_host,
+            preview_win: None,
+            preview_mapped: false,
+            preview_surface: None,
             in_tray: false,
             mapped: false,
             input_shape: InputShape::ClickThrough,
@@ -3124,6 +3154,15 @@ impl DashboardRuntime {
             hitboxes: Vec::new(),
             keymap,
             linux_taskbar,
+            preview_win: None,
+            preview_gc: None,
+            preview_depth: depth,
+            preview_visual: visual_id,
+            preview_colormap: colormap_opt,
+            preview_mapped: false,
+            preview_w: 0,
+            preview_h: 0,
+            preview_surface: None,
             in_tray: false,
             dirty: false,
             last_hud_tick: Instant::now(),
@@ -5053,17 +5092,22 @@ impl DashboardRuntime {
                 let vertical = self.state.widgets.hud_orientation == HudOrientation::Vertical;
                 let mut changed = false;
                 if vertical {
-                    if matches!(edge, ResizeEdge::Right | ResizeEdge::BottomRight) {
-                        let nw = (s_bw + dx).clamp(56, 340);
-                        if self.state.widgets.hud_custom_width != Some(nw) {
-                            self.state.widgets.hud_custom_width = Some(nw);
+                    if matches!(edge, ResizeEdge::Bottom | ResizeEdge::BottomRight) {
+                        let (_, sh_scr) = self.screen_dims();
+                        let max_h = (sh_scr - 16).max(320);
+                        let nh = (s_bh + dy).clamp(132, max_h);
+                        if self.state.widgets.hud_custom_height != Some(nh) {
+                            self.state.widgets.hud_custom_height = Some(nh);
                             changed = true;
                         }
                     }
-                    if matches!(edge, ResizeEdge::Bottom | ResizeEdge::BottomRight) {
-                        let nh = (s_bh + dy).clamp(64, 900);
-                        if self.state.widgets.hud_custom_height != Some(nh) {
-                            self.state.widgets.hud_custom_height = Some(nh);
+                    if matches!(edge, ResizeEdge::Right | ResizeEdge::BottomRight) {
+                        let ratio = ((s_bw + dx) as f64 / s_bw.max(24) as f64).clamp(0.55, 2.2);
+                        let next_scale = ((s_scale * ratio) * 20.0).round() / 20.0;
+                        let clamped = next_scale.clamp(0.75, 1.60);
+                        if (clamped - self.state.widgets.hud_scale).abs() > 0.005 {
+                            self.state.widgets.hud_scale = clamped;
+                            self.state.widgets.hud_custom_width = None;
                             changed = true;
                         }
                     }
@@ -5094,9 +5138,14 @@ impl DashboardRuntime {
                 }
                 return;
             }
-            if let Some((sx, sw)) = self.hud_opacity_drag {
-                let frac = ((event_x as f64 - sx) / sw.max(1.0)).clamp(0.0, 1.0);
-                let next = (0.20 + frac * 0.80).clamp(0.20, 1.00);
+            if let Some((origin, span, vert)) = self.hud_opacity_drag {
+                let next = hud_opacity_from_pointer(
+                    origin,
+                    span,
+                    vert,
+                    event_x as f64,
+                    event_y as f64,
+                );
                 if (next - self.state.widgets.hud_opacity).abs() > 0.005 {
                     self.state.widgets.hud_opacity = next;
                     self.dirty = true;
@@ -5125,9 +5174,14 @@ impl DashboardRuntime {
             }
         }
         if self.state.interactive {
-            if let Some((sx, sw)) = self.hud_opacity_drag {
-                let frac = ((event_x as f64 - sx) / sw.max(1.0)).clamp(0.0, 1.0);
-                let next = (0.20 + frac * 0.80).clamp(0.20, 1.00);
+            if let Some((origin, span, vert)) = self.hud_opacity_drag {
+                let next = hud_opacity_from_pointer(
+                    origin,
+                    span,
+                    vert,
+                    event_x as f64,
+                    event_y as f64,
+                );
                 if (next - self.state.widgets.hud_opacity).abs() > 0.005 {
                     self.state.widgets.hud_opacity = next;
                     self.dirty = true;
@@ -5517,9 +5571,19 @@ impl DashboardRuntime {
             let bw = lay.bar_w as f64;
             let bh = lay.bar_h as f64;
             let vertical = self.state.widgets.hud_orientation == HudOrientation::Vertical;
-            let in_bar_corner = mx >= bw - 14.0 && mx <= bw + 2.0 && my >= bh - 12.0 && my <= bh + 2.0;
-            let on_bar_right = mx >= bw - 8.0 && mx <= bw + 2.0 && my >= 0.0 && my <= bh;
-            let on_bar_bottom = my >= bh - 5.0 && my <= bh + 2.0 && mx >= 0.0 && mx <= bw;
+            let (in_bar_corner, on_bar_right, on_bar_bottom) = if vertical {
+                (
+                    mx >= bw - 10.0 && mx <= bw + 2.0 && my >= bh - 10.0 && my <= bh + 2.0,
+                    mx >= bw - 4.0 && mx <= bw + 2.0 && my >= 0.0 && my <= bh,
+                    my >= bh - 6.0 && my <= bh + 2.0 && mx >= 0.0 && mx <= bw,
+                )
+            } else {
+                (
+                    mx >= bw - 12.0 && mx <= bw + 2.0 && my >= bh - 10.0 && my <= bh + 2.0,
+                    mx >= bw - 7.0 && mx <= bw + 2.0 && my >= 0.0 && my <= bh,
+                    my >= bh - 4.0 && my <= bh + 2.0 && mx >= 0.0 && mx <= bw,
+                )
+            };
             if bw > 0.0 && bh > 0.0 && (in_bar_corner || on_bar_right || on_bar_bottom) {
                 let now = Instant::now();
                 if self
@@ -5554,11 +5618,11 @@ impl DashboardRuntime {
                 ));
                 return;
             }
+            let grip_span = (20.0 * self.state.widgets.hud_scale.clamp(0.75, 1.60)).max(16.0);
             let in_grip = if vertical {
-                my <= (18.0 * self.state.widgets.hud_scale.clamp(0.75, 1.60)).max(14.0)
-                    && mx <= bw - 22.0
+                my >= bh - grip_span - 6.0 && my < bh - 6.0
             } else {
-                mx <= (22.0 * self.state.widgets.hud_scale.clamp(0.75, 1.60)).max(18.0)
+                mx <= grip_span
             };
             if in_grip {
                 let now = Instant::now();
@@ -5584,10 +5648,15 @@ impl DashboardRuntime {
                     .rev()
                     .find(|h| mx >= h.x && mx <= h.x + h.w && my >= h.y && my <= h.y + h.h)
                     .map(|h| h.action.clone());
-                if let Some(UiAction::HudOpacitySlider { x: sx, w: sw }) = pending_action {
-                    self.hud_opacity_drag = Some((sx, sw));
-                    let frac = ((mx - sx) / sw.max(1.0)).clamp(0.0, 1.0);
-                    self.state.widgets.hud_opacity = (0.20 + frac * 0.80).clamp(0.20, 1.00);
+                if let Some(UiAction::HudOpacitySlider {
+                    origin,
+                    span,
+                    vertical: sl_vert,
+                }) = pending_action
+                {
+                    self.hud_opacity_drag = Some((origin, span, sl_vert));
+                    self.state.widgets.hud_opacity =
+                        hud_opacity_from_pointer(origin, span, sl_vert, mx, my);
                     self.dirty = true;
                     return;
                 }
@@ -5646,10 +5715,15 @@ impl DashboardRuntime {
             .find(|h| mx >= h.x && mx <= h.x + h.w && my >= h.y && my <= h.y + h.h)
             .cloned()
         {
-            if let UiAction::HudOpacitySlider { x: sx, w: sw } = hb.action {
-                self.hud_opacity_drag = Some((sx, sw));
-                let frac = ((mx - sx) / sw.max(1.0)).clamp(0.0, 1.0);
-                self.state.widgets.hud_opacity = (0.20 + frac * 0.80).clamp(0.20, 1.00);
+            if let UiAction::HudOpacitySlider {
+                origin,
+                span,
+                vertical: sl_vert,
+            } = hb.action
+            {
+                self.hud_opacity_drag = Some((origin, span, sl_vert));
+                self.state.widgets.hud_opacity =
+                    hud_opacity_from_pointer(origin, span, sl_vert, mx, my);
                 self.dirty = true;
                 return;
             }
@@ -6541,6 +6615,12 @@ impl DashboardRuntime {
                 let _ = save_widgets_config(&self.state.widgets);
             }
             UiAction::HudOpacitySlider { .. } => {}
+            UiAction::ToggleHudPreview => {
+                self.state.hud_preview_enabled = !self.state.hud_preview_enabled;
+                if !self.state.hud_preview_enabled {
+                    self.hide_live_preview();
+                }
+            }
             UiAction::OpenPriceHistoryItem(idx) => {
                 if let Some(entry) = self.state.widgets.price_history.get(idx).cloned() {
                     let parsed = crate::parser::parse_poe2_item(&entry.raw_text, None);
@@ -7185,6 +7265,26 @@ impl DashboardRuntime {
                 self.state.market_online_only = false;
                 self.dispatch_market_search();
             }
+            UiAction::ShopPriceCheckInMarket => {
+                let Some(pc) = self.state.price_check.clone() else {
+                    return;
+                };
+                self.state.tab = DashboardTab::ItemSearch;
+                self.state.text_focus = TextFocus::None;
+                self.state.text_selected_all = false;
+                self.state.category_picker_open = false;
+                self.state.stat_search_query.clear();
+                self.state.market_result = None;
+                self.state.market_selected_idx = None;
+                self.state.search_query = self
+                    .state
+                    .market_query
+                    .apply_from_price_check(&pc, &self.state.stat_index);
+                self.state.market_online_only = pc.online_only;
+                self.state.market_advanced_open =
+                    self.state.market_query.advanced_filter_count() > 0;
+                self.dispatch_market_search();
+            }
             UiAction::OpenTradeUrl(url) | UiAction::OpenUrl(url) => {
                 let _ = open_url(&url);
                 self.state.status_banner = Some("Opened in browser".to_string());
@@ -7656,6 +7756,17 @@ impl DashboardRuntime {
                     "Floating Top Bar hidden (Shift+Space still opens menu)".to_string()
                 });
             }
+            UiAction::SetFloatingTab(enabled) => {
+                if self.state.widgets.floating_tab_enabled != enabled {
+                    self.state.widgets.floating_tab_enabled = enabled;
+                    let _ = save_widgets_config(&self.state.widgets);
+                    self.state.status_banner = Some(if enabled {
+                        "Floating Top Bar enabled".to_string()
+                    } else {
+                        "Floating Top Bar hidden (Shift+Space still opens menu)".to_string()
+                    });
+                }
+            }
             UiAction::SetHudOrientation(orient) => {
                 if self.state.widgets.hud_orientation != orient {
                     self.state.widgets.hud_orientation = orient;
@@ -7884,7 +7995,190 @@ impl DashboardRuntime {
         let _ = self.effect_tx.send(DashboardEffect::FocusGameWindow);
     }
 
+    fn compute_live_preview_pos(&self, pw: i32, ph: i32) -> (i32, i32) {
+        let (sw, sh) = self.screen_dims();
+        let max_x = (sw - pw).max(0);
+        let max_y = (sh - ph.max(32)).max(0);
+        // Show the real Top Bar at its exact real position on screen (identical to when Settings is closed!)
+        if let (Some(hx), Some(hy)) = (self.state.widgets.hud_pos_x, self.state.widgets.hud_pos_y) {
+            return (hx.clamp(0, max_x), hy.clamp(0, max_y));
+        }
+        if let Some(gw) = self.last_anchor {
+            if self.state.widgets.hud_orientation == HudOrientation::Vertical {
+                let rx = (gw.x as i32 + gw.width as i32 - pw - 10).clamp(0, max_x);
+                return (rx, (gw.y as i32 + 72).clamp(0, max_y));
+            }
+            let cx = gw.x as i32 + ((gw.width as i32 - pw) / 2).max(16);
+            let cy = gw.y as i32 + 8;
+            return (cx.clamp(0, max_x), cy.clamp(0, max_y));
+        }
+        if self.state.widgets.hud_orientation == HudOrientation::Vertical {
+            ((sw - pw - 12).clamp(0, max_x), 72.min(max_y))
+        } else {
+            (80.min(max_x), 12.min(max_y))
+        }
+    }
+
+    fn hide_live_preview(&mut self) {
+        if self.preview_mapped {
+            #[cfg(target_os = "linux")]
+            if let Some(pwin) = self.preview_win {
+                let _ = self.conn.unmap_window(pwin);
+                let _ = self.conn.flush();
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(ref mut pwin) = self.preview_win {
+                pwin.hide();
+            }
+            self.preview_mapped = false;
+        }
+    }
+
+    fn present_live_preview(&mut self) -> Result<()> {
+        let lay = measure_pinned_hud_layout_ex(&self.state, true);
+        if lay.bar_w <= 0 || lay.bar_h <= 0 {
+            self.hide_live_preview();
+            return Ok(());
+        }
+        let target_w = lay.bar_w;
+        let target_h = lay.bar_h;
+        let need_new_surf = match self.preview_surface {
+            Some(ref s) => s.width() != target_w || s.height() != target_h,
+            None => true,
+        };
+        let mut psurf = if need_new_surf {
+            ImageSurface::create(Format::ARgb32, target_w, target_h)?
+        } else {
+            self.preview_surface.take().unwrap()
+        };
+        let _ = render_pinned_hud_surface(&mut psurf, &self.state, self.opacity, true)?;
+
+        let pw = psurf.width() as u16;
+        let ph = psurf.height() as u16;
+        let (px, py) = self.compute_live_preview_pos(pw as i32, ph as i32);
+
+        #[cfg(target_os = "linux")]
+        {
+            let size_changed = pw != self.preview_w || ph != self.preview_h;
+            if self.preview_win.is_none() {
+                let pwin = self.conn.generate_id()?;
+                let root = self.conn.setup().roots[self.screen_num].root;
+                let mut aux = CreateWindowAux::new()
+                    .background_pixel(0)
+                    .border_pixel(0)
+                    .override_redirect(1);
+                if let Some(cmap) = self.preview_colormap {
+                    aux = aux.colormap(cmap);
+                }
+                self.conn.create_window(
+                    self.preview_depth,
+                    pwin,
+                    root,
+                    px as i16,
+                    py as i16,
+                    pw,
+                    ph,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    self.preview_visual,
+                    &aux,
+                )?;
+                if let Ok(region) = self.conn.generate_id() {
+                    let _ = self.conn.xfixes_create_region(region, &[]);
+                    let _ = self.conn.xfixes_set_window_shape_region(
+                        pwin,
+                        ShapeKind::INPUT,
+                        0,
+                        0,
+                        region,
+                    );
+                    let _ = self.conn.xfixes_destroy_region(region);
+                }
+                let pgc = self.conn.generate_id()?;
+                self.conn.create_gc(pgc, pwin, &CreateGCAux::new())?;
+                self.preview_win = Some(pwin);
+                self.preview_gc = Some(pgc);
+            }
+            if let (Some(pwin), Some(pgc)) = (self.preview_win, self.preview_gc) {
+                let was_mapped = self.preview_mapped;
+                if size_changed && self.preview_mapped {
+                    let _ = self.conn.unmap_window(pwin);
+                    self.preview_mapped = false;
+                }
+                self.preview_w = pw;
+                self.preview_h = ph;
+                self.conn.configure_window(
+                    pwin,
+                    &ConfigureWindowAux::new()
+                        .x(px)
+                        .y(py)
+                        .width(pw as u32)
+                        .height(ph as u32)
+                        .stack_mode(StackMode::ABOVE),
+                )?;
+                if !self.preview_mapped {
+                    self.conn.map_window(pwin)?;
+                    self.preview_mapped = true;
+                }
+                if !was_mapped || size_changed {
+                    let _ = self.conn.get_geometry(pwin)?.reply();
+                }
+                psurf.flush();
+                {
+                    let data = psurf
+                        .data()
+                        .map_err(|e| anyhow!("failed accessing preview surface pixels: {e}"))?;
+                    let stride = (pw as usize) * 4;
+                    let chunk_rows = (200_000 / stride.max(1)).max(1).min(ph as usize);
+                    let mut row = 0usize;
+                    while row < ph as usize {
+                        let take = (ph as usize - row).min(chunk_rows);
+                        let slice = &data[row * stride..(row + take) * stride];
+                        self.conn.put_image(
+                            ImageFormat::Z_PIXMAP,
+                            pwin,
+                            pgc,
+                            pw,
+                            take as u16,
+                            0,
+                            row as i16,
+                            0,
+                            self.preview_depth,
+                            slice,
+                        )?;
+                        row += take;
+                    }
+                }
+                self.conn.flush()?;
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if self.preview_win.is_none() {
+                self.preview_win = crate::win32_overlay::Win32LayeredWindow::create(
+                    pw as i32,
+                    ph as i32,
+                    crate::win32_overlay::Win32InputMode::ClickThrough,
+                )
+                .ok();
+            }
+            psurf.flush();
+            if let Some(ref mut pwin) = self.preview_win {
+                let data = psurf
+                    .data()
+                    .map_err(|e| anyhow!("failed accessing preview surface pixels: {e}"))?;
+                pwin.blit_argb32(px, py, pw as i32, ph as i32, &data)?;
+                self.preview_mapped = true;
+            }
+        }
+
+        self.preview_surface = Some(psurf);
+        Ok(())
+    }
+
     fn unmap(&mut self) {
+        self.hide_live_preview();
         if self.mapped {
             #[cfg(target_os = "linux")]
             {
@@ -7981,7 +8275,10 @@ impl DashboardRuntime {
             }
         } else if self.state.widgets.floating_bar_hidden {
             if self.state.widgets.hud_orientation == HudOrientation::Vertical {
-                let edge_x = anchor.map(|gw| gw.x as i32).unwrap_or(0);
+                // Vertical bar tucks cleanly into the right edge of the game window (or monitor)
+                let edge_x = anchor
+                    .map(|gw| gw.x as i32 + gw.width as i32 - w as i32)
+                    .unwrap_or(sw - w as i32);
                 let cy = if let Some(hy) = self.state.widgets.hud_pos_y {
                     (hy + 24).clamp(0, max_y)
                 } else if let Some(gw) = anchor {
@@ -8007,14 +8304,15 @@ impl DashboardRuntime {
             (hx.clamp(0, max_x), hy.clamp(0, max_y))
         } else if let Some(gw) = anchor {
             if self.state.widgets.hud_orientation == HudOrientation::Vertical {
-                (gw.x as i32 + 10, gw.y as i32 + 72)
+                let rx = (gw.x as i32 + gw.width as i32 - w as i32 - 10).clamp(0, max_x);
+                (rx, gw.y as i32 + 72)
             } else {
                 let cx = gw.x as i32 + ((gw.width as i32 - w as i32) / 2).max(16);
                 let cy = gw.y as i32 + 8;
                 (cx, cy)
             }
         } else if self.state.widgets.hud_orientation == HudOrientation::Vertical {
-            (12, 72)
+            ((sw - w as i32 - 12).clamp(0, max_x), 72)
         } else {
             (80, 12)
         };
@@ -8113,6 +8411,17 @@ impl DashboardRuntime {
             self.claim_focus_from_game_if_needed();
         }
 
+        let want_live_preview = show_interactive
+            && self.state.tab == DashboardTab::Settings
+            && self.state.settings_subtab == SettingsSubTab::TopBar
+            && self.state.hud_preview_enabled
+            && (self.state.widgets.floating_tab_enabled || self.state.has_pinned_widgets());
+        if want_live_preview {
+            let _ = self.present_live_preview();
+        } else {
+            self.hide_live_preview();
+        }
+
         self.cached_surface = Some(surface);
         Ok(())
     }
@@ -8190,15 +8499,37 @@ fn hud_scaled_font(family: &str, base_pt: f64, scale: f64) -> String {
     format!("{family} {pt:.1}")
 }
 
+fn hud_opacity_from_pointer(
+    origin: f64,
+    span: f64,
+    vertical: bool,
+    mx: f64,
+    my: f64,
+) -> f64 {
+    let frac = if vertical {
+        (1.0 - (my - origin) / span.max(1.0)).clamp(0.0, 1.0)
+    } else {
+        ((mx - origin) / span.max(1.0)).clamp(0.0, 1.0)
+    };
+    (0.20 + frac * 0.80).clamp(0.20, 1.00)
+}
+
 fn measure_pinned_hud_layout(state: &DashboardState) -> HudLayoutMetrics {
+    measure_pinned_hud_layout_ex(state, false)
+}
+
+fn measure_pinned_hud_layout_ex(
+    state: &DashboardState,
+    preview_bar_only: bool,
+) -> HudLayoutMetrics {
     let vertical = state.widgets.hud_orientation == HudOrientation::Vertical;
-    // Slid up / tucked away: only a crisp tiny chevron tab sticks out at the edge!
-    if state.widgets.floating_bar_hidden {
+    // Slid up / tucked away: crisp small chevron tab sticking out at the screen edge!
+    if !preview_bar_only && state.widgets.floating_bar_hidden {
         return if vertical {
             HudLayoutMetrics {
-                total_w: 18,
+                total_w: 16,
                 total_h: 58,
-                bar_w: 18,
+                bar_w: 16,
                 bar_h: 58,
             }
         } else {
@@ -8221,14 +8552,20 @@ fn measure_pinned_hud_layout(state: &DashboardState) -> HudLayoutMetrics {
     // Only expandable cards (Notes / Campaign Rewards) collapse; single-line indicators stay clean!
     let collapsed = has_expandable && state.widgets.pinned_hud_collapsed;
     let show_stats = state.widgets.xp_pinned || state.widgets.stopwatch_pinned;
-    let show_notes =
-        !collapsed && state.widgets.notepad_pinned && !state.widgets.notepad_text.trim().is_empty();
-    let (sheet_w, sheet_h) = if collapsed {
+    let show_notes = !preview_bar_only
+        && !collapsed
+        && state.widgets.notepad_pinned
+        && !state.widgets.notepad_text.trim().is_empty();
+    let (sheet_w, sheet_h) = if preview_bar_only || collapsed {
         (0, 0)
     } else {
         measure_pinned_sheet_dims(state)
     };
-    let has_bar = state.widgets.floating_tab_enabled || has_pinned;
+    let has_bar = if preview_bar_only {
+        true
+    } else {
+        state.widgets.floating_tab_enabled || has_pinned
+    };
     let note_lines = if show_notes {
         state.widgets.notepad_text.lines().take(5).count() as i32
     } else {
@@ -8236,6 +8573,61 @@ fn measure_pinned_hud_layout(state: &DashboardState) -> HudLayoutMetrics {
     };
     let notes_h = if show_notes { 14 + note_lines * 17 } else { 0 };
     let has_update_ready = matches!(state.update_status, UpdateCheckStatus::ReadyToRestart(_));
+
+    // Symmetric slim thickness (`32px` at 100%, 4px-grid aligned) shared identically by Horizontal & Vertical!
+    let auto_thick = sc(32.0).max(26);
+
+    let show_menu = (preview_bar_only || state.widgets.floating_tab_enabled)
+        && btns.show_menu_btn
+        && (show_stats || !quick_btns.is_empty() || btns.show_league_rate || !btns.show_brand);
+
+    let mut auto_len = sc(20.0); // drag grip
+    if btns.show_brand {
+        auto_len += sc(24.0);
+        if !show_stats && quick_btns.is_empty() && !btns.show_league_rate {
+            auto_len += sc(76.0); // "Exalted-UI" label
+        }
+    }
+    if show_stats {
+        if vertical {
+            if state.widgets.xp_pinned && state.widgets.stopwatch_pinned {
+                auto_len += sc(320.0);
+            } else if state.widgets.xp_pinned {
+                auto_len += sc(182.0);
+            } else {
+                auto_len += sc(152.0);
+            }
+        } else if state.widgets.xp_pinned && state.widgets.stopwatch_pinned {
+            auto_len += sc(496.0);
+        } else if state.widgets.xp_pinned {
+            auto_len += sc(324.0);
+        } else {
+            auto_len += sc(196.0);
+        }
+    }
+    if btns.show_league_rate {
+        auto_len += sc(86.0);
+    }
+    for (lbl, _, _) in &quick_btns {
+        let bw = sc((lbl.len() as f64 * 6.8 + 16.0).max(42.0));
+        auto_len += bw + sc(4.0);
+    }
+    if btns.show_opacity_slider {
+        auto_len += sc(68.0);
+    }
+    if has_expandable {
+        auto_len += sc(56.0);
+    }
+    if show_menu {
+        auto_len += sc(52.0);
+    }
+    if has_update_ready {
+        auto_len += sc(28.0);
+    }
+    if btns.show_hide_btn {
+        auto_len += sc(26.0);
+    }
+    auto_len += sc(14.0); // resize grip margin
 
     if vertical {
         if !has_bar {
@@ -8255,52 +8647,25 @@ fn measure_pinned_hud_layout(state: &DashboardState) -> HudLayoutMetrics {
             };
         }
 
-        let has_wide_info = show_stats || btns.show_league_rate;
-        let auto_bar_w = if has_wide_info {
-            sc(148.0)
-        } else if !quick_btns.is_empty() || btns.show_menu_btn || btns.show_opacity_slider || has_expandable {
-            sc(104.0)
-        } else {
-            sc(60.0)
-        };
         let bar_w = state
             .widgets
             .hud_custom_width
-            .map(|w| w.clamp(56, 340))
-            .unwrap_or(auto_bar_w.clamp(56, 340));
-
-        let gap = sc(4.0).max(3);
-        let btn_h = sc(22.0).max(18);
-        let mut auto_bar_h = sc(28.0).max(24); // top grip + brand + hide chevron header
-        if has_update_ready {
-            auto_bar_h += btn_h + gap;
-        }
-        if btns.show_league_rate {
-            auto_bar_h += sc(20.0).max(17) + gap;
-        }
-        if state.widgets.xp_pinned {
-            auto_bar_h += sc(34.0).max(28) + gap;
-        }
-        if state.widgets.stopwatch_pinned {
-            auto_bar_h += sc(34.0).max(28) + gap;
-        }
-        auto_bar_h += (quick_btns.len() as i32) * (btn_h + gap);
-        if state.widgets.floating_tab_enabled && btns.show_menu_btn {
-            auto_bar_h += btn_h + gap;
-        }
-        if has_expandable {
-            auto_bar_h += btn_h + gap;
-        }
-        if btns.show_opacity_slider {
-            auto_bar_h += sc(22.0).max(18) + gap;
-        }
-        auto_bar_h += sc(12.0).max(10); // bottom resize grip margin
-
+            .map(|w| w.clamp(24, 76))
+            .unwrap_or(auto_thick);
         let bar_h = state
             .widgets
             .hud_custom_height
-            .map(|h| h.clamp(64, 900))
-            .unwrap_or(auto_bar_h.clamp(64, 900));
+            .map(|h| h.clamp(132, 1040))
+            .unwrap_or(auto_len.clamp(132, 1040));
+
+        if preview_bar_only {
+            return HudLayoutMetrics {
+                total_w: bar_w,
+                total_h: bar_h,
+                bar_w,
+                bar_h,
+            };
+        }
 
         let side_w = (if show_notes { 360 } else { 0 }).max(sheet_w);
         let mut side_h = notes_h;
@@ -8321,13 +8686,6 @@ fn measure_pinned_hud_layout(state: &DashboardState) -> HudLayoutMetrics {
     }
 
     // ── HORIZONTAL TOP BAR LAYOUT ──
-    let auto_bar_h = if !has_bar {
-        0
-    } else if show_stats {
-        sc(34.0).max(26)
-    } else {
-        sc(30.0).max(24)
-    };
     let bar_h = if !has_bar {
         0
     } else {
@@ -8335,52 +8693,8 @@ fn measure_pinned_hud_layout(state: &DashboardState) -> HudLayoutMetrics {
             .widgets
             .hud_custom_height
             .map(|h| h.clamp(24, 76))
-            .unwrap_or(auto_bar_h)
+            .unwrap_or(auto_thick)
     };
-
-    let show_menu = state.widgets.floating_tab_enabled
-        && btns.show_menu_btn
-        && (show_stats || !quick_btns.is_empty() || btns.show_league_rate || !btns.show_brand);
-
-    let mut auto_bar_w = sc(22.0); // left drag grip
-    if btns.show_brand {
-        auto_bar_w += sc(26.0);
-        if !show_stats && quick_btns.is_empty() && !btns.show_league_rate {
-            auto_bar_w += sc(82.0); // "Exalted-UI" label
-        }
-    }
-    if show_stats {
-        if state.widgets.xp_pinned && state.widgets.stopwatch_pinned {
-            auto_bar_w += sc(512.0);
-        } else if state.widgets.xp_pinned {
-            auto_bar_w += sc(340.0);
-        } else {
-            auto_bar_w += sc(206.0);
-        }
-    }
-    if btns.show_league_rate {
-        auto_bar_w += sc(94.0);
-    }
-    for (lbl, _, _) in &quick_btns {
-        let bw = sc((lbl.len() as f64 * 6.8 + 16.0).max(42.0));
-        auto_bar_w += bw + sc(4.0);
-    }
-    if btns.show_opacity_slider {
-        auto_bar_w += sc(72.0);
-    }
-    if has_expandable {
-        auto_bar_w += sc(58.0);
-    }
-    if show_menu {
-        auto_bar_w += sc(54.0);
-    }
-    if has_update_ready {
-        auto_bar_w += sc(28.0);
-    }
-    if btns.show_hide_btn {
-        auto_bar_w += sc(28.0);
-    }
-    auto_bar_w += sc(14.0); // right resize grip space
 
     let notes_min_w = if show_notes { 480 } else { 0 };
     let bar_w = if !has_bar {
@@ -8388,8 +8702,17 @@ fn measure_pinned_hud_layout(state: &DashboardState) -> HudLayoutMetrics {
     } else if let Some(cw) = state.widgets.hud_custom_width {
         cw.clamp(132, 1600)
     } else {
-        auto_bar_w.max(notes_min_w).max(sheet_w).clamp(132, 1600)
+        auto_len.max(notes_min_w).max(sheet_w).clamp(132, 1600)
     };
+
+    if preview_bar_only {
+        return HudLayoutMetrics {
+            total_w: bar_w,
+            total_h: bar_h,
+            bar_w,
+            bar_h,
+        };
+    }
 
     let total_w = bar_w.max(notes_min_w).max(sheet_w).max(132);
     let mut total_h = bar_h;
@@ -8430,17 +8753,76 @@ fn draw_hud_opacity_slider(
     sl_w: f64,
     sl_h: f64,
     eff_opacity: f64,
+    vertical: bool,
 ) -> Result<()> {
-    let mid_y = sl_y + sl_h / 2.0;
     let sl_hov = hover_pos.is_some_and(|(mx, my)| {
-        mx >= sl_x - 2.0 && mx <= sl_x + sl_w + 2.0 && my >= sl_y && my <= sl_y + sl_h
+        mx >= sl_x - 2.0 && mx <= sl_x + sl_w + 2.0 && my >= sl_y - 2.0 && my <= sl_y + sl_h + 2.0
     });
-    // Tiny half-filled opacity glyph (`◐`)
-    let ico_cx = sl_x + 5.5;
     let ico_col = if sl_hov { pal.accent_strong } else { pal.ink_3 };
+    let fill_col = if pal.is_dark() { pal.accent_strong } else { pal.accent };
+    let frac = ((eff_opacity - 0.20) / 0.80).clamp(0.0, 1.0);
+
+    if vertical {
+        // Bottom-to-top vertical slider: `◐` icon sits cleanly at the BOTTOM start,
+        // track grows UPWARD above it so the 100% knob at the top never touches `◐`!
+        let mid_x = sl_x + sl_w / 2.0;
+        let ico_cy = sl_y + sl_h - 6.0;
+        cr.save()?;
+        cr.new_sub_path();
+        cr.arc(mid_x, ico_cy, 3.8, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(ico_col.0, ico_col.1, ico_col.2, 0.90);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+        cr.new_sub_path();
+        cr.arc(mid_x, ico_cy, 3.4, 0.0, std::f64::consts::PI);
+        cr.close_path();
+        cr.set_source_rgba(ico_col.0, ico_col.1, ico_col.2, 0.85);
+        cr.fill()?;
+        cr.restore()?;
+
+        let track_y = sl_y + 5.0;
+        let track_h = (sl_h - 21.0).max(18.0);
+        let track_w = 3.5;
+        let track_x = mid_x - track_w / 2.0;
+        rounded_rect(cr, track_x, track_y, track_w, track_h, 1.75);
+        cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, 0.82);
+        cr.fill()?;
+
+        let fill_h = (track_h * frac).max(2.0);
+        let fill_y = track_y + track_h - fill_h;
+        rounded_rect(cr, track_x, fill_y, track_w, fill_h, 1.75);
+        cr.set_source_rgba(fill_col.0, fill_col.1, fill_col.2, 0.96);
+        cr.fill()?;
+
+        let knob_y = track_y + track_h * (1.0 - frac);
+        let knob_r = if sl_hov { 4.6 } else { 3.8 };
+        cr.new_sub_path();
+        cr.arc(mid_x, knob_y, knob_r, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 0.98);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(fill_col.0, fill_col.1, fill_col.2, 1.0);
+        cr.set_line_width(1.1);
+        cr.stroke()?;
+
+        hitboxes.push(HitBox {
+            x: sl_x,
+            y: sl_y - 2.0,
+            w: sl_w,
+            h: sl_h + 4.0,
+            action: UiAction::HudOpacitySlider {
+                origin: track_y,
+                span: track_h,
+                vertical: true,
+            },
+        });
+        return Ok(());
+    }
+
+    let mid_y = sl_y + sl_h / 2.0;
+    let ico_cx = sl_x + 5.5;
     cr.save()?;
     cr.new_sub_path();
-    cr.arc(ico_cx, mid_y, 4.0, 0.0, std::f64::consts::TAU);
+    cr.arc(ico_cx, mid_y, 3.8, 0.0, std::f64::consts::TAU);
     cr.set_source_rgba(ico_col.0, ico_col.1, ico_col.2, 0.90);
     cr.set_line_width(1.0);
     cr.stroke()?;
@@ -8448,7 +8830,7 @@ fn draw_hud_opacity_slider(
     cr.arc(
         ico_cx,
         mid_y,
-        3.6,
+        3.4,
         std::f64::consts::FRAC_PI_2,
         3.0 * std::f64::consts::FRAC_PI_2,
     );
@@ -8459,19 +8841,17 @@ fn draw_hud_opacity_slider(
 
     let track_x = sl_x + 14.0;
     let track_w = (sl_w - 18.0).max(16.0);
-    let track_h = 4.0;
+    let track_h = 3.5;
     let track_y = mid_y - track_h / 2.0;
-    let frac = ((eff_opacity - 0.20) / 0.80).clamp(0.0, 1.0);
     let fill_w = (track_w * frac).max(2.0);
-    rounded_rect(cr, track_x, track_y, track_w, track_h, 2.0);
-    cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, 0.88);
+    rounded_rect(cr, track_x, track_y, track_w, track_h, 1.75);
+    cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, 0.82);
     cr.fill()?;
-    let fill_col = if pal.is_dark() { pal.accent_strong } else { pal.accent };
-    rounded_rect(cr, track_x, track_y, fill_w, track_h, 2.0);
-    cr.set_source_rgba(fill_col.0, fill_col.1, fill_col.2, 0.95);
+    rounded_rect(cr, track_x, track_y, fill_w, track_h, 1.75);
+    cr.set_source_rgba(fill_col.0, fill_col.1, fill_col.2, 0.96);
     cr.fill()?;
     let knob_x = track_x + track_w * frac;
-    let knob_r = if sl_hov { 4.8 } else { 4.0 };
+    let knob_r = if sl_hov { 4.6 } else { 3.8 };
     cr.new_sub_path();
     cr.arc(knob_x, mid_y, knob_r, 0.0, std::f64::consts::TAU);
     cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 0.98);
@@ -8486,15 +8866,18 @@ fn draw_hud_opacity_slider(
         w: sl_w + 4.0,
         h: sl_h,
         action: UiAction::HudOpacitySlider {
-            x: track_x,
-            w: track_w,
+            origin: track_x,
+            span: track_w,
+            vertical: false,
         },
     });
     Ok(())
 }
 
+/// Anti-slop slim HUD bar button (borderless tonal fill at rest, interactive state border on hover;
+/// supports horizontal and true 90°-clockwise rotated vertical orientation).
 #[allow(clippy::too_many_arguments)]
-fn draw_scaled_hud_button(
+fn draw_hud_bar_button(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
     hover_pos: Option<(f64, f64)>,
@@ -8502,36 +8885,114 @@ fn draw_scaled_hud_button(
     y: f64,
     w: f64,
     h: f64,
+    radius: f64,
     label: &str,
     font_str: &str,
     tone: ButtonTone,
+    vertical: bool,
     action: UiAction,
 ) {
     let pal = active_palette();
     let is_hov = hover_pos
         .is_some_and(|(mx, my)| mx >= x && mx <= x + w && my >= y && my <= y + h);
     let (fill, bd, txt) = pal.button_colors(tone, is_hov);
-    rounded_rect(cr, x, y, w, h, 3.0);
-    cr.set_source_rgba(fill.0, fill.1, fill.2, 0.98);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(bd.0, bd.1, bd.2, 0.96);
-    cr.set_line_width(if is_hov { 1.15 } else { 0.95 });
-    let _ = cr.stroke();
 
+    rounded_rect(cr, x, y, w, h, radius);
+    let quiet_neutral = matches!(tone, ButtonTone::Neutral) && !is_hov;
+    if quiet_neutral {
+        let qf = if pal.is_dark() { pal.surface } else { pal.surface_2 };
+        cr.set_source_rgba(qf.0, qf.1, qf.2, 0.92);
+        let _ = cr.fill();
+    } else {
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 0.98);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(bd.0, bd.1, bd.2, if is_hov { 0.95 } else { 0.80 });
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+    }
+
+    let text_span = if vertical { h } else { w };
     let lay = pangocairo::functions::create_layout(cr);
     lay.set_font_description(Some(&cached_font_desc(font_str)));
-    lay.set_width(((w - 6.0).max(12.0) * pango::SCALE as f64) as i32);
+    lay.set_width(((text_span - 6.0).max(12.0) * pango::SCALE as f64) as i32);
     lay.set_ellipsize(pango::EllipsizeMode::End);
     lay.set_height(-1);
     lay.set_text(label);
     let (tw, th) = lay.pixel_size();
-    let tx = x + ((w - tw as f64) / 2.0).max(3.0);
-    let ty = y + ((h - th as f64) / 2.0).max(1.0);
-    cr.move_to(tx, ty);
-    cr.set_source_rgba(txt.0, txt.1, txt.2, 1.0);
-    pangocairo::functions::show_layout(cr, &lay);
+    let text_col = if quiet_neutral { pal.ink_2 } else { txt };
+    cr.set_source_rgba(text_col.0, text_col.1, text_col.2, 1.0);
+    if vertical {
+        let _ = cr.save();
+        cr.translate(x + w / 2.0, y + h / 2.0);
+        // -90° CCW (bottom-to-top, baseline facing right): standard UX orientation for left-edge vertical bars
+        cr.rotate(-std::f64::consts::FRAC_PI_2);
+        cr.move_to(-(tw as f64) / 2.0, -(th as f64) / 2.0);
+        pangocairo::functions::show_layout(cr, &lay);
+        let _ = cr.restore();
+    } else {
+        let tx = x + ((w - tw as f64) / 2.0).max(3.0);
+        let ty = y + ((h - th as f64) / 2.0).max(1.0);
+        cr.move_to(tx, ty);
+        pangocairo::functions::show_layout(cr, &lay);
+    }
 
     hitboxes.push(HitBox { x, y, w, h, action });
+}
+
+/// Crisp vector chevron hide/tuck button (`▴` for Horizontal top bar, `◂` for Vertical side bar).
+#[allow(clippy::too_many_arguments)]
+fn draw_hud_chevron_button(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    hover_pos: Option<(f64, f64)>,
+    pal: &ThemePalette,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    vertical: bool,
+    action: UiAction,
+) -> Result<()> {
+    let is_hov = hover_pos
+        .is_some_and(|(mx, my)| mx >= x && mx <= x + w && my >= y && my <= y + h);
+    rounded_rect(cr, x, y, w, h, radius);
+    if is_hov {
+        cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.98);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(pal.accent_line.0, pal.accent_line.1, pal.accent_line.2, 0.92);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+    } else {
+        let qf = if pal.is_dark() { pal.surface } else { pal.surface_2 };
+        cr.set_source_rgba(qf.0, qf.1, qf.2, 0.90);
+        cr.fill()?;
+    }
+
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    let ccol = if is_hov { pal.ink } else { pal.ink_2 };
+    cr.save()?;
+    cr.set_source_rgba(ccol.0, ccol.1, ccol.2, 0.95);
+    cr.set_line_width(1.55);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    if vertical {
+        // Right-pointing tuck chevron (`▸`, tucks vertical bar to the right edge)
+        cr.move_to(cx - 2.0, cy - 4.0);
+        cr.line_to(cx + 2.5, cy);
+        cr.line_to(cx - 2.0, cy + 4.0);
+    } else {
+        // Up-pointing tuck chevron (`▴`)
+        cr.move_to(cx - 4.0, cy + 2.0);
+        cr.line_to(cx, cy - 2.5);
+        cr.line_to(cx + 4.0, cy + 2.0);
+    }
+    cr.stroke()?;
+    cr.restore()?;
+
+    hitboxes.push(HitBox { x, y, w, h, action });
+    Ok(())
 }
 
 fn draw_hud_resize_grip(
@@ -8545,11 +9006,11 @@ fn draw_hud_resize_grip(
         mx >= bw - 14.0 && mx <= bw + 2.0 && my >= (bh - 14.0).max(0.0) && my <= bh + 2.0
     });
     let gcol = if grip_hov { pal.accent_strong } else { pal.ink_4 };
-    cr.set_source_rgba(gcol.0, gcol.1, gcol.2, if grip_hov { 0.98 } else { 0.60 });
-    cr.set_line_width(1.1);
+    cr.set_source_rgba(gcol.0, gcol.1, gcol.2, if grip_hov { 0.95 } else { 0.45 });
+    cr.set_line_width(1.0);
     for step in [3.5f64, 6.5, 9.5] {
-        cr.move_to(bw - step, bh - 2.0);
-        cr.line_to(bw - 2.0, bh - step);
+        cr.move_to(bw - step, bh - 2.5);
+        cr.line_to(bw - 2.5, bh - step);
     }
     cr.stroke()?;
     Ok(())
@@ -8569,6 +9030,15 @@ fn render_pinned_hud_into(
     state: &DashboardState,
     opacity: f64,
 ) -> Result<Vec<HitBox>> {
+    render_pinned_hud_surface(surface, state, opacity, false)
+}
+
+fn render_pinned_hud_surface(
+    surface: &mut ImageSurface,
+    state: &DashboardState,
+    opacity: f64,
+    preview_bar_only: bool,
+) -> Result<Vec<HitBox>> {
     let pal = ThemePalette::for_dark(state.widgets.dark_mode);
     ACTIVE_PALETTE.with(|p| p.set(pal));
     ACTIVE_ANIM_TICK.with(|t| t.set(state.loading_anim_tick));
@@ -8584,32 +9054,42 @@ fn render_pinned_hud_into(
     let eff_opacity = state.widgets.hud_opacity.clamp(0.20, 1.00);
     let _ = opacity;
     let vertical = state.widgets.hud_orientation == HudOrientation::Vertical;
+    let hover = if preview_bar_only {
+        None
+    } else {
+        state.hover_pos
+    };
 
     // ── SLID-UP / TUCKED HIDDEN MODE: Crisp Small Chevron Tab Sticking Out at Edge ──
-    if state.widgets.floating_bar_hidden {
+    if !preview_bar_only && state.widgets.floating_bar_hidden {
         let wf = width as f64;
         let hf = height as f64;
-        let hov = state
-            .hover_pos
+        let hov = hover
             .is_some_and(|(mx, my)| mx >= 0.0 && mx <= wf && my >= 0.0 && my <= hf);
         let fill = if hov { pal.hover } else { pal.bg };
         let bd = if hov { pal.accent_strong } else { pal.line_2 };
         let r = 6.0;
         cr.new_sub_path();
         if vertical {
-            // Flat left edge flush against screen/game edge + smoothly rounded right corners!
-            cr.move_to(0.0, 1.0);
-            cr.line_to(wf - r - 1.0, 1.0);
-            cr.arc(
-                wf - r - 1.0,
+            // Flat right edge flush against screen/game right edge + smoothly rounded left corners!
+            cr.move_to(wf, 1.0);
+            cr.line_to(r + 1.0, 1.0);
+            cr.arc_negative(
+                r + 1.0,
                 r + 1.0,
                 r,
                 -std::f64::consts::FRAC_PI_2,
-                0.0,
+                std::f64::consts::PI,
             );
-            cr.line_to(wf - 1.0, hf - r - 1.0);
-            cr.arc(wf - r - 1.0, hf - r - 1.0, r, 0.0, std::f64::consts::FRAC_PI_2);
-            cr.line_to(0.0, hf - 1.0);
+            cr.line_to(1.0, hf - r - 1.0);
+            cr.arc_negative(
+                r + 1.0,
+                hf - r - 1.0,
+                r,
+                std::f64::consts::PI,
+                std::f64::consts::FRAC_PI_2,
+            );
+            cr.line_to(wf, hf - 1.0);
             cr.close_path();
         } else {
             // Flat top edge flush against screen/game top + smoothly rounded bottom corners!
@@ -8639,9 +9119,10 @@ fn render_pinned_hud_into(
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_join(cairo::LineJoin::Round);
         if vertical {
-            cr.move_to(cx - 2.0, cy - 5.0);
-            cr.line_to(cx + 3.0, cy);
-            cr.line_to(cx - 2.0, cy + 5.0);
+            // Left-pointing expand chevron (`◂`) sticking out from the right screen edge
+            cr.move_to(cx + 2.0, cy - 5.0);
+            cr.line_to(cx - 3.0, cy);
+            cr.line_to(cx + 2.0, cy + 5.0);
         } else {
             cr.move_to(cx - 5.0, cy - 2.5);
             cr.line_to(cx, cy + 2.5);
@@ -8662,17 +9143,22 @@ fn render_pinned_hud_into(
     let s = state.widgets.hud_scale.clamp(0.75, 1.60);
     let btns = &state.widgets.hud_buttons;
     let quick_btns = enabled_hud_quick_buttons(btns);
-    let lay = measure_pinned_hud_layout(state);
+    let lay = measure_pinned_hud_layout_ex(state, preview_bar_only);
     let has_expandable = state.has_expandable_pinned_panels();
     let collapsed = has_expandable && state.widgets.pinned_hud_collapsed;
 
     let mut parts: Vec<(String, Rgb)> = Vec::new();
     let mut xp_ok = true;
-    let xp_info = if state.widgets.xp_pinned {
+    if state.widgets.xp_pinned {
         let xp = calc_xp_penalty(state.effective_level(), state.live_area_level);
         xp_ok = (xp.exp_multiplier_pct - 100.0).abs() < 0.05 && xp.over_ideal >= 0;
         let col = if xp_ok { pal.good } else { pal.bad };
-        parts.push((
+        let xp_txt = if vertical {
+            format!(
+                "Lv {} · A{} · XP {:.0}% ({:+})",
+                xp.player_level, xp.area_level, xp.exp_multiplier_pct, xp.over_ideal
+            )
+        } else {
             format!(
                 "Lv {} · Area {} · XP {:.1}%{} · Over {:+}",
                 xp.player_level,
@@ -8680,22 +9166,19 @@ fn render_pinned_hud_into(
                 xp.exp_multiplier_pct,
                 if xp.has_high_level_caveat { "*" } else { "" },
                 xp.over_ideal
-            ),
-            col,
-        ));
-        Some((xp, col))
-    } else {
-        None
-    };
+            )
+        };
+        parts.push((xp_txt, col));
+    }
 
-    let run_compact: Option<(String, String, Rgb)> = if state.widgets.stopwatch_pinned {
+    if state.widgets.stopwatch_pinned {
         let div_ex = state
             .economy
             .as_ref()
             .map(|d| d.divine_to_exalted)
             .unwrap_or(120.0);
         if let Some(ref run) = state.runs.active {
-            let short_zone: String = run.zone_name.chars().take(16).collect();
+            let short_zone: String = run.zone_name.chars().take(if vertical { 12 } else { 16 }).collect();
             let timer_s = format_duration_mmss(run.active_secs());
             let val_s = format_ex_value(run.total_value_ex(), div_ex);
             let (icon, col) = match run.status {
@@ -8705,14 +9188,10 @@ fn render_pinned_hud_into(
                 RunStatus::PausedManual => ("⏸", pal.ink_2),
             };
             parts.push((format!("{icon} {short_zone} {timer_s} · {val_s}"), col));
-            Some((format!("{icon} {short_zone}"), format!("{timer_s} · {val_s}"), col))
         } else {
-            parts.push(("RUNS READY (F7)".to_string(), pal.ink_2));
-            Some(("RUNS READY".to_string(), "Press F7".to_string(), pal.ink_2))
+            parts.push(("RUNS (F7)".to_string(), pal.ink_2));
         }
-    } else {
-        None
-    };
+    }
 
     let div_rate_label = state.economy.as_ref().map(|d| {
         if d.divine_to_exalted >= 1.0 {
@@ -8722,8 +9201,10 @@ fn render_pinned_hud_into(
         }
     });
 
-    let show_notes =
-        !collapsed && state.widgets.notepad_pinned && !state.widgets.notepad_text.trim().is_empty();
+    let show_notes = !preview_bar_only
+        && !collapsed
+        && state.widgets.notepad_pinned
+        && !state.widgets.notepad_text.trim().is_empty();
     let note_lines: Vec<&str> = if show_notes {
         state.widgets.notepad_text.lines().take(5).collect()
     } else {
@@ -8735,257 +9216,339 @@ fn render_pinned_hud_into(
         0
     };
 
-    let btn_font = hud_scaled_font("Cantarell Bold", 7.8, s);
-    let mono_font = hud_scaled_font("JetBrains Mono Bold", 8.2, s);
-    let title_font = hud_scaled_font("Cantarell Bold", 8.6, s);
+    let btn_font = hud_scaled_font("Cantarell Bold", 7.9, s);
+    let mono_font = hud_scaled_font("JetBrains Mono Bold", 8.0, s);
+    let title_font = hud_scaled_font("Cantarell Bold", 8.5, s);
 
     let bw = lay.bar_w as f64;
     let bh = lay.bar_h as f64;
     let a = (eff_opacity * 0.96).clamp(0.18, 0.98);
-    let bd_a = (eff_opacity * 0.96).clamp(0.28, 0.96);
+    let bd_a = (eff_opacity * 0.72).clamp(0.22, 0.78);
+    let outer_r = (6.0 * s.min(1.15)).clamp(4.0, 7.0);
+    let pad_cross = 4.0;
+    let inner_r = (outer_r - pad_cross).max(2.0);
+    let gap = (4.0 * s).clamp(3.0, 8.0);
 
     if lay.bar_w > 0 && lay.bar_h > 0 {
-        rounded_rect(&cr, 1.0, 1.0, bw - 2.0, bh - 2.0, 3.0);
+        rounded_rect(&cr, 0.5, 0.5, bw - 1.0, bh - 1.0, outer_r);
         cr.set_source_rgba(pal.bg.0, pal.bg.1, pal.bg.2, a);
         cr.fill_preserve()?;
         cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, bd_a);
-        cr.set_line_width(1.1);
+        cr.set_line_width(1.0);
         cr.stroke()?;
 
+        let show_menu = (preview_bar_only || state.widgets.floating_tab_enabled)
+            && btns.show_menu_btn
+            && (!parts.is_empty() || !quick_btns.is_empty() || btns.show_league_rate || !btns.show_brand);
+
         if vertical {
-            // ── VERTICAL DOCK BAR ──
-            let pad = (6.0 * s).clamp(4.0, 10.0);
-            let inner_w = (bw - pad * 2.0).max(32.0);
-            let gap = (4.0 * s).clamp(3.0, 7.0);
-            let row_btn_h = (22.0 * s).clamp(18.0, 34.0);
-            let hdr_h = (24.0 * s).clamp(20.0, 34.0);
+            // ── TRUE SLIM BOTTOM-TO-TOP VERTICAL BAR (exact -90° CCW mirror of Horizontal!) ──
+            // Bottom: grip -> orb -> buttons -> live stats (reading upward!)
+            // Top:    right-facing `>` hide chevron -> update -> Menu -> HUD -> vertical slider (`◐` at bottom, knob going up!)
+            let grip_h = (20.0 * s).clamp(16.0, 26.0);
+            let resize_rim = 6.0;
+            let grip_top = bh - resize_rim - grip_h;
+            let inner_w = (bw - pad_cross * 2.0).max(16.0);
+            let btn_x = (bw - inner_w) / 2.0;
+            let mid_x = bw / 2.0;
 
             if state.widgets.floating_tab_enabled {
                 hitboxes.push(HitBox {
                     x: 0.0,
-                    y: hdr_h,
+                    y: 4.0,
                     w: bw,
-                    h: (bh - hdr_h - 10.0).max(1.0),
+                    h: (grip_top - 4.0).max(1.0),
                     action: UiAction::OpenFromFloatingTab(None),
                 });
             }
 
-            // Top row: horizontal 6-dot drag grip + optional Brand mark + optional tuck chevron (`◂`)
-            let grip_hov = state
-                .hover_pos
-                .is_some_and(|(mx, my)| mx >= 0.0 && mx <= bw - 22.0 && my >= 0.0 && my <= hdr_h);
+            // Bottom 6-dot drag grip (3 cols × 2 rows, cleanly above the 6px bottom resize rim)
+            let grip_hov = hover.is_some_and(|(mx, my)| {
+                (0.0..=bw).contains(&mx) && my >= grip_top && my < bh - resize_rim
+            });
             let grip_c = if grip_hov { pal.accent_strong } else { pal.ink_4 };
-            cr.set_source_rgba(grip_c.0, grip_c.1, grip_c.2, if grip_hov { 0.98 } else { 0.78 });
-            let mut hx = pad + 2.0;
-            let mid_hdr_y = pad * 0.5 + hdr_h * 0.5;
-            for dx in [0.0f64, 4.5, 9.0] {
+            cr.set_source_rgba(grip_c.0, grip_c.1, grip_c.2, if grip_hov { 0.98 } else { 0.74 });
+            let grip_mid_y = grip_top + grip_h / 2.0;
+            for dx in [-4.5f64, 0.0, 4.5] {
                 for dy in [-2.2f64, 2.2] {
                     cr.new_sub_path();
-                    cr.arc(hx + dx, mid_hdr_y + dy, 1.1, 0.0, std::f64::consts::TAU);
+                    cr.arc(mid_x + dx, grip_mid_y + dy, 1.1, 0.0, std::f64::consts::TAU);
                     cr.fill()?;
                 }
             }
-            hx += 15.0;
-            if btns.show_brand && bw >= 76.0 {
-                let ico_sz = (17.0 * s).clamp(14.0, 24.0);
-                draw_brand_mark(&cr, hx, mid_hdr_y - ico_sz / 2.0, ico_sz, &pal)?;
-                hx += ico_sz + 4.0;
-                if bw >= 128.0 && !btns.show_hide_btn {
-                    draw_text_single_line(
-                        &cr,
-                        hx,
-                        mid_hdr_y - 6.5 * s,
-                        (bw - hx - pad).max(20.0),
-                        "Exalted",
-                        &title_font,
-                        pal.ink,
-                    );
-                }
-            }
+
+            // Top-anchored controls (walking DOWNWARD from y = 4.0, mirroring Horizontal's right-anchored controls!)
+            let mut top_edge = 4.0;
+
+            // 1) VERY TOP: Right-facing Hide chevron (`▸`, tucks bar to right edge!)
             if btns.show_hide_btn {
-                let hw = (20.0 * s).clamp(18.0, 28.0);
-                let hh = (18.0 * s).clamp(16.0, 24.0);
-                draw_scaled_hud_button(
+                let hide_h = (22.0 * s).clamp(18.0, 32.0);
+                draw_hud_chevron_button(
                     &cr,
                     &mut hitboxes,
-                    state.hover_pos,
-                    bw - pad - hw,
-                    mid_hdr_y - hh / 2.0,
-                    hw,
-                    hh,
-                    "◂",
-                    &btn_font,
-                    ButtonTone::Neutral,
+                    hover,
+                    &pal,
+                    btn_x,
+                    top_edge,
+                    inner_w,
+                    hide_h,
+                    inner_r,
+                    true,
                     UiAction::ToggleHideFloatingBar,
-                );
+                )?;
+                top_edge += hide_h + gap;
             }
 
-            let mut vy = pad * 0.5 + hdr_h + 2.0;
-            let max_content_y = bh - 12.0;
-
-            // Optional Update Ready button
-            if matches!(state.update_status, UpdateCheckStatus::ReadyToRestart(_))
-                && vy + row_btn_h <= max_content_y
-            {
-                let lbl = if inner_w >= 76.0 { "↻ Update" } else { "↻" };
-                draw_scaled_hud_button(
+            // 2) Optional Update-Ready Refresh icon (`↻`)
+            let mut hud_refresh_hovered = false;
+            if matches!(state.update_status, UpdateCheckStatus::ReadyToRestart(_)) {
+                let ref_h = (22.0 * s).clamp(18.0, 30.0);
+                hud_refresh_hovered = draw_refresh_icon_button(
                     &cr,
                     &mut hitboxes,
-                    state.hover_pos,
-                    pad,
-                    vy,
+                    hover,
+                    btn_x,
+                    top_edge,
                     inner_w,
-                    row_btn_h,
-                    lbl,
-                    &btn_font,
-                    ButtonTone::GoodSoft,
-                    UiAction::InstallUpdate,
-                );
-                vy += row_btn_h + gap;
+                    ref_h,
+                    &pal,
+                )?;
+                top_edge += ref_h + gap;
             }
 
-            // Optional Divine rate pill
-            if btns.show_league_rate {
-                let rh = (20.0 * s).clamp(17.0, 28.0);
-                if vy + rh <= max_content_y {
-                    let rate_txt = div_rate_label.as_deref().unwrap_or("1D = --");
-                    rounded_rect(&cr, pad, vy, inner_w, rh, 2.5);
-                    cr.set_source_rgba(pal.warn_soft.0, pal.warn_soft.1, pal.warn_soft.2, 0.92);
-                    cr.fill_preserve()?;
-                    cr.set_source_rgba(pal.warn_line.0, pal.warn_line.1, pal.warn_line.2, 0.90);
-                    cr.set_line_width(0.9);
-                    cr.stroke()?;
-                    draw_text_single_line(
-                        &cr,
-                        pad + 5.0,
-                        vy + (rh - 12.0 * s).max(2.0) / 2.0,
-                        (inner_w - 10.0).max(20.0),
-                        rate_txt,
-                        &hud_scaled_font("JetBrains Mono Bold", 7.4, s),
-                        pal.warn,
-                    );
-                    vy += rh + gap;
-                }
-            }
-
-            // Optional XP block
-            if let Some((xp, col)) = xp_info {
-                let xh = (34.0 * s).clamp(28.0, 50.0);
-                if vy + xh <= max_content_y {
-                    rounded_rect(&cr, pad, vy, inner_w, xh, 2.5);
-                    cr.set_source_rgba(pal.surface.0, pal.surface.1, pal.surface.2, 0.85);
-                    cr.fill_preserve()?;
-                    cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.85);
-                    cr.set_line_width(0.85);
-                    cr.stroke()?;
-                    let line1 = format!("Lv {} · A{}", xp.player_level, xp.area_level);
-                    let line2 = format!("XP {:.0}% ({:+})", xp.exp_multiplier_pct, xp.over_ideal);
-                    let f_sm = hud_scaled_font("JetBrains Mono Bold", 7.3, s);
-                    draw_text_single_line(&cr, pad + 5.0, vy + 3.0 * s, inner_w - 10.0, &line1, &f_sm, pal.ink);
-                    draw_text_single_line(&cr, pad + 5.0, vy + 17.0 * s, inner_w - 10.0, &line2, &f_sm, col);
-                    vy += xh + gap;
-                }
-            }
-
-            // Optional Runs block
-            if let Some((r_top, r_bot, col)) = run_compact {
-                let rh = (34.0 * s).clamp(28.0, 50.0);
-                if vy + rh <= max_content_y {
-                    rounded_rect(&cr, pad, vy, inner_w, rh, 2.5);
-                    cr.set_source_rgba(pal.surface.0, pal.surface.1, pal.surface.2, 0.85);
-                    cr.fill_preserve()?;
-                    cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.85);
-                    cr.set_line_width(0.85);
-                    cr.stroke()?;
-                    let f_sm = hud_scaled_font("JetBrains Mono Bold", 7.3, s);
-                    draw_text_single_line(&cr, pad + 5.0, vy + 3.0 * s, inner_w - 10.0, &r_top, &f_sm, col);
-                    draw_text_single_line(&cr, pad + 5.0, vy + 17.0 * s, inner_w - 10.0, &r_bot, &f_sm, pal.ink_2);
-                    vy += rh + gap;
-                }
-            }
-
-            // Enabled Quick Launcher Buttons
-            for (full_lbl, short_lbl, tab) in &quick_btns {
-                if vy + row_btn_h > max_content_y {
-                    break;
-                }
-                let lbl = if inner_w >= 64.0 { *full_lbl } else { *short_lbl };
-                draw_scaled_hud_button(
+            // 3) Optional `Menu` button (vertical bottom-to-top)
+            if show_menu {
+                let menu_h = (46.0 * s).clamp(36.0, 72.0);
+                draw_hud_bar_button(
                     &cr,
                     &mut hitboxes,
-                    state.hover_pos,
-                    pad,
-                    vy,
+                    hover,
+                    btn_x,
+                    top_edge,
                     inner_w,
-                    row_btn_h,
-                    lbl,
+                    menu_h,
+                    inner_r,
+                    "Menu",
                     &btn_font,
                     ButtonTone::Neutral,
-                    UiAction::OpenFromFloatingTab(Some(*tab)),
-                );
-                vy += row_btn_h + gap;
-            }
-
-            // Optional `Menu` button
-            if state.widgets.floating_tab_enabled && btns.show_menu_btn && vy + row_btn_h <= max_content_y {
-                let lbl = if inner_w >= 64.0 { "Menu" } else { "☰" };
-                draw_scaled_hud_button(
-                    &cr,
-                    &mut hitboxes,
-                    state.hover_pos,
-                    pad,
-                    vy,
-                    inner_w,
-                    row_btn_h,
-                    lbl,
-                    &btn_font,
-                    ButtonTone::AccentSoft,
+                    true,
                     UiAction::OpenFromFloatingTab(None),
                 );
-                vy += row_btn_h + gap;
+                top_edge += menu_h + gap;
             }
 
-            // Expandable HUD collapse toggle (ONLY when Notes or Campaign Rewards pinned!)
-            if has_expandable && vy + row_btn_h <= max_content_y {
+            // 4) Expandable HUD collapse toggle ONLY when Notes/Rewards pinned
+            if has_expandable {
+                let hud_btn_h = (50.0 * s).clamp(42.0, 78.0);
                 let hud_lbl = if collapsed { "HUD ▾" } else { "HUD ▴" };
-                draw_scaled_hud_button(
+                draw_hud_bar_button(
                     &cr,
                     &mut hitboxes,
-                    state.hover_pos,
-                    pad,
-                    vy,
+                    hover,
+                    btn_x,
+                    top_edge,
                     inner_w,
-                    row_btn_h,
+                    hud_btn_h,
+                    inner_r,
                     hud_lbl,
                     &btn_font,
                     if collapsed { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                    true,
                     UiAction::ToggleCollapsePinnedHud,
                 );
-                vy += row_btn_h + gap;
+                top_edge += hud_btn_h + gap;
             }
 
-            // Inline Transparency Slider
+            // 5) TRUE Bottom-to-Top Vertical Transparency Slider (`◐` at bottom, knob going UP to 100%!)
             if btns.show_opacity_slider {
-                let sl_h = (20.0 * s).clamp(16.0, 26.0);
-                if vy + sl_h <= max_content_y {
+                let slider_h = (64.0 * s).clamp(50.0, 96.0);
+                if top_edge + slider_h <= grip_top - 18.0 {
                     draw_hud_opacity_slider(
                         &cr,
                         &mut hitboxes,
-                        state.hover_pos,
+                        hover,
                         &pal,
-                        pad,
-                        vy,
-                        inner_w,
-                        sl_h,
+                        0.0,
+                        top_edge,
+                        bw,
+                        slider_h,
                         eff_opacity,
+                        true,
                     )?;
+                    top_edge += slider_h + gap + 2.0;
                 }
             }
 
-            draw_hud_resize_grip(&cr, state.hover_pos, &pal, bw, bh)?;
+            // Bottom-to-top flow (walking UPWARD from `grip_top` toward `top_edge`!)
+            let mut ly = grip_top;
+            if btns.show_brand && ly - 16.0 >= top_edge {
+                let ico_sz = (18.0 * s).clamp(14.0, inner_w.max(14.0));
+                ly -= ico_sz;
+                draw_brand_mark(&cr, (bw - ico_sz) / 2.0, ly, ico_sz, &pal)?;
+                ly -= 5.0 * s;
+            }
+
+            if hud_refresh_hovered {
+                let avail = (ly - top_edge).max(24.0);
+                let lay_u = pangocairo::functions::create_layout(&cr);
+                lay_u.set_font_description(Some(&cached_font_desc(&title_font)));
+                lay_u.set_width((avail * pango::SCALE as f64) as i32);
+                lay_u.set_ellipsize(pango::EllipsizeMode::End);
+                lay_u.set_text("Restart to apply update");
+                let (tw, th) = lay_u.pixel_size();
+                cr.save()?;
+                cr.translate(mid_x, ly - tw as f64 / 2.0);
+                cr.rotate(-std::f64::consts::FRAC_PI_2);
+                cr.move_to(-(tw as f64) / 2.0, -(th as f64) / 2.0);
+                cr.set_source_rgba(pal.good.0, pal.good.1, pal.good.2, 1.0);
+                pangocairo::functions::show_layout(&cr, &lay_u);
+                cr.restore()?;
+            } else {
+                // Optional Divine rate pill (bottom-to-top, facing right!)
+                if btns.show_league_rate && ly - 52.0 >= top_edge {
+                    let rate_txt = div_rate_label.as_deref().unwrap_or("1D = --");
+                    let rh = (80.0 * s).min(ly - top_edge).max(46.0);
+                    ly -= rh;
+                    rounded_rect(&cr, btn_x, ly, inner_w, rh, inner_r);
+                    cr.set_source_rgba(pal.warn_soft.0, pal.warn_soft.1, pal.warn_soft.2, 0.94);
+                    cr.fill_preserve()?;
+                    cr.set_source_rgba(pal.warn_line.0, pal.warn_line.1, pal.warn_line.2, 0.78);
+                    cr.set_line_width(0.85);
+                    cr.stroke()?;
+                    let lay_r = pangocairo::functions::create_layout(&cr);
+                    lay_r.set_font_description(Some(&cached_font_desc(&hud_scaled_font(
+                        "JetBrains Mono Bold",
+                        7.4,
+                        s,
+                    ))));
+                    lay_r.set_width(((rh - 8.0).max(20.0) * pango::SCALE as f64) as i32);
+                    lay_r.set_ellipsize(pango::EllipsizeMode::End);
+                    lay_r.set_text(rate_txt);
+                    let (tw, th) = lay_r.pixel_size();
+                    cr.save()?;
+                    cr.translate(mid_x, ly + rh / 2.0);
+                    cr.rotate(-std::f64::consts::FRAC_PI_2);
+                    cr.move_to(-(tw as f64) / 2.0, -(th as f64) / 2.0);
+                    cr.set_source_rgba(pal.warn.0, pal.warn.1, pal.warn.2, 1.0);
+                    pangocairo::functions::show_layout(&cr, &lay_r);
+                    cr.restore()?;
+                    ly -= gap;
+                }
+
+                // Enabled Quick-Launch Buttons (`Price`, `Info`, `Market`, `Runs`, `Notes`, `Settings`) — flowing bottom-to-top!
+                for (full_lbl, _, tab) in &quick_btns {
+                    let qbh = ((full_lbl.len() as f64 * 6.8 + 16.0).max(42.0) * s).round();
+                    if ly - qbh < top_edge {
+                        break;
+                    }
+                    ly -= qbh;
+                    draw_hud_bar_button(
+                        &cr,
+                        &mut hitboxes,
+                        hover,
+                        btn_x,
+                        ly,
+                        inner_w,
+                        qbh,
+                        inner_r,
+                        full_lbl,
+                        &btn_font,
+                        ButtonTone::Neutral,
+                        true,
+                        UiAction::OpenFromFloatingTab(Some(*tab)),
+                    );
+                    ly -= gap;
+                }
+
+                // Compact rotated title OR Live vertical XP / Runs telemetry (anchored right above orb/buttons, reading straight upward!)
+                if parts.is_empty() && quick_btns.is_empty() && !btns.show_league_rate {
+                    let avail = ly - top_edge;
+                    if avail >= 36.0 {
+                        let lay_t = pangocairo::functions::create_layout(&cr);
+                        lay_t.set_font_description(Some(&cached_font_desc(&title_font)));
+                        lay_t.set_width((avail * pango::SCALE as f64) as i32);
+                        lay_t.set_ellipsize(pango::EllipsizeMode::End);
+                        lay_t.set_text("Exalted-UI");
+                        let (tw, th) = lay_t.pixel_size();
+                        cr.save()?;
+                        cr.translate(mid_x, ly - tw as f64 / 2.0 - 2.0);
+                        cr.rotate(-std::f64::consts::FRAC_PI_2);
+                        cr.move_to(-(tw as f64) / 2.0, -(th as f64) / 2.0);
+                        cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 1.0);
+                        pangocairo::functions::show_layout(&cr, &lay_t);
+                        cr.restore()?;
+                    }
+                } else if !parts.is_empty() && ly - top_edge >= 40.0 {
+                    let avail = (ly - top_edge).max(20.0);
+                    let dot_gap = 11.0 * s.min(1.25);
+                    let sep_gap = 10.0 * s;
+                    cr.save()?;
+                    cr.rectangle(0.0, top_edge, bw, avail);
+                    cr.clip();
+
+                    // Leading status dot right above the Exalted Orb / buttons!
+                    let dot_col = if xp_ok { pal.good } else { pal.bad };
+                    let dot_halo = if xp_ok { pal.good_soft } else { pal.bad_soft };
+                    draw_status_dot(
+                        &cr,
+                        mid_x,
+                        ly - 4.5,
+                        2.8 * s.min(1.25),
+                        dot_col,
+                        Some(dot_halo),
+                    )?;
+                    let mut cursor_y = ly - dot_gap;
+                    for (i, (txt, col)) in parts.iter().enumerate() {
+                        if i > 0 {
+                            cursor_y -= 3.0 * s;
+                            if cursor_y - sep_gap <= top_edge {
+                                break;
+                            }
+                            let sep = pangocairo::functions::create_layout(&cr);
+                            sep.set_font_description(Some(&cached_font_desc(&title_font)));
+                            sep.set_text("·");
+                            let (stw, sth) = sep.pixel_size();
+                            cr.save()?;
+                            cr.translate(mid_x, cursor_y - sep_gap / 2.0);
+                            cr.rotate(-std::f64::consts::FRAC_PI_2);
+                            cr.move_to(-(stw as f64) / 2.0, -(sth as f64) / 2.0);
+                            cr.set_source_rgba(pal.ink_4.0, pal.ink_4.1, pal.ink_4.2, 1.0);
+                            pangocairo::functions::show_layout(&cr, &sep);
+                            cr.restore()?;
+                            cursor_y -= sep_gap + 3.0 * s;
+                        }
+                        let rem = (cursor_y - top_edge).max(0.0);
+                        if rem < 16.0 {
+                            break;
+                        }
+                        let lay_s = pangocairo::functions::create_layout(&cr);
+                        lay_s.set_font_description(Some(&cached_font_desc(&mono_font)));
+                        lay_s.set_width((rem * pango::SCALE as f64) as i32);
+                        lay_s.set_ellipsize(pango::EllipsizeMode::End);
+                        lay_s.set_text(txt);
+                        let (tw, th) = lay_s.pixel_size();
+                        let twf = tw as f64;
+                        let thf = th as f64;
+                        cr.save()?;
+                        cr.translate(mid_x, cursor_y - twf / 2.0);
+                        cr.rotate(-std::f64::consts::FRAC_PI_2);
+                        cr.move_to(-twf / 2.0, -thf / 2.0);
+                        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
+                        pangocairo::functions::show_layout(&cr, &lay_s);
+                        cr.restore()?;
+                        cursor_y -= twf + 4.0 * s;
+                    }
+                    cr.restore()?;
+                }
+            }
+
+            draw_hud_resize_grip(&cr, hover, &pal, bw, bh)?;
         } else {
-            // ── HORIZONTAL TOP BAR ──
-            let grip_w = (20.0 * s).clamp(18.0, 28.0);
+            // ── HORIZONTAL TOP BAR (symmetric 90° mirror of Vertical!) ──
+            let grip_w = (20.0 * s).clamp(16.0, 26.0);
+            let btn_h = (bh - pad_cross * 2.0).max(16.0);
+            let btn_y = (bh - btn_h) / 2.0;
+
             if state.widgets.floating_tab_enabled {
                 hitboxes.push(HitBox {
                     x: grip_w,
@@ -8996,44 +9559,40 @@ fn render_pinned_hud_into(
                 });
             }
 
-            // Left 6-dot drag grip
-            let grip_hov = state
-                .hover_pos
+            // Left 6-dot drag grip (2 cols × 3 rows, centered cleanly inside `bh`)
+            let grip_hov = hover
                 .is_some_and(|(mx, my)| (0.0..=grip_w).contains(&mx) && (0.0..=bh).contains(&my));
             let grip_c = if grip_hov { pal.accent_strong } else { pal.ink_4 };
-            cr.set_source_rgba(grip_c.0, grip_c.1, grip_c.2, if grip_hov { 0.98 } else { 0.78 });
+            cr.set_source_rgba(grip_c.0, grip_c.1, grip_c.2, if grip_hov { 0.98 } else { 0.74 });
             let mid_y = bh / 2.0;
-            for dx in [7.5f64, 12.0] {
-                for dy in [-5.0f64, 0.0, 5.0] {
+            for dx in [7.0f64, 11.5] {
+                for dy in [-4.5f64, 0.0, 4.5] {
                     cr.new_sub_path();
-                    cr.arc(dx, mid_y + dy, 1.15, 0.0, std::f64::consts::TAU);
+                    cr.arc(dx, mid_y + dy, 1.1, 0.0, std::f64::consts::TAU);
                     cr.fill()?;
                 }
             }
 
-            // Right-side controls (leaving 11px clean resize rim on far right!)
-            let btn_h = (20.0 * s).clamp(16.0, bh - 6.0);
-            let btn_y = (bh - btn_h) / 2.0;
-            let gap = (4.5 * s).clamp(3.0, 8.0);
+            // Right-side controls (leaving 12px clean resize rim on far right!)
             let mut right_edge = bw - 12.0;
 
-            // 1) Slide-up Hide chevron button (`▴`)
+            // 1) Slide-up Hide chevron (`▴`)
             if btns.show_hide_btn {
                 let hide_w = (22.0 * s).clamp(18.0, 32.0);
                 right_edge -= hide_w;
-                draw_scaled_hud_button(
+                draw_hud_chevron_button(
                     &cr,
                     &mut hitboxes,
-                    state.hover_pos,
+                    hover,
+                    &pal,
                     right_edge,
                     btn_y,
                     hide_w,
                     btn_h,
-                    "▴",
-                    &btn_font,
-                    ButtonTone::Neutral,
+                    inner_r,
+                    false,
                     UiAction::ToggleHideFloatingBar,
-                );
+                )?;
                 right_edge -= gap;
             }
 
@@ -9045,7 +9604,7 @@ fn render_pinned_hud_into(
                 hud_refresh_hovered = draw_refresh_icon_button(
                     &cr,
                     &mut hitboxes,
-                    state.hover_pos,
+                    hover,
                     right_edge,
                     btn_y,
                     ref_w,
@@ -9056,50 +9615,51 @@ fn render_pinned_hud_into(
             }
 
             // 3) Optional `Menu` button
-            let show_menu = state.widgets.floating_tab_enabled
-                && btns.show_menu_btn
-                && (!parts.is_empty() || !quick_btns.is_empty() || btns.show_league_rate || !btns.show_brand);
             if show_menu {
-                let menu_w = (48.0 * s).clamp(38.0, 74.0);
+                let menu_w = (46.0 * s).clamp(36.0, 72.0);
                 right_edge -= menu_w;
-                draw_scaled_hud_button(
+                draw_hud_bar_button(
                     &cr,
                     &mut hitboxes,
-                    state.hover_pos,
+                    hover,
                     right_edge,
                     btn_y,
                     menu_w,
                     btn_h,
+                    inner_r,
                     "Menu",
                     &btn_font,
                     ButtonTone::Neutral,
+                    false,
                     UiAction::OpenFromFloatingTab(None),
                 );
                 right_edge -= gap;
             }
 
-            // 4) Expandable HUD collapse chevron (`HUD ▴` / `HUD ▾`) ONLY when Notes/Rewards pinned
+            // 4) Expandable HUD collapse toggle ONLY when Notes/Rewards pinned
             if has_expandable {
-                let hud_btn_w = (52.0 * s).clamp(44.0, 80.0);
+                let hud_btn_w = (50.0 * s).clamp(42.0, 78.0);
                 right_edge -= hud_btn_w;
                 let hud_lbl = if collapsed { "HUD ▾" } else { "HUD ▴" };
-                draw_scaled_hud_button(
+                draw_hud_bar_button(
                     &cr,
                     &mut hitboxes,
-                    state.hover_pos,
+                    hover,
                     right_edge,
                     btn_y,
                     hud_btn_w,
                     btn_h,
+                    inner_r,
                     hud_lbl,
                     &btn_font,
                     if collapsed { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                    false,
                     UiAction::ToggleCollapsePinnedHud,
                 );
                 right_edge -= gap;
             }
 
-            // 5) Inline Transparency Slider (`◐ ---●--`)
+            // 5) Inline Horizontal Transparency Slider (`◐ ---●--`)
             if btns.show_opacity_slider {
                 let slider_w = (64.0 * s).clamp(50.0, 96.0);
                 if right_edge - slider_w >= grip_w + 18.0 {
@@ -9107,13 +9667,14 @@ fn render_pinned_hud_into(
                     draw_hud_opacity_slider(
                         &cr,
                         &mut hitboxes,
-                        state.hover_pos,
+                        hover,
                         &pal,
                         right_edge,
                         0.0,
                         slider_w,
                         bh,
                         eff_opacity,
+                        false,
                     )?;
                     right_edge -= gap + 2.0;
                 }
@@ -9121,8 +9682,8 @@ fn render_pinned_hud_into(
 
             // Left-to-right flow clipped cleanly before `right_edge`
             let mut lx = grip_w;
-            if btns.show_brand && lx + 18.0 <= right_edge {
-                let ico_sz = (20.0 * s).clamp(15.0, (bh - 6.0).max(15.0));
+            if btns.show_brand && lx + 16.0 <= right_edge {
+                let ico_sz = (18.0 * s).clamp(14.0, btn_h.max(14.0));
                 draw_brand_mark(&cr, lx, (bh - ico_sz) / 2.0, ico_sz, &pal)?;
                 lx += ico_sz + 5.0 * s;
             }
@@ -9139,25 +9700,28 @@ fn render_pinned_hud_into(
                 );
             } else {
                 // Optional Divine rate pill
-                if btns.show_league_rate && lx + 56.0 <= right_edge {
+                if btns.show_league_rate && lx + 52.0 <= right_edge {
                     let rate_txt = div_rate_label.as_deref().unwrap_or("1D = --");
-                    let rw = (82.0 * s).min(right_edge - lx).max(48.0);
-                    let rh = btn_h;
-                    rounded_rect(&cr, lx, btn_y, rw, rh, 2.5);
+                    let rw = (80.0 * s).min(right_edge - lx).max(46.0);
+                    rounded_rect(&cr, lx, btn_y, rw, btn_h, inner_r);
                     cr.set_source_rgba(pal.warn_soft.0, pal.warn_soft.1, pal.warn_soft.2, 0.94);
                     cr.fill_preserve()?;
-                    cr.set_source_rgba(pal.warn_line.0, pal.warn_line.1, pal.warn_line.2, 0.92);
-                    cr.set_line_width(0.9);
+                    cr.set_source_rgba(pal.warn_line.0, pal.warn_line.1, pal.warn_line.2, 0.78);
+                    cr.set_line_width(0.85);
                     cr.stroke()?;
-                    draw_text_single_line(
-                        &cr,
-                        lx + 5.0,
-                        btn_y + (rh - 11.5 * s).max(2.0) / 2.0,
-                        (rw - 10.0).max(24.0),
-                        rate_txt,
-                        &hud_scaled_font("JetBrains Mono Bold", 7.4, s),
-                        pal.warn,
-                    );
+                    let lay_r = pangocairo::functions::create_layout(&cr);
+                    lay_r.set_font_description(Some(&cached_font_desc(&hud_scaled_font(
+                        "JetBrains Mono Bold",
+                        7.4,
+                        s,
+                    ))));
+                    lay_r.set_width(((rw - 8.0).max(20.0) * pango::SCALE as f64) as i32);
+                    lay_r.set_ellipsize(pango::EllipsizeMode::End);
+                    lay_r.set_text(rate_txt);
+                    let (tw, th) = lay_r.pixel_size();
+                    cr.move_to(lx + (rw - tw as f64) / 2.0, btn_y + (btn_h - th as f64) / 2.0);
+                    cr.set_source_rgba(pal.warn.0, pal.warn.1, pal.warn.2, 1.0);
+                    pangocairo::functions::show_layout(&cr, &lay_r);
                     lx += rw + gap;
                 }
 
@@ -9167,17 +9731,19 @@ fn render_pinned_hud_into(
                     if lx + qbw > right_edge {
                         break;
                     }
-                    draw_scaled_hud_button(
+                    draw_hud_bar_button(
                         &cr,
                         &mut hitboxes,
-                        state.hover_pos,
+                        hover,
                         lx,
                         btn_y,
                         qbw,
                         btn_h,
+                        inner_r,
                         full_lbl,
                         &btn_font,
                         ButtonTone::Neutral,
+                        false,
                         UiAction::OpenFromFloatingTab(Some(*tab)),
                     );
                     lx += qbw + gap;
@@ -9188,9 +9754,9 @@ fn render_pinned_hud_into(
                     if right_edge - lx >= 36.0 {
                         draw_text_single_line(
                             &cr,
-                            lx,
+                            lx + 2.0,
                             (bh - 14.0 * s) / 2.0,
-                            (right_edge - lx).max(36.0),
+                            (right_edge - lx - 2.0).max(36.0),
                             "Exalted-UI",
                             &title_font,
                             pal.ink,
@@ -9199,7 +9765,7 @@ fn render_pinned_hud_into(
                 } else if !parts.is_empty() && right_edge - lx >= 44.0 {
                     let dot_col = if xp_ok { pal.good } else { pal.bad };
                     let dot_halo = if xp_ok { pal.good_soft } else { pal.bad_soft };
-                    draw_status_dot(&cr, lx + 3.5, bh / 2.0, 3.0 * s.min(1.25), dot_col, Some(dot_halo))?;
+                    draw_status_dot(&cr, lx + 4.0, bh / 2.0, 2.8 * s.min(1.25), dot_col, Some(dot_halo))?;
                     lx += 11.0 * s.min(1.25);
 
                     let avail = (right_edge - lx).max(24.0);
@@ -9213,7 +9779,7 @@ fn render_pinned_hud_into(
                     for (i, (txt, col)) in combined_parts.into_iter().enumerate() {
                         if i > 0 {
                             draw_text_exact(&cr, tx, ty, "·", &title_font, pal.ink_4, 18);
-                            tx += 11.0 * s;
+                            tx += 10.0 * s;
                         }
                         let (tw, _) = draw_text_exact(
                             &cr,
@@ -9230,8 +9796,12 @@ fn render_pinned_hud_into(
                 }
             }
 
-            draw_hud_resize_grip(&cr, state.hover_pos, &pal, bw, bh)?;
+            draw_hud_resize_grip(&cr, hover, &pal, bw, bh)?;
         }
+    }
+
+    if preview_bar_only {
+        return Ok(hitboxes);
     }
 
     // ── PINNED NOTES & CAMPAIGN REWARDS CARDS (below in Horizontal, to the right in Vertical!) ──
@@ -10921,19 +11491,35 @@ fn render_tab_price_check(
         fy += 26.0;
     }
 
-    // Bottom Search & Find in Stash buttons (stretch cleanly with resizable left column!)
-    let half_bw = ((left_w - 28.0) / 2.0).floor().max(120.0);
+    // Bottom Search, Shop Market & Stash buttons (stretch cleanly with resizable left column!)
+    let avail_w = left_w - 20.0;
+    let btn_gap = 6.0;
+    let search_bw = ((avail_w - btn_gap * 2.0) * 0.39).floor().max(110.0);
+    let market_bw = ((avail_w - btn_gap * 2.0) * 0.39).floor().max(110.0);
+    let stash_bw = (avail_w - btn_gap * 2.0 - search_bw - market_bw).max(62.0);
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
         x + 10.0,
         btn_y,
-        half_bw,
+        search_bw,
         26.0,
-        if pc.is_searching { "Searching Trade2..." } else { "Search PoE2 Trade2" },
+        if pc.is_searching { "Searching..." } else { "Search Trade2" },
         ButtonTone::Primary,
         UiAction::ExecuteTradeSearch,
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + 10.0 + search_bw + btn_gap,
+        btn_y,
+        market_bw,
+        26.0,
+        "Shop Market →",
+        ButtonTone::AccentSoft,
+        UiAction::ShopPriceCheckInMarket,
     );
     let base_name = pc
         .item
@@ -10945,11 +11531,11 @@ fn render_tab_price_check(
         cr,
         hitboxes,
         state.hover_pos,
-        x + 18.0 + half_bw,
+        x + 10.0 + search_bw + btn_gap + market_bw + btn_gap,
         btn_y,
-        (left_w - 28.0 - half_bw).max(110.0),
+        stash_bw,
         26.0,
-        "Find in Stash",
+        "Stash",
         ButtonTone::Neutral,
         UiAction::StashSearch(format!("\"{base_name}\"")),
     );
@@ -19002,7 +19588,281 @@ fn render_tab_settings(
     Ok(())
 }
 
-/// Settings -> Top Bar & Tray customization view (Orientation, Size, Buttons, Opacity, System Tray & Taskbar).
+/// Anti-slop borderless tonal surface step (`AS-B02`: background shift replaces boxed card borders).
+fn draw_tonal_surface(
+    cr: &CairoCtx,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    fill: Rgb,
+    radius: f64,
+) -> Result<()> {
+    rounded_rect(cr, x, y, w, h, radius);
+    cr.set_source_rgba(fill.0, fill.1, fill.2, 0.98);
+    cr.fill()?;
+    Ok(())
+}
+
+/// Anti-slop vector checkbox (`AS-B08`: ≥ 3:1 border contrast on unchecked box, crisp vector checkmark).
+#[allow(clippy::too_many_arguments)]
+fn draw_antislop_checkbox(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    hover_pos: Option<(f64, f64)>,
+    pal: &ThemePalette,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    label: &str,
+    checked: bool,
+    action: UiAction,
+) -> Result<()> {
+    let is_hov = hover_pos
+        .is_some_and(|(mx, my)| mx >= x && mx <= x + w && my >= y && my <= y + h);
+    if is_hov {
+        rounded_rect(cr, x, y, w, h, 4.0);
+        cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.72);
+        cr.fill()?;
+    }
+
+    let box_sz = 14.0;
+    let bx = x + 4.0;
+    let by = y + (h - box_sz) / 2.0;
+    rounded_rect(cr, bx, by, box_sz, box_sz, 3.0);
+    if checked {
+        let fill = if pal.is_dark() { pal.accent_strong } else { pal.accent };
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+        cr.fill()?;
+        cr.save()?;
+        cr.set_source_rgba(pal.cta_ink.0, pal.cta_ink.1, pal.cta_ink.2, 1.0);
+        cr.set_line_width(1.75);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        cr.move_to(bx + 3.2, by + 7.2);
+        cr.line_to(bx + 6.0, by + 10.2);
+        cr.line_to(bx + 10.8, by + 4.2);
+        cr.stroke()?;
+        cr.restore()?;
+    } else {
+        let bg = if pal.is_dark() { pal.bg } else { pal.surface };
+        // ≥ 3:1 non-text contrast border (`AS-B08`)
+        let bd = if is_hov { pal.accent_strong } else { pal.ink_3 };
+        cr.set_source_rgba(bg.0, bg.1, bg.2, 1.0);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(bd.0, bd.1, bd.2, 0.92);
+        cr.set_line_width(1.25);
+        cr.stroke()?;
+    }
+
+    let lx = bx + box_sz + 8.0;
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc(if checked {
+        "Cantarell Bold 8.5"
+    } else {
+        "Cantarell 8.5"
+    })));
+    lay.set_width(((w - (lx - x) - 4.0).max(20.0) * pango::SCALE as f64) as i32);
+    lay.set_ellipsize(pango::EllipsizeMode::End);
+    lay.set_text(label);
+    let (_, th) = lay.pixel_size();
+    let tc = if checked || is_hov { pal.ink } else { pal.ink_2 };
+    cr.move_to(lx, y + (h - th as f64) / 2.0);
+    cr.set_source_rgba(tc.0, tc.1, tc.2, 1.0);
+    pangocairo::functions::show_layout(cr, &lay);
+
+    hitboxes.push(HitBox { x, y, w, h, action });
+    Ok(())
+}
+
+/// Anti-slop toggle chip (`AS-B07`: borderless quiet recessed fill when off; semantic state border + dot when on).
+#[allow(clippy::too_many_arguments)]
+fn draw_antislop_toggle_chip(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    hover_pos: Option<(f64, f64)>,
+    pal: &ThemePalette,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    label: &str,
+    active: bool,
+    action: UiAction,
+) -> Result<()> {
+    let is_hov = hover_pos
+        .is_some_and(|(mx, my)| mx >= x && mx <= x + w && my >= y && my <= y + h);
+    rounded_rect(cr, x, y, w, h, 4.0);
+    if active {
+        cr.set_source_rgba(pal.accent_soft.0, pal.accent_soft.1, pal.accent_soft.2, 0.98);
+        cr.fill_preserve()?;
+        let bd = if is_hov { pal.accent_strong } else { pal.accent_line };
+        cr.set_source_rgba(bd.0, bd.1, bd.2, 0.95);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+    } else {
+        let fill = if is_hov { pal.hover } else { pal.bg };
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 0.95);
+        if is_hov {
+            cr.fill_preserve()?;
+            cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, 0.72);
+            cr.set_line_width(1.0);
+            cr.stroke()?;
+        } else {
+            cr.fill()?;
+        }
+    }
+
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc(if active {
+        "Cantarell Bold 8.2"
+    } else {
+        "Cantarell 8.2"
+    })));
+    let dot_space = if active { 10.0 } else { 0.0 };
+    lay.set_width(((w - 8.0 - dot_space).max(16.0) * pango::SCALE as f64) as i32);
+    lay.set_ellipsize(pango::EllipsizeMode::End);
+    lay.set_text(label);
+    let (tw, th) = lay.pixel_size();
+    let total_w = tw as f64 + dot_space;
+    let start_x = x + ((w - total_w) / 2.0).max(4.0);
+    if active {
+        let dot_c = if pal.is_dark() { pal.accent_strong } else { pal.accent };
+        cr.new_sub_path();
+        cr.arc(start_x + 3.0, y + h / 2.0, 2.4, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(dot_c.0, dot_c.1, dot_c.2, 1.0);
+        cr.fill()?;
+    }
+    let tc = if active || is_hov { pal.ink } else { pal.ink_2 };
+    cr.move_to(start_x + dot_space, y + (h - th as f64) / 2.0);
+    cr.set_source_rgba(tc.0, tc.1, tc.2, 1.0);
+    pangocairo::functions::show_layout(cr, &lay);
+
+    hitboxes.push(HitBox { x, y, w, h, action });
+    Ok(())
+}
+
+/// Anti-slop concentric 2-way segmented control (`AS-R05`: `r_outer = 4`, uniform `2px` inset -> `r_inner = 2`).
+#[allow(clippy::too_many_arguments)]
+fn draw_antislop_segmented_pair(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    hover_pos: Option<(f64, f64)>,
+    pal: &ThemePalette,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    left_label: &str,
+    right_label: &str,
+    left_active: bool,
+    left_action: UiAction,
+    right_action: UiAction,
+) -> Result<()> {
+    let inset = 2.0_f64;
+    let outer_r = 4.0_f64;
+    let inner_r = (outer_r - inset).max(0.0);
+    rounded_rect(cr, x, y, w, h, outer_r);
+    cr.set_source_rgba(pal.bg.0, pal.bg.1, pal.bg.2, 0.96);
+    cr.fill()?;
+
+    let half_w = (w - inset * 2.0) / 2.0;
+    let lx = x + inset;
+    let rx = lx + half_w;
+    let ax = if left_active { lx } else { rx };
+    rounded_rect(cr, ax, y + inset, half_w, h - inset * 2.0, inner_r);
+    cr.set_source_rgba(pal.surface_2.0, pal.surface_2.1, pal.surface_2.2, 1.0);
+    cr.fill_preserve()?;
+    cr.set_source_rgba(pal.accent_line.0, pal.accent_line.1, pal.accent_line.2, 0.85);
+    cr.set_line_width(0.95);
+    cr.stroke()?;
+
+    for (sx, lbl, active, act) in [
+        (lx, left_label, left_active, left_action),
+        (rx, right_label, !left_active, right_action),
+    ] {
+        let hov = hover_pos
+            .is_some_and(|(mx, my)| mx >= sx && mx <= sx + half_w && my >= y && my <= y + h);
+        let lay = pangocairo::functions::create_layout(cr);
+        lay.set_font_description(Some(&cached_font_desc(if active {
+            "Cantarell Bold 8.3"
+        } else {
+            "Cantarell 8.2"
+        })));
+        lay.set_text(lbl);
+        let (tw, th) = lay.pixel_size();
+        let col = if active || hov { pal.ink } else { pal.ink_3 };
+        cr.move_to(sx + (half_w - tw as f64) / 2.0, y + (h - th as f64) / 2.0);
+        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
+        pangocairo::functions::show_layout(cr, &lay);
+        hitboxes.push(HitBox {
+            x: sx,
+            y,
+            w: half_w,
+            h,
+            action: act,
+        });
+    }
+    Ok(())
+}
+
+/// Anti-slop quiet action button (borderless recessed fill at rest, interactive state border on hover/active).
+#[allow(clippy::too_many_arguments)]
+fn draw_antislop_quiet_button(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    hover_pos: Option<(f64, f64)>,
+    pal: &ThemePalette,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    label: &str,
+    active: bool,
+    action: UiAction,
+) -> Result<()> {
+    let is_hov = hover_pos
+        .is_some_and(|(mx, my)| mx >= x && mx <= x + w && my >= y && my <= y + h);
+    rounded_rect(cr, x, y, w, h, 4.0);
+    if active {
+        cr.set_source_rgba(pal.accent_soft.0, pal.accent_soft.1, pal.accent_soft.2, 0.98);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(pal.accent_line.0, pal.accent_line.1, pal.accent_line.2, 0.95);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+    } else {
+        let fill = if is_hov { pal.hover } else { pal.bg };
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 0.96);
+        if is_hov {
+            cr.fill_preserve()?;
+            cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, 0.78);
+            cr.set_line_width(1.0);
+            cr.stroke()?;
+        } else {
+            cr.fill()?;
+        }
+    }
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc(if active {
+        "Cantarell Bold 8.3"
+    } else {
+        "Cantarell 8.2"
+    })));
+    lay.set_width(((w - 8.0).max(12.0) * pango::SCALE as f64) as i32);
+    lay.set_ellipsize(pango::EllipsizeMode::End);
+    lay.set_text(label);
+    let (tw, th) = lay.pixel_size();
+    let tc = if active || is_hov { pal.ink } else { pal.ink_2 };
+    cr.move_to(x + ((w - tw as f64) / 2.0).max(4.0), y + (h - th as f64) / 2.0);
+    cr.set_source_rgba(tc.0, tc.1, tc.2, 1.0);
+    pangocairo::functions::show_layout(cr, &lay);
+    hitboxes.push(HitBox { x, y, w, h, action });
+    Ok(())
+}
+
+/// Settings -> Top Bar & Tray customization view (Anti-Slop v1.1.0: borderless tonal surfaces,
+/// 4px grid, concentric radii, crisp vector checkboxes, and a real standalone floating Preview window).
 fn render_settings_topbar_view(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -19013,121 +19873,109 @@ fn render_settings_topbar_view(
     h: f64,
 ) -> Result<()> {
     let pal = active_palette();
+    let is_horiz = state.widgets.hud_orientation == HudOrientation::Horizontal;
+    let show_preview = state.hud_preview_enabled;
+
     let pad = 16.0;
-    let gap = 8.0;
+    let sec_gap = 12.0;
     let inner_w = w - pad * 2.0;
-    let col_gap = 20.0;
+    let col_gap = 16.0;
     let col_w = (inner_w - col_gap) / 2.0;
-    let lbl_w = 78.0;
-    let ctrl_w = (col_w - lbl_w).max(120.0);
+    let lbl_w = 84.0;
+    let ctrl_w = (col_w - lbl_w).max(108.0);
     let c1_x = x + pad;
     let c2_x = x + pad + col_w + col_gap;
+    let row_h = 24.0;
 
-    // ── CARD 1: Top Bar Layout & Size ──
-    let c1_h = 148.0;
-    draw_card_surface(cr, x, y, w, c1_h, pal.surface, pal.line, 3.0)?;
-    draw_text_exact(
-        cr,
-        c1_x,
-        y + 10.0,
-        "Top Bar Layout & Size",
-        "Cantarell Bold 9.4",
-        pal.ink,
-        240,
-    );
-    draw_toned_button(
+    // ── SECTION 1: Layout & Size (borderless tonal surface step, r = 6.0) ──
+    let c1_h = 132.0;
+    draw_tonal_surface(cr, x, y, w, c1_h, pal.surface, 6.0)?;
+
+    let hdr_y = y + 12.0;
+    draw_text_exact(cr, c1_x, hdr_y + 3.0, "Layout & Size", "Cantarell Bold 9.4", pal.ink, 140);
+
+    let m = measure_pinned_hud_layout_ex(state, true);
+    let dim_txt = if state.widgets.hud_custom_width.is_some() || state.widgets.hud_custom_height.is_some() {
+        format!("Custom {}×{} px", m.bar_w, m.bar_h)
+    } else {
+        format!("Auto {}×{} px", m.bar_w, m.bar_h)
+    };
+    draw_text_exact(cr, c1_x + 108.0, hdr_y + 4.5, &dim_txt, "JetBrains Mono 8.0", pal.ink_3, 140);
+
+    let reset_w = 64.0;
+    let pv_cb_w = 88.0;
+    let reset_x = x + w - pad - reset_w;
+    let pv_cb_x = reset_x - 8.0 - pv_cb_w;
+    draw_antislop_checkbox(
         cr,
         hitboxes,
         state.hover_pos,
-        x + w - pad - 104.0,
-        y + 7.0,
-        104.0,
-        22.0,
-        "Reset Default",
-        ButtonTone::Neutral,
+        &pal,
+        pv_cb_x,
+        hdr_y,
+        pv_cb_w,
+        24.0,
+        "Preview",
+        show_preview,
+        UiAction::ToggleHudPreview,
+    )?;
+    draw_antislop_quiet_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        reset_x,
+        hdr_y,
+        reset_w,
+        24.0,
+        "Reset",
+        false,
         UiAction::ResetHudLayout,
-    );
+    )?;
 
-    let r1_y = y + 36.0;
-    let row_h = 26.0;
-
-    // Row 1 Left: Show Top Bar
-    draw_text_exact(cr, c1_x, r1_y + 6.0, "Top Bar", "Cantarell 8.5", pal.ink_3, lbl_w as i32);
-    draw_toned_button(
+    // Row 1: Top bar (`On | Off`) + Layout (`Horizontal | Vertical`)
+    let r1_y = y + 44.0;
+    draw_text_exact(cr, c1_x, r1_y + 5.0, "Top bar", "Cantarell 8.5", pal.ink_3, lbl_w as i32);
+    draw_antislop_segmented_pair(
         cr,
         hitboxes,
         state.hover_pos,
+        &pal,
         c1_x + lbl_w,
         r1_y,
         ctrl_w,
         row_h,
-        if state.widgets.floating_tab_enabled {
-            "● Enabled"
-        } else {
-            "Hidden"
-        },
-        if state.widgets.floating_tab_enabled {
-            ButtonTone::GoodSoft
-        } else {
-            ButtonTone::Neutral
-        },
-        UiAction::ToggleFloatingTab,
-    );
+        "On",
+        "Off",
+        state.widgets.floating_tab_enabled,
+        UiAction::SetFloatingTab(true),
+        UiAction::SetFloatingTab(false),
+    )?;
 
-    // Row 1 Right: Orientation (`Horizontal` | `Vertical`)
-    draw_text_exact(cr, c2_x, r1_y + 6.0, "Layout", "Cantarell 8.5", pal.ink_3, lbl_w as i32);
-    let ox = c2_x + lbl_w;
-    draw_segmented_track(cr, ox, r1_y, ctrl_w, row_h, 3.0, &pal)?;
-    let o_half = (ctrl_w - 6.0) / 2.0;
-    let h_x = ox + 3.0;
-    let v_x = h_x + o_half;
-    let is_horiz = state.widgets.hud_orientation == HudOrientation::Horizontal;
-    if is_horiz {
-        draw_segmented_active(cr, h_x, r1_y + 2.5, o_half, row_h - 5.0, 2.5, &pal)?;
-    } else {
-        draw_segmented_active(cr, v_x, r1_y + 2.5, o_half, row_h - 5.0, 2.5, &pal)?;
-    }
-    let draw_o_lbl = |sx: f64, label: &str, active: bool| {
-        let hov = state.hover_pos.is_some_and(|(mx, my)| {
-            mx >= sx && mx <= sx + o_half && my >= r1_y && my <= r1_y + row_h
-        });
-        let lay = pangocairo::functions::create_layout(cr);
-        lay.set_font_description(Some(&cached_font_desc(if active {
-            "Cantarell Bold 8.3"
-        } else {
-            "Cantarell 8.2"
-        })));
-        lay.set_text(label);
-        let (tw, th) = lay.pixel_size();
-        let col = if active || hov { pal.ink } else { pal.ink_3 };
-        cr.move_to(sx + (o_half - tw as f64) / 2.0, r1_y + (row_h - th as f64) / 2.0);
-        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-        pangocairo::functions::show_layout(cr, &lay);
-    };
-    draw_o_lbl(h_x, "Horizontal", is_horiz);
-    draw_o_lbl(v_x, "Vertical", !is_horiz);
-    hitboxes.push(HitBox {
-        x: h_x,
-        y: r1_y,
-        w: o_half,
-        h: row_h,
-        action: UiAction::SetHudOrientation(HudOrientation::Horizontal),
-    });
-    hitboxes.push(HitBox {
-        x: v_x,
-        y: r1_y,
-        w: o_half,
-        h: row_h,
-        action: UiAction::SetHudOrientation(HudOrientation::Vertical),
-    });
+    draw_text_exact(cr, c2_x, r1_y + 5.0, "Layout", "Cantarell 8.5", pal.ink_3, lbl_w as i32);
+    draw_antislop_segmented_pair(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        c2_x + lbl_w,
+        r1_y,
+        ctrl_w,
+        row_h,
+        "Horizontal",
+        "Vertical",
+        is_horiz,
+        UiAction::SetHudOrientation(HudOrientation::Horizontal),
+        UiAction::SetHudOrientation(HudOrientation::Vertical),
+    )?;
 
-    // Row 2 Left: Bar Size (`-` `S` `M` `L` `XL` `+`)
-    let r2_y = r1_y + row_h + 10.0;
+    // Row 2: Size (`− S M L XL +`) + Opacity slider
+    let r2_y = r1_y + row_h + 8.0;
     let cur_scale = state.widgets.hud_scale.clamp(0.75, 1.60);
     draw_text_exact(
         cr,
         c1_x,
-        r2_y + 6.0,
+        r2_y + 5.0,
         &format!("Size {}%", (cur_scale * 100.0).round() as i32),
         "Cantarell 8.5",
         pal.ink_3,
@@ -19144,28 +19992,28 @@ fn render_settings_topbar_view(
     ];
     let sb_w = (ctrl_w - sz_gap * 5.0) / 6.0;
     for (i, (lbl, active, act)) in sz_btns.into_iter().enumerate() {
-        draw_toned_button(
+        draw_antislop_quiet_button(
             cr,
             hitboxes,
             state.hover_pos,
+            &pal,
             c1_x + lbl_w + i as f64 * (sb_w + sz_gap),
             r2_y,
             sb_w,
             row_h,
             lbl,
-            if active { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+            active,
             act,
-        );
+        )?;
     }
 
-    // Row 2 Right: Opacity slider
     let eff_op = state.widgets.hud_opacity.clamp(0.20, 1.00);
     draw_text_exact(
         cr,
         c2_x,
-        r2_y + 6.0,
+        r2_y + 5.0,
         &format!("Opacity {}%", (eff_op * 100.0).round() as i32),
-        "Cantarell 8.4",
+        "Cantarell 8.5",
         pal.ink_3,
         lbl_w as i32,
     );
@@ -19179,51 +20027,40 @@ fn render_settings_topbar_view(
         ctrl_w,
         row_h,
         eff_op,
+        false,
     )?;
 
-    // Row 3: Direct drag-resize instructions + live dimensions summary
-    let r3_y = r2_y + row_h + 12.0;
-    let m = measure_pinned_hud_layout(state);
-    let dim_txt = if state.widgets.hud_custom_width.is_some() || state.widgets.hud_custom_height.is_some() {
-        format!("Custom {}×{} px", m.bar_w, m.bar_h)
+    let status_hint = if show_preview {
+        if state.widgets.floating_tab_enabled || state.has_pinned_widgets() {
+            "Showing your real top bar on screen — changes apply in real time"
+        } else {
+            "Top bar is off — switch On above to preview it on screen"
+        }
     } else {
-        format!("Auto {}×{} px", m.bar_w, m.bar_h)
+        "Drag the bar grip to move · Drag an edge to resize · Double-click corner to reset"
     };
     draw_text_single_line(
         cr,
         c1_x,
-        r3_y + 3.0,
-        inner_w - 130.0,
-        "Drag the top bar grip to move · Drag its right or bottom edge to resize · Double-click corner to reset.",
-        "Cantarell 7.9",
-        pal.ink_3,
-    );
-    draw_text_single_line(
-        cr,
-        x + w - pad - 120.0,
-        r3_y + 3.0,
-        120.0,
-        &dim_txt,
-        "JetBrains Mono 7.6",
-        pal.ink_2,
+        r2_y + row_h + 10.0,
+        inner_w,
+        status_hint,
+        "Cantarell 8.2",
+        if show_preview && (state.widgets.floating_tab_enabled || state.has_pinned_widgets()) {
+            pal.accent_strong
+        } else {
+            pal.ink_3
+        },
     );
 
-    // ── CARD 2: Customizable Buttons & Readouts ──
-    let c2_y = y + c1_h + gap;
-    let c2_h = 126.0;
-    draw_card_surface(cr, x, c2_y, w, c2_h, pal.surface, pal.line, 3.0)?;
-    draw_text_exact(
-        cr,
-        c1_x,
-        c2_y + 10.0,
-        "Buttons & Widgets on Top Bar",
-        "Cantarell Bold 9.4",
-        pal.ink,
-        240,
-    );
-    // Quick presets on top-right
-    let p_gap = 6.0;
-    let p_w = 72.0;
+    // ── SECTION 2: Buttons & Widgets (borderless tonal surface step, r = 6.0) ──
+    let c2_y = y + c1_h + sec_gap;
+    let c2_h = 112.0;
+    draw_tonal_surface(cr, x, c2_y, w, c2_h, pal.surface, 6.0)?;
+    draw_text_exact(cr, c1_x, c2_y + 15.0, "Buttons & Widgets", "Cantarell Bold 9.4", pal.ink, 180);
+
+    let p_gap = 4.0;
+    let p_w = 68.0;
     let p_start = x + w - pad - (p_w * 3.0 + p_gap * 2.0);
     for (i, (plbl, preset)) in [
         ("Minimal", HudBarPreset::Minimal),
@@ -19233,18 +20070,19 @@ fn render_settings_topbar_view(
     .into_iter()
     .enumerate()
     {
-        draw_toned_button(
+        draw_antislop_quiet_button(
             cr,
             hitboxes,
             state.hover_pos,
+            &pal,
             p_start + i as f64 * (p_w + p_gap),
-            c2_y + 7.0,
+            c2_y + 12.0,
             p_w,
-            21.0,
+            24.0,
             plbl,
-            ButtonTone::Neutral,
+            false,
             UiAction::ApplyHudPreset(preset),
-        );
+        )?;
     }
 
     let btns = &state.widgets.hud_buttons;
@@ -19263,104 +20101,81 @@ fn render_settings_topbar_view(
         ("XP", state.widgets.xp_pinned, UiAction::TogglePinXp),
         ("Timer", state.widgets.stopwatch_pinned, UiAction::TogglePinStopwatch),
         ("Opacity", btns.show_opacity_slider, UiAction::ToggleHudButton(HudBarButtonKind::OpacitySlider)),
-        ("Hide ▴", btns.show_hide_btn, UiAction::ToggleHudButton(HudBarButtonKind::HideButton)),
+        ("Hide", btns.show_hide_btn, UiAction::ToggleHudButton(HudBarButtonKind::HideButton)),
         ("Rewards", state.widgets.image_strip_pinned, UiAction::TogglePinSheets),
     ];
 
-    let pill_gap = 6.0;
-    let pill_w = (inner_w - pill_gap * 6.0) / 7.0;
-    let b_r1_y = c2_y + 38.0;
+    let chip_gap = 4.0;
+    let chip_w = (inner_w - chip_gap * 6.0) / 7.0;
+    let b_r1_y = c2_y + 44.0;
     let b_r2_y = b_r1_y + 32.0;
     for (row_y, items) in [(b_r1_y, row1_items), (b_r2_y, row2_items)] {
         for (i, (name, on, act)) in items.into_iter().enumerate() {
-            let lbl = if on { format!("● {name}") } else { name.to_string() };
-            draw_toned_button(
+            draw_antislop_toggle_chip(
                 cr,
                 hitboxes,
                 state.hover_pos,
-                c1_x + i as f64 * (pill_w + pill_gap),
+                &pal,
+                c1_x + i as f64 * (chip_w + chip_gap),
                 row_y,
-                pill_w,
-                25.0,
-                &lbl,
-                if on { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+                chip_w,
+                24.0,
+                name,
+                on,
                 act,
-            );
+            )?;
         }
     }
-    draw_text_single_line(
-        cr,
-        c1_x,
-        b_r2_y + 32.0,
-        inner_w,
-        "Toggle any button or readout above — updates the floating bar live in both Horizontal and Vertical modes.",
-        "Cantarell 7.8",
-        pal.ink_3,
-    );
 
-    // ── CARD 3: System Tray Notification Icon & Taskbar Behavior ──
-    let c3_y = c2_y + c2_h + gap;
-    let c3_h = (y + h - c3_y - 2.0).max(88.0);
-    draw_card_surface(cr, x, c3_y, w, c3_h, pal.surface, pal.line, 3.0)?;
-    draw_text_exact(
-        cr,
-        c1_x,
-        c3_y + 10.0,
-        "System Tray & Taskbar",
-        "Cantarell Bold 9.4",
-        pal.ink,
-        240,
-    );
+    // ── SECTION 3: System Tray & Taskbar (borderless tonal surface step, r = 6.0) ──
+    let c3_y = c2_y + c2_h + sec_gap;
+    let c3_h = (y + h - c3_y).max(76.0);
+    draw_tonal_surface(cr, x, c3_y, w, c3_h, pal.surface, 6.0)?;
+    draw_text_exact(cr, c1_x, c3_y + 12.0, "System Tray & Taskbar", "Cantarell Bold 9.4", pal.ink, 220);
 
-    let cb_y = c3_y + 35.0;
-    let cb_w = 210.0;
-    let cb_h = 26.0;
     let tb_always = state.widgets.show_in_taskbar_always;
-    draw_toned_button(
+    let cb_y = c3_y + 36.0;
+    let cb_w = 176.0;
+    draw_antislop_checkbox(
         cr,
         hitboxes,
         state.hover_pos,
-        c1_x,
+        &pal,
+        c1_x - 4.0,
         cb_y,
         cb_w,
-        cb_h,
-        if tb_always {
-            "☑ Show in taskbar always"
-        } else {
-            "☐ Show in taskbar always"
-        },
-        if tb_always {
-            ButtonTone::GoodSoft
-        } else {
-            ButtonTone::Neutral
-        },
+        24.0,
+        "Show in taskbar always",
+        tb_always,
         UiAction::ToggleShowInTaskbarAlways,
-    );
+    )?;
 
-    let desc_x = c1_x + cb_w + 14.0;
-    let desc_w = (x + w - pad - desc_x).max(160.0);
+    let desc_x = c1_x + cb_w + 8.0;
+    let desc_w = (x + w - pad - desc_x).max(120.0);
     draw_text_single_line(
         cr,
         desc_x,
-        cb_y + 5.0,
+        cb_y + 4.5,
         desc_w,
         if tb_always {
-            "Always visible in the taskbar even when minimized or hidden."
+            "Taskbar entry stays visible when minimized or hidden"
         } else {
-            "Default: taskbar shows only while window is open (system tray stays active)."
+            "Taskbar shows only while open; system tray stays active"
         },
-        "Cantarell 8.1",
-        pal.ink_2,
-    );
-    draw_text_single_line(
-        cr,
-        c1_x,
-        cb_y + cb_h + 9.0,
-        inner_w,
-        "System tray notification icon stays active while running — left-click to open, right-click for quick actions & exit.",
-        "Cantarell 7.8",
+        "Cantarell 8.3",
         pal.ink_3,
     );
+    if c3_h >= 88.0 {
+        draw_text_single_line(
+            cr,
+            c1_x,
+            cb_y + 30.0,
+            inner_w,
+            "System tray icon stays active while running — left-click to open, right-click for quick menu & exit",
+            "Cantarell 8.2",
+            pal.ink_3,
+        );
+    }
 
     Ok(())
 }
@@ -21716,6 +22531,7 @@ mod tests {
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::OpenSlotPicker)), "Price +Add Slots toggle missing (sockets must be hidden by default)");
         assert!(!pc_hbs.iter().any(|h| matches!(h.action, UiAction::OpenSlotAugmentPicker(_))), "Price simulator sockets must stay hidden by default until user clicks +Add Slots");
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::LoadMorePrice)), "Price Load More button missing");
+        assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::ShopPriceCheckInMarket)), "Price Shop Market handoff button missing");
         state.price_check = None;
 
         // 4) Info tab contract: Search + Results + dedicated History sub-tabs, History preserved,
@@ -21850,8 +22666,13 @@ mod tests {
         assert!(set_gen_hbs.iter().any(|h| matches!(h.action, UiAction::ResetHotkeys)), "Settings Reset Defaults shortcut button missing");
 
         state.settings_subtab = SettingsSubTab::TopBar;
+        state.widgets.hud_buttons.show_league_rate = true;
+        state.widgets.hud_buttons.show_price_btn = true;
+        state.widgets.hud_buttons.show_market_btn = true;
+        state.hud_preview_enabled = true;
         let (set_tb_surf, set_tb_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
         assert!(!WidgetsConfig::default().show_in_taskbar_always, "Show in taskbar always must default to unchecked (false)");
+        assert!(set_tb_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleHudPreview)), "Settings Top Bar Preview tickbox missing");
         assert!(set_tb_hbs.iter().any(|h| matches!(h.action, UiAction::SetHudOrientation(HudOrientation::Horizontal))), "Settings Top Bar Horizontal toggle missing");
         assert!(set_tb_hbs.iter().any(|h| matches!(h.action, UiAction::SetHudOrientation(HudOrientation::Vertical))), "Settings Top Bar Vertical toggle missing");
         assert!(set_tb_hbs.iter().any(|h| matches!(h.action, UiAction::SetHudScale(_))), "Settings Top Bar size presets missing");
@@ -21860,14 +22681,32 @@ mod tests {
         assert!(set_tb_hbs.iter().any(|h| matches!(h.action, UiAction::ResetHudLayout)), "Settings Top Bar Reset Default missing");
         assert!(set_tb_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleShowInTaskbarAlways)), "Settings Show in taskbar always checkbox missing");
         if let Ok(d) = std::env::var("EXALTED_UI_DASH_PREVIEW_DIR") {
-            let mut f = File::create(format!("{d}/dark_settings_topbar.png")).unwrap();
+            let mut f = File::create(format!("{d}/dark_settings_topbar_horiz.png")).unwrap();
             set_tb_surf.write_to_png(&mut f).unwrap();
+
+            state.widgets.hud_orientation = HudOrientation::Vertical;
+            let (vtb, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+            let mut fv = File::create(format!("{d}/dark_settings_topbar_vert.png")).unwrap();
+            vtb.write_to_png(&mut fv).unwrap();
+
             state.widgets.dark_mode = false;
+            let (lvtb, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+            let mut flv = File::create(format!("{d}/light_settings_topbar_vert.png")).unwrap();
+            lvtb.write_to_png(&mut flv).unwrap();
+
+            state.widgets.hud_orientation = HudOrientation::Horizontal;
             let (ltb, _) = render_interactive_dashboard(&state, 0.93).unwrap();
-            let mut fl = File::create(format!("{d}/light_settings_topbar.png")).unwrap();
+            let mut fl = File::create(format!("{d}/light_settings_topbar_horiz.png")).unwrap();
             ltb.write_to_png(&mut fl).unwrap();
+
             state.widgets.dark_mode = true;
+            state.hud_preview_enabled = false;
+            let (nopv, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+            let mut fnopv = File::create(format!("{d}/dark_settings_topbar_nopreview.png")).unwrap();
+            nopv.write_to_png(&mut fnopv).unwrap();
+            state.hud_preview_enabled = true;
         }
+        state.widgets.hud_buttons = HudBarButtons::default();
 
         state.settings_subtab = SettingsSubTab::About;
         let (_, set_ab_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
@@ -21925,15 +22764,16 @@ mod tests {
         assert!(hud_compact_hbs.iter().any(|h| matches!(h.action, UiAction::HudOpacitySlider { .. })), "HUD opacity slider missing");
         assert!(!hud_compact_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleCollapsePinnedHud)), "Compact single-line HUD must NOT show HUD collapse chevron menu");
 
-        // Customized Horizontal Trader Bar + Vertical Dock previews
+        // Customized Horizontal Trader Bar + True Slim Vertical Bar previews (exact same thickness!)
         state.widgets.hud_buttons.show_league_rate = true;
         state.widgets.hud_buttons.show_price_btn = true;
         state.widgets.hud_buttons.show_market_btn = true;
         state.widgets.hud_buttons.show_info_btn = true;
-        let (hw_c, hh_c, _) = measure_pinned_hud_dims(&state);
-        let mut hud_custom_surf = ImageSurface::create(Format::ARgb32, hw_c, hh_c).unwrap();
+        let lay_h = measure_pinned_hud_layout(&state);
+        let mut hud_custom_surf = ImageSurface::create(Format::ARgb32, lay_h.total_w, lay_h.total_h).unwrap();
         let hud_custom_hbs = render_pinned_hud_into(&mut hud_custom_surf, &state, 0.92).unwrap();
         assert!(hud_custom_hbs.iter().any(|h| matches!(h.action, UiAction::OpenFromFloatingTab(Some(DashboardTab::PriceCheck)))), "Custom Horizontal Top Bar Price button missing");
+        assert!(hud_custom_hbs.iter().any(|h| matches!(h.action, UiAction::HudOpacitySlider { vertical: false, .. })), "Horizontal bar must use horizontal opacity slider");
         if let Ok(d) = std::env::var("EXALTED_UI_DASH_PREVIEW_DIR") {
             let mut f = File::create(format!("{d}/dark_hud_horizontal_custom.png")).unwrap();
             hud_custom_surf.write_to_png(&mut f).unwrap();
@@ -21942,9 +22782,11 @@ mod tests {
         state.widgets.hud_orientation = HudOrientation::Vertical;
         let lay_v = measure_pinned_hud_layout(&state);
         assert!(lay_v.bar_h > lay_v.bar_w, "Vertical Top Bar must be taller than it is wide");
+        assert_eq!(lay_v.bar_w, lay_h.bar_h, "Vertical Top Bar MUST have the exact same slim thickness as the Horizontal Top Bar");
         let mut hud_vert_surf = ImageSurface::create(Format::ARgb32, lay_v.total_w, lay_v.total_h).unwrap();
         let hud_vert_hbs = render_pinned_hud_into(&mut hud_vert_surf, &state, 0.92).unwrap();
         assert!(hud_vert_hbs.iter().any(|h| matches!(h.action, UiAction::OpenFromFloatingTab(Some(DashboardTab::ItemSearch)))), "Vertical Top Bar Market button missing");
+        assert!(hud_vert_hbs.iter().any(|h| matches!(h.action, UiAction::HudOpacitySlider { vertical: true, .. })), "Vertical Top Bar MUST use a true vertical opacity slider");
         if let Ok(d) = std::env::var("EXALTED_UI_DASH_PREVIEW_DIR") {
             let mut f = File::create(format!("{d}/dark_hud_vertical_custom.png")).unwrap();
             hud_vert_surf.write_to_png(&mut f).unwrap();

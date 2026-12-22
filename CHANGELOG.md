@@ -4,6 +4,26 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.11] - 2026-12-23
+
+### Added
+- **One-Click `Shop Market →` Handoff in Price Check Tab (`UiAction::ShopPriceCheckInMarket`):**
+  - Added **`Shop Market →`** directly in the bottom action bar of the **Price** tab alongside `Search Trade2` and `Stash`, matching the **Info** tab's Market handoff workflow.
+  - Added `MarketSearchQuery::apply_from_price_check` to transfer the active price-checked item and all currently checked filters into **Market** and launch a live Trade2 search immediately:
+    - **Uniques, Currency & Skill Gems:** Transfers the canonical item name (plus `MarketRarityFilter::Unique` for uniques) alongside any checked modifier/socket/ilvl/corrupted/online filters.
+    - **Rare, Magic & Normal Gear:** Maps the item's slot to `MarketCategory` (with Focus/Quiver offhand guards so they are never misclassified as Shields), transfers up to 8 enabled stat filters with canonical catalog labels and minimum rolls, carries over checked `ilvl`, `sockets`, `dps`, `corrupted`, and `online`/`buyout` filters, and uses the canonical `base_type` (never random rare names) for base-only or uncategorized searches.
+- **True Slim Bottom-to-Top Vertical Top Bar (`HudOrientation::Vertical`):**
+  - Rebuilt the Vertical floating bar to match the Horizontal bar's exact slim thickness (`32px` at `100%`, scaling cleanly `75%–160%`), replacing the old wide rectangular vertical panel.
+  - Flows **bottom-to-top** (`-90°` CCW rotated typography facing right, matching desktop vertical toolbar UX conventions): 6-dot drag grip and Exalted Orb at the bottom, quick-launch buttons and live XP/Run telemetry reading straight upward, a true **vertical opacity slider** (`◐` icon cleanly at the bottom start of the track, dragging up to `100%` and down to `20%` with zero knob overlap), `Menu`, and a right-facing **`>`** hide chevron at the top that tucks cleanly into the right screen/game edge (with a right-edge `<` restore tab).
+  - Symmetric edge drag-resizing: drag the bottom edge to adjust vertical length, drag the right edge or corner to scale thickness (`hud_scale`), or double-click the corner to reset.
+- **Standalone Real-Time `Preview` Tickbox (`Settings → Top Bar & Tray`):**
+  - Added a **`Preview`** checkbox (`UiAction::ToggleHudPreview`, default unchecked) that spawns a real click-through topmost floating overlay window (`X11` XFixes empty input region / `Win32` `Win32LayeredWindow`) showing the actual Top Bar live at its real on-screen position while Settings is open.
+  - Applies every change to orientation, scale, opacity, buttons, presets, and Light/Dark theme live in real time and hides automatically when unticked, when leaving `Settings → Top Bar & Tray`, or when closing Settings so at most one top bar is ever visible.
+
+### Changed
+- **Anti-Slop v1.1.0 Polish for `Settings → Top Bar & Tray` & Floating Top Bar:**
+  - Replaced stacked bordered cards with borderless tonal surfaces (`draw_tonal_surface`, `r = 6px`) separated by clean `4px`-grid spacing, concentric inner controls (`r = 4px` / `r = 2px` segmented thumbs), crisp high-contrast vector checkboxes (`≥ 3:1` borders replacing Unicode ballot glyphs), quiet borderless inactive toggle chips vs. state-bordered active chips, and drawn vector chevrons.
+
 ## [0.0.10] - 2026-12-22
 
 ### Added

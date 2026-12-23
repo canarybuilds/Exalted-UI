@@ -14,6 +14,7 @@ mod map_check;
 mod ocr;
 mod overlay;
 mod parser;
+mod poe_auth;
 mod runs;
 mod theme;
 mod trade;

@@ -36,7 +36,8 @@ use crate::actions::{
     apply_staged_update_and_restart, check_for_github_update, craft_of_exile_url, filterblade_url,
     github_bug_report_url, github_feature_request_url, install_github_update, open_path_in_system,
     open_url, poe2_wiki_url, poe2db_item_url, poe2db_url, stage_github_update_in_background,
-    StagedUpdate, UpdateReleaseInfo, APP_VERSION, CANARYBUILDS_ORG_URL, GITHUB_RELEASES_URL,
+    StagedUpdate, UpdateReleaseInfo, APP_VERSION, CANARYBUILDS_ORG_URL, EXALTED_UI_WEBSITE_URL,
+    GITHUB_RELEASES_URL,
 };
 use crate::build_profile::{load_equipped_store, EquippedGearStore};
 #[cfg(target_os = "linux")]
@@ -60,10 +61,11 @@ use crate::theme::{
 };
 use crate::trade::{
     base_icon_cache_key, cache_item_icon_alias, fetch_and_cache_item_icon, icon_cache_key,
-    listing_icon_cache_key, load_cached_item_icon, pick_best_icon_url, search_stat_index,
-    CorruptedFilter, EconomyDatabase, FilterPreset, MarketCategory, MarketRarityFilter,
-    MarketSearchQuery, MarketSort, MarketStatEntry, MarketStatusFilter, PriceCheckState,
-    PriceEstimate, TradeClient, TradeListing, TradeSearchResult,
+    listing_icon_cache_key, load_cached_item_icon, pick_best_icon_url, resolve_sort_preset,
+    search_stat_index, shorten_stat_label, sort_market_listings_locally, CorruptedFilter,
+    EconomyDatabase, FilterPreset, ListingSortBadge, MarketCategory, MarketRarityFilter,
+    MarketSearchQuery, MarketSort, MarketSortPreset, MarketStatEntry, MarketStatusFilter,
+    PriceCheckState, PriceEstimate, SortStatWeight, TradeClient, TradeListing, TradeSearchResult,
 };
 use crate::widgets::{
     calc_xp_penalty, load_cheat_sheet_images, load_notes_from_drive, load_widgets_config,
@@ -179,6 +181,12 @@ enum TradeWorkReq {
     StageUpdateBg(Box<UpdateReleaseInfo>),
     ApplyStagedUpdate(Box<StagedUpdate>),
     InstallUpdate(Box<UpdateReleaseInfo>),
+    SyncPoeSession(Option<crate::poe_auth::PoeSession>),
+    TravelToHideout(Box<crate::trade::HideoutTravelTarget>),
+    StartPoeLogin {
+        cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+    VerifyManualPoeSession(String),
     Shutdown,
 }
 
@@ -226,6 +234,8 @@ enum TradeWorkResp {
     UpdateCheckDone(Result<Option<UpdateReleaseInfo>, String>),
     UpdateStagedDone(Result<StagedUpdate, String>),
     UpdateInstallDone(Result<String, String>),
+    PoeLoginDone(Result<crate::poe_auth::PoeSession, String>),
+    HideoutTravelDone(Result<crate::trade::HideoutTravelOutcome, String>),
 }
 
 const ICON_WORKER_THREADS: usize = 4;
@@ -252,11 +262,17 @@ impl TradeWorkRouter {
             TradeWorkReq::SearchTrade { .. }
             | TradeWorkReq::LoadMorePrice { .. }
             | TradeWorkReq::SearchMarket { .. }
-            | TradeWorkReq::LoadMoreMarket { .. } => self.trade_tx.send(req).map_err(|_| ()),
+            | TradeWorkReq::LoadMoreMarket { .. }
+            | TradeWorkReq::SyncPoeSession(_)
+            | TradeWorkReq::TravelToHideout(_) => self.trade_tx.send(req).map_err(|_| ()),
             TradeWorkReq::CheckForUpdates
             | TradeWorkReq::StageUpdateBg(_)
             | TradeWorkReq::ApplyStagedUpdate(_)
-            | TradeWorkReq::InstallUpdate(_) => self.updater_tx.send(req).map_err(|_| ()),
+            | TradeWorkReq::InstallUpdate(_)
+            | TradeWorkReq::StartPoeLogin { .. }
+            | TradeWorkReq::VerifyManualPoeSession(_) => {
+                self.updater_tx.send(req).map_err(|_| ())
+            }
             TradeWorkReq::Warmup { .. }
             | TradeWorkReq::FetchExactItemIcon { .. }
             | TradeWorkReq::SearchWikiDb { .. }
@@ -383,6 +399,14 @@ fn spawn_trade_worker(
                             request_id,
                             result: res,
                         });
+                        notify_fd(wake_write_fd);
+                    }
+                    TradeWorkReq::SyncPoeSession(sess) => {
+                        client.set_poe_session(sess);
+                    }
+                    TradeWorkReq::TravelToHideout(target) => {
+                        let res = client.travel_to_hideout(&target);
+                        let _ = trade_resp_tx.send(TradeWorkResp::HideoutTravelDone(res));
                         notify_fd(wake_write_fd);
                     }
                     _ => {}
@@ -579,6 +603,29 @@ fn spawn_trade_worker(
                         let _ = up_resp_tx.send(TradeWorkResp::UpdateInstallDone(res));
                         notify_fd(wake_write_fd);
                     }
+                    TradeWorkReq::StartPoeLogin { cancel_flag } => {
+                        // Spawn a short-lived dedicated thread so waiting for user sign-in never
+                        // blocks update checks or interactive trade searches.
+                        let tx = up_resp_tx.clone();
+                        let _ = thread::Builder::new()
+                            .name("exalted-ui-poe-login".to_string())
+                            .spawn(move || {
+                                let res = crate::poe_auth::launch_ephemeral_poe_login(cancel_flag);
+                                let _ = tx.send(TradeWorkResp::PoeLoginDone(res));
+                                notify_fd(wake_write_fd);
+                            });
+                    }
+                    TradeWorkReq::VerifyManualPoeSession(mut raw) => {
+                        let tx = up_resp_tx.clone();
+                        let _ = thread::Builder::new()
+                            .name("exalted-ui-poe-verify".to_string())
+                            .spawn(move || {
+                                let res = crate::poe_auth::verify_manual_poe_session(&raw);
+                                crate::poe_auth::zeroize_string(&mut raw);
+                                let _ = tx.send(TradeWorkResp::PoeLoginDone(res));
+                                notify_fd(wake_write_fd);
+                            });
+                    }
                     _ => {}
                 }
             }
@@ -718,6 +765,12 @@ pub enum MarketNumericField {
     MinEs,
     MinIlvl,
     MaxReqLevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusPopoverTarget {
+    PriceCheck,
+    Market,
 }
 
 #[derive(Debug, Clone)]
@@ -957,8 +1010,12 @@ enum UiAction {
     ToggleFilterSockets,
     CycleCorruptedFilter,
     CyclePriceCurrency,
-    ToggleInstantBuyout,
-    TogglePriceOnlineOnly,
+    ToggleStatusPopover(StatusPopoverTarget),
+    CloseStatusPopover,
+    SetTradeStatus {
+        target: StatusPopoverTarget,
+        status: MarketStatusFilter,
+    },
     ToggleQ20,
     OpenSlotPicker,
     CancelSlotPicker,
@@ -998,10 +1055,22 @@ enum UiAction {
     CycleMarketBudgetCurrency,
     CycleMarketSockets,
     ToggleMarketMyLevel,
-    CycleMarketStatus,
-    ToggleMarketOnlineOnly,
     CycleMarketCorrupted,
-    CycleMarketSort,
+    ToggleMarketSortPopover,
+    CloseMarketSortPopover,
+    SetMarketSort(MarketSort),
+    ApplyMarketSortPreset(MarketSortPreset),
+    FocusMarketSortStatSearch,
+    ToggleComboDraftStat {
+        id: String,
+        label: String,
+    },
+    CycleComboDraftWeight(usize),
+    RemoveComboDraftStat(usize),
+    ClearComboDraft,
+    ApplyComboDraft {
+        value_mode: bool,
+    },
     FocusMarketNumeric(MarketNumericField),
     FocusStatFilterSearch,
     AddCustomMarketStat {
@@ -1071,6 +1140,17 @@ enum UiAction {
     ToggleAutoUpdate,
     OpenChangelog,
     CloseChangelog,
+    OpenPoeConnectConsent,
+    NoopModalBody,
+    ClosePoeConnectConsent,
+    AgreeAndConnectPoe,
+    CancelPoeLogin,
+    TogglePoeManualEntry,
+    FocusPoeManualEntry,
+    PastePoeManualSession,
+    SavePoeManualSession,
+    DisconnectPoeAccount,
+    TravelToHideout(Box<crate::trade::HideoutTravelTarget>),
     StartRecordHotkey(HotkeyAction),
     ResetHotkeys,
     CycleLeague,
@@ -1105,9 +1185,11 @@ pub enum TextFocus {
     InfoDbSearch,
     ItemSearch,
     StatFilterSearch,
+    MarketSortStatSearch,
     MarketNumeric(MarketNumericField),
     CustomStatMin(usize),
     CustomStatMax(usize),
+    PoeManualSession,
     Notepad,
 }
 
@@ -1940,6 +2022,11 @@ pub struct DashboardState {
     pub search_subtab: SearchSubTab,
     pub market_advanced_open: bool,
     pub category_picker_open: bool,
+    pub market_sort_popover_open: bool,
+    pub status_popover: Option<StatusPopoverTarget>,
+    pub market_sort_stat_query: String,
+    pub market_sort_stat_scroll: usize,
+    pub market_sort_combo_draft: Vec<SortStatWeight>,
     pub stat_search_query: String,
     pub num_edit_buf: String,
     pub market_query: MarketSearchQuery,
@@ -1949,7 +2036,6 @@ pub struct DashboardState {
     pub market_request_id: u64,
     pub market_error: Option<String>,
     pub market_scroll: usize,
-    pub market_online_only: bool,
     pub text_focus: TextFocus,
     pub text_selected_all: bool,
     pub note_editor: NoteEditorState,
@@ -1989,6 +2075,18 @@ pub struct DashboardState {
     pub loading_anim_tick: u32,
     pub changelog_open: bool,
     pub changelog_scroll: usize,
+    pub poe_connected: bool,
+    pub poe_account_name: Option<String>,
+    pub poe_connecting: bool,
+    pub poe_login_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub poe_consent_open: bool,
+    pub poe_manual_open: bool,
+    pub poe_manual_input: String,
+    pub poe_manual_error: Option<String>,
+    pub poe_connect_prompt: bool,
+    pub poe_last_error: Option<String>,
+    pub poe_return_tab: Option<DashboardTab>,
+    pub poe_in_demand_listing_id: Option<String>,
 }
 
 impl DashboardState {
@@ -2046,6 +2144,11 @@ impl DashboardState {
             search_subtab: SearchSubTab::Filters,
             market_advanced_open: false,
             category_picker_open: false,
+            market_sort_popover_open: false,
+            status_popover: None,
+            market_sort_stat_query: String::new(),
+            market_sort_stat_scroll: 0,
+            market_sort_combo_draft: Vec::new(),
             stat_search_query: String::new(),
             num_edit_buf: String::new(),
             market_query,
@@ -2055,7 +2158,6 @@ impl DashboardState {
             market_request_id: 0,
             market_error: None,
             market_scroll: 0,
-            market_online_only: false,
             text_focus: TextFocus::None,
             text_selected_all: false,
             note_editor,
@@ -2095,6 +2197,18 @@ impl DashboardState {
             loading_anim_tick: 0,
             changelog_open: false,
             changelog_scroll: 0,
+            poe_connected: crate::poe_auth::has_saved_poe_session(),
+            poe_account_name: crate::poe_auth::saved_poe_account_name(),
+            poe_connecting: false,
+            poe_login_cancel: None,
+            poe_consent_open: false,
+            poe_manual_open: false,
+            poe_manual_input: String::new(),
+            poe_manual_error: None,
+            poe_connect_prompt: false,
+            poe_last_error: None,
+            poe_return_tab: None,
+            poe_in_demand_listing_id: None,
         }
     }
 
@@ -2954,7 +3068,7 @@ impl DashboardRuntime {
     ) -> Result<Self> {
         let widgets = load_widgets_config();
         let width = widgets.window_width.clamp(680, 1280) as u16;
-        let height = widgets.window_height.clamp(480, 940) as u16;
+        let height = widgets.window_height.clamp(520, 940) as u16;
         let win = crate::win32_overlay::Win32LayeredWindow::create(
             width as i32,
             height as i32,
@@ -3060,7 +3174,7 @@ impl DashboardRuntime {
         let widgets = load_widgets_config();
         let win = conn.generate_id()?;
         let width = widgets.window_width.clamp(680, 1280) as u16;
-        let height = widgets.window_height.clamp(480, 940) as u16;
+        let height = widgets.window_height.clamp(520, 940) as u16;
         let mut aux = CreateWindowAux::new()
             .background_pixel(0)
             .border_pixel(0)
@@ -3689,12 +3803,33 @@ impl DashboardRuntime {
                     self.state.market_is_searching = false;
                     self.state.market_search_started_at = None;
                     match result {
-                        Ok(res) => {
-                            let prev_sel = self.state.market_selected_idx;
+                        Ok(mut res) => {
+                            let prev_same_query = self
+                                .state
+                                .market_result
+                                .as_ref()
+                                .is_some_and(|old| old.query_id == res.query_id);
+                            let prev_sel_id = if prev_same_query {
+                                self.state.market_selected_idx.and_then(|i| {
+                                    self.state
+                                        .market_result
+                                        .as_ref()
+                                        .and_then(|old| old.listings.get(i).map(|l| l.id.clone()))
+                                })
+                            } else {
+                                None
+                            };
+                            sort_market_listings_locally(
+                                &mut res.listings,
+                                &self.state.market_query.sort,
+                                &self.state.market_query.custom_stats,
+                            );
                             let next_sel = if res.listings.is_empty() {
                                 None
+                            } else if let Some(ref pid) = prev_sel_id {
+                                res.listings.iter().position(|l| l.id == *pid).or(Some(0))
                             } else {
-                                Some(prev_sel.unwrap_or(0).min(res.listings.len() - 1))
+                                Some(0)
                             };
                             self.state.market_result = Some(res);
                             self.state.market_selected_idx = next_sel;
@@ -3872,6 +4007,105 @@ impl DashboardRuntime {
                 }
                 self.dirty = true;
             }
+            TradeWorkResp::PoeLoginDone(result) => {
+                self.state.poe_connecting = false;
+                self.state.poe_login_cancel = None;
+                match result {
+                    Ok(sess) => {
+                        if let Err(e) = crate::poe_auth::save_poe_session(&sess) {
+                            self.state.poe_last_error = Some(e.clone());
+                            self.state.status_banner = Some(e);
+                        } else {
+                            self.finish_poe_session_connected(sess);
+                        }
+                    }
+                    Err(e) => {
+                        self.state.poe_last_error = Some(e.clone());
+                        self.state.status_banner = Some(e);
+                    }
+                }
+                self.dirty = true;
+            }
+            TradeWorkResp::HideoutTravelDone(result) => {
+                match result {
+                    Ok(crate::trade::HideoutTravelOutcome::Teleported(msg)) => {
+                        self.state.poe_in_demand_listing_id = None;
+                        self.state.status_banner = Some(msg);
+                    }
+                    Ok(crate::trade::HideoutTravelOutcome::InDemand {
+                        listing_id,
+                        message,
+                    }) => {
+                        self.state.poe_in_demand_listing_id = Some(listing_id);
+                        self.state.status_banner = Some(message);
+                    }
+                    Ok(crate::trade::HideoutTravelOutcome::SessionExpired(msg)) => {
+                        self.state.poe_in_demand_listing_id = None;
+                        crate::poe_auth::clear_poe_session();
+                        let _ = self.trade_tx.send(TradeWorkReq::SyncPoeSession(None));
+                        self.state.poe_connected = false;
+                        self.state.poe_account_name = None;
+                        self.state.poe_connect_prompt = true;
+                        self.state.poe_last_error = Some(msg.clone());
+                        if matches!(
+                            self.state.tab,
+                            DashboardTab::PriceCheck | DashboardTab::ItemSearch
+                        ) {
+                            self.state.poe_return_tab = Some(self.state.tab);
+                        }
+                        self.state.tab = DashboardTab::Settings;
+                        self.state.settings_subtab = SettingsSubTab::General;
+                        self.state.status_banner = Some(msg);
+                    }
+                    Ok(crate::trade::HideoutTravelOutcome::ItemGone(msg)) => {
+                        self.state.poe_in_demand_listing_id = None;
+                        self.state.status_banner = Some(msg);
+                    }
+                    Err(err) => {
+                        self.state.status_banner = Some(err);
+                    }
+                }
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn close_poe_consent_modal(&mut self) {
+        self.state.poe_consent_open = false;
+        self.state.poe_manual_open = false;
+        self.state.poe_manual_error = None;
+        crate::poe_auth::zeroize_string(&mut self.state.poe_manual_input);
+        if self.state.text_focus == TextFocus::PoeManualSession {
+            self.state.text_focus = TextFocus::None;
+        }
+    }
+
+    fn finish_poe_session_connected(&mut self, sess: crate::poe_auth::PoeSession) {
+        self.state.poe_connected = true;
+        self.state.poe_account_name = sess.account_name().map(|s| s.to_string());
+        self.state.poe_connecting = false;
+        self.state.poe_login_cancel = None;
+        self.state.poe_connect_prompt = false;
+        self.state.poe_last_error = None;
+        self.state.poe_in_demand_listing_id = None;
+        let who = self
+            .state
+            .poe_account_name
+            .as_deref()
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        let _ = self
+            .trade_tx
+            .send(TradeWorkReq::SyncPoeSession(Some(sess)));
+        if let Some(return_tab) = self.state.poe_return_tab.take() {
+            self.state.tab = return_tab;
+            self.state.status_banner = Some(format!(
+                "Path of Exile 2 account{who} connected — click Hideout on your listing to travel."
+            ));
+        } else {
+            self.state.status_banner = Some(format!(
+                "Path of Exile 2 account{who} connected — Hideout travel is ready."
+            ));
         }
     }
 
@@ -4147,6 +4381,7 @@ impl DashboardRuntime {
     }
 
     fn dispatch_trade_search(&mut self) {
+        self.close_status_popover();
         if let Some(ref mut pc) = self.state.price_check {
             self.next_request_id = self.next_request_id.wrapping_add(1);
             let req_id = self.next_request_id;
@@ -4199,12 +4434,12 @@ impl DashboardRuntime {
         self.state.market_scroll = 0;
         self.state.search_subtab = SearchSubTab::Results;
         self.state.category_picker_open = false;
+        self.close_market_sort_popover();
+        self.close_status_popover();
         self.state.market_query.league = self.state.widgets.trade_league.clone();
         self.state.market_query.core_currency = self.state.widgets.core_currency.clone();
         self.state.market_query.name_query = self.state.search_query.clone();
         self.state.market_query.player_level = Some(self.state.effective_level());
-        self.state.market_query.instant_buyout_only =
-            self.state.market_query.status == MarketStatusFilter::InstantBuyout;
         if let Some(ref db) = self.state.economy {
             self.state.market_query.divine_to_exalted = db.divine_to_exalted;
             self.state.market_query.divine_to_chaos = db.divine_to_chaos;
@@ -4317,6 +4552,7 @@ impl DashboardRuntime {
                 )
             })
             .collect();
+        let st = self.state.market_query.status;
         SavedMarketSearch {
             label,
             timestamp: chrono::Local::now().format("%b %d %H:%M").to_string(),
@@ -4333,16 +4569,21 @@ impl DashboardRuntime {
             min_armour: self.state.market_query.min_armour,
             min_evasion: self.state.market_query.min_evasion,
             min_es: self.state.market_query.min_es,
-            instant_buyout_only: self.state.market_query.status
-                == MarketStatusFilter::InstantBuyout,
-            sort_id: self.state.market_query.sort.id().to_string(),
+            instant_buyout_only: st == MarketStatusFilter::InstantBuyout,
+            status_id: (st != MarketStatusFilter::Available)
+                .then(|| st.trade2_option().to_string()),
+            sort_id: self.state.market_query.sort.id(),
+            sort_spec: (!self.state.market_query.sort.is_default())
+                .then(|| self.state.market_query.sort.clone()),
             active_stats: Vec::new(),
             custom_stats,
         }
     }
 
     fn apply_saved_market_search(&mut self, s: SavedMarketSearch) {
-        self.state.search_query = s.name_query;
+        self.close_market_sort_popover();
+        self.close_status_popover();
+        self.state.search_query = s.name_query.clone();
         self.state.market_query.category = MarketCategory::from_id(&s.category_id);
         self.state.market_query.rarity = MarketRarityFilter::from_id(&s.rarity);
         let cur = if s.max_price_currency.is_empty()
@@ -4352,7 +4593,7 @@ impl DashboardRuntime {
         {
             "any".to_string()
         } else {
-            s.max_price_currency
+            s.max_price_currency.clone()
         };
         self.state.market_query.max_price_currency = cur.clone();
         self.state.market_query.max_price = s.max_price.map(|a| (a, cur));
@@ -4364,12 +4605,9 @@ impl DashboardRuntime {
         self.state.market_query.min_armour = s.min_armour;
         self.state.market_query.min_evasion = s.min_evasion;
         self.state.market_query.min_es = s.min_es;
-        self.state.market_query.status = if s.instant_buyout_only {
-            MarketStatusFilter::InstantBuyout
-        } else {
-            MarketStatusFilter::Available
-        };
-        self.state.market_query.sort = MarketSort::from_id(&s.sort_id);
+        self.state.market_query.status = s.resolved_status();
+        self.state.market_query.sort = s.resolved_sort();
+        self.state.market_sort_combo_draft = self.state.market_query.sort.combo_entries().to_vec();
         self.state.market_query.custom_stats = s
             .custom_stats
             .into_iter()
@@ -4540,6 +4778,8 @@ impl DashboardRuntime {
                     self.hud_opacity_drag = None;
                     self.hud_resize_drag = None;
                     self.resize_drag = None;
+                    self.close_market_sort_popover();
+                    self.close_status_popover();
                     self.state.note_editor.clear_selection();
                     self.state.text_focus = TextFocus::None;
                     self.restore_game_focus();
@@ -4561,6 +4801,8 @@ impl DashboardRuntime {
                 self.sync_taskbar_visibility();
                 self.state.equipped_store = load_equipped_store();
                 self.state.tab = tab;
+                self.close_market_sort_popover();
+                self.close_status_popover();
                 // Notes opens read-only by default (explicit Edit button prevents accidental focus stealing!)
                 self.state.note_editor.clear_selection();
                 self.state.text_focus = TextFocus::None;
@@ -4597,6 +4839,7 @@ impl DashboardRuntime {
                 self.state.slot_picker_idx = None;
                 self.state.slot_picker_query.clear();
                 self.state.slot_picker_scroll = 0;
+                self.close_status_popover();
                 self.state.equipped_store = load_equipped_store();
                 // Instant (<0.2ms) disk cache hit for the item's official PoE2 PNG icon!
                 let key = icon_cache_key(&item);
@@ -4724,6 +4967,7 @@ impl DashboardRuntime {
                 self.state.item_info_parsed = Some(item);
                 self.state.info_subtab = InfoSubTab::Inspect;
                 self.state.tab = DashboardTab::ItemInfo;
+                self.close_status_popover();
                 self.in_tray = false;
                 self.state.interactive = true;
                 self.sync_taskbar_visibility();
@@ -4925,6 +5169,18 @@ impl DashboardRuntime {
                     }
                 }
             }
+            TextFocus::MarketSortStatSearch => {
+                if self.state.text_selected_all {
+                    self.state.market_sort_stat_query.clear();
+                    self.state.text_selected_all = false;
+                }
+                for ch in trimmed.chars() {
+                    if self.state.market_sort_stat_query.len() + ch.len_utf8() <= 44 {
+                        self.state.market_sort_stat_query.push(ch);
+                    }
+                }
+                self.state.market_sort_stat_scroll = 0;
+            }
             TextFocus::MarketNumeric(_)
             | TextFocus::CustomStatMin(_)
             | TextFocus::CustomStatMax(_) => {
@@ -4941,6 +5197,18 @@ impl DashboardRuntime {
                     }
                 }
                 self.apply_numeric_buffer();
+            }
+            TextFocus::PoeManualSession => {
+                if self.state.text_selected_all {
+                    crate::poe_auth::zeroize_string(&mut self.state.poe_manual_input);
+                    self.state.text_selected_all = false;
+                }
+                self.state.poe_manual_error = None;
+                for ch in trimmed.chars() {
+                    if self.state.poe_manual_input.len() + ch.len_utf8() <= 640 {
+                        self.state.poe_manual_input.push(ch);
+                    }
+                }
             }
             TextFocus::Notepad | TextFocus::None => {}
         }
@@ -5218,7 +5486,7 @@ impl DashboardRuntime {
                     ResizeEdge::Bottom => sw,
                 };
                 let nh = match edge {
-                    ResizeEdge::Bottom | ResizeEdge::BottomRight => (sh + dy).clamp(480, 940),
+                    ResizeEdge::Bottom | ResizeEdge::BottomRight => (sh + dy).clamp(520, 940),
                     ResizeEdge::Right => sh,
                 };
                 if nw != self.state.widgets.window_width || nh != self.state.widgets.window_height {
@@ -5331,6 +5599,12 @@ impl DashboardRuntime {
         if !self.state.interactive {
             return;
         }
+        if self.state.poe_consent_open && self.state.text_focus != TextFocus::PoeManualSession {
+            return;
+        }
+        if self.state.status_popover.is_some() {
+            return;
+        }
         if self.state.changelog_open {
             let max_s = EMBEDDED_CHANGELOG.lines().count().saturating_sub(8);
             if down {
@@ -5343,6 +5617,28 @@ impl DashboardRuntime {
         }
         match self.state.tab {
             DashboardTab::ItemSearch => {
+                if self.state.market_sort_popover_open {
+                    if !self.state.market_sort_stat_query.trim().is_empty() {
+                        let total = search_stat_index(
+                            &self.state.stat_index,
+                            &self.state.market_sort_stat_query,
+                            32,
+                        )
+                        .len();
+                        let vis_cap =
+                            market_sort_popover_match_cap(&self.state, self.height as f64);
+                        let max_s = total.saturating_sub(vis_cap);
+                        if down {
+                            self.state.market_sort_stat_scroll =
+                                (self.state.market_sort_stat_scroll + 1).min(max_s);
+                        } else {
+                            self.state.market_sort_stat_scroll =
+                                self.state.market_sort_stat_scroll.saturating_sub(1);
+                        }
+                    }
+                    self.dirty = true;
+                    return;
+                }
                 match self.state.search_subtab {
                     SearchSubTab::Results => {
                         let max_s = self
@@ -6039,8 +6335,20 @@ impl DashboardRuntime {
 
         if keysym == XK_ESCAPE {
             self.state.text_selected_all = false;
+            if self.state.poe_consent_open {
+                self.close_poe_consent_modal();
+                return;
+            }
             if self.state.changelog_open {
                 self.state.changelog_open = false;
+                return;
+            }
+            if self.state.status_popover.is_some() {
+                self.close_status_popover();
+                return;
+            }
+            if self.state.market_sort_popover_open {
+                self.close_market_sort_popover();
                 return;
             }
             if self.state.category_picker_open {
@@ -6074,6 +6382,12 @@ impl DashboardRuntime {
                 return;
             }
             // Never auto-hide the Dashboard window on Esc — click `Hide` or press Shift+Space!
+            return;
+        }
+        if self.state.poe_consent_open && self.state.text_focus != TextFocus::PoeManualSession {
+            return;
+        }
+        if self.state.status_popover.is_some() {
             return;
         }
         if self.state.changelog_open {
@@ -6294,12 +6608,16 @@ impl DashboardRuntime {
                         self.state.text_selected_all = non_empty;
                     }
                     Some(b'c') => {
-                        if let Some(txt) = self.active_text_snapshot().filter(|s| !s.is_empty()) {
-                            let _ = self.effect_tx.send(DashboardEffect::CopyText(txt));
+                        if self.state.text_focus != TextFocus::PoeManualSession {
+                            if let Some(txt) = self.active_text_snapshot().filter(|s| !s.is_empty()) {
+                                let _ = self.effect_tx.send(DashboardEffect::CopyText(txt));
+                            }
                         }
                     }
                     Some(b'x') => {
-                        if let Some(txt) = self.active_text_snapshot().filter(|s| !s.is_empty()) {
+                        if self.state.text_focus == TextFocus::PoeManualSession {
+                            self.clear_active_text_field();
+                        } else if let Some(txt) = self.active_text_snapshot().filter(|s| !s.is_empty()) {
                             let _ = self.effect_tx.send(DashboardEffect::CopyText(txt));
                             self.clear_active_text_field();
                         }
@@ -6433,6 +6751,35 @@ impl DashboardRuntime {
                     }
                 }
             }
+            TextFocus::MarketSortStatSearch => {
+                if keysym == XK_BACKSPACE {
+                    self.state.market_sort_stat_query.pop();
+                    self.state.market_sort_stat_scroll = 0;
+                } else if is_enter {
+                    self.state.text_selected_all = false;
+                    if !self.state.market_sort_stat_query.trim().is_empty() {
+                        let top = search_stat_index(
+                            &self.state.stat_index,
+                            &self.state.market_sort_stat_query,
+                            1,
+                        );
+                        if let Some((id, _group, label)) = top.into_iter().next() {
+                            self.execute_action(UiAction::ToggleComboDraftStat { id, label });
+                        }
+                    } else if !self.state.market_sort_combo_draft.is_empty() {
+                        self.execute_action(UiAction::ApplyComboDraft { value_mode: false });
+                    }
+                } else if (0x20..=0x7e).contains(&keysym) {
+                    if self.state.text_selected_all {
+                        self.state.market_sort_stat_query.clear();
+                        self.state.text_selected_all = false;
+                    }
+                    if self.state.market_sort_stat_query.len() < 44 {
+                        self.state.market_sort_stat_query.push((keysym as u8) as char);
+                        self.state.market_sort_stat_scroll = 0;
+                    }
+                }
+            }
             TextFocus::MarketNumeric(_) | TextFocus::CustomStatMin(_) | TextFocus::CustomStatMax(_) => {
                 if keysym == XK_BACKSPACE {
                     self.state.num_edit_buf.pop();
@@ -6453,6 +6800,24 @@ impl DashboardRuntime {
                     {
                         self.state.num_edit_buf.push(ch);
                         self.apply_numeric_buffer();
+                    }
+                }
+            }
+            TextFocus::PoeManualSession => {
+                if keysym == XK_BACKSPACE {
+                    self.state.poe_manual_input.pop();
+                    self.state.poe_manual_error = None;
+                } else if is_enter {
+                    self.state.text_selected_all = false;
+                    self.execute_action(UiAction::SavePoeManualSession);
+                } else if (0x21..=0x7e).contains(&keysym) || keysym == 0x20 {
+                    if self.state.text_selected_all {
+                        crate::poe_auth::zeroize_string(&mut self.state.poe_manual_input);
+                        self.state.text_selected_all = false;
+                    }
+                    if self.state.poe_manual_input.len() < 640 {
+                        self.state.poe_manual_input.push((keysym as u8) as char);
+                        self.state.poe_manual_error = None;
                     }
                 }
             }
@@ -6498,9 +6863,13 @@ impl DashboardRuntime {
             TextFocus::InfoDbSearch => Some(self.state.info_db_query.clone()),
             TextFocus::ItemSearch => Some(self.state.search_query.clone()),
             TextFocus::StatFilterSearch => Some(self.state.stat_search_query.clone()),
+            TextFocus::MarketSortStatSearch => Some(self.state.market_sort_stat_query.clone()),
             TextFocus::MarketNumeric(_)
             | TextFocus::CustomStatMin(_)
             | TextFocus::CustomStatMax(_) => Some(self.state.num_edit_buf.clone()),
+            TextFocus::PoeManualSession => {
+                Some("•".repeat(self.state.poe_manual_input.chars().count()))
+            }
             TextFocus::Notepad => Some(self.state.widgets.notepad_text.clone()),
             TextFocus::None => None,
         }
@@ -6519,17 +6888,76 @@ impl DashboardRuntime {
                 self.state.search_scroll = 0;
             }
             TextFocus::StatFilterSearch => self.state.stat_search_query.clear(),
+            TextFocus::MarketSortStatSearch => {
+                self.state.market_sort_stat_query.clear();
+                self.state.market_sort_stat_scroll = 0;
+            }
             TextFocus::MarketNumeric(_)
             | TextFocus::CustomStatMin(_)
             | TextFocus::CustomStatMax(_) => {
                 self.state.num_edit_buf.clear();
                 self.apply_numeric_buffer();
             }
+            TextFocus::PoeManualSession => {
+                crate::poe_auth::zeroize_string(&mut self.state.poe_manual_input);
+                self.state.poe_manual_error = None;
+            }
             TextFocus::Notepad => {
                 self.state.widgets.notepad_text.clear();
                 let _ = save_widgets_config(&self.state.widgets);
             }
             TextFocus::None => {}
+        }
+    }
+
+    fn close_market_sort_popover(&mut self) {
+        self.state.market_sort_popover_open = false;
+        self.state.market_sort_stat_query.clear();
+        self.state.market_sort_stat_scroll = 0;
+        if self.state.text_focus == TextFocus::MarketSortStatSearch {
+            self.state.text_focus = TextFocus::None;
+            self.state.text_selected_all = false;
+        }
+    }
+
+    fn close_status_popover(&mut self) {
+        self.state.status_popover = None;
+    }
+
+    fn apply_market_sort(&mut self, next_sort: MarketSort) {
+        let prev_sort = self.state.market_query.sort.clone();
+        self.state.market_query.sort = next_sort.clone();
+        self.state.market_sort_combo_draft = next_sort.combo_entries().to_vec();
+        self.close_market_sort_popover();
+        self.close_status_popover();
+        if self.state.search_subtab == SearchSubTab::Results {
+            let can_local = self.state.market_error.is_none()
+                && self
+                    .state
+                    .market_result
+                    .as_ref()
+                    .is_some_and(|r| !r.listings.is_empty())
+                && next_sort.can_resort_locally_from(&prev_sort);
+            if can_local {
+                if let Some(ref mut res) = self.state.market_result {
+                    sort_market_listings_locally(
+                        &mut res.listings,
+                        &self.state.market_query.sort,
+                        &self.state.market_query.custom_stats,
+                    );
+                    self.state.market_scroll = 0;
+                    self.state.market_selected_idx = Some(0);
+                    self.state.status_banner = Some(format!(
+                        "Ranked locally: {}",
+                        self.state.market_query.sort.label()
+                    ));
+                }
+            } else if next_sort != prev_sort
+                || self.state.market_result.is_none()
+                || self.state.market_error.is_some()
+            {
+                self.dispatch_market_search();
+            }
         }
     }
 
@@ -6544,6 +6972,8 @@ impl DashboardRuntime {
             UiAction::CloseInteractive => {
                 self.state.interactive = false;
                 self.state.hover_pos = None;
+                self.close_market_sort_popover();
+                self.close_status_popover();
                 self.state.note_editor.clear_selection();
                 self.state.text_focus = TextFocus::None;
                 self.restore_game_focus();
@@ -6555,6 +6985,8 @@ impl DashboardRuntime {
             UiAction::MinimizeToTray => {
                 self.state.interactive = false;
                 self.state.hover_pos = None;
+                self.close_market_sort_popover();
+                self.close_status_popover();
                 self.state.note_editor.clear_selection();
                 self.state.text_focus = TextFocus::None;
                 self.restore_game_focus();
@@ -6609,6 +7041,7 @@ impl DashboardRuntime {
                 self.state.interactive = true;
                 self.sync_taskbar_visibility();
                 self.state.hover_pos = None;
+                self.close_status_popover();
                 self.state.equipped_store = load_equipped_store();
                 if let Some(t) = maybe_tab {
                     self.state.tab = t;
@@ -6674,6 +7107,7 @@ impl DashboardRuntime {
                 self.state.slot_picker_query.clear();
                 self.state.slot_picker_scroll = 0;
                 self.state.price_history_scroll = 0;
+                self.close_status_popover();
             }
             UiAction::SetInfoSubTab(sub) => {
                 self.state.info_subtab = sub;
@@ -6809,6 +7243,8 @@ impl DashboardRuntime {
                     let _ = save_widgets_config(&self.state.widgets);
                 }
                 self.state.tab = t;
+                self.close_market_sort_popover();
+                self.close_status_popover();
                 self.state.slot_picker_idx = None;
                 self.state.slot_picker_query.clear();
                 // Explicit edit/input clicks grab focus; switching tabs never steals keyboard focus!
@@ -6856,6 +7292,7 @@ impl DashboardRuntime {
                 }
             }
             UiAction::TogglePriceStatPicker => {
+                self.close_status_popover();
                 self.state.price_stat_picker_open = !self.state.price_stat_picker_open;
                 if self.state.slot_picker_idx.is_some() {
                 self.state.slot_picker_idx = None;
@@ -6942,22 +7379,50 @@ impl DashboardRuntime {
                 }
                 self.dispatch_trade_search();
             }
-            UiAction::ToggleInstantBuyout => {
-                if let Some(ref mut pc) = self.state.price_check {
-                    pc.instant_buyout_only = !pc.instant_buyout_only;
+            UiAction::ToggleStatusPopover(target) => {
+                if self.state.status_popover == Some(target) {
+                    self.close_status_popover();
+                } else {
+                    self.close_market_sort_popover();
+                    self.state.category_picker_open = false;
+                    self.state.price_stat_picker_open = false;
+                    self.state.slot_picker_idx = None;
+                    self.state.slot_picker_query.clear();
+                    self.state.slot_picker_scroll = 0;
+                    self.state.text_focus = TextFocus::None;
+                    self.state.text_selected_all = false;
+                    self.state.status_popover = Some(target);
                 }
-                self.dispatch_trade_search();
             }
-            UiAction::TogglePriceOnlineOnly => {
-                if let Some(ref mut pc) = self.state.price_check {
-                    pc.online_only = !pc.online_only;
-                    self.state.price_listing_scroll = 0;
-                    if pc.online_only {
-                        if let (Some(sel), Some(ref res)) =
-                            (self.state.price_selected_listing, &pc.trade_result)
-                        {
-                            if res.listings.get(sel).is_some_and(|l| !l.online) {
-                                self.state.price_selected_listing = None;
+            UiAction::CloseStatusPopover => {
+                self.close_status_popover();
+            }
+            UiAction::SetTradeStatus { target, status } => {
+                self.close_status_popover();
+                match target {
+                    StatusPopoverTarget::PriceCheck => {
+                        let changed = self
+                            .state
+                            .price_check
+                            .as_mut()
+                            .map(|pc| {
+                                if pc.status == status {
+                                    false
+                                } else {
+                                    pc.status = status;
+                                    true
+                                }
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            self.dispatch_trade_search();
+                        }
+                    }
+                    StatusPopoverTarget::Market => {
+                        if self.state.market_query.status != status {
+                            self.state.market_query.status = status;
+                            if self.state.search_subtab == SearchSubTab::Results {
+                                self.dispatch_market_search();
                             }
                         }
                     }
@@ -6969,6 +7434,7 @@ impl DashboardRuntime {
                 }
             }
             UiAction::OpenSlotPicker => {
+                self.close_status_popover();
                 if let Some(ref mut pc) = self.state.price_check {
                     pc.editor.open_slot_picker();
                 }
@@ -6992,6 +7458,7 @@ impl DashboardRuntime {
                 }
             }
             UiAction::OpenSlotAugmentPicker(idx) => {
+                self.close_status_popover();
                 if self.state.slot_picker_idx == Some(idx) {
                     self.state.slot_picker_idx = None;
                     self.state.slot_picker_query.clear();
@@ -7040,6 +7507,7 @@ impl DashboardRuntime {
                 self.dispatch_price_load_more();
             }
             UiAction::InspectPriceListing(idx_opt) => {
+                self.close_status_popover();
                 self.state.price_selected_listing = idx_opt;
                 if idx_opt.is_some() {
                     self.ensure_visible_icons_queued();
@@ -7074,6 +7542,8 @@ impl DashboardRuntime {
             UiAction::SetSearchSubTab(sub) => {
                 self.state.search_subtab = sub;
                 self.state.category_picker_open = false;
+                self.close_market_sort_popover();
+                self.close_status_popover();
                 if sub == SearchSubTab::Results {
                     self.state.text_focus = TextFocus::None;
                 }
@@ -7081,10 +7551,14 @@ impl DashboardRuntime {
             UiAction::ToggleMarketAdvanced => {
                 self.state.market_advanced_open = !self.state.market_advanced_open;
                 self.state.category_picker_open = false;
+                self.close_market_sort_popover();
+                self.close_status_popover();
                 self.state.text_focus = TextFocus::None;
             }
             UiAction::ToggleCategoryPicker => {
                 self.state.category_picker_open = !self.state.category_picker_open;
+                self.close_market_sort_popover();
+                self.close_status_popover();
                 self.state.text_focus = TextFocus::None;
             }
             UiAction::PickMarketCategory(cat) => {
@@ -7105,6 +7579,9 @@ impl DashboardRuntime {
                 self.state.stat_search_query.clear();
                 self.state.num_edit_buf.clear();
                 self.state.category_picker_open = false;
+                self.close_market_sort_popover();
+                self.close_status_popover();
+                self.state.market_sort_combo_draft.clear();
                 self.state.market_query.reset_filters();
                 self.state.status_banner = Some("Reset all Market Search filters".to_string());
             }
@@ -7129,6 +7606,7 @@ impl DashboardRuntime {
                 };
             }
             UiAction::CycleMarketBudgetCurrency => {
+                self.close_status_popover();
                 self.state.market_query.cycle_budget_currency();
             }
             UiAction::CycleMarketSockets => {
@@ -7146,43 +7624,94 @@ impl DashboardRuntime {
                     self.state.market_query.max_req_level = None;
                 }
             }
-            UiAction::CycleMarketStatus => {
-                self.state.market_query.status = self.state.market_query.status.cycle();
-                self.state.market_query.instant_buyout_only =
-                    self.state.market_query.status == MarketStatusFilter::InstantBuyout;
-                self.state.market_online_only =
-                    self.state.market_query.status == MarketStatusFilter::Online;
-            }
-            UiAction::ToggleMarketOnlineOnly => {
-                self.state.market_online_only = !self.state.market_online_only;
-                self.state.market_scroll = 0;
-                if self.state.market_online_only {
-                    let mut first_online = None;
-                    if let Some(ref res) = self.state.market_result {
-                        for (idx, l) in res.listings.iter().enumerate() {
-                            if l.online {
-                                first_online = Some(idx);
-                                break;
-                            }
-                        }
-                        if let Some(sel) = self.state.market_selected_idx {
-                            if res.listings.get(sel).is_some_and(|l| !l.online) {
-                                self.state.market_selected_idx = first_online;
-                            }
-                        } else {
-                            self.state.market_selected_idx = first_online;
-                        }
-                    }
-                }
-            }
             UiAction::CycleMarketCorrupted => {
                 self.state.market_query.corrupted = self.state.market_query.corrupted.cycle();
             }
-            UiAction::CycleMarketSort => {
-                self.state.market_query.sort = self.state.market_query.sort.cycle();
-                if self.state.search_subtab == SearchSubTab::Results {
-                    self.dispatch_market_search();
+            UiAction::ToggleMarketSortPopover => {
+                self.close_status_popover();
+                if self.state.market_sort_popover_open {
+                    self.close_market_sort_popover();
+                } else {
+                    self.state.category_picker_open = false;
+                    self.state.market_sort_popover_open = true;
+                    self.state.market_sort_stat_query.clear();
+                    self.state.market_sort_stat_scroll = 0;
+                    self.state.market_sort_combo_draft =
+                        self.state.market_query.sort.combo_entries().to_vec();
+                    self.state.text_focus = TextFocus::None;
+                    self.state.text_selected_all = false;
                 }
+            }
+            UiAction::CloseMarketSortPopover => {
+                self.close_market_sort_popover();
+            }
+            UiAction::SetMarketSort(next_sort) => {
+                self.apply_market_sort(next_sort);
+            }
+            UiAction::ApplyMarketSortPreset(preset) => {
+                let next_sort = resolve_sort_preset(preset, &self.state.stat_index);
+                self.apply_market_sort(next_sort);
+            }
+            UiAction::FocusMarketSortStatSearch => {
+                self.state.text_focus = TextFocus::MarketSortStatSearch;
+                self.state.text_selected_all = false;
+                self.grab_keyboard_focus();
+            }
+            UiAction::ToggleComboDraftStat { id, label } => {
+                if let Some(pos) = self
+                    .state
+                    .market_sort_combo_draft
+                    .iter()
+                    .position(|e| e.stat_id == id)
+                {
+                    self.state.market_sort_combo_draft.remove(pos);
+                } else if self.state.market_sort_combo_draft.len() < 4 {
+                    self.state
+                        .market_sort_combo_draft
+                        .push(SortStatWeight::new(id, label, 1.0));
+                }
+                self.state.market_sort_stat_query.clear();
+                self.state.market_sort_stat_scroll = 0;
+                self.state.text_selected_all = false;
+            }
+            UiAction::CycleComboDraftWeight(idx) => {
+                if let Some(entry) = self.state.market_sort_combo_draft.get_mut(idx) {
+                    entry.cycle_weight();
+                }
+            }
+            UiAction::RemoveComboDraftStat(idx) => {
+                if idx < self.state.market_sort_combo_draft.len() {
+                    self.state.market_sort_combo_draft.remove(idx);
+                }
+            }
+            UiAction::ClearComboDraft => {
+                self.state.market_sort_combo_draft.clear();
+                self.state.market_sort_stat_query.clear();
+                self.state.market_sort_stat_scroll = 0;
+            }
+            UiAction::ApplyComboDraft { value_mode } => {
+                let entries = self.state.market_sort_combo_draft.clone();
+                let next_sort = if entries.is_empty() {
+                    if value_mode {
+                        MarketSort::ComboValueDesc {
+                            entries: Vec::new(),
+                        }
+                    } else {
+                        MarketSort::PriceAsc
+                    }
+                } else if !value_mode && entries.len() == 1 {
+                    let e = &entries[0];
+                    MarketSort::StatDesc {
+                        stat_id: e.stat_id.clone(),
+                        label: e.label.clone(),
+                        short_label: e.short_label.clone(),
+                    }
+                } else if value_mode {
+                    MarketSort::ComboValueDesc { entries }
+                } else {
+                    MarketSort::WeightedCombo { entries }
+                };
+                self.apply_market_sort(next_sort);
             }
             UiAction::FocusMarketNumeric(field) => {
                 self.state.category_picker_open = false;
@@ -7289,8 +7818,10 @@ impl DashboardRuntime {
             UiAction::ShopCatalogItemLive(name) => {
                 self.state.tab = DashboardTab::ItemSearch;
                 self.state.search_query = name;
+                self.close_market_sort_popover();
+                self.close_status_popover();
+                self.state.market_sort_combo_draft.clear();
                 self.state.market_query.reset_filters();
-                self.state.market_online_only = false;
                 self.dispatch_market_search();
             }
             UiAction::ShopPriceCheckInMarket => {
@@ -7301,6 +7832,9 @@ impl DashboardRuntime {
                 self.state.text_focus = TextFocus::None;
                 self.state.text_selected_all = false;
                 self.state.category_picker_open = false;
+                self.close_market_sort_popover();
+                self.close_status_popover();
+                self.state.market_sort_combo_draft.clear();
                 self.state.stat_search_query.clear();
                 self.state.market_result = None;
                 self.state.market_selected_idx = None;
@@ -7308,7 +7842,6 @@ impl DashboardRuntime {
                     .state
                     .market_query
                     .apply_from_price_check(&pc, &self.state.stat_index);
-                self.state.market_online_only = pc.online_only;
                 self.state.market_advanced_open =
                     self.state.market_query.advanced_filter_count() > 0;
                 self.dispatch_market_search();
@@ -7663,11 +8196,142 @@ impl DashboardRuntime {
                 });
             }
             UiAction::OpenChangelog => {
+                self.close_status_popover();
                 self.state.changelog_open = true;
                 self.state.changelog_scroll = 0;
             }
             UiAction::CloseChangelog => {
                 self.state.changelog_open = false;
+            }
+            UiAction::OpenPoeConnectConsent => {
+                if !self.state.poe_connecting {
+                    self.close_status_popover();
+                    self.state.poe_consent_open = true;
+                    self.state.poe_manual_open = false;
+                    self.state.poe_manual_error = None;
+                    crate::poe_auth::zeroize_string(&mut self.state.poe_manual_input);
+                    self.state.text_focus = TextFocus::None;
+                }
+            }
+            UiAction::NoopModalBody => {
+                if self.state.text_focus == TextFocus::PoeManualSession {
+                    self.state.text_focus = TextFocus::None;
+                }
+            }
+            UiAction::ClosePoeConnectConsent => {
+                self.close_poe_consent_modal();
+            }
+            UiAction::AgreeAndConnectPoe => {
+                self.close_poe_consent_modal();
+                if !self.state.poe_connecting {
+                    let cancel_flag =
+                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    self.state.poe_connecting = true;
+                    self.state.poe_last_error = None;
+                    self.state.poe_login_cancel = Some(cancel_flag.clone());
+                    self.state.status_banner = Some(
+                        "Opened official Path of Exile sign-in window — complete login (or click Cancel)."
+                            .to_string(),
+                    );
+                    let _ = self
+                        .trade_tx
+                        .send(TradeWorkReq::StartPoeLogin { cancel_flag });
+                }
+            }
+            UiAction::CancelPoeLogin => {
+                if let Some(flag) = self.state.poe_login_cancel.take() {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.state.poe_connecting = false;
+                self.state.poe_last_error = Some("Path of Exile 2 sign-in cancelled.".to_string());
+                self.state.status_banner = Some("Path of Exile 2 sign-in cancelled.".to_string());
+            }
+            UiAction::TogglePoeManualEntry => {
+                self.state.poe_manual_open = !self.state.poe_manual_open;
+                self.state.poe_manual_error = None;
+                if self.state.poe_manual_open {
+                    self.state.text_focus = TextFocus::PoeManualSession;
+                    self.grab_keyboard_focus();
+                } else {
+                    crate::poe_auth::zeroize_string(&mut self.state.poe_manual_input);
+                    if self.state.text_focus == TextFocus::PoeManualSession {
+                        self.state.text_focus = TextFocus::None;
+                    }
+                }
+            }
+            UiAction::FocusPoeManualEntry => {
+                self.state.poe_manual_open = true;
+                self.state.text_focus = TextFocus::PoeManualSession;
+                self.grab_keyboard_focus();
+            }
+            UiAction::PastePoeManualSession => {
+                self.state.poe_manual_open = true;
+                self.state.text_focus = TextFocus::PoeManualSession;
+                self.grab_keyboard_focus();
+                let _ = self.effect_tx.send(DashboardEffect::RequestClipboardPaste);
+            }
+            UiAction::SavePoeManualSession => {
+                // Validate format synchronously, then verify live against pathofexile.com/my-account
+                // in the background worker so dead/expired cookies are never falsely accepted.
+                let raw = self.state.poe_manual_input.clone();
+                match crate::poe_auth::PoeSession::from_manual_input(&raw) {
+                    Ok(_) => {
+                        self.close_poe_consent_modal();
+                        self.state.poe_connecting = true;
+                        self.state.poe_last_error = None;
+                        self.state.status_banner = Some(
+                            "Verifying Path of Exile 2 session with pathofexile.com...".to_string(),
+                        );
+                        let _ = self
+                            .trade_tx
+                            .send(TradeWorkReq::VerifyManualPoeSession(raw));
+                    }
+                    Err(e) => {
+                        let mut scratch = raw;
+                        crate::poe_auth::zeroize_string(&mut scratch);
+                        self.state.poe_manual_error = Some(e);
+                    }
+                }
+            }
+            UiAction::DisconnectPoeAccount => {
+                if let Some(flag) = self.state.poe_login_cancel.take() {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::poe_auth::clear_poe_session();
+                self.state.poe_connected = false;
+                self.state.poe_account_name = None;
+                self.state.poe_connecting = false;
+                self.state.poe_connect_prompt = false;
+                self.state.poe_last_error = None;
+                self.state.poe_return_tab = None;
+                self.state.poe_in_demand_listing_id = None;
+                let _ = self.trade_tx.send(TradeWorkReq::SyncPoeSession(None));
+                self.state.status_banner = Some(
+                    "Path of Exile 2 account disconnected and local session wiped.".to_string(),
+                );
+            }
+            UiAction::TravelToHideout(target) => {
+                if !self.state.poe_connected {
+                    if matches!(
+                        self.state.tab,
+                        DashboardTab::PriceCheck | DashboardTab::ItemSearch
+                    ) {
+                        self.state.poe_return_tab = Some(self.state.tab);
+                    }
+                    self.state.tab = DashboardTab::Settings;
+                    self.state.settings_subtab = SettingsSubTab::General;
+                    self.state.poe_connect_prompt = true;
+                    self.state.status_banner = Some(
+                        "Your Path of Exile 2 account needs to be connected first to use Hideout travel."
+                            .to_string(),
+                    );
+                } else {
+                    self.state.status_banner = Some(format!(
+                        "Traveling to {}'s hideout ({})...",
+                        target.seller_ign, target.item_name
+                    ));
+                    let _ = self.trade_tx.send(TradeWorkReq::TravelToHideout(target));
+                }
             }
             UiAction::StartRecordHotkey(hk_action) => {
                 if self.state.recording_hotkey == Some(hk_action) {
@@ -8251,7 +8915,7 @@ impl DashboardRuntime {
         let (target_w, target_h, hud_bar_w, hud_bar_h) = if show_interactive {
             (
                 self.state.widgets.window_width.clamp(680, 1280),
-                self.state.widgets.window_height.clamp(480, 940),
+                self.state.widgets.window_height.clamp(520, 940),
                 0i32,
                 0i32,
             )
@@ -10364,16 +11028,35 @@ fn render_interactive_dashboard_into(
     let body_y = 90.0;
     let body_h = height as f64 - body_y - 30.0;
     let body_w = width as f64 - 28.0;
+    let mut status_anchor: Option<(f64, f64, f64, f64)> = None;
 
     match state.tab {
         DashboardTab::PriceCheck => {
-            render_tab_price_check(&cr, &mut hitboxes, state, 14.0, body_y, body_w, body_h)?;
+            render_tab_price_check(
+                &cr,
+                &mut hitboxes,
+                state,
+                14.0,
+                body_y,
+                body_w,
+                body_h,
+                &mut status_anchor,
+            )?;
         }
         DashboardTab::ItemInfo => {
             render_tab_item_info(&cr, &mut hitboxes, state, 14.0, body_y, body_w, body_h)?;
         }
         DashboardTab::ItemSearch => {
-            render_tab_item_search(&cr, &mut hitboxes, state, 14.0, body_y, body_w, body_h)?;
+            render_tab_item_search(
+                &cr,
+                &mut hitboxes,
+                state,
+                14.0,
+                body_y,
+                body_w,
+                body_h,
+                &mut status_anchor,
+            )?;
         }
         DashboardTab::StashHelper => {
             render_tab_stash_helper(&cr, &mut hitboxes, state, 14.0, body_y, body_w, body_h)?;
@@ -10441,14 +11124,11 @@ fn render_interactive_dashboard_into(
             .as_deref()
             .unwrap_or(&default_foot)
     };
-    let exit_w = 46.0;
-    let exit_x = width as f64 - exit_w - 24.0;
-    let exit_y = height as f64 - 24.0;
     draw_text_single_line(
         &cr,
         16.0,
         height as f64 - 21.5,
-        (exit_x - 26.0).max(160.0),
+        (width as f64 - 40.0).max(160.0),
         foot,
         if refresh_hovered || hovering_stash || slow_icons_msg.is_some() {
             "Cantarell Bold 8.3"
@@ -10462,18 +11142,6 @@ fn render_interactive_dashboard_into(
         } else {
             pal.ink_3
         },
-    );
-    draw_toned_button(
-        &cr,
-        &mut hitboxes,
-        state.hover_pos,
-        exit_x,
-        exit_y,
-        exit_w,
-        20.0,
-        "Exit",
-        ButtonTone::BadSoft,
-        UiAction::ExitApp,
     );
 
     // Crisp bottom-right diagonal resize grip (brightens on hover; double-click resets 760x560)
@@ -10515,9 +11183,57 @@ fn render_interactive_dashboard_into(
         }
     }
 
+    // Market Results Sort & Stat-Combo floating popover (rendered over both list & inspector, viewport-clamped)
+    if state.tab == DashboardTab::ItemSearch && state.market_sort_popover_open {
+        render_market_sort_popover(
+            &cr,
+            &mut hitboxes,
+            state,
+            width as f64,
+            height as f64,
+            &pal,
+        )?;
+    }
+
+    // Unified PoE2 Trade2 Status floating popover (Price Check & Market Search/Results)
+    if let Some(target) = state.status_popover {
+        let valid_for_view = match target {
+            StatusPopoverTarget::PriceCheck => {
+                state.tab == DashboardTab::PriceCheck
+                    && state.price_check.is_some()
+                    && state.price_selected_listing.is_none()
+            }
+            StatusPopoverTarget::Market => {
+                state.tab == DashboardTab::ItemSearch
+                    && matches!(
+                        state.search_subtab,
+                        SearchSubTab::Filters | SearchSubTab::Results
+                    )
+                    && !state.category_picker_open
+            }
+        };
+        if valid_for_view {
+            render_status_popover(
+                &cr,
+                &mut hitboxes,
+                state,
+                target,
+                status_anchor,
+                width as f64,
+                height as f64,
+                &pal,
+            )?;
+        }
+    }
+
     // In-app Changelog popup modal (opened from Settings → About → Changelog)
     if state.changelog_open {
         render_changelog_popup(&cr, &mut hitboxes, state, width as f64, height as f64, &pal)?;
+    }
+
+    // Mandatory Privacy & Security consent popup before connecting a Path of Exile 2 account
+    if state.poe_consent_open {
+        render_poe_consent_popup(&cr, &mut hitboxes, state, width as f64, height as f64, &pal)?;
     }
 
     Ok(hitboxes)
@@ -10854,6 +11570,7 @@ fn render_item_history_card(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tab_price_check(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -10862,6 +11579,7 @@ fn render_tab_price_check(
     y: f64,
     w: f64,
     h: f64,
+    status_anchor: &mut Option<(f64, f64, f64, f64)>,
 ) -> Result<()> {
     let Some(ref pc) = state.price_check else {
         let pal = active_palette();
@@ -11307,7 +12025,7 @@ fn render_tab_price_check(
         px += pw + 3.0;
     }
 
-    // Compact chip toggles row (iLvl, DPS/Sock, Corrupted, Instant Buyout)
+    // Compact chip toggles row (iLvl, DPS/Sock, Corrupted, Currency)
     let mut bx = x + 10.0;
     let by = ly + 28.0;
     let has_mid = pc.min_dps.is_some() || pc.min_sockets.is_some();
@@ -11385,7 +12103,7 @@ fn render_tab_price_check(
     );
     bx += corr_w + 4.0;
     let cur_active = !pc.price_currency.is_empty() && pc.price_currency != "any";
-    let cur_w = if has_mid { 48.0 } else { 56.0 };
+    let cur_w = if has_mid { 54.0 } else { 64.0 };
     let cur_lbl = if cur_active {
         format!("{} ▾", pc.short_price_currency())
     } else {
@@ -11403,28 +12121,6 @@ fn render_tab_price_check(
         if cur_active { (0.21, 0.16, 0.08) } else { (0.12, 0.14, 0.20) },
         if cur_active { (0.86, 0.71, 0.39) } else { (0.42, 0.48, 0.58) },
         UiAction::CyclePriceCurrency,
-    );
-    bx += cur_w + 4.0;
-    let buy_w = (x + left_w - 10.0 - bx).max(58.0);
-    let buy_lbl = if buy_w < 84.0 {
-        if pc.instant_buyout_only { "✓ Buyout" } else { "Buyout+" }
-    } else if pc.instant_buyout_only {
-        "✓ Buyout Only"
-    } else {
-        "Buyout + All"
-    };
-    draw_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        bx,
-        by,
-        buy_w,
-        21.0,
-        buy_lbl,
-        if pc.instant_buyout_only { (0.21, 0.16, 0.08) } else { (0.12, 0.14, 0.20) },
-        if pc.instant_buyout_only { (0.86, 0.71, 0.39) } else { (0.42, 0.48, 0.58) },
-        UiAction::ToggleInstantBuyout,
     );
 
     let btn_y = ly + filt_h - 33.0;
@@ -11778,12 +12474,15 @@ fn render_tab_price_check(
             hitboxes,
             state,
             listing,
+            &res.query_id,
+            &res.league,
             &res.trade_url,
             right_x,
             cy,
             right_w,
             ch,
             Some((sel_idx, res.listings.len())),
+            None,
         )?;
     } else {
 
@@ -11856,22 +12555,63 @@ fn render_tab_price_check(
     draw_panel(cr, right_x, ry, right_w, list_h, (0.08, 0.098, 0.135), (0.45, 0.52, 0.64));
     draw_section_header(cr, right_x, ry, right_w, 27.0, &pal)?;
 
+    let compact_hdr = right_w < 360.0;
+    let status_lbl = if compact_hdr {
+        pc.status.compact_button_label()
+    } else {
+        pc.status.button_label()
+    };
+    let status_w = (measure_single_line_width(cr, status_lbl, "Cantarell Bold 8.5") + 16.0)
+        .ceil()
+        .clamp(
+            if compact_hdr { 82.0 } else { 96.0 },
+            if compact_hdr { 120.0 } else { 150.0 },
+        );
+    let open_trade_w = if pc.trade_result.is_some() {
+        if compact_hdr { 76.0 } else { 84.0 }
+    } else {
+        0.0
+    };
+    let hdr_right_pad = 8.0;
+    let hdr_btn_gap = 4.0;
+    let open_x = right_x + right_w - hdr_right_pad - open_trade_w;
+    let status_x = if pc.trade_result.is_some() {
+        open_x - hdr_btn_gap - status_w
+    } else {
+        right_x + right_w - hdr_right_pad - status_w
+    };
+    let hdr_btn_y = ry + 3.0;
+
+    let hdr_max_w = (status_x - (right_x + 10.0) - 6.0).max(72.0);
     let hdr_status = if pc.is_searching {
-        "▾ LIVE TRADE2  ·  ● Searching...".to_string()
+        let full = "▾ LIVE TRADE2  ·  ● Searching...".to_string();
+        if measure_single_line_width(cr, &full, "Cantarell Bold 8.2") <= hdr_max_w {
+            full
+        } else {
+            "▾ TRADE2 · Searching...".to_string()
+        }
     } else if let Some(ref res) = pc.trade_result {
         let speed = if res.cached {
             "⚡ cached".to_string()
         } else {
             format!("{}ms", res.elapsed_ms)
         };
-        format!("▾ LIVE TRADE2 ({} hits · {speed})", res.total_matches)
+        let full = format!("▾ LIVE TRADE2 ({} hits · {speed})", res.total_matches);
+        let mid = format!("▾ LIVE TRADE2 ({})", res.total_matches);
+        if measure_single_line_width(cr, &full, "Cantarell Bold 8.2") <= hdr_max_w {
+            full
+        } else if measure_single_line_width(cr, &mid, "Cantarell Bold 8.2") <= hdr_max_w {
+            mid
+        } else {
+            format!("▾ TRADE2 ({})", res.total_matches)
+        }
     } else {
-        format!("▾ LIVE TRADE2 LISTINGS ({})", pc.league)
-    };
-    let hdr_max_w = if pc.trade_result.is_some() {
-        (right_w - 202.0).max(80.0)
-    } else {
-        (right_w - 20.0).max(120.0)
+        let full = format!("▾ LIVE TRADE2 LISTINGS ({})", pc.league);
+        if measure_single_line_width(cr, &full, "Cantarell Bold 8.2") <= hdr_max_w {
+            full
+        } else {
+            "▾ LIVE TRADE2".to_string()
+        }
     };
     draw_text_single_line(
         cr,
@@ -11889,26 +12629,29 @@ fn render_tab_price_check(
         },
     );
 
+    let status_open = state.status_popover == Some(StatusPopoverTarget::PriceCheck);
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        status_x,
+        hdr_btn_y,
+        status_w,
+        21.0,
+        status_lbl,
+        trade_status_button_tone(pc.status, status_open),
+        UiAction::ToggleStatusPopover(StatusPopoverTarget::PriceCheck),
+    );
+    *status_anchor = Some((status_x, hdr_btn_y, status_w, 21.0));
+
     if let Some(ref res) = pc.trade_result {
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            right_x + right_w - 186.0,
-            ry + 4.0,
-            84.0,
-            21.0,
-            if pc.online_only { "● Online Only" } else { "Online Only" },
-            if pc.online_only { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
-            UiAction::TogglePriceOnlineOnly,
-        );
         draw_button(
             cr,
             hitboxes,
             state.hover_pos,
-            right_x + right_w - 98.0,
-            ry + 4.0,
-            88.0,
+            open_x,
+            hdr_btn_y,
+            open_trade_w,
             21.0,
             "Open Trade",
             (0.22, 0.18, 0.10),
@@ -11965,13 +12708,6 @@ fn render_tab_price_check(
             row_y += 57.0;
         }
 
-        let visible_listings: Vec<(usize, &TradeListing)> = res
-            .listings
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !pc.online_only || l.online)
-            .collect();
-
         if res.listings.is_empty() {
             draw_text(
                 cr,
@@ -11984,42 +12720,6 @@ fn render_tab_price_check(
                 (0.74, 0.80, 0.88),
                 (right_w - 24.0) as i32,
             );
-        } else if visible_listings.is_empty() {
-            draw_text(
-                cr,
-                right_x + 12.0,
-                row_y + 6.0,
-                "No online sellers in this batch — click Load More or turn off Online Only.",
-                "Cantarell 9.0",
-                pal.ink_3,
-                (right_w - 24.0) as i32,
-            );
-            let show_load_more = res.has_more() || state.price_loading_more;
-            if show_load_more {
-                let lm_y = (row_y + 38.0).min(ry + list_h - 29.0);
-                let remaining = res.all_result_ids.len().saturating_sub(res.fetched_count);
-                let next_batch = remaining.min(10);
-                let lm_lbl = if state.price_loading_more {
-                    "Loading more sellers...".to_string()
-                } else {
-                    format!(
-                        "Load More (+{next_batch})  ·  0 online of {} loaded",
-                        res.listings.len()
-                    )
-                };
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    right_x + 8.0,
-                    lm_y,
-                    right_w - 16.0,
-                    24.0,
-                    &lm_lbl,
-                    ButtonTone::AccentSoft,
-                    UiAction::LoadMorePrice,
-                );
-            }
         } else {
             let show_load_more = res.has_more() || state.price_loading_more;
             let footer_h = if show_load_more { 30.0 } else { 4.0 };
@@ -12027,16 +12727,18 @@ fn render_tab_price_check(
             let list_bottom = ry + list_h - footer_h - 4.0;
             let row_step = 26.0;
             let vis_cap = (((list_bottom - list_top) / row_step).floor().max(1.0)) as usize;
-            let max_skip = visible_listings.len().saturating_sub(vis_cap);
+            let max_skip = res.listings.len().saturating_sub(vis_cap);
             let skip_l = state.price_listing_scroll.min(max_skip);
-            let needs_sb = visible_listings.len() > vis_cap;
+            let needs_sb = res.listings.len() > vis_cap;
             let row_right_pad = if needs_sb { 13.0 } else { 6.0 };
 
-            for (row_idx, &(orig_i, l)) in visible_listings
+            for (row_idx, (orig_i, l)) in res
+                .listings
                 .iter()
                 .enumerate()
                 .skip(skip_l)
                 .take(vis_cap)
+                .enumerate()
             {
                 if row_y + 24.0 > list_bottom {
                     break;
@@ -12101,11 +12803,15 @@ fn render_tab_price_check(
                 let dot = "●";
                 let dot_col = if l.online { pal.good } else { pal.ink_3 };
                 draw_text_exact(cr, right_x + 123.0, row_y + 2.0, dot, "Cantarell Bold 8.4", dot_col, 12);
-                // Compact player name column cleanly truncated so prices and age metadata NEVER collide!
-                let meta_w = 78.0;
-                let meta_x = right_x + right_w - row_right_pad - meta_w;
+                // Compact player name column cleanly truncated so prices, age metadata, and Hideout button NEVER collide!
+                let hideout_w = if l.instant_buyout { 52.0 } else { 0.0 };
+                let hideout_gap = if l.instant_buyout { 4.0 } else { 0.0 };
+                let hideout_x = right_x + right_w - row_right_pad - hideout_w;
+                let meta_w = if l.instant_buyout { 64.0 } else { 78.0 };
+                let meta_right = hideout_x - hideout_gap;
+                let meta_x = meta_right - meta_w;
                 let name_x = right_x + 135.0;
-                let name_w = (meta_x - name_x - 6.0).max(52.0);
+                let name_w = (meta_x - name_x - 6.0).max(40.0);
                 draw_text_single_line(
                     cr,
                     name_x,
@@ -12115,14 +12821,18 @@ fn render_tab_price_check(
                     "Cantarell 8.5",
                     pal.ink,
                 );
-                let meta_txt = format!("i{} · {} ▸", l.item_level, l.indexed_ago);
+                let meta_txt = if l.instant_buyout {
+                    format!("i{} · {}", l.item_level, l.indexed_ago)
+                } else {
+                    format!("i{} · {} ▸", l.item_level, l.indexed_ago)
+                };
                 let mlay = pangocairo::functions::create_layout(cr);
                 mlay.set_font_description(Some(&cached_font_desc("JetBrains Mono 7.6")));
                 mlay.set_text(&meta_txt);
                 let (mtw, _) = mlay.pixel_size();
                 let mcol = if is_row_hover { pal.accent_strong } else { pal.ink_3 };
                 cr.move_to(
-                    (right_x + right_w - row_right_pad - mtw as f64 - 4.0).max(meta_x),
+                    (meta_right - mtw as f64 - 4.0).max(meta_x),
                     row_y + 3.0,
                 );
                 cr.set_source_rgba(mcol.0, mcol.1, mcol.2, 1.0);
@@ -12135,6 +12845,34 @@ fn render_tab_price_check(
                     h: 24.0,
                     action: UiAction::InspectPriceListing(Some(orig_i)),
                 });
+                if l.instant_buyout {
+                    let is_in_demand =
+                        state.poe_in_demand_listing_id.as_deref() == Some(l.id.as_str());
+                    draw_toned_button(
+                        cr,
+                        hitboxes,
+                        state.hover_pos,
+                        hideout_x,
+                        row_y,
+                        hideout_w,
+                        20.0,
+                        if is_in_demand { "Anyway" } else { "Hideout" },
+                        if is_in_demand {
+                            ButtonTone::WarnSoft
+                        } else if state.poe_connected {
+                            ButtonTone::AccentSoft
+                        } else {
+                            ButtonTone::Neutral
+                        },
+                        UiAction::TravelToHideout(Box::new(
+                            crate::trade::HideoutTravelTarget::from_listing(
+                                l,
+                                &res.query_id,
+                                &res.league,
+                            ),
+                        )),
+                    );
+                }
                 row_y += row_step;
             }
 
@@ -12146,7 +12884,7 @@ fn render_tab_price_check(
                 rounded_rect(cr, sb_x, sb_y, 3.5, sb_h, 1.8);
                 cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.55);
                 cr.fill()?;
-                let ratio = (vis_cap as f64 / visible_listings.len() as f64).clamp(0.16, 0.90);
+                let ratio = (vis_cap as f64 / res.listings.len() as f64).clamp(0.16, 0.90);
                 let th = (sb_h * ratio).max(16.0);
                 let frac = skip_l as f64 / max_skip as f64;
                 let ty = sb_y + (sb_h - th) * frac;
@@ -12981,6 +13719,292 @@ fn render_changelog_popup(
         "Close",
         ButtonTone::Primary,
         UiAction::CloseChangelog,
+    );
+
+    Ok(())
+}
+
+/// Mandatory Privacy, Security & Fair-Play consent popup shown before opening the Path of Exile 2
+/// account sign-in flow. Nothing connects or stores any data unless the player explicitly agrees.
+fn render_poe_consent_popup(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    state: &DashboardState,
+    win_w: f64,
+    win_h: f64,
+    pal: &ThemePalette,
+) -> Result<()> {
+    hitboxes.clear();
+
+    cr.rectangle(0.0, 0.0, win_w, win_h);
+    cr.set_source_rgba(0.0, 0.0, 0.0, if pal.is_dark() { 0.66 } else { 0.36 });
+    cr.fill()?;
+    hitboxes.push(HitBox {
+        x: 0.0,
+        y: 0.0,
+        w: win_w,
+        h: win_h,
+        action: UiAction::ClosePoeConnectConsent,
+    });
+
+    let mw = (win_w - 48.0).clamp(540.0, 664.0);
+    let target_mh = if state.poe_manual_open { 504.0 } else { 456.0 };
+    let mh = (win_h - 24.0).clamp(420.0, target_mh);
+    let mx = ((win_w - mw) / 2.0).floor();
+    let my = ((win_h - mh) / 2.0).floor();
+
+    rounded_rect(cr, mx + 3.0, my + 4.0, mw, mh, 8.0);
+    cr.set_source_rgba(0.0, 0.0, 0.0, if pal.is_dark() { 0.54 } else { 0.20 });
+    cr.fill()?;
+    draw_card_surface(cr, mx, my, mw, mh, pal.surface, pal.line_2, 8.0)?;
+    // Swallow clicks inside the modal body without dismissing it.
+    hitboxes.push(HitBox {
+        x: mx,
+        y: my,
+        w: mw,
+        h: mh,
+        action: UiAction::NoopModalBody,
+    });
+
+    draw_section_header(cr, mx, my, mw, 44.0, pal)?;
+    draw_text_exact(
+        cr,
+        mx + 16.0,
+        my + 12.0,
+        "Connect Path of Exile 2 Account — Privacy & Security Notice",
+        "Cantarell Bold 10.5",
+        pal.ink,
+        (mw - 68.0) as i32,
+    );
+    // Single header close control (`×`) per AS-L04
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        mx + mw - 42.0,
+        my + 8.0,
+        28.0,
+        28.0,
+        "×",
+        ButtonTone::Neutral,
+        UiAction::ClosePoeConnectConsent,
+    );
+
+    let pad = 16.0;
+    let body_w = mw - pad * 2.0;
+    let mut cy = my + 52.0;
+
+    // Single state-bordered notice callout (concentric radius r = 4px inside r = 8px modal)
+    draw_card_surface(cr, mx + pad, cy, body_w, 28.0, pal.warn_soft, pal.warn_line, 4.0)?;
+    draw_text_single_line(
+        cr,
+        mx + pad + 10.0,
+        cy + 7.0,
+        body_w - 20.0,
+        "This connection is 100% optional. Read how your Path of Exile 2 session is protected before clicking I Agree.",
+        "Cantarell Bold 8.2",
+        pal.warn,
+    );
+    cy += 36.0;
+
+    let points: [(&str, &str); 6] = [
+        (
+            "Purpose",
+            "Enables one-click Hideout teleport on Instant Buyout listings (offline and online sellers). Routine Price Checks and Market searches remain completely anonymous.",
+        ),
+        (
+            "Your Password Stays Private",
+            "Opens the official pathofexile.com sign-in page (Email, Steam, or Epic) in a temporary isolated window that closes right after sign-in. Exalted-UI never sees your password.",
+        ),
+        (
+            "Encrypted Local-Only Storage",
+            "Saved locally on this PC using OS-level protection (Windows user encryption / Linux keyring or owner-only file) — never sent to third-party servers, logs, or bug reports.",
+        ),
+        (
+            "Strict Domain Lock",
+            "Only ever attached when you click Hideout on an encrypted HTTPS request directly to official pathofexile.com trade endpoints — blocked from every other website.",
+        ),
+        (
+            "Fair Play (PoE2 Terms & Conditions)",
+            "Does not violate Path of Exile 2 terms and conditions. Strictly manual (1 click = 1 Hideout teleport) with zero automation, zero macros, and zero game memory reading.",
+        ),
+        (
+            "Open-Source Code & Full Control",
+            "The entire source code is fully open on GitHub and free for anyone to inspect or build from source. Click Disconnect anytime to wipe your saved session immediately.",
+        ),
+    ];
+
+    let manual_h = if state.poe_manual_open { 58.0 } else { 0.0 };
+    let footer_h = 46.0;
+    let max_body_y = my + mh - footer_h - manual_h - 4.0;
+    let item_gap = if state.poe_manual_open { 4.0 } else { 6.0 };
+    for (title, body) in points {
+        if cy + 22.0 > max_body_y {
+            break;
+        }
+        draw_text_exact(
+            cr,
+            mx + pad + 2.0,
+            cy,
+            title,
+            "Cantarell Bold 8.2",
+            pal.ink,
+            (body_w - 4.0) as i32,
+        );
+        cy += 13.5;
+        let (_, bh) = draw_text_exact(
+            cr,
+            mx + pad + 2.0,
+            cy,
+            body,
+            "Cantarell 7.8",
+            pal.ink_2,
+            (body_w - 4.0) as i32,
+        );
+        cy += bh as f64 + item_gap;
+    }
+
+    let fy = my + mh - footer_h;
+    if state.poe_manual_open {
+        let my_box = fy - manual_h;
+        draw_divider(cr, mx + pad, mx + mw - pad, my_box, pal)?;
+        let err_or_hint = state
+            .poe_manual_error
+            .as_deref()
+            .unwrap_or("Fallback for minimal setups: paste POESESSID from pathofexile.com cookies (masked, never echoed)");
+        let hint_col = if state.poe_manual_error.is_some() {
+            pal.bad
+        } else {
+            pal.ink_3
+        };
+        draw_text_single_line(
+            cr,
+            mx + pad,
+            my_box + 6.0,
+            body_w,
+            err_or_hint,
+            "Cantarell 7.8",
+            hint_col,
+        );
+        let inp_y = my_box + 24.0;
+        let paste_w = 56.0;
+        let save_w = 112.0;
+        let inp_w = (body_w - paste_w - save_w - 16.0).max(160.0);
+        let focused = state.text_focus == TextFocus::PoeManualSession;
+        let inp_bg = if pal.is_dark() { pal.bg } else { pal.surface_subtle };
+        // Explicit >= 3:1 contrast border on editable input per AS-B08
+        let inp_bd = if focused {
+            pal.accent_line
+        } else if pal.is_dark() {
+            (0.42, 0.45, 0.52)
+        } else {
+            (0.46, 0.50, 0.58)
+        };
+        draw_card_surface(cr, mx + pad, inp_y, inp_w, 28.0, inp_bg, inp_bd, 4.0)?;
+        let char_len = state.poe_manual_input.chars().count();
+        if char_len == 0 {
+            draw_text_single_line(
+                cr,
+                mx + pad + 10.0,
+                inp_y + 6.0,
+                inp_w - 20.0,
+                if focused {
+                    "Press Ctrl+V to paste POESESSID..."
+                } else {
+                    "Click or Paste POESESSID..."
+                },
+                "Cantarell 8.1",
+                pal.ink_3,
+            );
+        } else {
+            let masked = format!("{}  ({char_len} chars)", "•".repeat(char_len.min(28)));
+            draw_text_single_line(
+                cr,
+                mx + pad + 10.0,
+                inp_y + 6.0,
+                inp_w - 20.0,
+                &masked,
+                "JetBrains Mono 8.1",
+                if state.text_selected_all && focused {
+                    pal.accent_strong
+                } else {
+                    pal.ink
+                },
+            );
+        }
+        hitboxes.push(HitBox {
+            x: mx + pad,
+            y: inp_y,
+            w: inp_w,
+            h: 28.0,
+            action: UiAction::FocusPoeManualEntry,
+        });
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            mx + pad + inp_w + 8.0,
+            inp_y,
+            paste_w,
+            28.0,
+            "Paste",
+            ButtonTone::Neutral,
+            UiAction::PastePoeManualSession,
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            mx + pad + inp_w + 8.0 + paste_w + 8.0,
+            inp_y,
+            save_w,
+            28.0,
+            "I Agree & Save",
+            ButtonTone::Primary,
+            UiAction::SavePoeManualSession,
+        );
+    }
+
+    draw_divider(cr, mx + pad, mx + mw - pad, fy, pal)?;
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        mx + pad,
+        fy + 10.0,
+        144.0,
+        28.0,
+        if state.poe_manual_open {
+            "Hide Manual Paste"
+        } else {
+            "Manual Session Paste"
+        },
+        ButtonTone::Neutral,
+        UiAction::TogglePoeManualEntry,
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        mx + mw - 236.0,
+        fy + 10.0,
+        84.0,
+        28.0,
+        "Cancel",
+        ButtonTone::Neutral,
+        UiAction::ClosePoeConnectConsent,
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        mx + mw - 144.0,
+        fy + 10.0,
+        128.0,
+        28.0,
+        "I Agree & Connect",
+        ButtonTone::Primary,
+        UiAction::AgreeAndConnectPoe,
     );
 
     Ok(())
@@ -15023,12 +16047,15 @@ fn render_listing_inspector(
     hitboxes: &mut Vec<HitBox>,
     state: &DashboardState,
     listing: &TradeListing,
+    query_id: &str,
+    league: &str,
     trade_url: &str,
     x: f64,
     y: f64,
     w: f64,
     h: f64,
     price_nav: Option<(usize, usize)>,
+    sort_badge: Option<&ListingSortBadge>,
 ) -> Result<()> {
     let pal = active_palette();
     let box_fill = if pal.is_dark() { pal.bg } else { pal.surface };
@@ -15134,6 +16161,49 @@ fn render_listing_inspector(
         pal.ink_2,
     );
     cur_y += banner_h + 7.0;
+
+    // Quiet tonal score readout strip when a Market stat/combo/value sort is active
+    if let Some(badge) = sort_badge {
+        let strip_h = 22.0;
+        let (strip_bg, bar_col, head_col) = if badge.is_value_metric {
+            (pal.good_soft, pal.good, pal.good)
+        } else {
+            (pal.accent_soft, pal.accent_strong, pal.accent_strong)
+        };
+        rounded_rect(cr, x + pad, cur_y, cw, strip_h, 4.0);
+        cr.set_source_rgba(strip_bg.0, strip_bg.1, strip_bg.2, 1.0);
+        cr.fill()?;
+        rounded_rect(cr, x + pad, cur_y + 3.0, 2.5, strip_h - 6.0, 1.25);
+        cr.set_source_rgba(bar_col.0, bar_col.1, bar_col.2, 1.0);
+        cr.fill()?;
+
+        let head_lay = pangocairo::functions::create_layout(cr);
+        head_lay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.0")));
+        head_lay.set_text(&badge.headline);
+        let (htw, hth) = head_lay.pixel_size();
+        let head_x = x + pad + 8.0;
+        let head_y = cur_y + ((strip_h - hth as f64) / 2.0).max(2.0);
+        cr.move_to(head_x, head_y);
+        cr.set_source_rgba(head_col.0, head_col.1, head_col.2, 1.0);
+        pangocairo::functions::show_layout(cr, &head_lay);
+
+        if let Some(detail) = badge.inspector_detail_text() {
+            let dx = head_x + htw as f64 + 8.0;
+            let dw = (x + pad + cw - 8.0 - dx).max(20.0);
+            if dw > 32.0 {
+                draw_text_single_line(
+                    cr,
+                    dx,
+                    head_y,
+                    dw,
+                    &detail,
+                    "JetBrains Mono 7.7",
+                    pal.ink_2,
+                );
+            }
+        }
+        cur_y += strip_h + 6.0;
+    }
 
     // Build clear `+` Gains vs `−` Losses comparison vs currently equipped gear (anchored at the BOTTOM!)
     let parsed_item = listing.to_parsed_item();
@@ -15520,57 +16590,134 @@ fn render_listing_inspector(
             );
             crate::clipboard::format_whisper_message(&listing.seller_ign, &body)
         });
-    let copy_w = 76.0;
-    let site_w = 54.0;
     let gap = 6.0;
-    let whisper_w = (cw - copy_w - site_w - gap * 2.0).max(120.0);
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + pad,
-        act_y,
-        whisper_w,
-        footer_actions_h,
-        "Whisper Seller (In-Game)",
-        ButtonTone::GoodSolid,
-        UiAction::WhisperSeller {
-            whisper: whisper_text.clone(),
-            seller: listing.seller_ign.clone(),
-            item_name: listing.display_title(),
-            price: listing.price_label(),
-            online: listing.online,
-            afk: listing.afk,
-        },
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + pad + whisper_w + gap,
-        act_y,
-        copy_w,
-        footer_actions_h,
-        "Copy PM",
-        ButtonTone::Neutral,
-        UiAction::CopyListingWhisper(whisper_text),
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + pad + whisper_w + gap + copy_w + gap,
-        act_y,
-        site_w,
-        footer_actions_h,
-        "Site",
-        ButtonTone::Neutral,
-        UiAction::OpenTradeUrl(trade_url.to_string()),
-    );
+    if listing.instant_buyout {
+        let whisper_w = 72.0;
+        let copy_w = 66.0;
+        let site_w = 48.0;
+        let hideout_w = (cw - whisper_w - copy_w - site_w - gap * 3.0).max(96.0);
+        let is_in_demand =
+            state.poe_in_demand_listing_id.as_deref() == Some(listing.id.as_str());
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + pad,
+            act_y,
+            hideout_w,
+            footer_actions_h,
+            if is_in_demand {
+                "Teleport Anyway"
+            } else {
+                "Travel to Hideout"
+            },
+            if is_in_demand {
+                ButtonTone::WarnSoft
+            } else if state.poe_connected {
+                ButtonTone::GoodSolid
+            } else {
+                ButtonTone::AccentSoft
+            },
+            UiAction::TravelToHideout(Box::new(
+                crate::trade::HideoutTravelTarget::from_listing(listing, query_id, league),
+            )),
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + pad + hideout_w + gap,
+            act_y,
+            whisper_w,
+            footer_actions_h,
+            "Whisper",
+            ButtonTone::Neutral,
+            UiAction::WhisperSeller {
+                whisper: whisper_text.clone(),
+                seller: listing.seller_ign.clone(),
+                item_name: listing.display_title(),
+                price: listing.price_label(),
+                online: listing.online,
+                afk: listing.afk,
+            },
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + pad + hideout_w + gap + whisper_w + gap,
+            act_y,
+            copy_w,
+            footer_actions_h,
+            "Copy PM",
+            ButtonTone::Neutral,
+            UiAction::CopyListingWhisper(whisper_text),
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + pad + hideout_w + gap + whisper_w + gap + copy_w + gap,
+            act_y,
+            site_w,
+            footer_actions_h,
+            "Site",
+            ButtonTone::Neutral,
+            UiAction::OpenTradeUrl(trade_url.to_string()),
+        );
+    } else {
+        let copy_w = 76.0;
+        let site_w = 54.0;
+        let whisper_w = (cw - copy_w - site_w - gap * 2.0).max(120.0);
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + pad,
+            act_y,
+            whisper_w,
+            footer_actions_h,
+            "Whisper Seller (In-Game)",
+            ButtonTone::GoodSolid,
+            UiAction::WhisperSeller {
+                whisper: whisper_text.clone(),
+                seller: listing.seller_ign.clone(),
+                item_name: listing.display_title(),
+                price: listing.price_label(),
+                online: listing.online,
+                afk: listing.afk,
+            },
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + pad + whisper_w + gap,
+            act_y,
+            copy_w,
+            footer_actions_h,
+            "Copy PM",
+            ButtonTone::Neutral,
+            UiAction::CopyListingWhisper(whisper_text),
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + pad + whisper_w + gap + copy_w + gap,
+            act_y,
+            site_w,
+            footer_actions_h,
+            "Site",
+            ButtonTone::Neutral,
+            UiAction::OpenTradeUrl(trade_url.to_string()),
+        );
+    }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tab_item_search(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -15579,6 +16726,7 @@ fn render_tab_item_search(
     y: f64,
     w: f64,
     h: f64,
+    status_anchor: &mut Option<(f64, f64, f64, f64)>,
 ) -> Result<()> {
     let pal = active_palette();
 
@@ -15711,14 +16859,30 @@ fn render_tab_item_search(
 
     match state.search_subtab {
         SearchSubTab::Filters => {
-            if let Some(hero_ac) =
-                render_market_filters_builder(cr, hitboxes, state, x, y + 35.0, w, h - 35.0)?
-            {
+            if let Some(hero_ac) = render_market_filters_builder(
+                cr,
+                hitboxes,
+                state,
+                x,
+                y + 35.0,
+                w,
+                h - 35.0,
+                status_anchor,
+            )? {
                 ac_anchor = Some(hero_ac);
             }
         }
         SearchSubTab::Results => {
-            render_market_results_view(cr, hitboxes, state, x, y + 35.0, w, h - 35.0)?;
+            render_market_results_view(
+                cr,
+                hitboxes,
+                state,
+                x,
+                y + 35.0,
+                w,
+                h - 35.0,
+                status_anchor,
+            )?;
         }
         SearchSubTab::History => {
             render_market_history_view(cr, hitboxes, state, x, y + 35.0, w, h - 35.0)?;
@@ -15832,6 +16996,7 @@ fn draw_numeric_box(
 /// Ultra-clean minimalist Market search: centered search bar + a few core options +
 /// one-click `Advanced Filters` toggle (zero Saved/Recent clutter here — those live in `History`!).
 /// Returns optional `(x, y, w)` autocomplete dropdown anchor when rendering the centered hero bar.
+#[allow(clippy::too_many_arguments)]
 fn render_market_filters_builder(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -15840,6 +17005,7 @@ fn render_market_filters_builder(
     y: f64,
     w: f64,
     h: f64,
+    status_anchor: &mut Option<(f64, f64, f64, f64)>,
 ) -> Result<Option<(f64, f64, f64)>> {
     let pal = active_palette();
     let mq = &state.market_query;
@@ -15968,12 +17134,12 @@ fn render_market_filters_builder(
             UiAction::ExecuteMarketSearch,
         );
 
-        // Clean single row of 4 essential options: Category · Rarity · Max Price · Sale Type
+        // Clean single row of 4 essential options: Category · Rarity · Max Price · Trade Status
         let opt_y = search_y + search_h + 14.0;
         let opt_h = 28.0;
         let gap = 8.0;
-        let cat_w = (hero_w * 0.285).floor();
-        let rar_w = (hero_w * 0.195).floor();
+        let cat_w = (hero_w * 0.27).floor();
+        let rar_w = (hero_w * 0.19).floor();
         let max_grp_w = 136.0;
         let status_w = (hero_w - cat_w - rar_w - max_grp_w - gap * 3.0).max(112.0);
 
@@ -16051,6 +17217,15 @@ fn render_market_filters_builder(
         );
 
         let st_x = max_x + max_grp_w + gap;
+        let home_status_lbl =
+            if measure_single_line_width(cr, mq.status.button_label(), "Cantarell Bold 8.5") + 14.0
+                <= status_w
+            {
+                mq.status.button_label()
+            } else {
+                mq.status.compact_button_label()
+            };
+        let status_open = state.status_popover == Some(StatusPopoverTarget::Market);
         draw_toned_button(
             cr,
             hitboxes,
@@ -16059,14 +17234,11 @@ fn render_market_filters_builder(
             opt_y,
             status_w,
             opt_h,
-            mq.status.label(),
-            if mq.status == MarketStatusFilter::InstantBuyout {
-                ButtonTone::AccentSoft
-            } else {
-                ButtonTone::GoodSoft
-            },
-            UiAction::CycleMarketStatus,
+            home_status_lbl,
+            trade_status_button_tone(mq.status, status_open),
+            UiAction::ToggleStatusPopover(StatusPopoverTarget::Market),
         );
+        *status_anchor = Some((st_x, opt_y, status_w, opt_h));
 
         // Centered `▸ Advanced Filters` button (+ subtle `Reset` only when anything is set!)
         let adv_y = opt_y + opt_h + 18.0;
@@ -16466,6 +17638,15 @@ fn render_market_filters_builder(
         );
         cy += 28.0;
 
+        let adv_status_lbl =
+            if measure_single_line_width(cr, mq.status.button_label(), "Cantarell Bold 8.5") + 14.0
+                <= 157.0
+            {
+                mq.status.button_label()
+            } else {
+                mq.status.compact_button_label()
+            };
+        let status_open = state.status_popover == Some(StatusPopoverTarget::Market);
         draw_toned_button(
             cr,
             hitboxes,
@@ -16474,14 +17655,12 @@ fn render_market_filters_builder(
             cy,
             157.0,
             24.0,
-            mq.status.label(),
-            if mq.status == MarketStatusFilter::InstantBuyout {
-                ButtonTone::AccentSoft
-            } else {
-                ButtonTone::GoodSoft
-            },
-            UiAction::CycleMarketStatus,
+            adv_status_lbl,
+            trade_status_button_tone(mq.status, status_open),
+            UiAction::ToggleStatusPopover(StatusPopoverTarget::Market),
         );
+        *status_anchor = Some((x + pad, cy, 157.0, 24.0));
+        let sort_lbl = mq.sort.short_button_label();
         draw_toned_button(
             cr,
             hitboxes,
@@ -16490,9 +17669,13 @@ fn render_market_filters_builder(
             cy,
             157.0,
             24.0,
-            mq.sort.label(),
-            ButtonTone::Neutral,
-            UiAction::CycleMarketSort,
+            &sort_lbl,
+            if state.market_sort_popover_open || !mq.sort.is_default() {
+                ButtonTone::AccentSoft
+            } else {
+                ButtonTone::Neutral
+            },
+            UiAction::ToggleMarketSortPopover,
         );
     }
 
@@ -16714,6 +17897,7 @@ fn render_market_filters_builder(
 }
 
 /// Full-height Market Results + Clean Item & Seller Inspector!
+#[allow(clippy::too_many_arguments)]
 fn render_market_results_view(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -16722,10 +17906,11 @@ fn render_market_results_view(
     y: f64,
     w: f64,
     h: f64,
+    status_anchor: &mut Option<(f64, f64, f64, f64)>,
 ) -> Result<()> {
     let pal = active_palette();
 
-    // Top Active Filter Summary Strip (`◀ Edit Filters` + active summary + Sort + Load +10)
+    // Top Active Filter Summary Strip (`◀ Edit Filters` + active summary + Trade Status + Sort Popover + Load +10)
     draw_toned_button(
         cr,
         hitboxes,
@@ -16738,55 +17923,102 @@ fn render_market_results_view(
         ButtonTone::Neutral,
         UiAction::SetSearchSubTab(SearchSubTab::Filters),
     );
+    let has_more = state
+        .market_result
+        .as_ref()
+        .is_some_and(|res| res.has_more());
+    let compact_bar = w < 720.0;
+    let status_lbl = if compact_bar {
+        state.market_query.status.compact_button_label()
+    } else {
+        state.market_query.status.button_label()
+    };
+    let status_w = (measure_single_line_width(cr, status_lbl, "Cantarell Bold 8.5") + 16.0)
+        .ceil()
+        .clamp(
+            if compact_bar { 82.0 } else { 96.0 },
+            if compact_bar { 122.0 } else { 150.0 },
+        );
+    let load_w = if has_more { 68.0 } else { 0.0 };
+    let sort_w = if has_more {
+        if compact_bar { 128.0 } else { 136.0 }
+    } else {
+        152.0
+    };
+    let btn_gap = 6.0;
+    let load_x = x + w - load_w;
+    let sort_x = if has_more {
+        load_x - btn_gap - sort_w
+    } else {
+        x + w - sort_w
+    };
+    let status_x = sort_x - btn_gap - status_w;
+
     let summary = state.market_query.summary_title();
-    draw_text_exact(
+    let summary_w = (status_x - (x + 104.0) - 8.0).max(72.0);
+    draw_text_single_line(
         cr,
         x + 104.0,
         y + 3.0,
+        summary_w,
         &summary,
         "Cantarell Bold 8.6",
         pal.ink,
-        (w - 392.0).max(80.0) as i32,
     );
+    let status_open = state.status_popover == Some(StatusPopoverTarget::Market);
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        x + w - 278.0,
+        status_x,
         y,
-        90.0,
+        status_w,
         22.0,
-        if state.market_online_only { "● Online Only" } else { "Online Only" },
-        if state.market_online_only { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
-        UiAction::ToggleMarketOnlineOnly,
+        status_lbl,
+        trade_status_button_tone(state.market_query.status, status_open),
+        UiAction::ToggleStatusPopover(StatusPopoverTarget::Market),
     );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + w - 182.0,
-        y,
-        106.0,
-        22.0,
-        state.market_query.sort.label(),
-        ButtonTone::Neutral,
-        UiAction::CycleMarketSort,
-    );
-    if let Some(ref res) = state.market_result {
-        if res.has_more() {
-            draw_toned_button(
-                cr,
-                hitboxes,
-                state.hover_pos,
-                x + w - 70.0,
-                y,
-                70.0,
-                22.0,
-                "Load +10",
-                ButtonTone::AccentSoft,
-                UiAction::LoadMoreMarket,
-            );
+    *status_anchor = Some((status_x, y, status_w, 22.0));
+    let sort_btn_label = state.market_query.sort.short_button_label();
+    let sort_tone = if state.market_sort_popover_open
+        || state.market_query.sort.is_custom_or_combo()
+        || !state.market_query.sort.is_default()
+    {
+        if matches!(state.market_query.sort, MarketSort::ComboValueDesc { .. })
+            && !state.market_sort_popover_open
+        {
+            ButtonTone::GoodSoft
+        } else {
+            ButtonTone::AccentSoft
         }
+    } else {
+        ButtonTone::Neutral
+    };
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        sort_x,
+        y,
+        sort_w,
+        22.0,
+        &sort_btn_label,
+        sort_tone,
+        UiAction::ToggleMarketSortPopover,
+    );
+    if has_more {
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            load_x,
+            y,
+            load_w,
+            22.0,
+            "Load +10",
+            ButtonTone::AccentSoft,
+            UiAction::LoadMoreMarket,
+        );
     }
 
     let split_y = y + 28.0;
@@ -16897,12 +18129,6 @@ fn render_market_results_view(
                 ry += bh + 6.0;
             }
         }
-        let visible_mkt: Vec<(usize, &TradeListing)> = res
-            .listings
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !state.market_online_only || l.online)
-            .collect();
         if res.listings.is_empty() {
             draw_text_exact(
                 cr,
@@ -16915,22 +18141,12 @@ fn render_market_results_view(
                 pal.ink_3,
                 (left_w - 20.0) as i32,
             );
-        } else if visible_mkt.is_empty() {
-            draw_text_exact(
-                cr,
-                x + 10.0,
-                ry + 8.0,
-                "No online sellers in this batch — click Load +10 or turn off Online Only.",
-                "Cantarell 9.0",
-                pal.ink_3,
-                (left_w - 20.0) as i32,
-            );
         } else {
             let row_h = 44.0;
             let show_mkt_more = res.has_more() || state.market_is_searching;
             let mkt_bottom = split_y + split_h - if show_mkt_more { 31.0 } else { 6.0 };
-            let skip_n = state.market_scroll.min(visible_mkt.len().saturating_sub(1));
-            for &(idx, l) in visible_mkt.iter().skip(skip_n) {
+            let skip_n = state.market_scroll.min(res.listings.len().saturating_sub(1));
+            for (idx, l) in res.listings.iter().enumerate().skip(skip_n) {
                 if ry + row_h > mkt_bottom {
                     break;
                 }
@@ -16994,28 +18210,63 @@ fn render_market_results_view(
                 cr.set_source_rgba(rar_title.0, rar_title.1, rar_title.2, 1.0);
                 pangocairo::functions::show_layout(cr, &title_lay);
 
-                let seller_short: String = l.seller_ign.chars().take(9).collect();
-                let stxt = format!("{seller_short} · {}", l.indexed_ago);
+                let mkt_hideout_w = if l.instant_buyout { 56.0 } else { 0.0 };
+                let mkt_hideout_x = x + left_w - 10.0 - mkt_hideout_w;
+                let seller_right = if l.instant_buyout {
+                    mkt_hideout_x - 6.0
+                } else {
+                    x + left_w - 12.0
+                };
+                let row_badge = l.sort_badge(
+                    &state.market_query.sort,
+                    &state.market_query.custom_stats,
+                );
+                let max_seller_w = if l.instant_buyout {
+                    if row_badge.is_some() { 66.0 } else { 84.0 }
+                } else if row_badge.is_some() {
+                    92.0
+                } else {
+                    112.0
+                };
+                let stxt = format!("{} · {}", l.seller_ign, l.indexed_ago);
                 let slay = pangocairo::functions::create_layout(cr);
                 slay.set_font_description(Some(&cached_font_desc("Cantarell 7.7")));
+                slay.set_width((max_seller_w * pango::SCALE as f64) as i32);
+                slay.set_ellipsize(pango::EllipsizeMode::End);
                 slay.set_text(&stxt);
                 let (stw, _) = slay.pixel_size();
                 let dot_col = if l.online { pal.good } else { pal.ink_3 };
-                let stext_x = x + left_w - 12.0 - stw as f64;
+                let stext_x = seller_right - (stw as f64).min(max_seller_w);
                 let dot_x = stext_x - 10.0;
                 draw_text_exact(cr, dot_x, ry + 22.0, "●", "Cantarell Bold 7.8", dot_col, 12);
                 cr.move_to(stext_x, ry + 22.0);
                 cr.set_source_rgba(pal.ink_2.0, pal.ink_2.1, pal.ink_2.2, 0.96);
                 pangocairo::functions::show_layout(cr, &slay);
 
-                let h_w = (dot_x - 6.0 - text_x).max(48.0);
+                let h_w = (dot_x - 6.0 - text_x).max(40.0);
                 let hlay = pangocairo::functions::create_layout(cr);
-                hlay.set_font_description(Some(&cached_font_desc("Cantarell 7.9")));
-                hlay.set_width((h_w as i32) * pango::SCALE);
-                hlay.set_ellipsize(pango::EllipsizeMode::End);
-                hlay.set_text(&l.highlight_summary());
-                cr.move_to(text_x, ry + 22.0);
-                cr.set_source_rgba(pal.ink_2.0, pal.ink_2.1, pal.ink_2.2, 1.0);
+                if let Some(ref badge) = row_badge {
+                    let bfont = "JetBrains Mono Bold 7.6";
+                    let badge_text = fit_sort_badge_row_text(cr, badge, bfont, h_w);
+                    hlay.set_font_description(Some(&cached_font_desc(bfont)));
+                    hlay.set_width((h_w as i32) * pango::SCALE);
+                    hlay.set_ellipsize(pango::EllipsizeMode::End);
+                    hlay.set_text(&badge_text);
+                    let bcol = if badge.is_value_metric {
+                        pal.good
+                    } else {
+                        pal.accent_strong
+                    };
+                    cr.move_to(text_x, ry + 22.0);
+                    cr.set_source_rgba(bcol.0, bcol.1, bcol.2, 1.0);
+                } else {
+                    hlay.set_font_description(Some(&cached_font_desc("Cantarell 7.9")));
+                    hlay.set_width((h_w as i32) * pango::SCALE);
+                    hlay.set_ellipsize(pango::EllipsizeMode::End);
+                    hlay.set_text(&l.highlight_summary());
+                    cr.move_to(text_x, ry + 22.0);
+                    cr.set_source_rgba(pal.ink_2.0, pal.ink_2.1, pal.ink_2.2, 1.0);
+                }
                 pangocairo::functions::show_layout(cr, &hlay);
 
                 hitboxes.push(HitBox {
@@ -17025,6 +18276,34 @@ fn render_market_results_view(
                     h: row_h - 3.0,
                     action: UiAction::SelectMarketListing(idx),
                 });
+                if l.instant_buyout {
+                    let is_in_demand =
+                        state.poe_in_demand_listing_id.as_deref() == Some(l.id.as_str());
+                    draw_toned_button(
+                        cr,
+                        hitboxes,
+                        state.hover_pos,
+                        mkt_hideout_x,
+                        ry + 19.0,
+                        mkt_hideout_w,
+                        20.0,
+                        if is_in_demand { "Anyway" } else { "Hideout" },
+                        if is_in_demand {
+                            ButtonTone::WarnSoft
+                        } else if state.poe_connected {
+                            ButtonTone::AccentSoft
+                        } else {
+                            ButtonTone::Neutral
+                        },
+                        UiAction::TravelToHideout(Box::new(
+                            crate::trade::HideoutTravelTarget::from_listing(
+                                l,
+                                &res.query_id,
+                                &res.league,
+                            ),
+                        )),
+                    );
+                }
                 ry += row_h;
             }
             if show_mkt_more {
@@ -17073,17 +18352,24 @@ fn render_market_results_view(
     // ── RIGHT PANEL: FULL ITEM & SELLER INSPECTOR ──
     if let (Some(sel), Some(ref res)) = (state.market_selected_idx, &state.market_result) {
         if let Some(listing) = res.listings.get(sel) {
+            let insp_badge = listing.sort_badge(
+                &state.market_query.sort,
+                &state.market_query.custom_stats,
+            );
             return render_listing_inspector(
                 cr,
                 hitboxes,
                 state,
                 listing,
+                &res.query_id,
+                &res.league,
                 &res.trade_url,
                 right_x,
                 split_y,
                 right_w,
                 split_h,
                 None,
+                insp_badge.as_ref(),
             );
         }
     }
@@ -17098,6 +18384,1256 @@ fn render_market_results_view(
         pal.ink_3,
         (right_w - 28.0) as i32,
     );
+    Ok(())
+}
+
+/// Choose the clearest non-truncating tabular score readout that fits within `max_w`.
+fn fit_sort_badge_row_text(
+    cr: &CairoCtx,
+    badge: &ListingSortBadge,
+    font: &str,
+    max_w: f64,
+) -> String {
+    let fits = |txt: &str| -> bool {
+        let lay = pangocairo::functions::create_layout(cr);
+        lay.set_font_description(Some(&cached_font_desc(font)));
+        lay.set_text(txt);
+        lay.pixel_size().0 as f64 <= max_w
+    };
+    let full = badge.inline_row_text();
+    if fits(&full) {
+        return full;
+    }
+    if let Some(compact) = badge.compact_row_text() {
+        if fits(&compact) {
+            return compact;
+        }
+    }
+    badge.headline.clone()
+}
+
+/// High-contrast input box (>= 3:1 border contrast in both Dark and Light themes).
+#[allow(clippy::too_many_arguments)]
+fn draw_sort_popover_input_box(
+    cr: &CairoCtx,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    focused: bool,
+    pal: &ThemePalette,
+) -> Result<()> {
+    let fill = if pal.is_dark() { pal.bg } else { pal.surface };
+    let border = if focused {
+        if pal.is_dark() { pal.accent_strong } else { pal.accent }
+    } else {
+        pal.ink_3
+    };
+    rounded_rect(cr, x, y, w, h, radius);
+    cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+    cr.fill_preserve()?;
+    cr.set_source_rgba(border.0, border.1, border.2, 1.0);
+    cr.set_line_width(if focused { 1.5 } else { 1.2 });
+    cr.stroke()?;
+    Ok(())
+}
+
+/// Clean tonal option pill inside the Sort popover (borderless when idle, state border when active).
+#[allow(clippy::too_many_arguments)]
+fn draw_sort_option_pill(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    hover: Option<(f64, f64)>,
+    pal: &ThemePalette,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    label: &str,
+    active: bool,
+    good_accent: bool,
+    action: UiAction,
+) -> Result<()> {
+    let is_hov = hover.is_some_and(|(mx, my)| mx >= x && mx <= x + w && my >= y && my <= y + h);
+    rounded_rect(cr, x, y, w, h, 4.0);
+    let txt_col = if active {
+        let (fill, bd, txt) = if good_accent {
+            (pal.good_soft, pal.good_line, pal.good)
+        } else {
+            (
+                pal.accent_soft,
+                if pal.is_dark() { pal.accent_strong } else { pal.accent },
+                pal.accent_strong,
+            )
+        };
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(bd.0, bd.1, bd.2, 1.0);
+        cr.set_line_width(1.15);
+        cr.stroke()?;
+        txt
+    } else {
+        let fill = if is_hov {
+            pal.hover
+        } else if pal.is_dark() {
+            pal.surface_2
+        } else {
+            pal.surface
+        };
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+        cr.fill()?;
+        pal.ink
+    };
+
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc(if active {
+        "Cantarell Bold 8.1"
+    } else {
+        "Cantarell 8.1"
+    })));
+    lay.set_width(((w - 8.0).max(14.0) as i32) * pango::SCALE);
+    lay.set_ellipsize(pango::EllipsizeMode::End);
+    lay.set_text(label);
+    let (tw, th) = lay.pixel_size();
+    let tx = x + ((w - tw as f64) / 2.0).max(4.0);
+    let ty = y + ((h - th as f64) / 2.0).max(1.5);
+    cr.move_to(tx, ty);
+    cr.set_source_rgba(txt_col.0, txt_col.1, txt_col.2, 1.0);
+    pangocairo::functions::show_layout(cr, &lay);
+
+    hitboxes.push(HitBox { x, y, w, h, action });
+    Ok(())
+}
+
+/// Crisp vector checkbox glyph for inline stat search rows (>= 3:1 unchecked border, WCAG AA checked).
+fn draw_sort_mini_checkbox(
+    cr: &CairoCtx,
+    x: f64,
+    y: f64,
+    size: f64,
+    checked: bool,
+    hovered: bool,
+    pal: &ThemePalette,
+) -> Result<()> {
+    rounded_rect(cr, x, y, size, size, 3.0);
+    if checked {
+        let (fill, check_ink) = if pal.is_dark() {
+            (pal.accent_strong, pal.bg)
+        } else {
+            (pal.accent, pal.cta_ink)
+        };
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+        cr.fill()?;
+        cr.save()?;
+        cr.set_source_rgba(check_ink.0, check_ink.1, check_ink.2, 1.0);
+        cr.set_line_width(1.75);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        cr.move_to(x + size * 0.22, y + size * 0.52);
+        cr.line_to(x + size * 0.43, y + size * 0.74);
+        cr.line_to(x + size * 0.79, y + size * 0.29);
+        cr.stroke()?;
+        cr.restore()?;
+    } else {
+        let fill = if pal.is_dark() { pal.bg } else { pal.surface };
+        let bd = if hovered {
+            if pal.is_dark() { pal.accent_strong } else { pal.accent }
+        } else {
+            pal.ink_3
+        };
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(bd.0, bd.1, bd.2, 1.0);
+        cr.set_line_width(1.2);
+        cr.stroke()?;
+    }
+    Ok(())
+}
+
+/// Shared layout calculation so mouse-wheel scrolling and rendering agree on visible stat match rows.
+fn market_sort_popover_match_cap(state: &DashboardState, win_h: f64) -> usize {
+    let active_count = state
+        .market_query
+        .custom_stats
+        .iter()
+        .filter(|s| s.enabled)
+        .take(4)
+        .count();
+    let pad = 12.0;
+    let hdr_h = 20.0;
+    let core_sec_h = 16.0 + 76.0; // 92.0
+    let active_sec_h = if active_count == 0 {
+        0.0
+    } else {
+        let rows = active_count.div_ceil(2) as f64;
+        8.0 + 16.0 + (8.0 + rows * 20.0 + (rows - 1.0).max(0.0) * 4.0)
+    };
+    let combine_hdr_and_input_h = 8.0 + 16.0 + 24.0 + 8.0; // 56.0
+    let fixed_h = pad + hdr_h + 8.0 + core_sec_h + active_sec_h + combine_hdr_and_input_h + pad;
+    let summary_h = if state.market_sort_combo_draft.is_empty() {
+        0.0
+    } else {
+        20.0
+    };
+    let max_pop_h = (win_h - 36.0).max(240.0);
+    let avail_dyn_h = (max_pop_h - fixed_h - summary_h - 8.0).max(48.0);
+    ((avail_dyn_h / 24.0).floor().clamp(2.0, 5.0)) as usize
+}
+
+/// Solid opaque, viewport-clamped floating Sort & Stat-Combo Popover for Market Results.
+fn render_market_sort_popover(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    state: &DashboardState,
+    win_w: f64,
+    win_h: f64,
+    pal: &ThemePalette,
+) -> Result<()> {
+    // Transparent full-window click-outside dismissal layer
+    hitboxes.push(HitBox {
+        x: 0.0,
+        y: 0.0,
+        w: win_w,
+        h: win_h,
+        action: UiAction::CloseMarketSortPopover,
+    });
+
+    let active_stats: Vec<&MarketStatEntry> = state
+        .market_query
+        .custom_stats
+        .iter()
+        .filter(|s| s.enabled)
+        .take(4)
+        .collect();
+    let draft = &state.market_sort_combo_draft;
+    let query_trimmed = state.market_sort_stat_query.trim();
+    let is_searching = !query_trimmed.is_empty();
+    let stat_matches = if is_searching {
+        search_stat_index(&state.stat_index, query_trimmed, 32)
+    } else {
+        Vec::new()
+    };
+
+    let pop_w = (win_w * 0.54).clamp(360.0, 412.0).min((win_w - 16.0).max(280.0));
+    let pad = 12.0;
+    let inner_w = pop_w - pad * 2.0;
+    let tray_pad = 4.0;
+    let gap = 4.0;
+    let pill_h = 20.0;
+    let footer_clearance = 28.0;
+    let max_pop_h = (win_h - footer_clearance - 8.0).max(240.0);
+
+    // Exact content heights on the 4px grid (leaves clean clearance below Sort toolbar & above status footer)
+    let hdr_h = 20.0;
+    let core_tray_h = tray_pad * 2.0 + pill_h * 3.0 + gap * 2.0; // 76.0
+    let core_sec_h = 16.0 + core_tray_h; // 92.0
+
+    let active_sec_h = if active_stats.is_empty() {
+        0.0
+    } else {
+        let rows = active_stats.len().div_ceil(2) as f64;
+        let tray_h = tray_pad * 2.0 + rows * pill_h + (rows - 1.0).max(0.0) * gap;
+        8.0 + 16.0 + tray_h
+    };
+
+    let combine_hdr_and_input_h = 8.0 + 16.0 + 24.0 + 8.0; // 56.0
+    let fixed_h = pad + hdr_h + 8.0 + core_sec_h + active_sec_h + combine_hdr_and_input_h + pad;
+    let vis_match_cap = market_sort_popover_match_cap(state, win_h);
+
+    let dyn_h = if is_searching {
+        let summary_h = if draft.is_empty() { 0.0 } else { 20.0 };
+        let rows_h = if stat_matches.is_empty() {
+            28.0
+        } else {
+            let shown = stat_matches.len().min(vis_match_cap) as f64;
+            tray_pad * 2.0 + shown * 20.0 + (shown - 1.0).max(0.0) * 4.0
+        };
+        summary_h + rows_h
+    } else if draft.is_empty() {
+        // Quick combos: sub-label (16) + 2x2 tray (52) = 68
+        let preset_tray_h = tray_pad * 2.0 + pill_h * 2.0 + gap;
+        16.0 + preset_tray_h
+    } else {
+        let rows = draft.len().min(4) as f64;
+        let draft_tray_h = tray_pad * 2.0 + rows * pill_h + (rows - 1.0).max(0.0) * gap;
+        draft_tray_h + 8.0 + 24.0
+    };
+
+    let pop_h = (fixed_h + dyn_h).min(max_pop_h);
+
+    // Anchor cleanly below the Sort button and strictly above the bottom status footer (`win_h - 28`)
+    let has_more = state
+        .market_result
+        .as_ref()
+        .is_some_and(|res| res.has_more());
+    let ideal_x = if state.search_subtab == SearchSubTab::Results {
+        let sort_right = win_w - 14.0 - if has_more { 74.0 } else { 0.0 };
+        sort_right - pop_w
+    } else {
+        (win_w - pop_w) * 0.5
+    };
+    let ideal_y: f64 = if state.search_subtab == SearchSubTab::Results {
+        152.0
+    } else {
+        132.0
+    };
+    let pop_x = ideal_x.clamp(8.0, (win_w - pop_w - 8.0).max(8.0)).floor();
+    let pop_y = ideal_y
+        .min(win_h - footer_clearance - pop_h)
+        .max(8.0)
+        .floor();
+
+    // Neutral elevation shadow
+    rounded_rect(cr, pop_x + 2.0, pop_y + 4.0, pop_w, pop_h, 10.0);
+    cr.set_source_rgba(0.0, 0.0, 0.0, if pal.is_dark() { 0.56 } else { 0.18 });
+    cr.fill()?;
+
+    // 100% opaque elevated popover surface (alpha = 1.0, outer radius = 10px)
+    let pop_bg = if pal.is_dark() { pal.surface_2 } else { pal.surface };
+    let pop_bd = if pal.is_dark() { pal.accent_line } else { pal.line_hover };
+    rounded_rect(cr, pop_x, pop_y, pop_w, pop_h, 10.0);
+    cr.set_source_rgba(pop_bg.0, pop_bg.1, pop_bg.2, 1.0);
+    cr.fill_preserve()?;
+    cr.set_source_rgba(pop_bd.0, pop_bd.1, pop_bd.2, 1.0);
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+
+    // Shield clicks inside popover body from closing it or hitting underlying listing rows
+    hitboxes.push(HitBox {
+        x: pop_x,
+        y: pop_y,
+        w: pop_w,
+        h: pop_h,
+        action: UiAction::NoopModalBody,
+    });
+
+    let tray_bg = if pal.is_dark() { pal.surface } else { pal.bg };
+    let draw_tray = |cr: &CairoCtx, tx: f64, ty: f64, tw: f64, th: f64| -> Result<()> {
+        rounded_rect(cr, tx, ty, tw, th, 8.0);
+        cr.set_source_rgba(tray_bg.0, tray_bg.1, tray_bg.2, 1.0);
+        cr.fill()?;
+        Ok(())
+    };
+
+    let ix = pop_x + pad;
+    let mut cy = pop_y + pad;
+
+    // ── SINGLE POPOVER HEADER ──
+    draw_text_single_line(
+        cr,
+        ix,
+        cy + 1.5,
+        inner_w - 88.0,
+        "Sort & rank results",
+        "Cantarell Bold 9.2",
+        pal.ink,
+    );
+    let close_x = pop_x + pop_w - pad - 24.0;
+    draw_sort_option_pill(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        pal,
+        close_x,
+        cy,
+        24.0,
+        20.0,
+        "×",
+        false,
+        false,
+        UiAction::CloseMarketSortPopover,
+    )?;
+    if !state.market_query.sort.is_default() || !draft.is_empty() {
+        draw_sort_option_pill(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            pal,
+            close_x - 56.0,
+            cy,
+            52.0,
+            20.0,
+            "Reset",
+            false,
+            false,
+            UiAction::SetMarketSort(MarketSort::PriceAsc),
+        )?;
+    }
+    cy += hdr_h + 8.0;
+
+    // ── SECTION 1: CORE SORTS ──
+    draw_text_single_line(
+        cr,
+        ix,
+        cy,
+        inner_w,
+        "Core sorts",
+        "Cantarell Bold 7.9",
+        pal.ink_2,
+    );
+    cy += 16.0;
+    draw_tray(cr, ix, cy, inner_w, core_tray_h)?;
+
+    let cur_sort = &state.market_query.sort;
+    let best_value_entries = match cur_sort {
+        MarketSort::StatDesc {
+            stat_id,
+            label,
+            short_label,
+        }
+        | MarketSort::StatAsc {
+            stat_id,
+            label,
+            short_label,
+        } => vec![SortStatWeight {
+            stat_id: stat_id.clone(),
+            label: label.clone(),
+            short_label: short_label.clone(),
+            weight: 1.0,
+        }],
+        _ => cur_sort.combo_entries().to_vec(),
+    };
+    let r1_w = ((inner_w - tray_pad * 2.0 - gap * 3.0) / 4.0).floor();
+    let row1: [(&str, MarketSort, bool, bool); 4] = [
+        ("Price ↑", MarketSort::PriceAsc, matches!(cur_sort, MarketSort::PriceAsc), false),
+        ("Price ↓", MarketSort::PriceDesc, matches!(cur_sort, MarketSort::PriceDesc), false),
+        ("Newest", MarketSort::Newest, matches!(cur_sort, MarketSort::Newest), false),
+        (
+            "Best value",
+            MarketSort::ComboValueDesc {
+                entries: best_value_entries,
+            },
+            matches!(cur_sort, MarketSort::ComboValueDesc { .. }),
+            true,
+        ),
+    ];
+    let mut rx = ix + tray_pad;
+    let r1_y = cy + tray_pad;
+    for (i, (lbl, target, active, good)) in row1.into_iter().enumerate() {
+        let bw = if i == 3 {
+            (ix + inner_w - tray_pad - rx).max(40.0)
+        } else {
+            r1_w
+        };
+        draw_sort_option_pill(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            pal,
+            rx,
+            r1_y,
+            bw,
+            pill_h,
+            lbl,
+            active,
+            good,
+            UiAction::SetMarketSort(target),
+        )?;
+        rx += bw + gap;
+    }
+
+    let row2: [(&str, MarketSort, bool); 4] = [
+        ("DPS ↓", MarketSort::DpsDesc, matches!(cur_sort, MarketSort::DpsDesc)),
+        ("Armour ↓", MarketSort::ArmourDesc, matches!(cur_sort, MarketSort::ArmourDesc)),
+        ("Evasion ↓", MarketSort::EvasionDesc, matches!(cur_sort, MarketSort::EvasionDesc)),
+        ("ES ↓", MarketSort::EsDesc, matches!(cur_sort, MarketSort::EsDesc)),
+    ];
+    rx = ix + tray_pad;
+    let r2_y = r1_y + pill_h + gap;
+    for (i, (lbl, target, active)) in row2.into_iter().enumerate() {
+        let bw = if i == 3 {
+            (ix + inner_w - tray_pad - rx).max(40.0)
+        } else {
+            r1_w
+        };
+        draw_sort_option_pill(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            pal,
+            rx,
+            r2_y,
+            bw,
+            pill_h,
+            lbl,
+            active,
+            false,
+            UiAction::SetMarketSort(target),
+        )?;
+        rx += bw + gap;
+    }
+
+    let r3_w = ((inner_w - tray_pad * 2.0 - gap * 2.0) / 3.0).floor();
+    let row3: [(&str, MarketSort, bool); 3] = [
+        ("Phys DPS ↓", MarketSort::PdpsDesc, matches!(cur_sort, MarketSort::PdpsDesc)),
+        ("Ele DPS ↓", MarketSort::EdpsDesc, matches!(cur_sort, MarketSort::EdpsDesc)),
+        ("Item level ↓", MarketSort::IlvlDesc, matches!(cur_sort, MarketSort::IlvlDesc)),
+    ];
+    rx = ix + tray_pad;
+    let r3_y = r2_y + pill_h + gap;
+    for (i, (lbl, target, active)) in row3.into_iter().enumerate() {
+        let bw = if i == 2 {
+            (ix + inner_w - tray_pad - rx).max(40.0)
+        } else {
+            r3_w
+        };
+        draw_sort_option_pill(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            pal,
+            rx,
+            r3_y,
+            bw,
+            pill_h,
+            lbl,
+            active,
+            false,
+            UiAction::SetMarketSort(target),
+        )?;
+        rx += bw + gap;
+    }
+    cy += core_tray_h;
+
+    // ── SECTION 2: ACTIVE SEARCH STATS (1-CLICK, CONDITIONAL) ──
+    if !active_stats.is_empty() {
+        cy += 8.0;
+        draw_text_single_line(
+            cr,
+            ix,
+            cy,
+            inner_w - 96.0,
+            "Active search stats",
+            "Cantarell Bold 7.9",
+            pal.ink_2,
+        );
+        let hint_lay = pangocairo::functions::create_layout(cr);
+        hint_lay.set_font_description(Some(&cached_font_desc("Cantarell 7.4")));
+        hint_lay.set_text("1-click sort");
+        let (htw, _) = hint_lay.pixel_size();
+        cr.move_to(ix + inner_w - htw as f64, cy + 0.5);
+        cr.set_source_rgba(pal.ink_2.0, pal.ink_2.1, pal.ink_2.2, 1.0);
+        pangocairo::functions::show_layout(cr, &hint_lay);
+        cy += 16.0;
+
+        let rows = active_stats.len().div_ceil(2) as f64;
+        let tray_h = tray_pad * 2.0 + rows * pill_h + (rows - 1.0).max(0.0) * gap;
+        draw_tray(cr, ix, cy, inner_w, tray_h)?;
+
+        let col_w = ((inner_w - tray_pad * 2.0 - gap) / 2.0).floor();
+        for (i, st) in active_stats.iter().enumerate() {
+            let col = i % 2;
+            let row = i / 2;
+            let bx = ix + tray_pad + col as f64 * (col_w + gap);
+            let bw = if col == 1 || (active_stats.len() == 1 && i == 0) {
+                (ix + inner_w - tray_pad - bx).max(60.0)
+            } else {
+                col_w
+            };
+            let by = cy + tray_pad + row as f64 * (pill_h + gap);
+            let short = shorten_stat_label(&st.label);
+            let is_desc = matches!(
+                cur_sort,
+                MarketSort::StatDesc { stat_id, .. } if stat_id == &st.trade_stat_id
+            );
+            let is_asc = matches!(
+                cur_sort,
+                MarketSort::StatAsc { stat_id, .. } if stat_id == &st.trade_stat_id
+            );
+            let next_sort = if is_desc {
+                MarketSort::StatAsc {
+                    stat_id: st.trade_stat_id.clone(),
+                    label: st.label.clone(),
+                    short_label: short.clone(),
+                }
+            } else {
+                MarketSort::StatDesc {
+                    stat_id: st.trade_stat_id.clone(),
+                    label: st.label.clone(),
+                    short_label: short.clone(),
+                }
+            };
+            let arrow = if is_asc { "↑" } else { "↓" };
+            let pill_lbl = format!("{short} {arrow}");
+            draw_sort_option_pill(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                pal,
+                bx,
+                by,
+                bw,
+                pill_h,
+                &pill_lbl,
+                is_desc || is_asc,
+                false,
+                UiAction::SetMarketSort(next_sort),
+            )?;
+        }
+        cy += tray_h;
+    }
+
+    // ── SECTION 3: COMBINE STATS (MULTI-STAT RANKING) ──
+    cy += 8.0;
+    draw_text_single_line(
+        cr,
+        ix,
+        cy,
+        inner_w - 110.0,
+        "Combine stats",
+        "Cantarell Bold 7.9",
+        pal.ink_2,
+    );
+    let count_txt = if draft.is_empty() {
+        "Up to 4 stats".to_string()
+    } else {
+        format!("{}/4 selected", draft.len())
+    };
+    let clay = pangocairo::functions::create_layout(cr);
+    clay.set_font_description(Some(&cached_font_desc("JetBrains Mono 7.4")));
+    clay.set_text(&count_txt);
+    let (ctw, _) = clay.pixel_size();
+    cr.move_to(ix + inner_w - ctw as f64, cy + 0.5);
+    let ccol = if draft.is_empty() { pal.ink_2 } else { pal.accent_strong };
+    cr.set_source_rgba(ccol.0, ccol.1, ccol.2, 1.0);
+    pangocairo::functions::show_layout(cr, &clay);
+    cy += 16.0;
+
+    // Inline stat search box with explicit >= 3:1 contrast border
+    let focused = state.text_focus == TextFocus::MarketSortStatSearch;
+    draw_sort_popover_input_box(cr, ix, cy, inner_w, 24.0, 6.0, focused, pal)?;
+    hitboxes.push(HitBox {
+        x: ix,
+        y: cy,
+        w: inner_w,
+        h: 24.0,
+        action: UiAction::FocusMarketSortStatSearch,
+    });
+    if focused || !state.market_sort_stat_query.is_empty() {
+        draw_reactive_input_text(
+            cr,
+            ix + 10.0,
+            cy,
+            inner_w - 20.0,
+            24.0,
+            &state.market_sort_stat_query,
+            "Search stats (str, fire res, life...)",
+            "Cantarell 8.2",
+            focused,
+            state.text_selected_all,
+            state.cursor_visible,
+            pal.ink,
+            pal,
+        )?;
+    } else {
+        draw_text_single_line(
+            cr,
+            ix + 10.0,
+            cy + 5.0,
+            inner_w - 20.0,
+            "Search stats (str, fire res, life...)",
+            "Cantarell 8.2",
+            pal.ink_2,
+        );
+    }
+    cy += 24.0 + 8.0;
+
+    if is_searching {
+        if !draft.is_empty() {
+            let names: Vec<String> = draft
+                .iter()
+                .map(|e| format!("{} {}", e.short_label, e.weight_label()))
+                .collect();
+            let sel_line = format!("Selected: {}", names.join(" + "));
+            draw_text_single_line(
+                cr,
+                ix + 2.0,
+                cy + 1.5,
+                inner_w - 54.0,
+                &sel_line,
+                "JetBrains Mono Bold 7.5",
+                pal.accent_strong,
+            );
+            draw_sort_option_pill(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                pal,
+                ix + inner_w - 46.0,
+                cy,
+                46.0,
+                18.0,
+                "Clear",
+                false,
+                false,
+                UiAction::ClearComboDraft,
+            )?;
+            cy += 20.0;
+        }
+
+        if stat_matches.is_empty() {
+            draw_tray(cr, ix, cy, inner_w, 28.0)?;
+            draw_text_single_line(
+                cr,
+                ix + 10.0,
+                cy + 6.5,
+                inner_w - 20.0,
+                "No matching stats — try str, fire res, life, or crit",
+                "Cantarell 8.0",
+                pal.ink_2,
+            );
+        } else {
+            let vis_cap = vis_match_cap.max(1);
+            let shown_n = stat_matches.len().min(vis_cap);
+            let rows_h = tray_pad * 2.0 + shown_n as f64 * 20.0 + (shown_n.saturating_sub(1) as f64) * 4.0;
+            draw_tray(cr, ix, cy, inner_w, rows_h)?;
+
+            let max_skip = stat_matches.len().saturating_sub(vis_cap);
+            let skip_n = state.market_sort_stat_scroll.min(max_skip);
+            let needs_sb = stat_matches.len() > vis_cap;
+            let row_w = inner_w - tray_pad * 2.0 - if needs_sb { 8.0 } else { 0.0 };
+
+            let mut my = cy + tray_pad;
+            for (id, grp, lbl) in stat_matches.iter().skip(skip_n).take(vis_cap) {
+                let checked = draft.iter().any(|e| &e.stat_id == id);
+                let is_hov = state.hover_pos.is_some_and(|(mx, m_y)| {
+                    mx >= ix + tray_pad
+                        && mx <= ix + tray_pad + row_w
+                        && m_y >= my
+                        && m_y <= my + 20.0
+                });
+                rounded_rect(cr, ix + tray_pad, my, row_w, 20.0, 4.0);
+                if checked {
+                    cr.set_source_rgba(pal.accent_soft.0, pal.accent_soft.1, pal.accent_soft.2, 1.0);
+                    cr.fill_preserve()?;
+                    let bd = if pal.is_dark() { pal.accent_line } else { pal.accent };
+                    cr.set_source_rgba(bd.0, bd.1, bd.2, 1.0);
+                    cr.set_line_width(1.0);
+                    cr.stroke()?;
+                } else if is_hov {
+                    cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 1.0);
+                    cr.fill()?;
+                } else {
+                    let rbg = if pal.is_dark() { pal.surface_2 } else { pal.surface };
+                    cr.set_source_rgba(rbg.0, rbg.1, rbg.2, 1.0);
+                    cr.fill()?;
+                }
+
+                draw_sort_mini_checkbox(
+                    cr,
+                    ix + tray_pad + 6.0,
+                    my + 4.0,
+                    12.0,
+                    checked,
+                    is_hov,
+                    pal,
+                )?;
+
+                let grp_tag = match grp.as_str() {
+                    "PSEUDO" => "Total",
+                    "IMPLICIT" => "Imp",
+                    _ => "Mod",
+                };
+                let glay = pangocairo::functions::create_layout(cr);
+                glay.set_font_description(Some(&cached_font_desc("JetBrains Mono 7.3")));
+                glay.set_text(grp_tag);
+                let (gtw, gth) = glay.pixel_size();
+                let gx = ix + tray_pad + row_w - 6.0 - gtw as f64;
+                cr.move_to(gx, my + ((20.0 - gth as f64) / 2.0).max(1.5));
+                let gcol = if grp == "PSEUDO" { pal.accent_strong } else { pal.ink_2 };
+                cr.set_source_rgba(gcol.0, gcol.1, gcol.2, 1.0);
+                pangocairo::functions::show_layout(cr, &glay);
+
+                let text_x = ix + tray_pad + 24.0;
+                let text_w = (gx - 8.0 - text_x).max(60.0);
+                draw_text_single_line(
+                    cr,
+                    text_x,
+                    my + 3.0,
+                    text_w,
+                    lbl,
+                    if checked { "Cantarell Bold 8.0" } else { "Cantarell 8.0" },
+                    pal.ink,
+                );
+
+                hitboxes.push(HitBox {
+                    x: ix + tray_pad,
+                    y: my,
+                    w: row_w,
+                    h: 20.0,
+                    action: UiAction::ToggleComboDraftStat {
+                        id: id.clone(),
+                        label: lbl.clone(),
+                    },
+                });
+                my += 24.0;
+            }
+
+            if needs_sb && max_skip > 0 {
+                let sb_x = ix + inner_w - tray_pad - 4.0;
+                let sb_y = cy + tray_pad;
+                let sb_h = (rows_h - tray_pad * 2.0).max(20.0);
+                rounded_rect(cr, sb_x, sb_y, 3.5, sb_h, 1.75);
+                cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.75);
+                cr.fill()?;
+                let ratio = (vis_cap as f64 / stat_matches.len() as f64).clamp(0.20, 0.90);
+                let th = (sb_h * ratio).max(16.0);
+                let frac = skip_n as f64 / max_skip as f64;
+                rounded_rect(cr, sb_x, sb_y + (sb_h - th) * frac, 3.5, th, 1.75);
+                cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 0.95);
+                cr.fill()?;
+            }
+        }
+    } else if draft.is_empty() {
+        // 4 compact one-click PoE2 Quick Combos (only shown when combo list is empty)
+        draw_text_single_line(
+            cr,
+            ix,
+            cy,
+            inner_w,
+            "Quick combos",
+            "Cantarell 7.8",
+            pal.ink_2,
+        );
+        cy += 16.0;
+        let preset_tray_h = tray_pad * 2.0 + pill_h * 2.0 + gap;
+        draw_tray(cr, ix, cy, inner_w, preset_tray_h)?;
+
+        let col_w = ((inner_w - tray_pad * 2.0 - gap) / 2.0).floor();
+        for (i, &preset) in MarketSortPreset::ALL.iter().enumerate() {
+            let col = i % 2;
+            let row = i / 2;
+            let bx = ix + tray_pad + col as f64 * (col_w + gap);
+            let bw = if col == 1 {
+                (ix + inner_w - tray_pad - bx).max(60.0)
+            } else {
+                col_w
+            };
+            let by = cy + tray_pad + row as f64 * (pill_h + gap);
+            draw_sort_option_pill(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                pal,
+                bx,
+                by,
+                bw,
+                pill_h,
+                preset.label(),
+                false,
+                false,
+                UiAction::ApplyMarketSortPreset(preset),
+            )?;
+        }
+    } else {
+        // Selected multi-stat combo rows with quiet tabular weight toggles (`1x`/`2x`/`3x`) + `×` remove
+        let rows = draft.len().min(4);
+        let draft_tray_h =
+            tray_pad * 2.0 + rows as f64 * pill_h + (rows.saturating_sub(1) as f64) * gap;
+        draw_tray(cr, ix, cy, inner_w, draft_tray_h)?;
+
+        let row_w = inner_w - tray_pad * 2.0;
+        let mut dy = cy + tray_pad;
+        for (idx, entry) in draft.iter().take(4).enumerate() {
+            let rbg = if pal.is_dark() { pal.surface_2 } else { pal.surface };
+            rounded_rect(cr, ix + tray_pad, dy, row_w, pill_h, 4.0);
+            cr.set_source_rgba(rbg.0, rbg.1, rbg.2, 1.0);
+            cr.fill()?;
+
+            let del_w = 20.0;
+            let wt_w = 32.0;
+            let del_x = ix + tray_pad + row_w - del_w - 2.0;
+            let wt_x = del_x - wt_w - 4.0;
+            let lbl_w = (wt_x - (ix + tray_pad + 8.0) - 6.0).max(60.0);
+
+            draw_text_single_line(
+                cr,
+                ix + tray_pad + 8.0,
+                dy + 3.0,
+                lbl_w,
+                &entry.label,
+                "Cantarell 8.0",
+                pal.ink,
+            );
+
+            // Quiet tabular weight toggle pill (`1x` / `2x` / `3x`)
+            let is_boosted = entry.weight > 1.05;
+            let wt_lbl = entry.weight_label();
+            let wt_hov = state.hover_pos.is_some_and(|(mx, my)| {
+                mx >= wt_x && mx <= wt_x + wt_w && my >= dy + 1.0 && my <= dy + 19.0
+            });
+            rounded_rect(cr, wt_x, dy + 1.0, wt_w, 18.0, 4.0);
+            let wt_txt = if is_boosted {
+                cr.set_source_rgba(pal.accent_soft.0, pal.accent_soft.1, pal.accent_soft.2, 1.0);
+                cr.fill_preserve()?;
+                let bd = if pal.is_dark() { pal.accent_strong } else { pal.accent };
+                cr.set_source_rgba(bd.0, bd.1, bd.2, 1.0);
+                cr.set_line_width(1.0);
+                cr.stroke()?;
+                pal.accent_strong
+            } else {
+                let wbg = if wt_hov { pal.hover } else { tray_bg };
+                cr.set_source_rgba(wbg.0, wbg.1, wbg.2, 1.0);
+                cr.fill()?;
+                pal.ink_2
+            };
+            let wlay = pangocairo::functions::create_layout(cr);
+            wlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.6")));
+            wlay.set_text(&wt_lbl);
+            let (wtw, wth) = wlay.pixel_size();
+            cr.move_to(
+                wt_x + (wt_w - wtw as f64) / 2.0,
+                dy + 1.0 + (18.0 - wth as f64) / 2.0,
+            );
+            cr.set_source_rgba(wt_txt.0, wt_txt.1, wt_txt.2, 1.0);
+            pangocairo::functions::show_layout(cr, &wlay);
+            hitboxes.push(HitBox {
+                x: wt_x,
+                y: dy + 1.0,
+                w: wt_w,
+                h: 18.0,
+                action: UiAction::CycleComboDraftWeight(idx),
+            });
+
+            // Remove (`×`) control
+            let del_hov = state.hover_pos.is_some_and(|(mx, my)| {
+                mx >= del_x && mx <= del_x + del_w && my >= dy + 1.0 && my <= dy + 19.0
+            });
+            rounded_rect(cr, del_x, dy + 1.0, del_w, 18.0, 4.0);
+            if del_hov {
+                cr.set_source_rgba(pal.bad_soft.0, pal.bad_soft.1, pal.bad_soft.2, 1.0);
+            } else {
+                cr.set_source_rgba(tray_bg.0, tray_bg.1, tray_bg.2, 1.0);
+            }
+            cr.fill()?;
+            let xlay = pangocairo::functions::create_layout(cr);
+            xlay.set_font_description(Some(&cached_font_desc("Cantarell Bold 8.2")));
+            xlay.set_text("×");
+            let (xtw, xth) = xlay.pixel_size();
+            cr.move_to(
+                del_x + (del_w - xtw as f64) / 2.0,
+                dy + 1.0 + (18.0 - xth as f64) / 2.0,
+            );
+            let xcol = if del_hov { pal.bad } else { pal.ink_2 };
+            cr.set_source_rgba(xcol.0, xcol.1, xcol.2, 1.0);
+            pangocairo::functions::show_layout(cr, &xlay);
+            hitboxes.push(HitBox {
+                x: del_x,
+                y: dy + 1.0,
+                w: del_w,
+                h: 18.0,
+                action: UiAction::RemoveComboDraftStat(idx),
+            });
+
+            dy += pill_h + gap;
+        }
+
+        // Apply Sort + Best Value action footer
+        cy += draft_tray_h + 8.0;
+        let val_w = 108.0;
+        let apply_w = (inner_w - val_w - 8.0).max(120.0);
+        let apply_lbl = if draft.len() == 1 {
+            format!("Sort highest {}", draft[0].short_label)
+        } else {
+            format!("Apply combo ({})", draft.len())
+        };
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            ix,
+            cy,
+            apply_w,
+            24.0,
+            &apply_lbl,
+            ButtonTone::Primary,
+            UiAction::ApplyComboDraft { value_mode: false },
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            ix + apply_w + 8.0,
+            cy,
+            val_w,
+            24.0,
+            "Best value",
+            ButtonTone::GoodSoft,
+            UiAction::ApplyComboDraft { value_mode: true },
+        );
+    }
+
+    Ok(())
+}
+
+fn measure_single_line_width(cr: &CairoCtx, text: &str, font: &str) -> f64 {
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc(font)));
+    lay.set_text(text);
+    lay.pixel_size().0 as f64
+}
+
+fn trade_status_button_tone(status: MarketStatusFilter, popover_open: bool) -> ButtonTone {
+    if popover_open || status == MarketStatusFilter::InstantBuyout {
+        ButtonTone::AccentSoft
+    } else if matches!(
+        status,
+        MarketStatusFilter::OnlineLeague | MarketStatusFilter::Online
+    ) {
+        ButtonTone::GoodSoft
+    } else {
+        ButtonTone::Neutral
+    }
+}
+
+/// Solid opaque, viewport-clamped floating Trade Status popover shared by Price Check and Market.
+#[allow(clippy::too_many_arguments)]
+fn render_status_popover(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    state: &DashboardState,
+    target: StatusPopoverTarget,
+    anchor: Option<(f64, f64, f64, f64)>,
+    win_w: f64,
+    win_h: f64,
+    pal: &ThemePalette,
+) -> Result<()> {
+    // Transparent full-window click-outside dismissal layer
+    hitboxes.push(HitBox {
+        x: 0.0,
+        y: 0.0,
+        w: win_w,
+        h: win_h,
+        action: UiAction::CloseStatusPopover,
+    });
+
+    let current_status = match target {
+        StatusPopoverTarget::PriceCheck => state
+            .price_check
+            .as_ref()
+            .map(|pc| pc.status)
+            .unwrap_or_default(),
+        StatusPopoverTarget::Market => state.market_query.status,
+    };
+
+    let pad = 12.0;
+    let hdr_h = 20.0;
+    let hdr_gap = 8.0;
+    let tray_pad = 4.0;
+    let row_h = 36.0;
+    let row_gap = 4.0;
+    let tray_h = tray_pad * 2.0
+        + MarketStatusFilter::ALL.len() as f64 * row_h
+        + (MarketStatusFilter::ALL.len().saturating_sub(1) as f64) * row_gap; // 204.0
+    let pop_h = pad + hdr_h + hdr_gap + tray_h + pad; // 256.0
+
+    // Size width on the 4px grid so every official label & helper description fits without ellipsis.
+    let mut max_text_w = 0.0_f64;
+    for opt in MarketStatusFilter::ALL {
+        max_text_w = max_text_w
+            .max(measure_single_line_width(
+                cr,
+                opt.official_label(),
+                "Cantarell Bold 8.4",
+            ))
+            .max(measure_single_line_width(
+                cr,
+                opt.description(),
+                "Cantarell 7.5",
+            ));
+    }
+    let raw_w = ((max_text_w + 72.0) / 4.0).ceil() * 4.0;
+    let pop_w = raw_w
+        .clamp(276.0, 324.0)
+        .min((win_w - 16.0).max(240.0));
+    let inner_w = pop_w - pad * 2.0;
+
+    let footer_clearance = 28.0;
+    let (ideal_x, ideal_y) = if let Some((ax, ay, aw, ah)) = anchor {
+        let ix = if ax + aw - pop_w >= 8.0 {
+            ax + aw - pop_w
+        } else {
+            ax
+        };
+        let below = ay + ah + 4.0;
+        let iy = if below + pop_h <= win_h - footer_clearance {
+            below
+        } else if ay - 4.0 - pop_h >= 8.0 {
+            ay - 4.0 - pop_h
+        } else {
+            below.min(win_h - footer_clearance - pop_h)
+        };
+        (ix, iy)
+    } else {
+        (win_w - 14.0 - pop_w, 152.0)
+    };
+    let pop_x = ideal_x.clamp(8.0, (win_w - pop_w - 8.0).max(8.0)).floor();
+    let pop_y = ideal_y
+        .min(win_h - footer_clearance - pop_h)
+        .max(8.0)
+        .floor();
+
+    // Neutral elevation shadow
+    rounded_rect(cr, pop_x + 2.0, pop_y + 4.0, pop_w, pop_h, 10.0);
+    cr.set_source_rgba(0.0, 0.0, 0.0, if pal.is_dark() { 0.56 } else { 0.18 });
+    cr.fill()?;
+
+    // 100% opaque elevated popover surface (alpha = 1.0, outer radius = 10px)
+    let pop_bg = if pal.is_dark() { pal.surface_2 } else { pal.surface };
+    let pop_bd = if pal.is_dark() { pal.accent_line } else { pal.line_hover };
+    rounded_rect(cr, pop_x, pop_y, pop_w, pop_h, 10.0);
+    cr.set_source_rgba(pop_bg.0, pop_bg.1, pop_bg.2, 1.0);
+    cr.fill_preserve()?;
+    cr.set_source_rgba(pop_bd.0, pop_bd.1, pop_bd.2, 1.0);
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+
+    // Shield clicks inside popover body from dismissing or hitting underlying controls
+    hitboxes.push(HitBox {
+        x: pop_x,
+        y: pop_y,
+        w: pop_w,
+        h: pop_h,
+        action: UiAction::NoopModalBody,
+    });
+
+    let ix = pop_x + pad;
+    let mut cy = pop_y + pad;
+
+    // ── SINGLE HEADER ("Trade status" + "×") ──
+    draw_text_single_line(
+        cr,
+        ix,
+        cy + 1.5,
+        inner_w - 32.0,
+        "Trade status",
+        "Cantarell Bold 9.2",
+        pal.ink,
+    );
+    draw_sort_option_pill(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        pal,
+        pop_x + pop_w - pad - 24.0,
+        cy,
+        24.0,
+        20.0,
+        "×",
+        false,
+        false,
+        UiAction::CloseStatusPopover,
+    )?;
+    cy += hdr_h + hdr_gap;
+
+    // ── BORDERLESS TONAL INNER TRAY (R_tray = 8px, tray_pad = 4px -> R_row = 4px) ──
+    let tray_bg = if pal.is_dark() { pal.surface } else { pal.bg };
+    rounded_rect(cr, ix, cy, inner_w, tray_h, 8.0);
+    cr.set_source_rgba(tray_bg.0, tray_bg.1, tray_bg.2, 1.0);
+    cr.fill()?;
+
+    let rx = ix + tray_pad;
+    let row_w = inner_w - tray_pad * 2.0;
+    let mut ry = cy + tray_pad;
+
+    for opt in MarketStatusFilter::ALL {
+        let active = opt == current_status;
+        let is_hov = state
+            .hover_pos
+            .is_some_and(|(mx, my)| mx >= rx && mx <= rx + row_w && my >= ry && my <= ry + row_h);
+        let good_tone = matches!(
+            opt,
+            MarketStatusFilter::OnlineLeague | MarketStatusFilter::Online
+        );
+
+        rounded_rect(cr, rx, ry, row_w, row_h, 4.0);
+        let (title_col, check_badge) = if active {
+            let (fill, bd, tcol) = if good_tone {
+                (pal.good_soft, pal.good, pal.good)
+            } else {
+                (
+                    pal.accent_soft,
+                    if pal.is_dark() {
+                        pal.accent_strong
+                    } else {
+                        pal.accent
+                    },
+                    pal.accent_strong,
+                )
+            };
+            cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+            cr.fill_preserve()?;
+            cr.set_source_rgba(bd.0, bd.1, bd.2, 1.0);
+            cr.set_line_width(1.15);
+            cr.stroke()?;
+            (tcol, Some(bd))
+        } else {
+            let fill = if is_hov {
+                pal.hover
+            } else if pal.is_dark() {
+                pal.surface_2
+            } else {
+                pal.surface
+            };
+            cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+            cr.fill()?;
+            (pal.ink, None)
+        };
+
+        let text_x = rx + 10.0;
+        let text_max_w = (row_w - 38.0).max(120.0);
+        draw_text_single_line(
+            cr,
+            text_x,
+            ry + 4.5,
+            text_max_w,
+            opt.official_label(),
+            "Cantarell Bold 8.4",
+            title_col,
+        );
+        draw_text_single_line(
+            cr,
+            text_x,
+            ry + 19.5,
+            text_max_w,
+            opt.description(),
+            "Cantarell 7.5",
+            pal.ink_2,
+        );
+
+        if let Some(badge_col) = check_badge {
+            let chk_cx = rx + row_w - 18.0;
+            let chk_cy = ry + row_h / 2.0;
+            cr.arc(chk_cx, chk_cy, 8.0, 0.0, std::f64::consts::TAU);
+            cr.set_source_rgba(badge_col.0, badge_col.1, badge_col.2, 1.0);
+            cr.fill()?;
+            let check_ink = if pal.is_dark() { pal.bg } else { pal.cta_ink };
+            cr.save()?;
+            cr.set_source_rgba(check_ink.0, check_ink.1, check_ink.2, 1.0);
+            cr.set_line_width(1.75);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.move_to(chk_cx - 3.6, chk_cy + 0.2);
+            cr.line_to(chk_cx - 1.1, chk_cy + 2.8);
+            cr.line_to(chk_cx + 3.8, chk_cy - 2.6);
+            cr.stroke()?;
+            cr.restore()?;
+        }
+
+        hitboxes.push(HitBox {
+            x: rx,
+            y: ry,
+            w: row_w,
+            h: row_h,
+            action: UiAction::SetTradeStatus {
+                target,
+                status: opt,
+            },
+        });
+        ry += row_h + row_gap;
+    }
+
     Ok(())
 }
 
@@ -19497,8 +22033,11 @@ fn render_tab_settings(
     let lbl_w = 88.0;
     let ctrl_w = (col_w - lbl_w).max(110.0);
 
-    // ── CARD 1: Preferences (Clean, calm 2-row preferences + single minimal HUD strip) ──
-    let pref_h = 170.0;
+    // ── CARD 1: Preferences (Zero-layout-shift 3-row preferences + PoE2 Account + nested Exit + HUD strip) ──
+    let show_connect_error = !state.poe_connected && state.poe_last_error.is_some();
+    let show_connect_notice =
+        !state.poe_connected && (state.poe_connect_prompt || show_connect_error);
+    let pref_h = 204.0;
     draw_card_surface(cr, x, body_y, w, pref_h, pal.surface, pal.line, 3.0)?;
     draw_text_exact(
         cr,
@@ -19507,8 +22046,32 @@ fn render_tab_settings(
         "Preferences",
         "Cantarell Bold 9.4",
         pal.ink,
-        200,
+        96,
     );
+    if show_connect_notice {
+        let nx = x + pad + 96.0;
+        let nw = (inner_w - 96.0).max(160.0);
+        let (nbg, nbd, ncol, ntxt) = if let Some(ref err) = state.poe_last_error {
+            (pal.bad_soft, pal.bad_line, pal.bad, err.as_str())
+        } else {
+            (
+                pal.warn_soft,
+                pal.warn_line,
+                pal.warn,
+                "Connect your Path of Exile 2 account below first to use Hideout travel.",
+            )
+        };
+        draw_card_surface(cr, nx, body_y + 6.0, nw, 22.0, nbg, nbd, 3.0)?;
+        draw_text_single_line(
+            cr,
+            nx + 10.0,
+            body_y + 10.0,
+            nw - 20.0,
+            ntxt,
+            "Cantarell Bold 8.0",
+            ncol,
+        );
+    }
 
     let r1_y = body_y + 34.0;
     let row_h = 26.0;
@@ -19647,8 +22210,75 @@ fn render_tab_settings(
         UiAction::ToggleStashScroll,
     );
 
+    // Row 3 Left: PoE2 Account (opt-in Hideout travel with mandatory Privacy & Security consent popup)
+    let r3_y = r2_y + row_h + 8.0;
+    draw_text_exact(cr, c1_x, r3_y + 6.0, "PoE2 Account", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
+    if state.poe_connecting {
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            c1_x + lbl_w,
+            r3_y,
+            ctrl_w,
+            row_h,
+            "Waiting for Sign-In · Cancel",
+            ButtonTone::WarnSoft,
+            UiAction::CancelPoeLogin,
+        );
+    } else if state.poe_connected {
+        let conn_lbl = match state.poe_account_name.as_deref() {
+            Some(acct) if !acct.is_empty() => format!("● {acct} · Disconnect"),
+            _ => "● Connected · Disconnect".to_string(),
+        };
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            c1_x + lbl_w,
+            r3_y,
+            ctrl_w,
+            row_h,
+            &conn_lbl,
+            ButtonTone::GoodSoft,
+            UiAction::DisconnectPoeAccount,
+        );
+    } else {
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            c1_x + lbl_w,
+            r3_y,
+            ctrl_w,
+            row_h,
+            "Connect PoE2 Account",
+            if show_connect_notice {
+                ButtonTone::WarnSoft
+            } else {
+                ButtonTone::AccentSoft
+            },
+            UiAction::OpenPoeConnectConsent,
+        );
+    }
+
+    // Row 3 Right: Exit Exalted-UI (nested cleanly inside Settings → General only!)
+    draw_text_exact(cr, c2_x, r3_y + 6.0, "Application", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        c2_x + lbl_w,
+        r3_y,
+        ctrl_w,
+        row_h,
+        "Exit Exalted-UI",
+        ButtonTone::BadSoft,
+        UiAction::ExitApp,
+    );
+
     // Subtle divider + clean 6-pill HUD strip
-    let div_y = r2_y + row_h + 10.0;
+    let div_y = r3_y + row_h + 10.0;
     draw_divider(cr, x + pad, x + w - pad, div_y, &pal)?;
     draw_text_exact(
         cr,
@@ -20413,7 +23043,7 @@ fn render_settings_about_view(
     x: f64,
     y: f64,
     w: f64,
-    _h: f64,
+    h: f64,
 ) -> Result<()> {
     let pal = active_palette();
     let pad = 18.0;
@@ -20450,7 +23080,7 @@ fn render_settings_about_view(
         x + pad + 54.0,
         y + 44.0,
         inner_w - 58.0,
-        "Lightweight Path of Exile 2 overlay by CanaryBuilds.",
+        "Lightweight native Path of Exile 2 overlay.",
         "Cantarell 8.7",
         pal.ink_2,
     );
@@ -20661,7 +23291,7 @@ fn render_settings_about_view(
     let lw = (inner_w - gap * 3.0) / 4.0;
     let ly = lk_y + 40.0;
     let links: [(&str, ButtonTone, String); 4] = [
-        ("CanaryBuilds", ButtonTone::Neutral, CANARYBUILDS_ORG_URL.to_string()),
+        ("Website", ButtonTone::Neutral, EXALTED_UI_WEBSITE_URL.to_string()),
         ("Releases", ButtonTone::Neutral, rel_url),
         ("Report Bug", ButtonTone::BadSoft, github_bug_report_url()),
         ("Feature Request", ButtonTone::AccentSoft, github_feature_request_url()),
@@ -20680,6 +23310,46 @@ fn render_settings_about_view(
             UiAction::OpenUrl(url),
         );
     }
+
+    // Small maintainer footer at the bottom of Settings -> About
+    let foot_y = (y + h - 22.0).max(lk_y + lk_h + 16.0);
+    let prefix = "Developed and maintained by CanaryBuilds · ";
+    let url_txt = CANARYBUILDS_ORG_URL;
+    let play = pangocairo::functions::create_layout(cr);
+    play.set_font_description(Some(&cached_font_desc("Cantarell 8.0")));
+    play.set_text(prefix);
+    let (pw, ph) = play.pixel_size();
+    let ulay = pangocairo::functions::create_layout(cr);
+    ulay.set_font_description(Some(&cached_font_desc("Cantarell 8.0")));
+    ulay.set_text(url_txt);
+    let (uw, uh) = ulay.pixel_size();
+    let total_fw = pw as f64 + uw as f64;
+    let fx = x + ((w - total_fw) / 2.0).max(pad);
+    let ux = fx + pw as f64;
+    let link_hov = state.hover_pos.is_some_and(|(mx, my)| {
+        mx >= ux - 2.0 && mx <= ux + uw as f64 + 2.0 && my >= foot_y - 2.0 && my <= foot_y + uh as f64 + 4.0
+    });
+    cr.move_to(fx, foot_y);
+    cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 1.0);
+    pangocairo::functions::show_layout(cr, &play);
+
+    let lcol = if link_hov { pal.ink } else { pal.accent_strong };
+    cr.move_to(ux, foot_y);
+    cr.set_source_rgba(lcol.0, lcol.1, lcol.2, 1.0);
+    pangocairo::functions::show_layout(cr, &ulay);
+    let line_y = foot_y + ph.max(uh) as f64;
+    cr.set_source_rgba(lcol.0, lcol.1, lcol.2, if link_hov { 0.95 } else { 0.55 });
+    cr.set_line_width(1.0);
+    cr.move_to(ux, line_y);
+    cr.line_to(ux + uw as f64, line_y);
+    cr.stroke()?;
+    hitboxes.push(HitBox {
+        x: ux - 2.0,
+        y: foot_y - 2.0,
+        w: uw as f64 + 4.0,
+        h: uh as f64 + 6.0,
+        action: UiAction::OpenUrl(CANARYBUILDS_ORG_URL.to_string()),
+    });
 
     Ok(())
 }
@@ -21179,11 +23849,13 @@ mod tests {
                 implicit_mods: vec![crate::trade::ListingMod {
                     text: "Charm Slots: 1".to_string(),
                     tier: None,
+                    stat_id: None,
                 }],
                 fractured_mods: if ilvl >= 64 {
                     vec![crate::trade::ListingMod {
                         text: "+94 to maximum Life".to_string(),
                         tier: Some("P1".to_string()),
+                        stat_id: None,
                     }]
                 } else {
                     Vec::new()
@@ -21192,17 +23864,22 @@ mod tests {
                     crate::trade::ListingMod {
                         text: "+38% to Fire Resistance".to_string(),
                         tier: Some("S2".to_string()),
+                        stat_id: None,
                     },
                     crate::trade::ListingMod {
                         text: "+24 to Strength".to_string(),
                         tier: Some("S3".to_string()),
+                        stat_id: None,
                     },
                     crate::trade::ListingMod {
                         text: "+31% to Cold Resistance".to_string(),
                         tier: Some("S3".to_string()),
+                        stat_id: None,
                     },
                 ],
+                stat_values: HashMap::new(),
                 whisper: Some(format!("@{seller} Hi, I would like to buy your Bramble Bond listed for {price:.0} exalted")),
+                hideout_token: if buyout { Some("sample_hideout_tok_1234".to_string()) } else { None },
                 icon_url: None,
             }
         };
@@ -21292,27 +23969,34 @@ mod tests {
             rune_mods: vec![crate::trade::ListingMod {
                 text: "40% increased Physical Damage (2x Iron Rune)".to_string(),
                 tier: None,
+                stat_id: None,
             }],
             implicit_mods: vec![],
             fractured_mods: vec![crate::trade::ListingMod {
                 text: "18% increased Attack Speed".to_string(),
                 tier: Some("S1".to_string()),
+                stat_id: None,
             }],
             explicit_mods: vec![
                 crate::trade::ListingMod {
                     text: "145% increased Physical Damage".to_string(),
                     tier: Some("P2".to_string()),
+                    stat_id: None,
                 },
                 crate::trade::ListingMod {
                     text: "+4 to Level of all Melee Skills".to_string(),
                     tier: Some("S1".to_string()),
+                    stat_id: None,
                 },
                 crate::trade::ListingMod {
                     text: "+32 to Strength".to_string(),
                     tier: Some("S2".to_string()),
+                    stat_id: None,
                 },
             ],
+            stat_values: HashMap::new(),
             whisper: Some("@ForgeLord Hi, I would like to buy your Grim Edge listed for 45 exalted".to_string()),
+            hideout_token: Some("sample_sword_hideout_tok".to_string()),
             icon_url: None,
         };
         let mut market_listings = vec![sword_listing];
@@ -21840,6 +24524,7 @@ mod tests {
                 // 6) Settings -> General (custom keyboard shortcuts) & About & Updates
                 state.tab = DashboardTab::Settings;
                 state.settings_subtab = SettingsSubTab::General;
+                state.poe_connected = false;
                 let (_, hbs_gen) = render_interactive_dashboard(&state, 0.93).unwrap();
                 assert!(hbs_gen.iter().any(|h| matches!(h.action, UiAction::ResetHotkeys)));
                 for act in HotkeyAction::ALL {
@@ -21850,13 +24535,15 @@ mod tests {
                         "missing hotkey button for {act:?}"
                     );
                 }
+                assert!(hbs_gen.iter().any(|h| matches!(h.action, UiAction::ExitApp)));
+                assert!(hbs_gen.iter().any(|h| matches!(h.action, UiAction::OpenPoeConnectConsent)));
                 state.settings_subtab = SettingsSubTab::About;
                 state.update_status = UpdateCheckStatus::Idle;
                 let (s_ab_idle, hbs_ab) = render_interactive_dashboard(&state, 0.93).unwrap();
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::CheckForUpdates)));
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::InstallUpdate)));
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::ToggleAutoUpdate)));
-                assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::ExitApp)));
+                assert!(!hbs_ab.iter().any(|h| matches!(h.action, UiAction::ExitApp)));
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::CloseInteractive)));
                 if let Some(ref d) = preview_dir {
                     let mut f = File::create(format!("{d}/dark_settings_about.png")).unwrap();
@@ -22657,7 +25344,7 @@ mod tests {
         );
         state.interactive = true;
 
-        // 2) Global shell contract: all 6 tabs + Tray + Hide + bottom-right Exit ALWAYS present
+        // 2) Global shell contract: all 6 tabs + Tray + Hide ALWAYS present; Exit belongs ONLY in Settings -> General!
         let (_, base_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
         for &(tab, name) in DashboardTab::ALL {
             assert!(
@@ -22667,9 +25354,12 @@ mod tests {
         }
         assert!(base_hbs.iter().any(|h| matches!(h.action, UiAction::MinimizeToTray)), "Missing Tray button");
         assert!(base_hbs.iter().any(|h| matches!(h.action, UiAction::CloseInteractive)), "Missing Hide button");
-        assert!(base_hbs.iter().any(|h| matches!(h.action, UiAction::ExitApp)), "Missing bottom-right Exit button");
+        assert!(
+            !base_hbs.iter().any(|h| matches!(h.action, UiAction::ExitApp)),
+            "Exit button must live ONLY inside Settings -> General, not in the global footer"
+        );
 
-        // 3) Price tab contract: idle history + active stat checkboxes on left, +Add, Online Only, hidden-by-default slots, Load More
+        // 3) Price tab contract: idle history + active stat checkboxes on left, +Add, Trade Status popover, hidden-by-default slots, Load More
         state.tab = DashboardTab::PriceCheck;
         state.price_check = None;
         let (_, ph_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
@@ -22723,8 +25413,11 @@ mod tests {
             explicit_mods: vec![crate::trade::ListingMod {
                 text: "+80 to maximum Life".into(),
                 tier: Some("P1".into()),
+                stat_id: None,
             }],
+            stat_values: HashMap::new(),
             whisper: Some("@TraderIGN Hi, buy belt".into()),
+            hideout_token: Some("sample_hideout_tok_0".into()),
             icon_url: None,
         };
         let est = crate::trade::compute_price_estimate(
@@ -22738,7 +25431,7 @@ mod tests {
             total_matches: 25,
             query_id: "q_guard".into(),
             trade_url: "https://www.pathofexile.com/trade2".into(),
-            listings: vec![sample_listing],
+            listings: vec![sample_listing.clone()],
             all_result_ids: (0..25).map(|i| format!("id_{i}")).collect(),
             fetched_count: 1,
             estimate: est,
@@ -22758,12 +25451,13 @@ mod tests {
             .expect("Price stat minus button missing");
         assert!(chk.x < minus.x, "Stat filter checkbox must stay anchored to the LEFT of - / + buttons");
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::TogglePriceStatPicker)), "Price +Add custom stat filter missing");
-        assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::TogglePriceOnlineOnly)), "Price Online Only filter missing");
+        assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleStatusPopover(StatusPopoverTarget::PriceCheck))), "Price Trade Status trigger missing");
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleQ20)), "Price Q20% simulator toggle missing");
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::OpenSlotPicker)), "Price +Add Slots toggle missing (sockets must be hidden by default)");
         assert!(!pc_hbs.iter().any(|h| matches!(h.action, UiAction::OpenSlotAugmentPicker(_))), "Price simulator sockets must stay hidden by default until user clicks +Add Slots");
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::LoadMorePrice)), "Price Load More button missing");
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::ShopPriceCheckInMarket)), "Price Shop Market handoff button missing");
+        assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::TravelToHideout(_))), "Price Check Instant Buyout listings must show Hideout button");
         state.price_check = None;
 
         // 4) Info tab contract: Search + Results + dedicated History sub-tabs, History preserved,
@@ -22945,6 +25639,8 @@ mod tests {
         assert!(set_ab_hbs.iter().any(|h| matches!(h.action, UiAction::CheckForUpdates)), "Settings About Check for Updates missing");
         assert!(set_ab_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleAutoUpdate)), "Settings About Auto-Update toggle missing");
         assert!(set_ab_hbs.iter().any(|h| matches!(h.action, UiAction::OpenChangelog)), "Settings About Changelog button missing");
+        assert!(set_ab_hbs.iter().any(|h| matches!(h.action, UiAction::OpenUrl(ref u) if u == EXALTED_UI_WEBSITE_URL)), "Settings About Website button missing");
+        assert!(set_ab_hbs.iter().any(|h| matches!(h.action, UiAction::OpenUrl(ref u) if u == CANARYBUILDS_ORG_URL)), "Settings About CanaryBuilds footer link missing");
         assert!(set_ab_hbs.iter().any(|h| matches!(h.action, UiAction::OpenUrl(ref u) if u.contains("issues/new") && u.contains("bug"))), "Settings About Bug Report link missing");
         assert!(set_ab_hbs.iter().any(|h| matches!(h.action, UiAction::OpenUrl(ref u) if u.contains("issues/new") && u.contains("enhancement"))), "Settings About Feature Request link missing");
 
@@ -22957,6 +25653,392 @@ mod tests {
             cl_surf.write_to_png(&mut f).unwrap();
         }
         state.changelog_open = false;
+
+        // Verify Settings -> General holds nested Exit + Connect PoE2 Account + mandatory Privacy & Security consent popup
+        state.tab = DashboardTab::Settings;
+        state.settings_subtab = SettingsSubTab::General;
+        state.poe_connected = false;
+        state.poe_connect_prompt = true;
+        let (gen_surf, gen_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
+        assert!(
+            gen_hbs.iter().any(|h| matches!(h.action, UiAction::ExitApp)),
+            "Exit button must appear inside Settings -> General"
+        );
+        assert!(
+            gen_hbs.iter().any(|h| matches!(h.action, UiAction::OpenPoeConnectConsent)),
+            "Connect PoE2 Account button must appear inside Settings -> General"
+        );
+        if let Ok(d) = std::env::var("EXALTED_UI_DASH_PREVIEW_DIR") {
+            let mut f = File::create(format!("{d}/dark_settings_general_prompt.png")).unwrap();
+            gen_surf.write_to_png(&mut f).unwrap();
+            state.widgets.dark_mode = false;
+            let (lgen, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+            let mut fl = File::create(format!("{d}/light_settings_general_prompt.png")).unwrap();
+            lgen.write_to_png(&mut fl).unwrap();
+            state.widgets.dark_mode = true;
+        }
+        // Verify connecting state exposes an immediate Cancel button (never stuck for 180s)
+        state.poe_connecting = true;
+        let (_, connecting_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
+        assert!(
+            connecting_hbs
+                .iter()
+                .any(|h| matches!(h.action, UiAction::CancelPoeLogin)),
+            "Waiting for Sign-In state must expose CancelPoeLogin button"
+        );
+        state.poe_connecting = false;
+
+        state.poe_consent_open = true;
+        let (consent_surf, consent_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
+        assert!(
+            consent_hbs.iter().any(|h| matches!(h.action, UiAction::AgreeAndConnectPoe)),
+            "Consent popup must expose explicit I Agree button"
+        );
+        assert!(
+            consent_hbs.iter().any(|h| matches!(h.action, UiAction::ClosePoeConnectConsent)),
+            "Consent popup must expose explicit Cancel/Close button"
+        );
+        assert!(
+            consent_hbs.iter().any(|h| matches!(h.action, UiAction::TogglePoeManualEntry)),
+            "Consent popup must expose Manual Session Paste fallback toggle"
+        );
+        if let Ok(d) = std::env::var("EXALTED_UI_DASH_PREVIEW_DIR") {
+            let mut f = File::create(format!("{d}/dark_poe_consent_popup.png")).unwrap();
+            consent_surf.write_to_png(&mut f).unwrap();
+            state.widgets.dark_mode = false;
+            let (lcon, _) = render_interactive_dashboard(&state, 0.93).unwrap();
+            let mut fl = File::create(format!("{d}/light_poe_consent_popup.png")).unwrap();
+            lcon.write_to_png(&mut fl).unwrap();
+            state.widgets.dark_mode = true;
+        }
+        // Verify expanded Manual Session Paste renders masked bullets + Paste & Save controls
+        state.poe_manual_open = true;
+        state.poe_manual_input = "0123456789abcdef0123456789abcdef".to_string();
+        state.text_focus = TextFocus::PoeManualSession;
+        let (manual_surf, manual_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
+        assert!(
+            manual_hbs.iter().any(|h| matches!(h.action, UiAction::PastePoeManualSession)),
+            "Manual paste view must expose Paste button"
+        );
+        assert!(
+            manual_hbs.iter().any(|h| matches!(h.action, UiAction::SavePoeManualSession)),
+            "Manual paste view must expose I Agree & Save button"
+        );
+        if let Ok(d) = std::env::var("EXALTED_UI_DASH_PREVIEW_DIR") {
+            let mut f = File::create(format!("{d}/dark_poe_consent_manual.png")).unwrap();
+            manual_surf.write_to_png(&mut f).unwrap();
+        }
+        state.poe_manual_input.clear();
+        state.poe_manual_open = false;
+        state.text_focus = TextFocus::None;
+        state.poe_consent_open = false;
+        state.poe_connect_prompt = false;
+
+        // Verify minimum height (520px) & minimum width (680px) render Settings -> General cleanly
+        let mut min_surf = ImageSurface::create(Format::ARgb32, 680, 520).unwrap();
+        state.poe_connect_prompt = true;
+        let min_hbs = render_interactive_dashboard_into(&mut min_surf, &state, 0.93).unwrap();
+        assert!(
+            min_hbs
+                .iter()
+                .filter(|h| matches!(h.action, UiAction::StartRecordHotkey(_)))
+                .count()
+                == HotkeyAction::ALL.len(),
+            "All 8 keyboard shortcut rows must remain visible at minimum 680x520 window size even with connect prompt shown"
+        );
+        state.poe_connect_prompt = false;
+        state.poe_last_error = Some("Sign-in window closed before Path of Exile login completed.".into());
+        let err_hbs = render_interactive_dashboard_into(&mut min_surf, &state, 0.93).unwrap();
+        assert!(
+            err_hbs
+                .iter()
+                .filter(|h| matches!(h.action, UiAction::StartRecordHotkey(_)))
+                .count()
+                == HotkeyAction::ALL.len(),
+            "All 8 keyboard shortcut rows must remain visible at 680x520 when poe_last_error banner is shown"
+        );
+        state.poe_last_error = None;
+        state.poe_connected = true;
+        state.poe_account_name = Some("ExileOne#1234".into());
+        let conn_hbs = render_interactive_dashboard_into(&mut min_surf, &state, 0.93).unwrap();
+        assert!(
+            conn_hbs.iter().any(|h| matches!(h.action, UiAction::DisconnectPoeAccount)),
+            "Connected Settings → General must expose Disconnect PoE2 Account button"
+        );
+        state.poe_connected = false;
+        state.poe_account_name = None;
+
+        // Verify Hideout button appears on Market Instant Buyout results
+        state.tab = DashboardTab::ItemSearch;
+        state.search_subtab = SearchSubTab::Results;
+        state.market_result = Some(TradeSearchResult {
+            league: "Conquerors of Wraeclast".into(),
+            total_matches: 12,
+            query_id: "q_mkt".into(),
+            trade_url: "https://www.pathofexile.com/trade2".into(),
+            listings: vec![sample_listing.clone()],
+            all_result_ids: vec!["id_0".into()],
+            fetched_count: 1,
+            estimate: None,
+            cached: false,
+            elapsed_ms: 42,
+            status_note: None,
+        });
+        state.market_selected_idx = Some(0);
+        let (mkt_res_surf, mkt_res_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
+        assert!(
+            mkt_res_hbs.iter().any(|h| matches!(h.action, UiAction::TravelToHideout(_))),
+            "Market Instant Buyout listings must show Hideout button"
+        );
+        assert!(
+            mkt_res_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleMarketSortPopover)),
+            "Market Results toolbar must expose the Sort popover trigger"
+        );
+        if let Ok(d) = std::env::var("EXALTED_UI_DASH_PREVIEW_DIR") {
+            let mut f = File::create(format!("{d}/dark_market_results_hideout.png")).unwrap();
+            mkt_res_surf.write_to_png(&mut f).unwrap();
+        }
+
+        // Verify Market Sort & Stat-Combo Popover contract: core sorts, active search stats, inline search, presets, combo weights, and 680x520 containment
+        state.stat_index.insert(
+            "pseudo:+# total to strength".into(),
+            "pseudo.pseudo_total_strength".into(),
+        );
+        state.stat_index.insert(
+            "pseudo:+#% total to fire resistance".into(),
+            "pseudo.pseudo_total_fire_resistance".into(),
+        );
+        state.stat_index.insert(
+            "pseudo:+# total maximum life".into(),
+            "pseudo.pseudo_total_life".into(),
+        );
+        state.market_query.custom_stats = vec![
+            MarketStatEntry {
+                trade_stat_id: "pseudo.pseudo_total_strength".into(),
+                group: "PSEUDO".into(),
+                label: "+# total to Strength".into(),
+                min_value: Some(30.0),
+                max_value: None,
+                enabled: true,
+            },
+            MarketStatEntry {
+                trade_stat_id: "pseudo.pseudo_total_fire_resistance".into(),
+                group: "PSEUDO".into(),
+                label: "+#% total to Fire Resistance".into(),
+                min_value: Some(25.0),
+                max_value: None,
+                enabled: true,
+            },
+        ];
+        state.market_sort_popover_open = true;
+        state.market_sort_combo_draft.clear();
+        state.market_sort_stat_query.clear();
+        let (_, pop_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
+        assert!(
+            pop_hbs.iter().any(|h| matches!(h.action, UiAction::CloseMarketSortPopover)),
+            "Sort popover must expose close / click-outside dismiss action"
+        );
+        assert!(
+            pop_hbs.iter().any(|h| matches!(h.action, UiAction::SetMarketSort(MarketSort::PriceAsc))),
+            "Sort popover must expose Lowest Price core sort"
+        );
+        assert!(
+            pop_hbs.iter().any(|h| matches!(h.action, UiAction::SetMarketSort(MarketSort::PriceDesc))),
+            "Sort popover must expose Highest Price core sort"
+        );
+        assert!(
+            pop_hbs.iter().any(|h| matches!(h.action, UiAction::SetMarketSort(MarketSort::DpsDesc))),
+            "Sort popover must expose DPS core sort"
+        );
+        assert!(
+            pop_hbs.iter().any(|h| matches!(h.action, UiAction::SetMarketSort(MarketSort::ArmourDesc))),
+            "Sort popover must expose Armour core sort"
+        );
+        assert!(
+            pop_hbs.iter().any(|h| matches!(h.action, UiAction::SetMarketSort(MarketSort::IlvlDesc))),
+            "Sort popover must expose Item Level core sort"
+        );
+        assert!(
+            pop_hbs.iter().any(|h| matches!(h.action, UiAction::SetMarketSort(MarketSort::ComboValueDesc { .. }))),
+            "Sort popover must expose Best Value sort"
+        );
+        assert!(
+            pop_hbs.iter().any(|h| matches!(
+                h.action,
+                UiAction::SetMarketSort(MarketSort::StatDesc { ref stat_id, .. })
+                    if stat_id == "pseudo.pseudo_total_strength"
+            )),
+            "Sort popover must expose 1-click active search stat sort for Strength"
+        );
+        assert!(
+            pop_hbs.iter().any(|h| matches!(h.action, UiAction::FocusMarketSortStatSearch)),
+            "Sort popover must expose inline stat search input"
+        );
+        assert!(
+            pop_hbs.iter().any(|h| matches!(h.action, UiAction::ApplyMarketSortPreset(MarketSortPreset::StrFireRes))),
+            "Sort popover must expose Quick Combos when combo draft is empty"
+        );
+
+        // Verify inline search matches appear when typing & presets hide when combo draft has entries
+        state.market_sort_stat_query = "fire".into();
+        let (_, pop_search_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
+        assert!(
+            pop_search_hbs.iter().any(|h| matches!(
+                h.action,
+                UiAction::ToggleComboDraftStat { ref id, .. }
+                    if id == "pseudo.pseudo_total_fire_resistance"
+            )),
+            "Sort popover stat search must match PoE2 Fire Resistance"
+        );
+        state.market_sort_stat_query.clear();
+        state.market_sort_combo_draft = vec![
+            SortStatWeight::new("pseudo.pseudo_total_strength", "+# total to Strength", 1.0),
+            SortStatWeight::new(
+                "pseudo.pseudo_total_fire_resistance",
+                "+#% total to Fire Resistance",
+                2.0,
+            ),
+        ];
+        let (_, pop_combo_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
+        assert!(
+            !pop_combo_hbs.iter().any(|h| matches!(h.action, UiAction::ApplyMarketSortPreset(_))),
+            "Quick Combos must hide when combo draft is non-empty"
+        );
+        assert!(
+            pop_combo_hbs.iter().any(|h| matches!(h.action, UiAction::CycleComboDraftWeight(0))),
+            "Combo draft rows must expose weight multiplier toggle"
+        );
+        assert!(
+            pop_combo_hbs.iter().any(|h| matches!(h.action, UiAction::RemoveComboDraftStat(0))),
+            "Combo draft rows must expose remove control"
+        );
+        assert!(
+            pop_combo_hbs.iter().any(|h| matches!(h.action, UiAction::ApplyComboDraft { value_mode: false })),
+            "Combo draft footer must expose Apply Combo button"
+        );
+
+        // Verify strict viewport containment & footer clearance at minimum 680x520 window size
+        let mut min_pop_surf = ImageSurface::create(Format::ARgb32, 680, 520).unwrap();
+        let min_pop_hbs = render_interactive_dashboard_into(&mut min_pop_surf, &state, 0.93).unwrap();
+        let pop_body = min_pop_hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::NoopModalBody))
+            .expect("Sort popover body hitbox missing at 680x520");
+        assert!(
+            pop_body.x >= 8.0
+                && pop_body.y >= 150.0
+                && pop_body.x + pop_body.w <= 672.5
+                && pop_body.y + pop_body.h <= 520.0 - 24.0,
+            "2-active + 2-draft Sort popover must stay below toolbar and clear of footer at 680x520: {pop_body:?}"
+        );
+        for hb in min_pop_hbs.iter().filter(|h| {
+            matches!(
+                h.action,
+                UiAction::SetMarketSort(_)
+                    | UiAction::FocusMarketSortStatSearch
+                    | UiAction::CycleComboDraftWeight(_)
+                    | UiAction::RemoveComboDraftStat(_)
+                    | UiAction::ApplyComboDraft { .. }
+            )
+        }) {
+            assert!(
+                hb.x >= pop_body.x
+                    && hb.y >= pop_body.y
+                    && hb.x + hb.w <= pop_body.x + pop_body.w + 0.5
+                    && hb.y + hb.h <= pop_body.y + pop_body.h + 0.5,
+                "Sort popover child control escaped popover bounds at 680x520: {hb:?} vs {pop_body:?}"
+            );
+        }
+
+        // Verify Best value pill preserves an active single-stat sort as a 1-entry ComboValueDesc
+        state.market_query.sort = MarketSort::StatDesc {
+            stat_id: "pseudo.pseudo_total_strength".into(),
+            label: "+# total to Strength".into(),
+            short_label: "Str".into(),
+        };
+        let (_, stat_pop_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
+        assert!(
+            stat_pop_hbs.iter().any(|h| matches!(
+                h.action,
+                UiAction::SetMarketSort(MarketSort::ComboValueDesc { ref entries })
+                    if entries.len() == 1 && entries[0].stat_id == "pseudo.pseudo_total_strength"
+            )),
+            "Best value pill must preserve active single-stat sort instead of dropping it"
+        );
+        state.market_query.sort = MarketSort::PriceAsc;
+
+        // Worst-case 680x520 stress tests: (a) 4 active stats + 4 draft stats, (b) 4 active stats + 5+ search matches
+        state.stat_index.insert("pseudo:+#% total to cold resistance".into(), "pseudo.pseudo_total_cold_resistance".into());
+        state.stat_index.insert("pseudo:+#% total to lightning resistance".into(), "pseudo.pseudo_total_lightning_resistance".into());
+        state.stat_index.insert("pseudo:+#% total elemental resistance".into(), "pseudo.pseudo_total_elemental_resistance".into());
+        state.stat_index.insert("explicit:+#% to fire resistance".into(), "explicit.stat_3372524247".into());
+        state.stat_index.insert("explicit:+#% to cold resistance".into(), "explicit.stat_4220027924".into());
+        state.stat_index.insert("explicit:+#% to lightning resistance".into(), "explicit.stat_1671376347".into());
+        state.market_query.custom_stats.push(MarketStatEntry {
+            trade_stat_id: "pseudo.pseudo_total_cold_resistance".into(),
+            group: "PSEUDO".into(),
+            label: "+#% total to Cold Resistance".into(),
+            min_value: Some(25.0),
+            max_value: None,
+            enabled: true,
+        });
+        state.market_query.custom_stats.push(MarketStatEntry {
+            trade_stat_id: "pseudo.pseudo_total_life".into(),
+            group: "PSEUDO".into(),
+            label: "+# total maximum Life".into(),
+            min_value: Some(70.0),
+            max_value: None,
+            enabled: true,
+        });
+        state.market_sort_combo_draft.push(SortStatWeight::new(
+            "pseudo.pseudo_total_cold_resistance",
+            "+#% total to Cold Resistance",
+            1.0,
+        ));
+        state.market_sort_combo_draft.push(SortStatWeight::new(
+            "pseudo.pseudo_total_life",
+            "+# total maximum Life",
+            1.0,
+        ));
+        let max_draft_hbs = render_interactive_dashboard_into(&mut min_pop_surf, &state, 0.93).unwrap();
+        let max_draft_body = max_draft_hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::NoopModalBody))
+            .expect("4-active + 4-draft popover body missing at 680x520");
+        assert!(
+            max_draft_body.x >= 8.0
+                && max_draft_body.y >= 8.0
+                && max_draft_body.x + max_draft_body.w <= 672.5
+                && max_draft_body.y + max_draft_body.h <= 520.0 - 24.0,
+            "4-active + 4-draft Sort popover must stay clear of footer at 680x520: {max_draft_body:?}"
+        );
+
+        state.market_sort_stat_query = "res".into();
+        let max_search_hbs = render_interactive_dashboard_into(&mut min_pop_surf, &state, 0.93).unwrap();
+        let max_search_body = max_search_hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::NoopModalBody))
+            .expect("4-active + search popover body missing at 680x520");
+        assert!(
+            max_search_body.x >= 8.0
+                && max_search_body.y >= 8.0
+                && max_search_body.x + max_search_body.w <= 672.5
+                && max_search_body.y + max_search_body.h <= 520.0 - 24.0,
+            "4-active + 5 search matches Sort popover must stay clear of footer at 680x520: {max_search_body:?}"
+        );
+        let rendered_match_rows = max_search_hbs
+            .iter()
+            .filter(|h| matches!(h.action, UiAction::ToggleComboDraftStat { .. }))
+            .count();
+        assert_eq!(
+            rendered_match_rows,
+            market_sort_popover_match_cap(&state, 520.0),
+            "Rendered stat search rows must match shared wheel-scroll visible cap"
+        );
+        state.market_sort_stat_query.clear();
+        state.market_sort_popover_open = false;
+        state.market_sort_combo_draft.clear();
+        state.market_query.custom_stats.clear();
 
         // Verify friendly Error + Retry card & Slow-loading skeleton notice render cleanly in Market Results
         state.tab = DashboardTab::ItemSearch;
@@ -23079,6 +26161,718 @@ mod tests {
                 content.contains(APP_VERSION),
                 "{rel} is out of sync with Cargo.toml version {APP_VERSION} — update technical & user-friendly docs together!"
             );
+        }
+    }
+
+    #[test]
+    fn market_sort_popover_and_combo_ranking_end_to_end() {
+        let mut state = DashboardState::new(
+            WidgetsConfig::default(),
+            vec!["Conquerors of Wraeclast".into()],
+            None,
+        );
+        state.interactive = true;
+        state.tab = DashboardTab::ItemSearch;
+        state.search_subtab = SearchSubTab::Results;
+        state.market_query.category = MarketCategory::Belt;
+        state.market_query.custom_stats = vec![
+            MarketStatEntry {
+                trade_stat_id: "pseudo.pseudo_total_strength".into(),
+                group: "PSEUDO".into(),
+                label: "+# total to Strength".into(),
+                min_value: Some(25.0),
+                max_value: None,
+                enabled: true,
+            },
+            MarketStatEntry {
+                trade_stat_id: "pseudo.pseudo_total_fire_resistance".into(),
+                group: "PSEUDO".into(),
+                label: "+#% total to Fire Resistance".into(),
+                min_value: Some(25.0),
+                max_value: None,
+                enabled: true,
+            },
+        ];
+        for (raw_key, stat_id) in [
+            ("pseudo:+# total to strength", "pseudo.pseudo_total_strength"),
+            ("pseudo:+#% total to fire resistance", "pseudo.pseudo_total_fire_resistance"),
+            ("pseudo:+#% total to cold resistance", "pseudo.pseudo_total_cold_resistance"),
+            ("pseudo:+#% total to lightning resistance", "pseudo.pseudo_total_lightning_resistance"),
+            ("pseudo:+#% total elemental resistance", "pseudo.pseudo_total_elemental_resistance"),
+            ("pseudo:+# total maximum life", "pseudo.pseudo_total_life"),
+            ("pseudo:+# to all attributes", "pseudo.pseudo_total_all_attributes"),
+            ("explicit:+# to strength", "explicit.stat_4080418644"),
+            ("explicit:+#% to fire resistance", "explicit.stat_3372524247"),
+        ] {
+            state.stat_index.insert(raw_key.into(), stat_id.into());
+        }
+
+        let make_belt = |id: &str, name: &str, price_ex: f64, seller: &str, ago: &str, str_v: f64, fire_v: f64, life_v: f64, buyout: bool| {
+            let mut sv = HashMap::new();
+            sv.insert("pseudo.pseudo_total_strength".to_string(), str_v);
+            sv.insert("explicit.stat_4080418644".to_string(), str_v);
+            sv.insert("pseudo.pseudo_total_fire_resistance".to_string(), fire_v);
+            sv.insert("explicit.stat_3372524247".to_string(), fire_v);
+            sv.insert("pseudo.pseudo_total_life".to_string(), life_v + str_v * 2.0);
+            TradeListing {
+                id: id.into(),
+                price_amount: price_ex,
+                price_currency: "ex".into(),
+                price_div: price_ex / 300.0,
+                seller_ign: seller.into(),
+                seller_account: format!("{seller}#2042"),
+                indexed_ago: ago.into(),
+                indexed_epoch_s: None,
+                online: true,
+                afk: false,
+                instant_buyout: buyout,
+                gold_fee: buyout.then_some(8400),
+                item_name: name.into(),
+                base_type: "Linen Belt".into(),
+                rarity: "Rare".into(),
+                item_level: 78,
+                req_level: Some(62),
+                quality: Some(20),
+                sockets: None,
+                corrupted: false,
+                fractured: str_v >= 45.0,
+                identified: true,
+                dps: None,
+                pdps: None,
+                edps: None,
+                armour: None,
+                evasion: None,
+                energy_shield: None,
+                properties: vec![crate::trade::ListingProperty {
+                    label: "Belts".into(),
+                    value: String::new(),
+                    value_kind: 0,
+                }],
+                enchant_mods: Vec::new(),
+                rune_mods: Vec::new(),
+                implicit_mods: vec![crate::trade::ListingMod {
+                    text: "Charm Slots: 2".into(),
+                    tier: None,
+                    stat_id: None,
+                }],
+                fractured_mods: Vec::new(),
+                explicit_mods: vec![
+                    crate::trade::ListingMod {
+                        text: format!("+{life_v:.0} to maximum Life"),
+                        tier: Some("P1".into()),
+                        stat_id: Some("explicit.stat_3299347043".into()),
+                    },
+                    crate::trade::ListingMod {
+                        text: format!("+{str_v:.0} to Strength"),
+                        tier: Some("S1".into()),
+                        stat_id: Some("explicit.stat_4080418644".into()),
+                    },
+                    crate::trade::ListingMod {
+                        text: format!("+{fire_v:.0}% to Fire Resistance"),
+                        tier: Some("S1".into()),
+                        stat_id: Some("explicit.stat_3372524247".into()),
+                    },
+                ],
+                stat_values: sv,
+                whisper: Some(format!("@{seller} Hi, buy {name}")),
+                hideout_token: buyout.then(|| format!("tok_{id}")),
+                icon_url: None,
+            }
+        };
+
+        let mut listings = vec![
+            make_belt("b1", "Goliath Tether", 120.0, "IronForge", "4m", 31.0, 34.0, 92.0, true),
+            make_belt("b2", "Pyre Buckle", 85.0, "EmberKeep", "12m", 52.0, 46.0, 108.0, true),
+            make_belt("b3", "Titan Clasp", 40.0, "AtlasVault", "1h", 44.0, 41.0, 86.0, false),
+            make_belt("b4", "Cinder Strap", 55.0, "WraeclastCo", "9m", 38.0, 44.0, 98.0, true),
+        ];
+
+        // 1) Sort Popover open (idle with active search stats + Quick Combos)
+        state.market_result = Some(TradeSearchResult {
+            league: "Conquerors of Wraeclast".into(),
+            total_matches: 64,
+            query_id: "q_combo".into(),
+            trade_url: "https://www.pathofexile.com/trade2".into(),
+            listings: listings.clone(),
+            all_result_ids: (0..24).map(|i| format!("id_{i}")).collect(),
+            fetched_count: 4,
+            estimate: None,
+            cached: false,
+            elapsed_ms: 118,
+            status_note: None,
+        });
+        state.market_selected_idx = Some(0);
+        state.market_sort_popover_open = true;
+
+        let (dark_pop, _) = render_interactive_dashboard(&state, 0.95).unwrap();
+        state.widgets.dark_mode = false;
+        let (light_pop, _) = render_interactive_dashboard(&state, 0.95).unwrap();
+        state.widgets.dark_mode = true;
+
+        // 2b) Sort Popover open with live inline search query ("fire") showing BOTH checked & unchecked vector checkboxes!
+        state.market_sort_combo_draft = vec![
+            SortStatWeight::new("pseudo.pseudo_total_strength", "+# total to Strength", 1.0),
+            SortStatWeight::new(
+                "pseudo.pseudo_total_fire_resistance",
+                "+#% total to Fire Resistance",
+                2.0,
+            ),
+        ];
+        state.market_sort_stat_query = "fire".into();
+        state.text_focus = TextFocus::MarketSortStatSearch;
+        let (dark_search, search_hbs) = render_interactive_dashboard(&state, 0.95).unwrap();
+        assert!(search_hbs.iter().any(|h| matches!(
+            h.action,
+            UiAction::ToggleComboDraftStat { ref id, .. }
+                if id == "pseudo.pseudo_total_fire_resistance"
+        )));
+        state.market_sort_stat_query.clear();
+        state.text_focus = TextFocus::None;
+
+        // 2) Sort Popover open with Strength + Fire Resistance combo builder active (draft)
+        let (dark_draft, draft_hbs) = render_interactive_dashboard(&state, 0.95).unwrap();
+        let draft_rect_760 = draft_hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::NoopModalBody))
+            .expect("popover body missing at 760x560");
+        assert!(
+            draft_rect_760.y >= 150.0 && draft_rect_760.y + draft_rect_760.h <= 560.0 - 24.0,
+            "760x560 combo draft popover must clear Sort toolbar & bottom footer: {draft_rect_760:?}"
+        );
+        state.widgets.dark_mode = false;
+        let (light_draft, _) = render_interactive_dashboard(&state, 0.95).unwrap();
+        state.widgets.dark_mode = true;
+
+        // 680x520 minimum viewport containment & footer clearance proof
+        let mut min_surf = ImageSurface::create(Format::ARgb32, 680, 520).unwrap();
+        let min_hbs = render_interactive_dashboard_into(&mut min_surf, &state, 0.95).unwrap();
+        let pop_rect = min_hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::NoopModalBody))
+            .expect("popover body missing at 680x520");
+        assert!(pop_rect.x >= 8.0 && pop_rect.y >= 150.0);
+        assert!(pop_rect.x + pop_rect.w <= 672.5 && pop_rect.y + pop_rect.h <= 520.0 - 24.0);
+
+        // 3) Multi-stat combo applied: Strength (1x) + Fire Resistance (2x) weighted combo + Best Value badge check!
+        let weighted_2x_sort = MarketSort::WeightedCombo {
+            entries: vec![
+                SortStatWeight::new("pseudo.pseudo_total_strength", "+# total to Strength", 1.0),
+                SortStatWeight::new(
+                    "pseudo.pseudo_total_fire_resistance",
+                    "+#% total to Fire Resistance",
+                    2.0,
+                ),
+            ],
+        };
+        let w2_badge = listings[1]
+            .sort_badge(&weighted_2x_sort, &state.market_query.custom_stats)
+            .expect("weighted 2x badge missing");
+        assert_eq!(w2_badge.headline, "Score 144");
+        assert_eq!(w2_badge.compact_row_text().as_deref(), Some("Score 144 (52+46×2)"));
+        assert_eq!(
+            w2_badge.inspector_detail_text().as_deref(),
+            Some("·  Str 52  ·  Fire Res 46×2")
+        );
+        let val_sort = MarketSort::ComboValueDesc {
+            entries: weighted_2x_sort.combo_entries().to_vec(),
+        };
+        let val_badge = listings[1]
+            .sort_badge(&val_sort, &state.market_query.custom_stats)
+            .expect("value badge missing");
+        assert!(
+            val_badge
+                .compact_row_text()
+                .as_deref()
+                .is_some_and(|s| s.contains("(52/46×2)")),
+            "Value compact badge must use `/` separator and show boosted weight: {:?}",
+            val_badge.compact_row_text()
+        );
+
+        let combo_sort = MarketSort::WeightedCombo {
+            entries: vec![
+                SortStatWeight::new("pseudo.pseudo_total_strength", "+# total to Strength", 1.0),
+                SortStatWeight::new(
+                    "pseudo.pseudo_total_fire_resistance",
+                    "+#% total to Fire Resistance",
+                    1.0,
+                ),
+            ],
+        };
+        sort_market_listings_locally(&mut listings, &combo_sort, &state.market_query.custom_stats);
+        assert_eq!(listings[0].id, "b2", "Pyre Buckle (52+46=98) must rank #1");
+        assert_eq!(listings[1].id, "b3", "Titan Clasp (44+41=85) must rank #2");
+        assert_eq!(listings[2].id, "b4", "Cinder Strap (38+44=82) must rank #3");
+        assert_eq!(listings[3].id, "b1", "Goliath Tether (31+34=65) must rank #4");
+
+        let top_badge = listings[0]
+            .sort_badge(&combo_sort, &state.market_query.custom_stats)
+            .expect("combo badge must exist on ranked row");
+        assert_eq!(top_badge.headline, "Score 98");
+        assert!(top_badge.inline_row_text().contains("Str 52"));
+        assert!(top_badge.inline_row_text().contains("Fire 46"));
+
+        state.market_sort_popover_open = false;
+        state.market_query.sort = combo_sort;
+        state.market_result.as_mut().unwrap().listings = listings;
+        state.market_selected_idx = Some(0);
+
+        let (dark_active, active_hbs) = render_interactive_dashboard(&state, 0.95).unwrap();
+        assert!(active_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleMarketSortPopover)));
+        assert!(active_hbs.iter().any(|h| matches!(h.action, UiAction::TravelToHideout(_))));
+        state.widgets.dark_mode = false;
+        let (light_active, _) = render_interactive_dashboard(&state, 0.95).unwrap();
+        state.widgets.dark_mode = true;
+
+        if let Ok(d) = std::env::var("EXALTED_UI_DASH_PREVIEW_DIR") {
+            let _ = std::fs::create_dir_all(&d);
+            dark_pop
+                .write_to_png(&mut File::create(format!("{d}/dark_market_sort_popover.png")).unwrap())
+                .unwrap();
+            light_pop
+                .write_to_png(&mut File::create(format!("{d}/light_market_sort_popover.png")).unwrap())
+                .unwrap();
+            dark_draft
+                .write_to_png(&mut File::create(format!("{d}/dark_market_sort_popover_combo_draft.png")).unwrap())
+                .unwrap();
+            dark_search
+                .write_to_png(&mut File::create(format!("{d}/dark_market_sort_popover_searching.png")).unwrap())
+                .unwrap();
+            light_draft
+                .write_to_png(&mut File::create(format!("{d}/light_market_sort_popover_combo_draft.png")).unwrap())
+                .unwrap();
+            dark_active
+                .write_to_png(&mut File::create(format!("{d}/dark_market_sort_combo_active.png")).unwrap())
+                .unwrap();
+            light_active
+                .write_to_png(&mut File::create(format!("{d}/light_market_sort_combo_active.png")).unwrap())
+                .unwrap();
+            min_surf
+                .write_to_png(&mut File::create(format!("{d}/dark_market_sort_popover_680x520.png")).unwrap())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn trade_status_popover_price_check_and_market_end_to_end() {
+        let mut state = DashboardState::new(
+            WidgetsConfig::default(),
+            vec!["Conquerors of Wraeclast".into()],
+            None,
+        );
+        state.interactive = true;
+
+        // Build realistic Price Check item + listings (including an offline Merchant's Tab Instant Buyout!)
+        let raw_item = "Item Class: Body Armours\nRarity: Unique\nPragmatism\nExplorer Armour\n--------\nEvasion Rating: 168\nEnergy Shield: 64\n--------\nItem Level: 74\n--------\n+22% to all Elemental Resistances\n+18 to Spirit\n";
+        let parsed_item = crate::parser::parse_poe2_item(raw_item, None);
+        let mut pc = PriceCheckState::build(
+            raw_item.to_string(),
+            parsed_item,
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &HashMap::new(),
+        );
+        let make_listing = |id: &str, name: &str, base: &str, rarity: &str, price_ex: f64, seller: &str, ago: &str, online: bool, buyout: bool| {
+            TradeListing {
+                id: id.into(),
+                price_amount: price_ex,
+                price_currency: "ex".into(),
+                price_div: price_ex / 300.0,
+                seller_ign: seller.into(),
+                seller_account: format!("{seller}#2042"),
+                indexed_ago: ago.into(),
+                indexed_epoch_s: None,
+                online,
+                afk: false,
+                instant_buyout: buyout,
+                gold_fee: buyout.then_some(4200),
+                item_name: name.into(),
+                base_type: base.into(),
+                rarity: rarity.into(),
+                item_level: 74,
+                req_level: Some(54),
+                quality: Some(20),
+                sockets: Some(2),
+                corrupted: false,
+                fractured: false,
+                identified: true,
+                dps: None,
+                pdps: None,
+                edps: None,
+                armour: None,
+                evasion: Some(168),
+                energy_shield: Some(64),
+                properties: vec![crate::trade::ListingProperty {
+                    label: "Body Armours".into(),
+                    value: String::new(),
+                    value_kind: 0,
+                }],
+                enchant_mods: Vec::new(),
+                rune_mods: Vec::new(),
+                implicit_mods: Vec::new(),
+                fractured_mods: Vec::new(),
+                explicit_mods: vec![
+                    crate::trade::ListingMod {
+                        text: "+22% to all Elemental Resistances".into(),
+                        tier: None,
+                        stat_id: None,
+                    },
+                    crate::trade::ListingMod {
+                        text: "+18 to Spirit".into(),
+                        tier: None,
+                        stat_id: None,
+                    },
+                ],
+                stat_values: HashMap::new(),
+                whisper: Some(format!("@{seller} Hi, buy {name}")),
+                hideout_token: buyout.then(|| format!("tok_{id}")),
+                icon_url: None,
+            }
+        };
+
+        let pc_listings = vec![
+            // Offline Merchant's Tab buyout must NEVER be hidden!
+            make_listing("pc_1", "Pragmatism", "Explorer Armour", "Unique", 35.0, "OfflineMerchant", "2m", false, true),
+            make_listing("pc_2", "Pragmatism", "Explorer Armour", "Unique", 40.0, "VaultKeeper", "7m", true, true),
+            make_listing("pc_3", "Pragmatism", "Explorer Armour", "Unique", 45.0, "WraeclastLive", "15m", true, false),
+        ];
+        let pc_est = crate::trade::compute_price_estimate(&pc_listings, "exalted", 300.0, 25.0);
+        pc.trade_result = Some(TradeSearchResult {
+            league: "Conquerors of Wraeclast".into(),
+            total_matches: 48,
+            query_id: "q_pc_status".into(),
+            trade_url: "https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/q_pc_status".into(),
+            listings: pc_listings.clone(),
+            all_result_ids: (0..24).map(|i| format!("pc_{i}")).collect(),
+            fetched_count: 3,
+            estimate: pc_est,
+            cached: false,
+            elapsed_ms: 94,
+            status_note: None,
+        });
+        state.price_check = Some(pc);
+
+        let measure_surf = ImageSurface::create(Format::ARgb32, 32, 32).unwrap();
+        let measure_cr = CairoCtx::new(&measure_surf).unwrap();
+
+        let assert_no_overlap = |a: &HitBox, b: &HitBox, ctx: &str| {
+            let x_sep = a.x + a.w <= b.x + 0.5 || b.x + b.w <= a.x + 0.5;
+            let y_sep = a.y + a.h <= b.y + 0.5 || b.y + b.h <= a.y + 0.5;
+            assert!(x_sep || y_sep, "Overlapping hitboxes ({ctx}): a={a:?}, b={b:?}");
+        };
+
+        // 1) Price Check Results: verify all 5 modes fit with zero ellipsis & zero overlap at 760x560 and 680x520
+        state.tab = DashboardTab::PriceCheck;
+        for &(win_w, win_h) in &[(760i32, 560i32), (680i32, 520i32)] {
+            for mode in MarketStatusFilter::ALL {
+                state.price_check.as_mut().unwrap().status = mode;
+                state.status_popover = None;
+                let mut surf = ImageSurface::create(Format::ARgb32, win_w, win_h).unwrap();
+                let hbs = render_interactive_dashboard_into(&mut surf, &state, 0.95).unwrap();
+
+                let triggers: Vec<&HitBox> = hbs
+                    .iter()
+                    .filter(|h| {
+                        matches!(
+                            h.action,
+                            UiAction::ToggleStatusPopover(StatusPopoverTarget::PriceCheck)
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    triggers.len(),
+                    1,
+                    "Price Check must expose exactly ONE status trigger at {win_w}x{win_h}"
+                );
+                let trigger = triggers[0];
+                let open_btn = hbs
+                    .iter()
+                    .find(|h| matches!(h.action, UiAction::OpenTradeUrl(_)))
+                    .expect("Open Trade button missing");
+                assert_no_overlap(trigger, open_btn, &format!("PC {win_w}x{win_h} {mode:?}"));
+                assert!(
+                    trigger.x + trigger.w <= open_btn.x,
+                    "Status trigger must sit to the left of Open Trade at {win_w}x{win_h}"
+                );
+                let expected_lbl = if win_w < 720 {
+                    mode.compact_button_label()
+                } else {
+                    mode.button_label()
+                };
+                let text_w = measure_single_line_width(&measure_cr, expected_lbl, "Cantarell Bold 8.5");
+                assert!(
+                    trigger.w - 10.0 >= text_w,
+                    "Price Check status label '{expected_lbl}' ({text_w}px) clipped inside {}px at {win_w}x{win_h}",
+                    trigger.w - 10.0
+                );
+                // Verify offline Instant Buyout listing #0 is rendered and inspectable (never wrongly filtered out!)
+                assert!(
+                    hbs.iter().any(|h| matches!(h.action, UiAction::InspectPriceListing(Some(0)))),
+                    "Offline Instant Buyout listing #0 must remain visible in Price Check"
+                );
+            }
+        }
+
+        // Also verify Price Check trigger remains visible even before trade_result loads!
+        {
+            let saved_res = state.price_check.as_mut().unwrap().trade_result.take();
+            let (_, loading_hbs) = render_interactive_dashboard(&state, 0.95).unwrap();
+            assert!(
+                loading_hbs.iter().any(|h| matches!(
+                    h.action,
+                    UiAction::ToggleStatusPopover(StatusPopoverTarget::PriceCheck)
+                )),
+                "Price Check status trigger must stay visible even while trade_result is None"
+            );
+            state.price_check.as_mut().unwrap().trade_result = saved_res;
+        }
+
+        // 2) Price Check Status Popover open (760x560 Dark/Light & 680x520 Dark/Light)
+        state.price_check.as_mut().unwrap().status = MarketStatusFilter::Available;
+        state.status_popover = Some(StatusPopoverTarget::PriceCheck);
+        let mut dark_pc_760 = ImageSurface::create(Format::ARgb32, 760, 560).unwrap();
+        let mut light_pc_760 = ImageSurface::create(Format::ARgb32, 760, 560).unwrap();
+        let mut dark_pc_680 = ImageSurface::create(Format::ARgb32, 680, 520).unwrap();
+        for &(win_w, win_h, dark) in &[
+            (760i32, 560i32, true),
+            (760, 560, false),
+            (680, 520, true),
+            (680, 520, false),
+        ] {
+            state.widgets.dark_mode = dark;
+            let mut surf = ImageSurface::create(Format::ARgb32, win_w, win_h).unwrap();
+            let hbs = render_interactive_dashboard_into(&mut surf, &state, 0.95).unwrap();
+            assert!(hbs.iter().any(|h| matches!(h.action, UiAction::CloseStatusPopover)));
+            let body = hbs
+                .iter()
+                .find(|h| matches!(h.action, UiAction::NoopModalBody))
+                .expect("Status popover body shield missing");
+            assert!(
+                body.x >= 8.0
+                    && body.x + body.w <= win_w as f64 - 8.0 + 0.5
+                    && body.y >= 8.0
+                    && body.y + body.h <= win_h as f64 - 28.0 + 0.5,
+                "Price Check status popover out of bounds at {win_w}x{win_h} dark={dark}: {body:?}"
+            );
+            let options: Vec<MarketStatusFilter> = hbs
+                .iter()
+                .filter_map(|h| match h.action {
+                    UiAction::SetTradeStatus {
+                        target: StatusPopoverTarget::PriceCheck,
+                        status,
+                    } => Some(status),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(options, MarketStatusFilter::ALL.to_vec());
+            if win_w == 760 && dark {
+                dark_pc_760 = surf;
+            } else if win_w == 760 && !dark {
+                light_pc_760 = surf;
+            } else if win_w == 680 && dark {
+                dark_pc_680 = surf;
+            }
+        }
+        state.widgets.dark_mode = true;
+        state.status_popover = None;
+
+        // 3) Market Results, Market Search Home, and Advanced Filters
+        state.tab = DashboardTab::ItemSearch;
+        state.search_query = "Pragmatism".into();
+        state.market_query.name_query = "Pragmatism".into();
+        state.market_result = Some(TradeSearchResult {
+            league: "Conquerors of Wraeclast".into(),
+            total_matches: 64,
+            query_id: "q_mkt_status".into(),
+            trade_url: "https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/q_mkt_status".into(),
+            listings: pc_listings.clone(),
+            all_result_ids: (0..24).map(|i| format!("pc_{i}")).collect(),
+            fetched_count: 3,
+            estimate: None,
+            cached: false,
+            elapsed_ms: 112,
+            status_note: None,
+        });
+        state.market_selected_idx = Some(0);
+
+        // Market Results toolbar: verify all 5 modes fit with zero ellipsis & zero overlap at 760x560 and 680x520
+        state.search_subtab = SearchSubTab::Results;
+        for &(win_w, win_h) in &[(760i32, 560i32), (680i32, 520i32)] {
+            for mode in MarketStatusFilter::ALL {
+                state.market_query.status = mode;
+                state.status_popover = None;
+                let mut surf = ImageSurface::create(Format::ARgb32, win_w, win_h).unwrap();
+                let hbs = render_interactive_dashboard_into(&mut surf, &state, 0.95).unwrap();
+                let edit_btn = hbs
+                    .iter()
+                    .find(|h| matches!(h.action, UiAction::SetSearchSubTab(SearchSubTab::Filters)))
+                    .expect("Edit Filters missing");
+                let status_btn = hbs
+                    .iter()
+                    .find(|h| {
+                        matches!(
+                            h.action,
+                            UiAction::ToggleStatusPopover(StatusPopoverTarget::Market)
+                        )
+                    })
+                    .expect("Market Results status trigger missing");
+                let sort_btn = hbs
+                    .iter()
+                    .find(|h| matches!(h.action, UiAction::ToggleMarketSortPopover))
+                    .expect("Market Results Sort trigger missing");
+                let load_btn = hbs
+                    .iter()
+                    .find(|h| matches!(h.action, UiAction::LoadMoreMarket))
+                    .expect("Market Results Load +10 missing");
+                assert_no_overlap(edit_btn, status_btn, "Edit vs Status");
+                assert_no_overlap(status_btn, sort_btn, "Status vs Sort");
+                assert_no_overlap(sort_btn, load_btn, "Sort vs Load");
+                assert!(
+                    status_btn.x + status_btn.w <= sort_btn.x
+                        && sort_btn.x + sort_btn.w <= load_btn.x,
+                    "Toolbar buttons must stay strictly ordered left-to-right at {win_w}x{win_h}"
+                );
+                let expected_lbl = if (win_w as f64 - 28.0) < 720.0 {
+                    mode.compact_button_label()
+                } else {
+                    mode.button_label()
+                };
+                let text_w = measure_single_line_width(&measure_cr, expected_lbl, "Cantarell Bold 8.5");
+                assert!(
+                    status_btn.w - 10.0 >= text_w,
+                    "Market Results status label '{expected_lbl}' ({text_w}px) clipped inside {}px at {win_w}x{win_h}",
+                    status_btn.w - 10.0
+                );
+                assert!(
+                    hbs.iter().any(|h| matches!(h.action, UiAction::SelectMarketListing(0))),
+                    "Offline Instant Buyout listing #0 must remain visible in Market Results"
+                );
+            }
+        }
+
+        // Market Results Status Popover open at 760x560 (Dark & Light) and 680x520 (Dark & Light)
+        state.market_query.status = MarketStatusFilter::InstantBuyout;
+        state.status_popover = Some(StatusPopoverTarget::Market);
+        let mut dark_mkt_760 = ImageSurface::create(Format::ARgb32, 760, 560).unwrap();
+        let mut light_mkt_760 = ImageSurface::create(Format::ARgb32, 760, 560).unwrap();
+        let mut dark_mkt_680 = ImageSurface::create(Format::ARgb32, 680, 520).unwrap();
+        for &(win_w, win_h, dark) in &[
+            (760i32, 560i32, true),
+            (760, 560, false),
+            (680, 520, true),
+            (680, 520, false),
+        ] {
+            state.widgets.dark_mode = dark;
+            let mut surf = ImageSurface::create(Format::ARgb32, win_w, win_h).unwrap();
+            let hbs = render_interactive_dashboard_into(&mut surf, &state, 0.95).unwrap();
+            assert!(hbs.iter().any(|h| matches!(h.action, UiAction::CloseStatusPopover)));
+            let body = hbs
+                .iter()
+                .find(|h| matches!(h.action, UiAction::NoopModalBody))
+                .expect("Market status popover body shield missing");
+            assert!(
+                body.x >= 8.0
+                    && body.x + body.w <= win_w as f64 - 8.0 + 0.5
+                    && body.y >= 8.0
+                    && body.y + body.h <= win_h as f64 - 28.0 + 0.5,
+                "Market Results status popover out of bounds at {win_w}x{win_h} dark={dark}: {body:?}"
+            );
+            let options: Vec<MarketStatusFilter> = hbs
+                .iter()
+                .filter_map(|h| match h.action {
+                    UiAction::SetTradeStatus {
+                        target: StatusPopoverTarget::Market,
+                        status,
+                    } => Some(status),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(options, MarketStatusFilter::ALL.to_vec());
+            if win_w == 760 && dark {
+                dark_mkt_760 = surf;
+            } else if win_w == 760 && !dark {
+                light_mkt_760 = surf;
+            } else if win_w == 680 && dark {
+                dark_mkt_680 = surf;
+            }
+        }
+        state.widgets.dark_mode = true;
+
+        // Market Search Home & Advanced Filters both wire to ToggleStatusPopover(Market) & clamp cleanly!
+        state.search_subtab = SearchSubTab::Filters;
+        state.market_advanced_open = false;
+        state.market_query.status = MarketStatusFilter::OnlineLeague;
+        state.status_popover = Some(StatusPopoverTarget::Market);
+        let (home_pop_surf, home_hbs) = render_interactive_dashboard(&state, 0.95).unwrap();
+        assert!(home_hbs.iter().any(|h| matches!(
+            h.action,
+            UiAction::ToggleStatusPopover(StatusPopoverTarget::Market)
+        )));
+        let home_body = home_hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::NoopModalBody))
+            .expect("Home status popover body missing");
+        assert!(home_body.x >= 8.0 && home_body.y >= 8.0 && home_body.y + home_body.h <= 560.0 - 28.0 + 0.5);
+
+        state.market_advanced_open = true;
+        let (adv_pop_surf, adv_hbs) = render_interactive_dashboard(&state, 0.95).unwrap();
+        assert!(adv_hbs.iter().any(|h| matches!(
+            h.action,
+            UiAction::ToggleStatusPopover(StatusPopoverTarget::Market)
+        )));
+        let adv_body = adv_hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::NoopModalBody))
+            .expect("Advanced Filters status popover body missing");
+        assert!(adv_body.x >= 8.0 && adv_body.y >= 8.0 && adv_body.y + adv_body.h <= 560.0 - 28.0 + 0.5);
+
+        // Verify exact trigger button tone mapping across all 5 modes (closed vs open)
+        assert_eq!(trade_status_button_tone(MarketStatusFilter::Available, false), ButtonTone::Neutral);
+        assert_eq!(trade_status_button_tone(MarketStatusFilter::Any, false), ButtonTone::Neutral);
+        assert_eq!(trade_status_button_tone(MarketStatusFilter::InstantBuyout, false), ButtonTone::AccentSoft);
+        assert_eq!(trade_status_button_tone(MarketStatusFilter::OnlineLeague, false), ButtonTone::GoodSoft);
+        assert_eq!(trade_status_button_tone(MarketStatusFilter::Online, false), ButtonTone::GoodSoft);
+        for mode in MarketStatusFilter::ALL {
+            assert_eq!(trade_status_button_tone(mode, true), ButtonTone::AccentSoft);
+        }
+
+        // Verify zero ellipsis on every official label & helper description inside the popover
+        if let Some(body) = home_hbs.iter().find(|h| matches!(h.action, UiAction::NoopModalBody)) {
+            let text_max_w = (body.w - 24.0 - 8.0 - 38.0).max(120.0);
+            for opt in MarketStatusFilter::ALL {
+                let lw = measure_single_line_width(&measure_cr, opt.official_label(), "Cantarell Bold 8.4");
+                let dw = measure_single_line_width(&measure_cr, opt.description(), "Cantarell 7.5");
+                assert!(lw <= text_max_w, "Popover label '{}' ({lw}px) exceeds {text_max_w}px", opt.official_label());
+                assert!(dw <= text_max_w, "Popover description '{}' ({dw}px) exceeds {text_max_w}px", opt.description());
+            }
+        }
+
+        if let Ok(d) = std::env::var("EXALTED_UI_STATUS_PREVIEW_DIR") {
+            let _ = std::fs::create_dir_all(&d);
+            dark_mkt_760
+                .write_to_png(&mut File::create(format!("{d}/dark_market_status_popover_760x560.png")).unwrap())
+                .unwrap();
+            light_mkt_760
+                .write_to_png(&mut File::create(format!("{d}/light_market_status_popover_760x560.png")).unwrap())
+                .unwrap();
+            dark_pc_760
+                .write_to_png(&mut File::create(format!("{d}/dark_price_status_popover_760x560.png")).unwrap())
+                .unwrap();
+            dark_pc_680
+                .write_to_png(&mut File::create(format!("{d}/dark_price_status_popover_680x520.png")).unwrap())
+                .unwrap();
+            dark_mkt_680
+                .write_to_png(&mut File::create(format!("{d}/dark_market_status_popover_680x520.png")).unwrap())
+                .unwrap();
+            light_pc_760
+                .write_to_png(&mut File::create(format!("{d}/light_price_status_popover_760x560.png")).unwrap())
+                .unwrap();
+            home_pop_surf
+                .write_to_png(&mut File::create(format!("{d}/dark_market_home_status_popover_760x560.png")).unwrap())
+                .unwrap();
+            adv_pop_surf
+                .write_to_png(&mut File::create(format!("{d}/dark_market_adv_status_popover_760x560.png")).unwrap())
+                .unwrap();
         }
     }
 }

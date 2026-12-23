@@ -14,6 +14,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// CanaryBuilds website & Exalted-UI public GitHub URLs.
 pub const CANARYBUILDS_ORG_URL: &str = "https://canarybuilds.com";
+pub const EXALTED_UI_WEBSITE_URL: &str = "https://canarybuilds.github.io/Exalted-UI/";
 pub const GITHUB_REPO_URL: &str = "https://github.com/canarybuilds/Exalted-UI";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/canarybuilds/Exalted-UI/releases";
 pub const GITHUB_LATEST_RELEASE_API: &str =

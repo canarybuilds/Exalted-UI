@@ -17,7 +17,7 @@
       <a class="brand" href="index.html">
         <img src="icon.png" alt="Exalted-UI icon" width="24" height="24" />
         <span class="brand-name">Exalted-UI</span>
-        <span class="brand-ver">0.0.13</span>
+        <span class="brand-ver">0.0.14</span>
       </a>
       <nav class="nav" aria-label="Primary">
         <a class="hide-sm" href="#screenshots">Preview</a>
@@ -53,12 +53,12 @@
           Price checks, browser-free live market search, item drop sources, dungeon run tracking, customizable top bar, and orange trade-only chat windows for Linux and Windows. Reads only clipboard text, Client.txt, and public game APIs — no Electron, no memory reading.
         </p>
         <div class="actions">
-          <a class="btn btn-primary" href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">Download v0.0.13</a>
+          <a class="btn btn-primary" href="https://github.com/canarybuilds/Exalted-UI/releases" target="_blank" rel="noopener">Download v0.0.14</a>
           <a class="btn btn-secondary" href="tutorial.html">Read tutorial</a>
           <a class="btn btn-secondary" href="changelog.html">What's new</a>
         </div>
         <p class="hero-whats-new">
-          Latest: <strong>v0.0.13</strong> — Reliable Windows auto-updates, exact Unique roll &amp; Charm Slot filters, one-click Divine currency filters, and overflow-proof compact Top Bar · <a class="text-link" href="changelog.html">See user changelog</a>
+          Latest: <strong>v0.0.14</strong> — Official 5-mode PoE2 Trade Status menu, Smart Market sorting &amp; weighted stat combos with live score badges, and one-click Instant Buyout Hideout travel · <a class="text-link" href="changelog.html">See user changelog</a>
         </p>
       </div>
 
@@ -92,7 +92,7 @@
           <div class="tabbar" role="tablist" aria-label="Overlay screens">
             <button class="tab active" type="button" role="tab" aria-selected="true" data-key="1" data-file="price-check.png" data-alt="Exalted-UI Price Check overlay showing outlier-trimmed price estimate, 7-day trend graph, stat filters, live listings, and Shop Market handoff button" data-cap="Outlier-trimmed price estimates, 7-day trend graph, Buyout + Online listings, stat filters, Rune simulator, and one-click Shop Market handoff"><kbd>1</kbd><span>Price check</span></button>
             <button class="tab" type="button" role="tab" aria-selected="false" data-key="2" data-file="market-home.png" data-alt="Exalted-UI Market search screen with centered search bar, core options, and one-click Advanced Filters toggle" data-cap="Minimal search-first Market home with core filters up front and 4,053+ modifiers tucked into Advanced Filters"><kbd>2</kbd><span>Market search</span></button>
-            <button class="tab" type="button" role="tab" aria-selected="false" data-key="3" data-file="market-search.png" data-alt="Exalted-UI Market results showing live listings, item art next to stats, equipped gear comparison, and direct whisper buttons" data-cap="Live Trade2 results with Buyout + Online coverage, equipped gear comparison, skeleton loaders, and one-click in-game whisper"><kbd>3</kbd><span>Market results</span></button>
+            <button class="tab" type="button" role="tab" aria-selected="false" data-key="3" data-file="market-search.png" data-alt="Exalted-UI Market results showing live listings, smart Sort and stat-combo ranking, item art next to stats, equipped gear comparison, and direct Hideout or whisper buttons" data-cap="Live Trade2 results with smart Sort &amp; weighted stat combos, live score badges, equipped gear diff, and one-click Hideout travel or whisper"><kbd>3</kbd><span>Market results</span></button>
             <button class="tab" type="button" role="tab" aria-selected="false" data-key="4" data-file="info-database.png" data-alt="Exalted-UI Info Database search engine showing large left-side armour artwork, base defences, Granted Skills box, highlighted matching stat, Where to Find box, and dedicated History tab" data-cap="One-keyword PoE2 search engine with big item artwork, granted skills on armours and weapons, search history, and Shop Market handoff"><kbd>4</kbd><span>Info DB</span></button>
             <button class="tab" type="button" role="tab" aria-selected="false" data-key="5" data-file="runs-live.png" data-alt="Exalted-UI Live Runs monitor showing active dungeon timer, XP efficiency, Waystone mods, and loot log" data-cap="Automatic dungeon timer that pauses in town or hideout and tracks XP efficiency, Waystones, and drops"><kbd>5</kbd><span>Live runs</span></button>
             <button class="tab" type="button" role="tab" aria-selected="false" data-key="6" data-file="runs-rankings.png" data-alt="Exalted-UI Run Rankings leaderboard comparing farming value per hour, clear time, and XP across zones" data-cap="Farming rankings comparing zones by value per hour, clear time, and XP per hour"><kbd>6</kbd><span>Rankings</span></button>
@@ -124,11 +124,11 @@
       <div class="ledger">
         <article class="ledger-item">
           <h3>Price check, simulator &amp; Shop Market handoff</h3>
-          <p>Calculates outlier-trimmed median prices across Instant Buyout and online listings, plots 7-day trends, exposes 4,053+ searchable stat filters, simulates Q20% and Runes/Soul Cores, jumps straight to Market with your active filters via Shop Market →, and paces Trade rate limits automatically.</p>
+          <p>Calculates outlier-trimmed median prices with Path of Exile 2's full 5-mode Trade Status menu (Instant Buyout and In Person, Instant Buyout, Online in League, Online, or Any), plots 7-day trends, exposes 4,053+ searchable stat filters, simulates Q20% and Runes/Soul Cores, jumps straight to Market with your active filters via Shop Market →, and paces Trade rate limits automatically.</p>
         </article>
         <article class="ledger-item">
           <h3>Minimal browser-free live market</h3>
-          <p>Starts with a focused search bar and four basic options, with all equipment stats and 4,053+ Trade2 modifiers tucked behind Advanced Filters. Inspect listings, compare against equipped gear, manage History &amp; Saved Searches, and whisper sellers in one click.</p>
+          <p>Starts with a focused search bar and four basic options—including the synced 5-mode Trade Status selector—with all equipment stats and 4,053+ Trade2 modifiers tucked behind Advanced Filters. Rank listings via the one-click Sort &amp; Stat-Combo menu (core sorts, Best Value, and weighted multi-stat combos with live score badges), compare against equipped gear, manage History &amp; Saved Searches, teleport to Instant Buyout hideouts, and whisper sellers in one click.</p>
         </article>
         <article class="ledger-item">
           <h3>Search-engine item database and Waystone check</h3>
@@ -211,7 +211,7 @@ cd Exalted-UI &amp;&amp; cargo build --release
   <footer class="footer">
     <div class="wrap footer-inner">
       <div class="footer-meta">
-        <span>Exalted-UI 0.0.13 · MIT License</span>
+        <span>Exalted-UI 0.0.14 · MIT License</span>
         <span class="footer-legal">Path of Exile 2 is a registered trademark of Grinding Gear Games. Independent community tool.</span>
       </div>
       <div class="footer-links">

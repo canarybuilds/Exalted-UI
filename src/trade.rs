@@ -206,6 +206,96 @@ pub struct PriceEstimate {
 pub struct ListingMod {
     pub text: String,
     pub tier: Option<String>,
+    #[allow(dead_code)]
+    pub stat_id: Option<String>,
+}
+
+type WeightedEval = (f64, Vec<(String, f64)>, Vec<f64>);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListingSortBadge {
+    pub headline: String,
+    pub breakdown: Vec<(String, f64)>,
+    pub breakdown_weights: Vec<f64>,
+    pub is_value_metric: bool,
+}
+
+impl ListingSortBadge {
+    pub fn weight_at(&self, idx: usize) -> f64 {
+        self.breakdown_weights
+            .get(idx)
+            .copied()
+            .map(sanitize_weight)
+            .unwrap_or(1.0)
+    }
+
+    #[allow(dead_code)]
+    pub fn inline_row_text(&self) -> String {
+        if self.breakdown.is_empty() {
+            return self.headline.clone();
+        }
+        if !self.is_value_metric && self.breakdown.len() == 1 {
+            return self.headline.clone();
+        }
+        let parts: Vec<String> = self
+            .breakdown
+            .iter()
+            .enumerate()
+            .take(3)
+            .map(|(i, (lbl, val))| {
+                format!(
+                    "{} {}",
+                    compact_chip_word(lbl),
+                    format_weighted_val(*val, self.weight_at(i))
+                )
+            })
+            .collect();
+        if parts.is_empty() {
+            self.headline.clone()
+        } else {
+            format!("{} · {}", self.headline, parts.join(" · "))
+        }
+    }
+
+    /// Compact row readout for tight listing widths:
+    /// - Weighted combos: `"Score 144 (52+46×2)"`
+    /// - Value metrics: `"880/div (43/45)"` or `"1.4k/div (52/46×2)"` (uses `/` instead of `+` on ratios)
+    #[allow(dead_code)]
+    pub fn compact_row_text(&self) -> Option<String> {
+        if self.breakdown.len() < 2 {
+            return None;
+        }
+        let parts: Vec<String> = self
+            .breakdown
+            .iter()
+            .enumerate()
+            .take(3)
+            .map(|(i, (_, val))| format_weighted_val(*val, self.weight_at(i)))
+            .collect();
+        let sep = if self.is_value_metric { "/" } else { "+" };
+        Some(format!("{} ({})", self.headline, parts.join(sep)))
+    }
+
+    /// Detailed breakdown strip for the Listing Inspector right of `headline`
+    /// (e.g. `"·  Str 52  ·  Fire Res 46×2"`).
+    #[allow(dead_code)]
+    pub fn inspector_detail_text(&self) -> Option<String> {
+        if self.breakdown.is_empty() || (!self.is_value_metric && self.breakdown.len() <= 1) {
+            return None;
+        }
+        let parts: Vec<String> = self
+            .breakdown
+            .iter()
+            .enumerate()
+            .take(4)
+            .map(|(i, (lbl, val))| format!("{lbl} {}", format_weighted_val(*val, self.weight_at(i))))
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("·  {}", parts.join("  ·  ")))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,8 +344,12 @@ pub struct TradeListing {
     pub fractured_mods: Vec<ListingMod>,
     pub explicit_mods: Vec<ListingMod>,
     pub whisper: Option<String>,
+    /// Server-signed Path of Exile 2 hideout pass returned on authenticated Instant Buyout fetches.
+    pub hideout_token: Option<String>,
     /// Official PoE2 CDN PNG icon URL (`item.icon`) for rendering crisp uncropped item art.
     pub icon_url: Option<String>,
+    /// Deterministic rolled stat totals indexed by official Trade2 stat ID (exact + pseudo totals).
+    pub stat_values: HashMap<String, f64>,
 }
 
 impl TradeListing {
@@ -423,6 +517,226 @@ impl TradeListing {
                 .or_insert(es as f64);
         }
         parsed
+    }
+
+    /// Look up the rolled numeric value of an official Trade2 stat ID on this listing.
+    /// Checks exact `stat_values`, then cross-domain `stat_<n>` suffix rollup, then deterministic
+    /// `to_parsed_item()` fallback for synthetic listings without fetch hashes.
+    pub fn stat_value(&self, stat_id: &str) -> Option<f64> {
+        let tid = stat_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        if let Some(&v) = self.stat_values.get(tid) {
+            return Some(v);
+        }
+        if let Some(suffix) = stat_numeric_suffix(tid) {
+            let mut sum = 0.0;
+            let mut found = false;
+            for (k, &v) in &self.stat_values {
+                if stat_numeric_suffix(k) == Some(suffix) {
+                    sum += v;
+                    found = true;
+                }
+            }
+            if found {
+                return Some(sum);
+            }
+        }
+        self.parsed_stat_value_fallback(tid)
+    }
+
+    fn parsed_stat_value_fallback(&self, tid: &str) -> Option<f64> {
+        let parsed = self.to_parsed_item();
+        let get = |sid: StatId| parsed.stats.get(&sid).copied().unwrap_or(0.0);
+        let non_zero = |v: f64| if v.abs() > 1e-9 { Some(v) } else { None };
+        let str_v = get(StatId::Strength);
+        let dex_v = get(StatId::Dexterity);
+        let int_v = get(StatId::Intelligence);
+        let all_attr = get(StatId::AllAttributes);
+        let fire_v = get(StatId::FireRes);
+        let cold_v = get(StatId::ColdRes);
+        let light_v = get(StatId::LightningRes);
+        let chaos_v = get(StatId::ChaosRes);
+        let all_ele = get(StatId::AllEleRes);
+
+        match tid {
+            "pseudo.pseudo_total_strength" => non_zero(str_v + all_attr),
+            "pseudo.pseudo_total_dexterity" => non_zero(dex_v + all_attr),
+            "pseudo.pseudo_total_intelligence" => non_zero(int_v + all_attr),
+            "pseudo.pseudo_total_all_attributes" => non_zero(all_attr),
+            "pseudo.pseudo_total_attributes" => non_zero(str_v + dex_v + int_v + 3.0 * all_attr),
+            "pseudo.pseudo_total_fire_resistance" => non_zero(fire_v),
+            "pseudo.pseudo_total_cold_resistance" => non_zero(cold_v),
+            "pseudo.pseudo_total_lightning_resistance" => non_zero(light_v),
+            "pseudo.pseudo_total_chaos_resistance" => non_zero(chaos_v),
+            "pseudo.pseudo_total_all_elemental_resistances" => non_zero(all_ele),
+            "pseudo.pseudo_total_elemental_resistance" => non_zero(parsed.total_ele_res()),
+            "pseudo.pseudo_total_resistance" => non_zero(parsed.total_ele_res() + chaos_v),
+            "pseudo.pseudo_total_life" => non_zero(parsed.effective_life()),
+            "pseudo.pseudo_total_mana" => non_zero(get(StatId::MaxMana) + 2.0 * (int_v + all_attr)),
+            "pseudo.pseudo_total_energy_shield" => non_zero(get(StatId::EnergyShield)),
+            "pseudo.pseudo_increased_movement_speed" => non_zero(get(StatId::MovementSpeed)),
+            _ => match stat_numeric_suffix(tid) {
+                Some("stat_4080418644") => non_zero(str_v),
+                Some("stat_3261801346") => non_zero(dex_v),
+                Some("stat_328541901") => non_zero(int_v),
+                Some("stat_1379411836") => non_zero(all_attr),
+                Some("stat_3372524247") => non_zero(fire_v),
+                Some("stat_4220027924") => non_zero(cold_v),
+                Some("stat_1671376347") => non_zero(light_v),
+                Some("stat_2923486259") => non_zero(chaos_v),
+                Some("stat_2901986750") => non_zero(all_ele),
+                Some("stat_3299347043") => non_zero(get(StatId::MaxLife)),
+                Some("stat_1050105434") => non_zero(get(StatId::MaxMana)),
+                Some("stat_2250533757") => non_zero(get(StatId::MovementSpeed)),
+                Some("stat_915769802") => non_zero(get(StatId::StunThreshold)),
+                Some("stat_3489782002") | Some("stat_4052037485") => {
+                    non_zero(get(StatId::EnergyShield))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Compute the quiet live score / value badge for Market Result rows and the Listing Inspector
+    /// when a single-stat, weighted-combo, or Best Value sort is active.
+    pub fn sort_badge(
+        &self,
+        sort: &MarketSort,
+        active_custom_stats: &[MarketStatEntry],
+    ) -> Option<ListingSortBadge> {
+        match sort {
+            MarketSort::StatDesc {
+                stat_id,
+                label,
+                short_label,
+            }
+            | MarketSort::StatAsc {
+                stat_id,
+                label,
+                short_label,
+            } => {
+                let val = self.stat_value(stat_id)?;
+                let short = resolve_short_label(short_label, label);
+                Some(ListingSortBadge {
+                    headline: format!("{short} {}", format_stat_num(val)),
+                    breakdown: vec![(short, val)],
+                    breakdown_weights: vec![1.0],
+                    is_value_metric: false,
+                })
+            }
+            MarketSort::WeightedCombo { entries } => {
+                let (score, breakdown, breakdown_weights) = self.eval_weighted_entries(entries)?;
+                Some(ListingSortBadge {
+                    headline: format!("Score {}", format_stat_num(score)),
+                    breakdown,
+                    breakdown_weights,
+                    is_value_metric: false,
+                })
+            }
+            MarketSort::ComboValueDesc { entries } => {
+                if !self.price_div.is_finite() || self.price_div <= 0.0 {
+                    return None;
+                }
+                let (score, breakdown, breakdown_weights) =
+                    self.eval_value_score(entries, active_custom_stats)?;
+                if score <= 0.0 {
+                    return None;
+                }
+                let ratio = score / self.price_div.max(1e-6);
+                Some(ListingSortBadge {
+                    headline: format_value_per_div(ratio),
+                    breakdown,
+                    breakdown_weights,
+                    is_value_metric: true,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_weighted_entries(&self, entries: &[SortStatWeight]) -> Option<WeightedEval> {
+        if entries.is_empty() {
+            return None;
+        }
+        let mut total = 0.0;
+        let mut any_hit = false;
+        let mut breakdown = Vec::with_capacity(entries.len());
+        let mut weights = Vec::with_capacity(entries.len());
+        for e in entries {
+            let tid = e.stat_id.trim();
+            if tid.is_empty() {
+                continue;
+            }
+            let w = sanitize_weight(e.weight);
+            let v = self.stat_value(tid).unwrap_or(0.0);
+            if v.abs() > 1e-9 {
+                any_hit = true;
+            }
+            total += v * w;
+            let short = resolve_short_label(&e.short_label, &e.label);
+            breakdown.push((short, v));
+            weights.push(w);
+        }
+        if any_hit {
+            Some((total, breakdown, weights))
+        } else {
+            None
+        }
+    }
+
+    fn eval_value_score(
+        &self,
+        entries: &[SortStatWeight],
+        active_custom_stats: &[MarketStatEntry],
+    ) -> Option<WeightedEval> {
+        if !entries.is_empty() {
+            return self.eval_weighted_entries(entries);
+        }
+        let enabled_custom: Vec<&MarketStatEntry> =
+            active_custom_stats.iter().filter(|s| s.enabled).collect();
+        if !enabled_custom.is_empty() {
+            let mut total = 0.0;
+            let mut any_hit = false;
+            let mut breakdown = Vec::with_capacity(enabled_custom.len());
+            for cs in enabled_custom {
+                let v = self.stat_value(&cs.trade_stat_id).unwrap_or(0.0);
+                if v.abs() > 1e-9 {
+                    any_hit = true;
+                }
+                total += v;
+                breakdown.push((shorten_stat_label(&cs.label), v));
+            }
+            if any_hit && total > 0.0 {
+                let weights = vec![1.0; breakdown.len()];
+                return Some((total, breakdown, weights));
+            }
+        }
+        // Auto-fallback when sorting Best Value without explicit combo/stat filters:
+        // rank weapons by DPS/div, or armour pieces by combined Defence (AR + EV + 2.5*ES)/div.
+        if let Some(dps) = self.dps.filter(|&d| d >= 5.0) {
+            return Some((dps, vec![("DPS".to_string(), dps)], vec![1.0]));
+        }
+        let ar = self.armour.unwrap_or(0) as f64;
+        let ev = self.evasion.unwrap_or(0) as f64;
+        let es = self.energy_shield.unwrap_or(0) as f64;
+        let def = ar + ev + 2.5 * es;
+        if def > 0.0 {
+            let mut bd = Vec::new();
+            if ar > 0.0 {
+                bd.push(("AR".to_string(), ar));
+            }
+            if ev > 0.0 {
+                bd.push(("EV".to_string(), ev));
+            }
+            if es > 0.0 {
+                bd.push(("ES".to_string(), es));
+            }
+            let weights = vec![1.0; bd.len()];
+            return Some((def, bd, weights));
+        }
+        None
     }
 }
 
@@ -635,81 +949,969 @@ impl MarketRarityFilter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortStatWeight {
+    pub stat_id: String,
+    pub label: String,
+    pub short_label: String,
+    pub weight: f64,
+}
+
+impl SortStatWeight {
+    #[allow(dead_code)]
+    pub fn new(stat_id: impl Into<String>, label: impl Into<String>, weight: f64) -> Self {
+        let label = label.into();
+        let short_label = shorten_stat_label(&label);
+        Self {
+            stat_id: stat_id.into(),
+            label,
+            short_label,
+            weight: sanitize_weight(weight),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn cycle_weight(&mut self) {
+        self.weight = if (self.weight - 1.0).abs() < 0.05 {
+            2.0
+        } else if (self.weight - 2.0).abs() < 0.05 {
+            3.0
+        } else {
+            1.0
+        };
+    }
+
+    #[allow(dead_code)]
+    pub fn weight_label(&self) -> String {
+        let w = sanitize_weight(self.weight);
+        if (w - w.round()).abs() < 0.05 {
+            format!("{:.0}x", w.round())
+        } else {
+            format!("{w:.1}x")
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MarketSort {
+    #[default]
     PriceAsc,
-    DpsDesc,
+    PriceDesc,
     Newest,
+    DpsDesc,
+    PdpsDesc,
+    EdpsDesc,
+    ArmourDesc,
+    EvasionDesc,
+    EsDesc,
+    IlvlDesc,
+    StatDesc {
+        stat_id: String,
+        label: String,
+        short_label: String,
+    },
+    StatAsc {
+        stat_id: String,
+        label: String,
+        short_label: String,
+    },
+    WeightedCombo {
+        entries: Vec<SortStatWeight>,
+    },
+    ComboValueDesc {
+        entries: Vec<SortStatWeight>,
+    },
 }
 
 impl MarketSort {
-    pub fn cycle(self) -> Self {
+    #[allow(dead_code)]
+    pub fn cycle(&self) -> Self {
         match self {
             MarketSort::PriceAsc => MarketSort::DpsDesc,
             MarketSort::DpsDesc => MarketSort::Newest,
-            MarketSort::Newest => MarketSort::PriceAsc,
+            _ => MarketSort::PriceAsc,
         }
     }
 
-    pub fn label(self) -> &'static str {
+    #[allow(dead_code)]
+    pub fn is_default(&self) -> bool {
+        matches!(self, MarketSort::PriceAsc)
+    }
+
+    pub fn is_custom_or_combo(&self) -> bool {
+        matches!(
+            self,
+            MarketSort::StatDesc { .. }
+                | MarketSort::StatAsc { .. }
+                | MarketSort::WeightedCombo { .. }
+                | MarketSort::ComboValueDesc { .. }
+        )
+    }
+
+    pub fn short_button_label(&self) -> String {
         match self {
-            MarketSort::PriceAsc => "Sort: Price ↑",
-            MarketSort::DpsDesc => "Sort: DPS ↓",
-            MarketSort::Newest => "Sort: Newest",
+            MarketSort::PriceAsc => "Sort: Price ↑ ▾".to_string(),
+            MarketSort::PriceDesc => "Sort: Price ↓ ▾".to_string(),
+            MarketSort::Newest => "Sort: Newest ▾".to_string(),
+            MarketSort::DpsDesc => "Sort: DPS ↓ ▾".to_string(),
+            MarketSort::PdpsDesc => "Sort: pDPS ↓ ▾".to_string(),
+            MarketSort::EdpsDesc => "Sort: eDPS ↓ ▾".to_string(),
+            MarketSort::ArmourDesc => "Sort: Armour ↓ ▾".to_string(),
+            MarketSort::EvasionDesc => "Sort: Evasion ↓ ▾".to_string(),
+            MarketSort::EsDesc => "Sort: ES ↓ ▾".to_string(),
+            MarketSort::IlvlDesc => "Sort: iLvl ↓ ▾".to_string(),
+            MarketSort::StatDesc {
+                short_label, label, ..
+            } => {
+                let s = truncate_chars(&resolve_short_label(short_label, label), 12);
+                format!("Sort: {s} ↓ ▾")
+            }
+            MarketSort::StatAsc {
+                short_label, label, ..
+            } => {
+                let s = truncate_chars(&resolve_short_label(short_label, label), 12);
+                format!("Sort: {s} ↑ ▾")
+            }
+            MarketSort::WeightedCombo { entries } => match entries.len() {
+                0 => "Sort: Price ↑ ▾".to_string(),
+                1 => {
+                    let s = truncate_chars(
+                        &resolve_short_label(&entries[0].short_label, &entries[0].label),
+                        12,
+                    );
+                    format!("Sort: {s} ↓ ▾")
+                }
+                2 => {
+                    let a = compact_chip_word(&resolve_short_label(
+                        &entries[0].short_label,
+                        &entries[0].label,
+                    ));
+                    let b = compact_chip_word(&resolve_short_label(
+                        &entries[1].short_label,
+                        &entries[1].label,
+                    ));
+                    let pair = truncate_chars(&format!("{a} + {b}"), 14);
+                    format!("Sort: {pair} ↓ ▾")
+                }
+                n => {
+                    let a = compact_chip_word(&resolve_short_label(
+                        &entries[0].short_label,
+                        &entries[0].label,
+                    ));
+                    let head = truncate_chars(&a, 8);
+                    format!("Sort: {head} +{} ↓ ▾", n - 1)
+                }
+            },
+            MarketSort::ComboValueDesc { entries } => match entries.len() {
+                0 => "Sort: Value ↓ ▾".to_string(),
+                1 => {
+                    let a = compact_chip_word(&resolve_short_label(
+                        &entries[0].short_label,
+                        &entries[0].label,
+                    ));
+                    format!("Sort: {} Val ▾", truncate_chars(&a, 8))
+                }
+                n => format!("Sort: Value ({n}) ▾"),
+            },
         }
     }
 
-    pub fn id(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            MarketSort::PriceAsc => "price",
-            MarketSort::DpsDesc => "dps",
-            MarketSort::Newest => "newest",
+            MarketSort::PriceAsc => "Sort: Price ↑".to_string(),
+            MarketSort::PriceDesc => "Sort: Price ↓".to_string(),
+            MarketSort::Newest => "Sort: Newest".to_string(),
+            MarketSort::DpsDesc => "Sort: DPS ↓".to_string(),
+            MarketSort::PdpsDesc => "Sort: pDPS ↓".to_string(),
+            MarketSort::EdpsDesc => "Sort: eDPS ↓".to_string(),
+            MarketSort::ArmourDesc => "Sort: Armour ↓".to_string(),
+            MarketSort::EvasionDesc => "Sort: Evasion ↓".to_string(),
+            MarketSort::EsDesc => "Sort: ES ↓".to_string(),
+            MarketSort::IlvlDesc => "Sort: iLvl ↓".to_string(),
+            MarketSort::StatDesc {
+                short_label, label, ..
+            } => format!("Sort: {} ↓", resolve_short_label(short_label, label)),
+            MarketSort::StatAsc {
+                short_label, label, ..
+            } => format!("Sort: {} ↑", resolve_short_label(short_label, label)),
+            MarketSort::WeightedCombo { entries } => {
+                if entries.is_empty() {
+                    "Sort: Price ↑".to_string()
+                } else {
+                    let joined: Vec<String> = entries
+                        .iter()
+                        .map(|e| resolve_short_label(&e.short_label, &e.label))
+                        .collect();
+                    format!("Sort: {} ↓", joined.join(" + "))
+                }
+            }
+            MarketSort::ComboValueDesc { entries } => {
+                if entries.is_empty() {
+                    "Sort: Best Value".to_string()
+                } else {
+                    let joined: Vec<String> = entries
+                        .iter()
+                        .map(|e| resolve_short_label(&e.short_label, &e.label))
+                        .collect();
+                    format!("Sort: Best Value ({})", joined.join(" + "))
+                }
+            }
+        }
+    }
+
+    pub fn id(&self) -> String {
+        match self {
+            MarketSort::PriceAsc => "price".to_string(),
+            MarketSort::PriceDesc => "price_desc".to_string(),
+            MarketSort::Newest => "newest".to_string(),
+            MarketSort::DpsDesc => "dps".to_string(),
+            MarketSort::PdpsDesc => "pdps".to_string(),
+            MarketSort::EdpsDesc => "edps".to_string(),
+            MarketSort::ArmourDesc => "ar".to_string(),
+            MarketSort::EvasionDesc => "ev".to_string(),
+            MarketSort::EsDesc => "es".to_string(),
+            MarketSort::IlvlDesc => "ilvl".to_string(),
+            MarketSort::StatDesc { stat_id, .. } => format!("stat_desc:{stat_id}"),
+            MarketSort::StatAsc { stat_id, .. } => format!("stat_asc:{stat_id}"),
+            MarketSort::WeightedCombo { .. } => "weighted_combo".to_string(),
+            MarketSort::ComboValueDesc { .. } => "combo_value".to_string(),
         }
     }
 
     pub fn from_id(s: &str) -> Self {
-        match s {
-            "dps" => MarketSort::DpsDesc,
+        let trimmed = s.trim();
+        if let Some(stat_id) = trimmed.strip_prefix("stat_desc:") {
+            let sid = stat_id.trim();
+            if !sid.is_empty() {
+                let short = fallback_label_from_stat_id(sid);
+                return MarketSort::StatDesc {
+                    stat_id: sid.to_string(),
+                    label: short.clone(),
+                    short_label: short,
+                };
+            }
+        }
+        if let Some(stat_id) = trimmed.strip_prefix("stat_asc:") {
+            let sid = stat_id.trim();
+            if !sid.is_empty() {
+                let short = fallback_label_from_stat_id(sid);
+                return MarketSort::StatAsc {
+                    stat_id: sid.to_string(),
+                    label: short.clone(),
+                    short_label: short,
+                };
+            }
+        }
+        match trimmed {
+            "price_desc" => MarketSort::PriceDesc,
             "newest" => MarketSort::Newest,
+            "dps" => MarketSort::DpsDesc,
+            "pdps" => MarketSort::PdpsDesc,
+            "edps" => MarketSort::EdpsDesc,
+            "ar" | "armour" => MarketSort::ArmourDesc,
+            "ev" | "evasion" => MarketSort::EvasionDesc,
+            "es" => MarketSort::EsDesc,
+            "ilvl" => MarketSort::IlvlDesc,
+            "combo_value" => MarketSort::ComboValueDesc {
+                entries: Vec::new(),
+            },
             _ => MarketSort::PriceAsc,
+        }
+    }
+
+    pub fn combo_entries(&self) -> &[SortStatWeight] {
+        match self {
+            MarketSort::WeightedCombo { entries } | MarketSort::ComboValueDesc { entries } => {
+                entries.as_slice()
+            }
+            _ => &[],
+        }
+    }
+
+    /// True when switching from `prev` to `self` can re-rank the already-fetched listings locally
+    /// with ZERO additional Trade2 API calls.
+    pub fn can_resort_locally_from(&self, prev: &Self) -> bool {
+        match (self, prev) {
+            // Switching to Best Value (auto / active search stats) always re-ranks existing results locally.
+            (MarketSort::ComboValueDesc { entries }, _) if entries.is_empty() => true,
+            // Toggling between a single-stat sort and a 1-entry Best Value sort on the same stat needs 0 API calls.
+            (
+                MarketSort::ComboValueDesc { entries },
+                MarketSort::StatDesc { stat_id, .. } | MarketSort::StatAsc { stat_id, .. },
+            )
+            | (
+                MarketSort::StatDesc { stat_id, .. } | MarketSort::StatAsc { stat_id, .. },
+                MarketSort::ComboValueDesc { entries },
+            ) => {
+                let tid = stat_id.trim();
+                !tid.is_empty() && entries.len() == 1 && entries[0].stat_id.trim() == tid
+            }
+            // Toggling between WeightedCombo and ComboValueDesc with the exact same combo stats needs 0 API calls.
+            (
+                MarketSort::WeightedCombo { entries: a },
+                MarketSort::ComboValueDesc { entries: b },
+            )
+            | (
+                MarketSort::ComboValueDesc { entries: a },
+                MarketSort::WeightedCombo { entries: b },
+            ) => !a.is_empty() && same_stat_id_set(a, b),
+            // Adjusting weights on the same combo without changing the primary highest-weight stat needs 0 API calls.
+            (
+                MarketSort::WeightedCombo { entries: a },
+                MarketSort::WeightedCombo { entries: b },
+            ) => {
+                !a.is_empty()
+                    && same_stat_id_set(a, b)
+                    && primary_combo_stat_id(a) == primary_combo_stat_id(b)
+            }
+            (
+                MarketSort::ComboValueDesc { entries: a },
+                MarketSort::ComboValueDesc { entries: b },
+            ) => !a.is_empty() && same_stat_id_set(a, b),
+            _ => false,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketSortPreset {
+    StrFireRes,
+    LifeEleRes,
+    TotalEleRes,
+    AllAttributes,
+}
+
+impl MarketSortPreset {
+    #[allow(dead_code)]
+    pub const ALL: &'static [MarketSortPreset] = &[
+        MarketSortPreset::StrFireRes,
+        MarketSortPreset::LifeEleRes,
+        MarketSortPreset::TotalEleRes,
+        MarketSortPreset::AllAttributes,
+    ];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            MarketSortPreset::StrFireRes => "Str + Fire Res",
+            MarketSortPreset::LifeEleRes => "Life + Ele Res",
+            MarketSortPreset::TotalEleRes => "Total Ele Res",
+            MarketSortPreset::AllAttributes => "All Attributes",
+        }
+    }
+}
+
+/// Compact a verbose PoE2 Trade2 stat description into a clean short chip label
+/// (e.g. `"+# total to Strength"` -> `"Str"`, `"+#% total to Fire Resistance"` -> `"Fire Res"`).
+pub fn shorten_stat_label(label: &str) -> String {
+    let stripped = label
+        .trim()
+        .trim_start_matches("[Imp]")
+        .trim_start_matches("[Pseudo]")
+        .trim();
+    let low = stripped.to_ascii_lowercase();
+    let exact_hit = if low.contains("all elemental resistance")
+        || low.contains("total elemental resistance")
+    {
+        Some("Ele Res")
+    } else if low == "+#% total resistance" || low == "#% total resistance" {
+        Some("All Res")
+    } else if low.contains("to fire resistance") {
+        Some("Fire Res")
+    } else if low.contains("to cold resistance") {
+        Some("Cold Res")
+    } else if low.contains("to lightning resistance") {
+        Some("Light Res")
+    } else if low.contains("to chaos resistance") {
+        Some("Chaos Res")
+    } else if low.contains("to all attributes")
+        || low == "+# total attributes"
+        || low == "# total attributes"
+    {
+        Some("All Attr")
+    } else if low.contains("to strength and dexterity") {
+        Some("Str+Dex")
+    } else if low.contains("to strength and intelligence") {
+        Some("Str+Int")
+    } else if low.contains("to dexterity and intelligence") {
+        Some("Dex+Int")
+    } else if low.ends_with("to strength") {
+        Some("Str")
+    } else if low.ends_with("to dexterity") {
+        Some("Dex")
+    } else if low.ends_with("to intelligence") {
+        Some("Int")
+    } else if low.ends_with("maximum life") {
+        Some("Life")
+    } else if low.ends_with("maximum mana") {
+        Some("Mana")
+    } else if low.ends_with("to spirit") {
+        Some("Spirit")
+    } else if low.contains("increased movement speed") {
+        Some("Move Spd")
+    } else if low.contains("increased attack speed") {
+        Some("Atk Spd")
+    } else if low.contains("increased cast speed") {
+        Some("Cast Spd")
+    } else if low.contains("increased spell damage") {
+        Some("Spell Dmg")
+    } else if low.contains("increased critical hit chance") {
+        Some("Crit Chance")
+    } else if low.contains("increased critical damage bonus") {
+        Some("Crit Dmg")
+    } else if low.contains("increased energy shield") {
+        Some("% ES")
+    } else if low.ends_with("maximum energy shield") {
+        Some("Max ES")
+    } else if low.contains("to stun threshold") {
+        Some("Stun Thr")
+    } else if low.contains("rarity of items found") {
+        Some("Rarity")
+    } else if low.contains("level of all melee skills") {
+        Some("+Melee Lv")
+    } else if low.contains("level of all fire skills") {
+        Some("+Fire Lv")
+    } else if low.contains("level of all cold skills") {
+        Some("+Cold Lv")
+    } else if low.contains("level of all lightning skills") {
+        Some("+Light Lv")
+    } else if low.contains("level of all minion skills") {
+        Some("+Minion Lv")
+    } else if low.contains("level of all spell skills") {
+        Some("+Spell Lv")
+    } else if low.contains("level of all skills") {
+        Some("+All Skills")
+    } else {
+        None
+    };
+    if let Some(short) = exact_hit {
+        return short.to_string();
+    }
+
+    let mut clean = stripped.to_string();
+    for prefix in [
+        "+#% total to ",
+        "+#% total ",
+        "+# total to ",
+        "+# total ",
+        "#% total to ",
+        "#% total ",
+        "# total to ",
+        "# total ",
+        "+#% to ",
+        "+# to ",
+        "#% to ",
+        "# to ",
+        "+#% ",
+        "+# ",
+        "#% ",
+        "# ",
+    ] {
+        if clean.to_ascii_lowercase().starts_with(prefix) {
+            clean = clean[prefix.len()..].trim().to_string();
+            break;
+        }
+    }
+    clean = clean
+        .replace("Maximum ", "")
+        .replace("maximum ", "")
+        .replace("Resistance", "Res")
+        .replace("resistance", "Res")
+        .replace("Increased ", "Inc ")
+        .replace("increased ", "Inc ")
+        .replace("Reduced ", "Red ")
+        .replace("reduced ", "Red ")
+        .replace("Elemental", "Ele")
+        .replace("elemental", "Ele")
+        .replace("Physical", "Phys")
+        .replace("physical", "Phys")
+        .replace("Damage", "Dmg")
+        .replace("damage", "Dmg")
+        .replace("Energy Shield", "ES")
+        .replace("energy shield", "ES")
+        .replace("Movement Speed", "Move Spd")
+        .replace("movement speed", "Move Spd")
+        .replace("Critical", "Crit")
+        .replace("critical", "Crit")
+        .replace("Attributes", "Attr")
+        .replace("attributes", "Attr");
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return "Stat".to_string();
+    }
+    let mut chars = clean.chars();
+    let capitalized = match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => "Stat".to_string(),
+    };
+    truncate_chars(&capitalized, 16)
+}
+
+/// Resolve a quick PoE2 Market sort preset against `stat_index`, falling back to verified live
+/// PoE2 Trade2 stat IDs so presets work immediately even before catalog warmup completes.
+pub fn resolve_sort_preset(
+    preset: MarketSortPreset,
+    stat_index: &HashMap<String, String>,
+) -> MarketSort {
+    let find = |keys: &[&str], fallback: &str| -> String {
+        for k in keys {
+            if let Some(id) = stat_index.get(*k) {
+                return id.clone();
+            }
+        }
+        fallback.to_string()
+    };
+
+    match preset {
+        MarketSortPreset::StrFireRes => {
+            let str_id = find(
+                &["pseudo:+# total to strength", "explicit:+# to strength"],
+                "pseudo.pseudo_total_strength",
+            );
+            let fire_id = find(
+                &[
+                    "pseudo:+#% total to fire resistance",
+                    "explicit:+#% to fire resistance",
+                ],
+                "pseudo.pseudo_total_fire_resistance",
+            );
+            MarketSort::WeightedCombo {
+                entries: vec![
+                    SortStatWeight {
+                        stat_id: str_id,
+                        label: "+# total to Strength".to_string(),
+                        short_label: "Str".to_string(),
+                        weight: 1.0,
+                    },
+                    SortStatWeight {
+                        stat_id: fire_id,
+                        label: "+#% total to Fire Resistance".to_string(),
+                        short_label: "Fire Res".to_string(),
+                        weight: 1.0,
+                    },
+                ],
+            }
+        }
+        MarketSortPreset::LifeEleRes => {
+            let life_id = find(
+                &["pseudo:+# total maximum life", "explicit:+# to maximum life"],
+                "pseudo.pseudo_total_life",
+            );
+            let ele_id = find(
+                &[
+                    "pseudo:+#% total elemental resistance",
+                    "pseudo:+#% total to all elemental resistances",
+                ],
+                "pseudo.pseudo_total_elemental_resistance",
+            );
+            MarketSort::WeightedCombo {
+                entries: vec![
+                    SortStatWeight {
+                        stat_id: life_id,
+                        label: "+# total maximum Life".to_string(),
+                        short_label: "Life".to_string(),
+                        weight: 1.0,
+                    },
+                    SortStatWeight {
+                        stat_id: ele_id,
+                        label: "+#% total Elemental Resistance".to_string(),
+                        short_label: "Ele Res".to_string(),
+                        weight: 1.0,
+                    },
+                ],
+            }
+        }
+        MarketSortPreset::TotalEleRes => {
+            let ele_id = find(
+                &[
+                    "pseudo:+#% total elemental resistance",
+                    "pseudo:+#% total to all elemental resistances",
+                ],
+                "pseudo.pseudo_total_elemental_resistance",
+            );
+            MarketSort::StatDesc {
+                stat_id: ele_id,
+                label: "+#% total Elemental Resistance".to_string(),
+                short_label: "Ele Res".to_string(),
+            }
+        }
+        MarketSortPreset::AllAttributes => {
+            let attr_id = find(
+                &[
+                    "pseudo:+# total attributes",
+                    "pseudo:+# total to all attributes",
+                ],
+                "pseudo.pseudo_total_attributes",
+            );
+            MarketSort::StatDesc {
+                stat_id: attr_id,
+                label: "+# total Attributes".to_string(),
+                short_label: "All Attr".to_string(),
+            }
+        }
+    }
+}
+
+/// Deterministically re-rank fetched Market listings locally (used on initial search completion,
+/// `Load +10` pagination merges, and zero-API-call local value/weight toggles).
+pub fn sort_market_listings_locally(
+    listings: &mut [TradeListing],
+    sort: &MarketSort,
+    active_custom_stats: &[MarketStatEntry],
+) {
+    let cmp_price_asc = |a: &TradeListing, b: &TradeListing| {
+        a.price_div
+            .partial_cmp(&b.price_div)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+    let cmp_opt_f64_desc = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(va), Some(vb)) => vb.partial_cmp(&va).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    };
+    let cmp_opt_f64_asc = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(va), Some(vb)) => va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    };
+
+    match sort {
+        MarketSort::PriceAsc => {
+            listings.sort_by(cmp_price_asc);
+        }
+        MarketSort::PriceDesc => {
+            listings.sort_by(|a, b| {
+                b.price_div
+                    .partial_cmp(&a.price_div)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        MarketSort::Newest => {
+            listings.sort_by(|a, b| {
+                match (a.indexed_epoch_s, b.indexed_epoch_s) {
+                    (Some(ta), Some(tb)) => tb.cmp(&ta),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+                .then_with(|| cmp_price_asc(a, b))
+            });
+        }
+        MarketSort::DpsDesc => {
+            listings.sort_by(|a, b| cmp_opt_f64_desc(a.dps, b.dps).then_with(|| cmp_price_asc(a, b)));
+        }
+        MarketSort::PdpsDesc => {
+            listings
+                .sort_by(|a, b| cmp_opt_f64_desc(a.pdps, b.pdps).then_with(|| cmp_price_asc(a, b)));
+        }
+        MarketSort::EdpsDesc => {
+            listings
+                .sort_by(|a, b| cmp_opt_f64_desc(a.edps, b.edps).then_with(|| cmp_price_asc(a, b)));
+        }
+        MarketSort::ArmourDesc => {
+            listings.sort_by(|a, b| {
+                cmp_opt_f64_desc(a.armour.map(f64::from), b.armour.map(f64::from))
+                    .then_with(|| cmp_price_asc(a, b))
+            });
+        }
+        MarketSort::EvasionDesc => {
+            listings.sort_by(|a, b| {
+                cmp_opt_f64_desc(a.evasion.map(f64::from), b.evasion.map(f64::from))
+                    .then_with(|| cmp_price_asc(a, b))
+            });
+        }
+        MarketSort::EsDesc => {
+            listings.sort_by(|a, b| {
+                cmp_opt_f64_desc(
+                    a.energy_shield.map(f64::from),
+                    b.energy_shield.map(f64::from),
+                )
+                .then_with(|| cmp_price_asc(a, b))
+            });
+        }
+        MarketSort::IlvlDesc => {
+            listings.sort_by(|a, b| b.item_level.cmp(&a.item_level).then_with(|| cmp_price_asc(a, b)));
+        }
+        MarketSort::StatDesc { stat_id, .. } => {
+            listings.sort_by(|a, b| {
+                cmp_opt_f64_desc(a.stat_value(stat_id), b.stat_value(stat_id))
+                    .then_with(|| cmp_price_asc(a, b))
+            });
+        }
+        MarketSort::StatAsc { stat_id, .. } => {
+            listings.sort_by(|a, b| {
+                cmp_opt_f64_asc(a.stat_value(stat_id), b.stat_value(stat_id))
+                    .then_with(|| cmp_price_asc(a, b))
+            });
+        }
+        MarketSort::WeightedCombo { entries } => {
+            if entries.is_empty() {
+                listings.sort_by(cmp_price_asc);
+            } else {
+                listings.sort_by(|a, b| {
+                    let sa = a.eval_weighted_entries(entries).map(|(s, _, _)| s);
+                    let sb = b.eval_weighted_entries(entries).map(|(s, _, _)| s);
+                    cmp_opt_f64_desc(sa, sb).then_with(|| cmp_price_asc(a, b))
+                });
+            }
+        }
+        MarketSort::ComboValueDesc { entries } => {
+            listings.sort_by(|a, b| {
+                let va = if a.price_div.is_finite() && a.price_div > 0.0 {
+                    a.eval_value_score(entries, active_custom_stats)
+                        .filter(|(s, _, _)| *s > 0.0)
+                        .map(|(s, _, _)| s / a.price_div.max(1e-6))
+                } else {
+                    None
+                };
+                let vb = if b.price_div.is_finite() && b.price_div > 0.0 {
+                    b.eval_value_score(entries, active_custom_stats)
+                        .filter(|(s, _, _)| *s > 0.0)
+                        .map(|(s, _, _)| s / b.price_div.max(1e-6))
+                } else {
+                    None
+                };
+                cmp_opt_f64_desc(va, vb).then_with(|| cmp_price_asc(a, b))
+            });
+        }
+    }
+}
+
+fn sanitize_weight(w: f64) -> f64 {
+    if w.is_finite() && w > 0.0 {
+        w
+    } else {
+        1.0
+    }
+}
+
+fn resolve_short_label(short_label: &str, label: &str) -> String {
+    let s = short_label.trim();
+    if !s.is_empty() {
+        s.to_string()
+    } else {
+        shorten_stat_label(label)
+    }
+}
+
+fn compact_chip_word(short: &str) -> String {
+    match short.trim() {
+        "Fire Res" => "Fire".to_string(),
+        "Cold Res" => "Cold".to_string(),
+        "Light Res" => "Light".to_string(),
+        "Chaos Res" => "Chaos".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let take_n = max_chars.saturating_sub(1);
+    let mut out: String = s.chars().take(take_n).collect();
+    out.push('…');
+    out
+}
+
+fn format_stat_num(v: f64) -> String {
+    if (v - v.round()).abs() < 0.05 {
+        format!("{:.0}", v.round())
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+fn format_weighted_val(v: f64, w: f64) -> String {
+    let base = format_stat_num(v);
+    let wc = sanitize_weight(w);
+    if (wc - 1.0).abs() < 0.05 {
+        base
+    } else if (wc - wc.round()).abs() < 0.05 {
+        format!("{base}×{:.0}", wc.round())
+    } else {
+        format!("{base}×{wc:.1}")
+    }
+}
+
+fn format_value_per_div(v: f64) -> String {
+    if v >= 10_000.0 {
+        format!("{:.0}k/div", v / 1000.0)
+    } else if v >= 1_000.0 {
+        format!("{:.1}k/div", v / 1000.0)
+    } else if v >= 100.0 || (v - v.round()).abs() < 0.05 {
+        format!("{:.0}/div", v.round())
+    } else {
+        format!("{v:.1}/div")
+    }
+}
+
+fn fallback_label_from_stat_id(stat_id: &str) -> String {
+    match stat_id {
+        "pseudo.pseudo_total_strength" => "Str".to_string(),
+        "pseudo.pseudo_total_dexterity" => "Dex".to_string(),
+        "pseudo.pseudo_total_intelligence" => "Int".to_string(),
+        "pseudo.pseudo_total_all_attributes" | "pseudo.pseudo_total_attributes" => {
+            "All Attr".to_string()
+        }
+        "pseudo.pseudo_total_fire_resistance" => "Fire Res".to_string(),
+        "pseudo.pseudo_total_cold_resistance" => "Cold Res".to_string(),
+        "pseudo.pseudo_total_lightning_resistance" => "Light Res".to_string(),
+        "pseudo.pseudo_total_chaos_resistance" => "Chaos Res".to_string(),
+        "pseudo.pseudo_total_elemental_resistance"
+        | "pseudo.pseudo_total_all_elemental_resistances" => "Ele Res".to_string(),
+        "pseudo.pseudo_total_life" => "Life".to_string(),
+        "pseudo.pseudo_total_mana" => "Mana".to_string(),
+        "pseudo.pseudo_increased_movement_speed" => "Move Spd".to_string(),
+        _ => "Stat".to_string(),
+    }
+}
+
+fn same_stat_id_set(a: &[SortStatWeight], b: &[SortStatWeight]) -> bool {
+    let mut set_a: Vec<&str> = a
+        .iter()
+        .map(|e| e.stat_id.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut set_b: Vec<&str> = b
+        .iter()
+        .map(|e| e.stat_id.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    set_a.sort_unstable();
+    set_a.dedup();
+    set_b.sort_unstable();
+    set_b.dedup();
+    set_a == set_b
+}
+
+fn primary_combo_stat_id(entries: &[SortStatWeight]) -> Option<&str> {
+    let mut best: Option<(&str, f64)> = None;
+    for e in entries {
+        let tid = e.stat_id.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        let w = sanitize_weight(e.weight);
+        if best.map(|(_, bw)| w > bw).unwrap_or(true) {
+            best = Some((tid, w));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+fn stat_numeric_suffix(stat_id: &str) -> Option<&str> {
+    let tail = stat_id.rsplit('.').next()?;
+    if tail.starts_with("stat_") && tail.len() > 5 {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MarketStatusFilter {
-    /// Official PoE2 Trade2 default (`"available"`): Instant Buyout + Online In-Person sellers!
+    /// Official PoE2 Trade2 default (`"available"`): Instant Buyout + Online In-Person sellers.
+    #[default]
     Available,
     InstantBuyout,
+    OnlineLeague,
     Online,
     Any,
 }
 
 impl MarketStatusFilter {
-    pub fn cycle(self) -> Self {
-        match self {
-            MarketStatusFilter::Available => MarketStatusFilter::InstantBuyout,
-            MarketStatusFilter::InstantBuyout => MarketStatusFilter::Online,
-            MarketStatusFilter::Online => MarketStatusFilter::Any,
-            MarketStatusFilter::Any => MarketStatusFilter::Available,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            MarketStatusFilter::Available => "Buyout + Online",
-            MarketStatusFilter::InstantBuyout => "Instant Buyout",
-            MarketStatusFilter::Online => "In Person (Online)",
-            MarketStatusFilter::Any => "All (Incl. Offline)",
-        }
-    }
+    pub const ALL: [Self; 5] = [
+        Self::Available,
+        Self::InstantBuyout,
+        Self::OnlineLeague,
+        Self::Online,
+        Self::Any,
+    ];
 
     pub fn trade2_option(self) -> &'static str {
         match self {
-            MarketStatusFilter::Available => "available",
-            MarketStatusFilter::InstantBuyout => "securable",
-            MarketStatusFilter::Online => "online",
-            MarketStatusFilter::Any => "any",
+            Self::Available => "available",
+            Self::InstantBuyout => "securable",
+            Self::OnlineLeague => "onlineleague",
+            Self::Online => "online",
+            Self::Any => "any",
+        }
+    }
+
+    pub fn from_trade2_option(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "available" => Some(Self::Available),
+            "securable" => Some(Self::InstantBuyout),
+            "onlineleague" => Some(Self::OnlineLeague),
+            "online" => Some(Self::Online),
+            "any" => Some(Self::Any),
+            _ => None,
+        }
+    }
+
+    pub fn official_label(self) -> &'static str {
+        match self {
+            Self::Available => "Instant Buyout and In Person",
+            Self::InstantBuyout => "Instant Buyout",
+            Self::OnlineLeague => "In Person (Online in League)",
+            Self::Online => "In Person (Online)",
+            Self::Any => "Any",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Available => "Merchant tabs + online in-person sellers",
+            Self::InstantBuyout => "Merchant tabs only (buy anytime, even offline)",
+            Self::OnlineLeague => "Whisper sellers online in this league",
+            Self::Online => "Whisper sellers online in any league",
+            Self::Any => "All listings, including offline sellers",
+        }
+    }
+
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Available => "Buyout + In Person ▾",
+            Self::InstantBuyout => "Instant Buyout ▾",
+            Self::OnlineLeague => "Online in League ▾",
+            Self::Online => "In Person (Online) ▾",
+            Self::Any => "Any Status ▾",
+        }
+    }
+
+    pub fn compact_button_label(self) -> &'static str {
+        match self {
+            Self::Available => "Buyout + Online ▾",
+            Self::InstantBuyout => "Instant Buyout ▾",
+            Self::OnlineLeague => "In League ▾",
+            Self::Online => "In Person ▾",
+            Self::Any => "Any Status ▾",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Buyout + In Person",
+            Self::InstantBuyout => "Instant Buyout",
+            Self::OnlineLeague => "Online in League",
+            Self::Online => "In Person (Online)",
+            Self::Any => "Any Status",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Available => Self::InstantBuyout,
+            Self::InstantBuyout => Self::OnlineLeague,
+            Self::OnlineLeague => Self::Online,
+            Self::Online => Self::Any,
+            Self::Any => Self::Available,
         }
     }
 }
@@ -760,7 +1962,6 @@ pub struct MarketSearchQuery {
     pub player_level: Option<u32>,
     pub corrupted: CorruptedFilter,
     pub status: MarketStatusFilter,
-    pub instant_buyout_only: bool,
     pub sort: MarketSort,
     pub stats: Vec<MarketQuickStat>,
     pub custom_stats: Vec<MarketStatEntry>,
@@ -789,7 +1990,6 @@ impl MarketSearchQuery {
             player_level,
             corrupted: CorruptedFilter::Any,
             status: MarketStatusFilter::Available,
-            instant_buyout_only: false,
             sort: MarketSort::PriceAsc,
             stats: default_market_quick_stats(),
             custom_stats: Vec::new(),
@@ -812,7 +2012,6 @@ impl MarketSearchQuery {
         self.use_my_level = false;
         self.corrupted = CorruptedFilter::Any;
         self.status = MarketStatusFilter::Available;
-        self.instant_buyout_only = false;
         self.sort = MarketSort::PriceAsc;
         self.custom_stats.clear();
         for s in &mut self.stats {
@@ -942,14 +2141,7 @@ impl MarketSearchQuery {
         self.divine_to_chaos = pc.divine_to_chaos;
         self.corrupted = pc.corrupted_filter;
         self.max_price_currency = pc.price_currency.clone();
-        self.instant_buyout_only = pc.instant_buyout_only;
-        self.status = if pc.instant_buyout_only {
-            MarketStatusFilter::InstantBuyout
-        } else if pc.online_only {
-            MarketStatusFilter::Online
-        } else {
-            MarketStatusFilter::Available
-        };
+        self.status = pc.status;
 
         if pc.filter_ilvl {
             self.min_ilvl = pc.min_ilvl.filter(|&v| v > 0);
@@ -1082,7 +2274,37 @@ pub fn search_stat_index(
     if q.is_empty() || stat_index.is_empty() {
         return Vec::new();
     }
-    let terms: Vec<&str> = q.split_whitespace().collect();
+    let mut terms: Vec<&str> = Vec::new();
+    for raw in q.split_whitespace() {
+        match raw {
+            "str" => terms.push("strength"),
+            "dex" => terms.push("dexterity"),
+            "int" => terms.push("intelligence"),
+            "res" => terms.push("resistance"),
+            "ele" => terms.push("elemental"),
+            "phys" => terms.push("physical"),
+            "crit" => terms.push("critical"),
+            "dmg" => terms.push("damage"),
+            "spd" => terms.push("speed"),
+            "hp" => terms.push("life"),
+            "attr" | "attrs" => terms.push("attribute"),
+            "ar" => terms.push("armour"),
+            "ev" => terms.push("evasion"),
+            "es" => {
+                terms.push("energy");
+                terms.push("shield");
+            }
+            "ms" => {
+                terms.push("movement");
+                terms.push("speed");
+            }
+            "cs" => {
+                terms.push("cast");
+                terms.push("speed");
+            }
+            other => terms.push(other),
+        }
+    }
     let mut scored: Vec<(i32, String, String, String)> = Vec::new();
     let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
@@ -1285,8 +2507,7 @@ pub struct PriceCheckState {
     pub min_dps: Option<f64>,
     pub corrupted_filter: CorruptedFilter,
     pub price_currency: String,
-    pub instant_buyout_only: bool,
-    pub online_only: bool,
+    pub status: MarketStatusFilter,
     pub stat_filters: Vec<TradeStatFilter>,
     pub trade_result: Option<TradeSearchResult>,
     pub is_searching: bool,
@@ -1560,8 +2781,7 @@ impl PriceCheckState {
             min_dps,
             corrupted_filter: default_corrupted,
             price_currency: "any".to_string(),
-            instant_buyout_only: false,
-            online_only: false,
+            status: MarketStatusFilter::Available,
             item,
             league,
             core_currency,
@@ -2059,10 +3279,142 @@ struct StaticIconCache {
     icons: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RateBucketKind {
     Search,
     Fetch,
+    Whisper,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HideoutTravelOutcome {
+    /// Character is teleporting to the seller's hideout in Path of Exile 2 (`{"success": true}`).
+    Teleported(String),
+    /// Listing is in high demand (`{"success": false}` on first press); second click sends `"continue": true`.
+    InDemand {
+        listing_id: String,
+        message: String,
+    },
+    /// Saved `POESESSID` was confirmed signed out / expired by `pathofexile.com`.
+    SessionExpired(String),
+    /// Listing was already sold, delisted, or switched to in-person whisper.
+    ItemGone(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct HideoutTravelTarget {
+    pub listing_id: String,
+    pub query_id: String,
+    pub league: String,
+    pub seller_account: String,
+    pub seller_ign: String,
+    pub item_name: String,
+    pub base_type: String,
+    pub rarity: String,
+    pub item_level: u32,
+    pub price_amount: f64,
+    pub price_currency: String,
+    pub fallback_token: Option<String>,
+}
+
+impl HideoutTravelTarget {
+    pub fn from_listing(listing: &TradeListing, query_id: &str, league: &str) -> Self {
+        Self {
+            listing_id: listing.id.clone(),
+            query_id: query_id.to_string(),
+            league: league.to_string(),
+            seller_account: listing.seller_account.clone(),
+            seller_ign: listing.seller_ign.clone(),
+            item_name: listing.display_title(),
+            base_type: listing.base_type.clone(),
+            rarity: listing.rarity.clone(),
+            item_level: listing.item_level,
+            price_amount: listing.price_amount,
+            price_currency: listing.price_currency.clone(),
+            fallback_token: listing.hideout_token.clone(),
+        }
+    }
+}
+
+/// Expand a shortened `TradeListing.price_currency` display tag (e.g. `"ex"`, `"div"`, `"c"`)
+/// back into the canonical GGG PoE2 Trade2 currency ID (`"exalted"`, `"divine"`, `"chaos"`, ...).
+pub fn expand_trade_currency(short_or_raw: &str) -> String {
+    match short_or_raw.trim() {
+        "ex" => "exalted".to_string(),
+        "div" => "divine".to_string(),
+        "c" => "chaos".to_string(),
+        "g.ex" => "greater-exalted-orb".to_string(),
+        "p.ex" => "perfect-exalted-orb".to_string(),
+        "g.c" => "greater-chaos-orb".to_string(),
+        "p.c" => "perfect-chaos-orb".to_string(),
+        "frac" => "fracturing-orb".to_string(),
+        "lock" => "hinekora-lock".to_string(),
+        "mir.sh" => "mirror-shard".to_string(),
+        "mir" => "mirror".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Build a narrow single-listing search query (matching seller account, item, price, and iLvl)
+/// used strictly as an authenticated fallback when an anonymous `query_id` has lapsed or did not
+/// return `hideout_token`.
+pub fn build_single_listing_lookup_json(target: &HideoutTravelTarget) -> Value {
+    let mut query = json!({ "status": { "option": "any" } });
+    let base = target.base_type.trim();
+    if !base.is_empty() {
+        query["type"] = json!(base);
+    }
+    if target.rarity.eq_ignore_ascii_case("unique") {
+        let name_only = target
+            .item_name
+            .split(" — ")
+            .next()
+            .unwrap_or(&target.item_name)
+            .trim();
+        if !name_only.is_empty() {
+            query["name"] = json!(name_only);
+        }
+    }
+    let mut trade_filters = serde_json::Map::new();
+    let seller = target.seller_account.trim();
+    if !seller.is_empty() {
+        trade_filters.insert("account".into(), json!({ "input": seller }));
+    }
+    let cur = expand_trade_currency(&target.price_currency);
+    if target.price_amount > 0.0 && !cur.is_empty() && cur != "?" {
+        trade_filters.insert(
+            "price".into(),
+            json!({
+                "option": cur,
+                "min": target.price_amount,
+                "max": target.price_amount,
+            }),
+        );
+    }
+    let mut filters = serde_json::Map::new();
+    if !trade_filters.is_empty() {
+        filters.insert(
+            "trade_filters".into(),
+            json!({ "filters": trade_filters }),
+        );
+    }
+    if target.item_level > 0 {
+        filters.insert(
+            "type_filters".into(),
+            json!({
+                "filters": {
+                    "ilvl": {
+                        "min": target.item_level,
+                        "max": target.item_level,
+                    }
+                }
+            }),
+        );
+    }
+    if !filters.is_empty() {
+        query["filters"] = Value::Object(filters);
+    }
+    json!({ "query": query, "sort": { "price": "asc" } })
 }
 
 struct TradeRateBucket {
@@ -2173,6 +3525,7 @@ impl TradeRateBucket {
 struct GlobalTradeRateLimiter {
     search: TradeRateBucket,
     fetch: TradeRateBucket,
+    whisper: TradeRateBucket,
     /// Unix epoch timestamp until which ALL `pathofexile.com` requests must pause (persisted across restarts!).
     ip_cooldown_until_epoch: u64,
     last_meta_call_at: Instant,
@@ -2181,7 +3534,7 @@ struct GlobalTradeRateLimiter {
 impl GlobalTradeRateLimiter {
     fn new() -> Self {
         Self {
-            // Conservative defaults matching PoE2 Trade2 IP quotas until real headers refine them.
+            // Conservative defaults matching PoE2 Trade2 quotas until real headers refine them.
             search: TradeRateBucket::new(
                 Duration::from_millis(1600),
                 vec![(5, 10), (12, 60), (24, 300)],
@@ -2189,6 +3542,10 @@ impl GlobalTradeRateLimiter {
             fetch: TradeRateBucket::new(
                 Duration::from_millis(850),
                 vec![(8, 5), (16, 15), (30, 60)],
+            ),
+            whisper: TradeRateBucket::new(
+                Duration::from_millis(900),
+                vec![(15, 60), (45, 300)],
             ),
             ip_cooldown_until_epoch: load_persisted_cooldown_epoch(),
             last_meta_call_at: Instant::now() - Duration::from_secs(30),
@@ -2223,6 +3580,9 @@ impl GlobalTradeRateLimiter {
         }
         if until_inst > self.fetch.next_allowed_at {
             self.fetch.next_allowed_at = until_inst;
+        }
+        if until_inst > self.whisper.next_allowed_at {
+            self.whisper.next_allowed_at = until_inst;
         }
     }
 }
@@ -2299,6 +3659,7 @@ fn acquire_trade_slot(kind: RateBucketKind, is_background: bool) -> std::result:
             let bucket = match kind {
                 RateBucketKind::Search => &mut lim.search,
                 RateBucketKind::Fetch => &mut lim.fetch,
+                RateBucketKind::Whisper => &mut lim.whisper,
             };
             let wait = bucket.required_wait(now);
             if wait.is_zero() {
@@ -2343,11 +3704,13 @@ fn acquire_metadata_slot() -> bool {
     true
 }
 
-fn update_trade_rate_headers(
+fn update_trade_rate_headers_with_account(
     kind: RateBucketKind,
     status_code: Option<u16>,
-    limit_hdr: Option<&str>,
-    state_hdr: Option<&str>,
+    ip_limit_hdr: Option<&str>,
+    ip_state_hdr: Option<&str>,
+    acct_limit_hdr: Option<&str>,
+    acct_state_hdr: Option<&str>,
     retry_after_hdr: Option<&str>,
 ) -> Option<u64> {
     let Ok(mut lim) = global_trade_limiter().lock() else {
@@ -2356,18 +3719,56 @@ fn update_trade_rate_headers(
     let bucket = match kind {
         RateBucketKind::Search => &mut lim.search,
         RateBucketKind::Fetch => &mut lim.fetch,
+        RateBucketKind::Whisper => &mut lim.whisper,
     };
-    let mut penalty = bucket.update_from_headers(limit_hdr, state_hdr, retry_after_hdr);
+    let ip_pen = bucket.update_from_headers(ip_limit_hdr, ip_state_hdr, retry_after_hdr);
+    let acct_pen = if acct_limit_hdr.is_some() || acct_state_hdr.is_some() {
+        bucket.update_from_headers(acct_limit_hdr, acct_state_hdr, retry_after_hdr)
+    } else {
+        None
+    };
+    let mut penalty = match (ip_pen, acct_pen) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     if status_code == Some(429) {
         let pen_s = penalty.unwrap_or(30).max(5);
-        lim.record_ip_penalty(pen_s);
+        if kind == RateBucketKind::Whisper && ip_pen.is_none() && acct_pen.is_some() {
+            // Account-only whisper limit: hold the whisper bucket without blocking anonymous price searches.
+            let until = Instant::now() + Duration::from_secs(pen_s);
+            if until > bucket.next_allowed_at {
+                bucket.next_allowed_at = until;
+            }
+        } else {
+            lim.record_ip_penalty(pen_s);
+        }
         penalty = Some(pen_s);
-    } else if let Some(pen_s) = penalty {
+    } else if let Some(pen_s) = ip_pen {
         if pen_s > 0 {
             lim.record_ip_penalty(pen_s);
         }
     }
     penalty
+}
+
+fn update_trade_rate_headers(
+    kind: RateBucketKind,
+    status_code: Option<u16>,
+    limit_hdr: Option<&str>,
+    state_hdr: Option<&str>,
+    retry_after_hdr: Option<&str>,
+) -> Option<u64> {
+    update_trade_rate_headers_with_account(
+        kind,
+        status_code,
+        limit_hdr,
+        state_hdr,
+        None,
+        None,
+        retry_after_hdr,
+    )
 }
 
 /// Parse `(max_hits, period_secs)` sliding-window rules from GGG's `X-Rate-Limit-Ip` header.
@@ -2475,6 +3876,17 @@ pub fn format_friendly_trade_error(
         return "PoE2 Trade temporarily paused this request (HTTP 403). Please wait a few seconds and click Retry."
             .to_string();
     }
+    if let Some(400) = code {
+        let low = detail.to_ascii_lowercase();
+        if low.contains("too complex") || low.contains("reduce the amount of filters") {
+            return "This search has too many combined filters for anonymous PoE2 Trade — remove one filter or combo stat and click Retry."
+                .to_string();
+        }
+        if low.contains("unknown sort") || low.contains("invalid query") {
+            return "PoE2 Trade could not run this sort or filter combination — simplify or reset filters and click Retry."
+                .to_string();
+        }
+    }
     if let Some(c) = code {
         return format!("PoE2 Trade returned an error (HTTP {c}). Click Retry to try again.");
     }
@@ -2493,6 +3905,154 @@ pub fn format_friendly_trade_error(
     }
 }
 
+/// True when an HTTP 403 body is an official GGG JSON authorization refusal (e.g.
+/// `{"error":{"code":6,"message":"Forbidden"}}`) rather than a transient Cloudflare HTML challenge.
+fn is_ggg_json_auth_error(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.starts_with('<') {
+        return false;
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|v| v.get("error").cloned())
+        .is_some()
+}
+
+/// Inspect an authenticated `/api/trade2/fetch/{id}` JSON response for `listing_id`:
+/// - `Ok(Ok(token))` when GGG issued a fresh `hideout_token`.
+/// - `Ok(Err(SessionExpired))` when the listing is still an Instant Buyout (`fee` present) yet
+///   `hideout_token` was omitted (GGG answers expired/rejected `POESESSID` cookies anonymously).
+/// - `Ok(Err(ItemGone))` when the listing is missing/null or no longer an Instant Buyout.
+fn classify_authenticated_fetch_hideout_token(
+    body: &str,
+    listing_id: &str,
+) -> std::result::Result<std::result::Result<String, HideoutTravelOutcome>, String> {
+    let root: Value = serde_json::from_str(body)
+        .map_err(|_| "Unexpected response from PoE2 Trade2 fetch endpoint.".to_string())?;
+    let Some(arr) = root.get("result").and_then(|v| v.as_array()) else {
+        return Ok(Err(HideoutTravelOutcome::ItemGone(
+            "Item is no longer available (already bought or unlisted).".to_string(),
+        )));
+    };
+    let clean_id = listing_id.trim();
+    let found = arr
+        .iter()
+        .filter(|e| !e.is_null())
+        .find(|e| {
+            clean_id.is_empty()
+                || e.get("id")
+                    .and_then(|s| s.as_str())
+                    .map(|id| id == clean_id)
+                    .unwrap_or(false)
+        });
+    let Some(entry) = found else {
+        return Ok(Err(HideoutTravelOutcome::ItemGone(
+            "Item is no longer available (already bought or unlisted).".to_string(),
+        )));
+    };
+    if let Some(tok) = entry
+        .pointer("/listing/hideout_token")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Ok(tok.to_string()));
+    }
+    let still_buyout = entry
+        .pointer("/listing/fee")
+        .is_some_and(|v| v.as_u64().is_some());
+    if still_buyout {
+        Ok(Err(HideoutTravelOutcome::SessionExpired(
+            "Your Path of Exile 2 session expired — reconnect in Settings → General.".to_string(),
+        )))
+    } else {
+        Ok(Err(HideoutTravelOutcome::ItemGone(
+            "Seller switched this listing to in-person trade — use Whisper instead.".to_string(),
+        )))
+    }
+}
+
+/// Classify an HTTP status + body from `POST /api/trade2/whisper`.
+fn classify_whisper_http_result(
+    code: u16,
+    body: &str,
+    retry_s: Option<u64>,
+    continue_anyway: bool,
+    listing_id: &str,
+    seller: &str,
+    item_name: &str,
+) -> std::result::Result<HideoutTravelOutcome, String> {
+    if (200..=299).contains(&code) {
+        let succeeded = serde_json::from_str::<Value>(body.trim())
+            .ok()
+            .and_then(|v| v.get("success").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        if succeeded {
+            let who = if seller.trim().is_empty() {
+                "seller".to_string()
+            } else {
+                format!("{seller}'s")
+            };
+            let label = if item_name.trim().is_empty() {
+                format!("Teleporting to {who} hideout in Path of Exile 2...")
+            } else {
+                format!("Teleporting to {who} hideout ({item_name})...")
+            };
+            Ok(HideoutTravelOutcome::Teleported(label))
+        } else if !continue_anyway {
+            let item = if item_name.trim().is_empty() {
+                "Listing"
+            } else {
+                item_name.trim()
+            };
+            Ok(HideoutTravelOutcome::InDemand {
+                listing_id: listing_id.to_string(),
+                message: format!(
+                    "{item} is in high demand — click Teleport Anyway to travel."
+                ),
+            })
+        } else {
+            Ok(HideoutTravelOutcome::ItemGone(
+                "Item is no longer available (already bought or seller left).".to_string(),
+            ))
+        }
+    } else if code == 401 || (code == 403 && is_ggg_json_auth_error(body)) {
+        Ok(HideoutTravelOutcome::SessionExpired(
+            "Your Path of Exile 2 session expired — reconnect in Settings → General.".to_string(),
+        ))
+    } else if code == 403 {
+        Err(
+            "Cloudflare temporarily challenged this request (HTTP 403) — wait a moment and retry, or reconnect in Settings → General."
+                .to_string(),
+        )
+    } else if matches!(code, 400 | 404) {
+        if let Some(msg) = serde_json::from_str::<Value>(body.trim())
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty())
+        {
+            let lower = msg.to_ascii_lowercase();
+            let looks_gone = lower.contains("not found")
+                || lower.contains("no longer")
+                || lower.contains("expired")
+                || lower.contains("unavailable")
+                || lower.contains("invalid token");
+            if !looks_gone {
+                return Err(msg);
+            }
+        }
+        Ok(HideoutTravelOutcome::ItemGone(
+            "Item is no longer available (already bought or unlisted).".to_string(),
+        ))
+    } else {
+        Err(format_friendly_trade_error(Some(code), retry_s, body))
+    }
+}
+
 /// Official PoE2 Trade2 + Economy client with shared process-wide rate-limit throttling & 120s query cache.
 pub struct TradeClient {
     http: Agent,
@@ -2501,6 +4061,10 @@ pub struct TradeClient {
     pub stat_index: HashMap<String, String>,
     pub static_icons: HashMap<String, String>,
     pub item_catalog: ItemCatalog,
+    pub poe_session: Option<crate::poe_auth::PoeSession>,
+    /// Short-lived (<240s) `(listing_id, hideout_token, fetched_at)` saved only when GGG responds
+    /// that an item is in high demand so a second manual click can send `"continue": true`.
+    pending_in_demand_hideout: Option<(String, String, Instant)>,
     query_cache: HashMap<String, (Instant, TradeSearchResult)>,
 }
 
@@ -2516,6 +4080,7 @@ impl TradeClient {
             .map(|c| c.icons)
             .unwrap_or_default();
         let item_catalog = load_item_catalog_cache().unwrap_or_default();
+        let poe_session = crate::poe_auth::load_poe_session();
         Self {
             http,
             leagues: vec![
@@ -2528,7 +4093,370 @@ impl TradeClient {
             stat_index,
             static_icons,
             item_catalog,
+            poe_session,
+            pending_in_demand_hideout: None,
             query_cache: HashMap::new(),
+        }
+    }
+
+    pub fn set_poe_session(&mut self, session: Option<crate::poe_auth::PoeSession>) {
+        if let Some((_, mut tok, _)) = self.pending_in_demand_hideout.take() {
+            crate::poe_auth::zeroize_string(&mut tok);
+        }
+        self.poe_session = session;
+    }
+
+    fn attach_poe_auth_headers(&self, mut req: ureq::Request, url: &str) -> ureq::Request {
+        if let Some(ref sess) = self.poe_session {
+            if let Some(cookie) = sess.cookie_header_for_url(url) {
+                req = req.set("Cookie", &cookie);
+                if let Some(ua) = sess.user_agent() {
+                    req = req.set("User-Agent", ua);
+                }
+            }
+        }
+        req
+    }
+
+    fn fetch_authenticated_hideout_token(
+        &mut self,
+        listing_id: &str,
+        query_id: &str,
+    ) -> std::result::Result<std::result::Result<String, HideoutTravelOutcome>, String> {
+        if let Err(wait_s) = acquire_trade_slot(RateBucketKind::Fetch, false) {
+            return Err(format_friendly_trade_error(Some(429), Some(wait_s), ""));
+        }
+        let fetch_url = format!(
+            "https://www.pathofexile.com/api/trade2/fetch/{}?query={}&realm=poe2",
+            url_encode(listing_id.trim()),
+            url_encode(query_id.trim())
+        );
+        let req = self
+            .attach_poe_auth_headers(self.http.get(&fetch_url), &fetch_url)
+            .set("Accept", "application/json");
+
+        match req.call() {
+            Ok(resp) => {
+                update_trade_rate_headers_with_account(
+                    RateBucketKind::Fetch,
+                    Some(200),
+                    resp.header("x-rate-limit-ip"),
+                    resp.header("x-rate-limit-ip-state"),
+                    resp.header("x-rate-limit-account"),
+                    resp.header("x-rate-limit-account-state"),
+                    resp.header("retry-after"),
+                );
+                let body = resp
+                    .into_string()
+                    .map_err(|e| format_friendly_trade_error(None, None, &e.to_string()))?;
+                classify_authenticated_fetch_hideout_token(&body, listing_id)
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let retry_s = update_trade_rate_headers_with_account(
+                    RateBucketKind::Fetch,
+                    Some(code),
+                    resp.header("x-rate-limit-ip"),
+                    resp.header("x-rate-limit-ip-state"),
+                    resp.header("x-rate-limit-account"),
+                    resp.header("x-rate-limit-account-state"),
+                    resp.header("retry-after"),
+                );
+                let body = resp.into_string().unwrap_or_default();
+                match code {
+                    401 => Ok(Err(HideoutTravelOutcome::SessionExpired(
+                        "Your Path of Exile 2 session expired — reconnect in Settings → General."
+                            .to_string(),
+                    ))),
+                    403 if is_ggg_json_auth_error(&body) => {
+                        Ok(Err(HideoutTravelOutcome::SessionExpired(
+                            "Your Path of Exile 2 session expired — reconnect in Settings → General."
+                                .to_string(),
+                        )))
+                    }
+                    400 | 404 => Ok(Err(HideoutTravelOutcome::ItemGone(
+                        "Item is no longer available (already bought or unlisted).".to_string(),
+                    ))),
+                    _ => Err(format_friendly_trade_error(Some(code), retry_s, &body)),
+                }
+            }
+            Err(ureq::Error::Transport(t)) => {
+                Err(format_friendly_trade_error(None, None, &t.to_string()))
+            }
+        }
+    }
+
+    fn authenticated_single_listing_hideout_lookup(
+        &mut self,
+        target: &HideoutTravelTarget,
+    ) -> std::result::Result<std::result::Result<String, HideoutTravelOutcome>, String> {
+        let league = map_ssf_to_trade_league(&target.league);
+        if league.trim().is_empty() || target.listing_id.trim().is_empty() {
+            return Ok(Err(HideoutTravelOutcome::ItemGone(
+                "Item is no longer available (already bought or unlisted).".to_string(),
+            )));
+        }
+        if let Err(wait_s) = acquire_trade_slot(RateBucketKind::Search, false) {
+            return Err(format_friendly_trade_error(Some(429), Some(wait_s), ""));
+        }
+        let enc_league = url_encode(&league);
+        let search_url = format!("https://www.pathofexile.com/api/trade2/search/poe2/{enc_league}");
+        let body_json = build_single_listing_lookup_json(target);
+        let req = self
+            .attach_poe_auth_headers(self.http.post(&search_url), &search_url)
+            .set("Accept", "application/json")
+            .set("Content-Type", "application/json");
+        let resp_body = match req.send_json(body_json) {
+            Ok(resp) => {
+                update_trade_rate_headers_with_account(
+                    RateBucketKind::Search,
+                    Some(200),
+                    resp.header("x-rate-limit-ip"),
+                    resp.header("x-rate-limit-ip-state"),
+                    resp.header("x-rate-limit-account"),
+                    resp.header("x-rate-limit-account-state"),
+                    resp.header("retry-after"),
+                );
+                resp.into_string()
+                    .map_err(|e| format_friendly_trade_error(None, None, &e.to_string()))?
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let retry_s = update_trade_rate_headers_with_account(
+                    RateBucketKind::Search,
+                    Some(code),
+                    resp.header("x-rate-limit-ip"),
+                    resp.header("x-rate-limit-ip-state"),
+                    resp.header("x-rate-limit-account"),
+                    resp.header("x-rate-limit-account-state"),
+                    resp.header("retry-after"),
+                );
+                let body = resp.into_string().unwrap_or_default();
+                return Err(format_friendly_trade_error(Some(code), retry_s, &body));
+            }
+            Err(ureq::Error::Transport(t)) => {
+                return Err(format_friendly_trade_error(None, None, &t.to_string()));
+            }
+        };
+        let root: Value = serde_json::from_str(&resp_body)
+            .map_err(|_| "Unexpected response from PoE2 Trade2 search endpoint.".to_string())?;
+        let new_qid = root.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let has_id = root
+            .get("result")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .any(|id| id == target.listing_id.trim())
+            });
+        if !has_id || new_qid.is_empty() {
+            return Ok(Err(HideoutTravelOutcome::ItemGone(
+                "Item is no longer available (already bought or unlisted).".to_string(),
+            )));
+        }
+        self.fetch_authenticated_hideout_token(&target.listing_id, new_qid)
+    }
+
+    /// Manually trigger Path of Exile 2's official Instant Buyout Travel to Hideout for one listing.
+    ///
+    /// Security & protocol design:
+    /// - Routine Price Check and Market searches stay 100% anonymous; `POESESSID` is ONLY sent here
+    ///   on an explicit user click.
+    /// - Fetches a fresh 5-minute `hideout_token` for `listing_id` on demand; if the fast fetch
+    ///   omits `hideout_token`, authoritatively checks `/my-account` BEFORE ever treating a session
+    ///   as expired, and falls back to an authenticated single-listing lookup when signed in.
+    /// - Uses the dedicated `RateBucketKind::Whisper` bucket (`trade-whisper-request-limit`) and
+    ///   checks GGG's JSON `{"success": true}` vs `"in demand"` (`{"continue": true}` on second click).
+    pub fn travel_to_hideout(
+        &mut self,
+        target: &HideoutTravelTarget,
+    ) -> std::result::Result<HideoutTravelOutcome, String> {
+        if self.poe_session.is_none() {
+            return Ok(HideoutTravelOutcome::SessionExpired(
+                "Your Path of Exile 2 account needs to be connected first in Settings → General."
+                    .to_string(),
+            ));
+        }
+
+        const TOKEN_MAX_AGE: Duration = Duration::from_secs(240);
+        let clean_id = target.listing_id.trim();
+        let (mut token, continue_anyway) = if let Some((saved_id, saved_tok, ts)) =
+            self.pending_in_demand_hideout.take()
+        {
+            if !clean_id.is_empty() && saved_id == clean_id && ts.elapsed() < TOKEN_MAX_AGE {
+                (saved_tok, true)
+            } else {
+                let mut old = saved_tok;
+                crate::poe_auth::zeroize_string(&mut old);
+                match self.resolve_fresh_hideout_token(target)? {
+                    Ok(tok) => (tok, false),
+                    Err(outcome) => return Ok(outcome),
+                }
+            }
+        } else {
+            match self.resolve_fresh_hideout_token(target)? {
+                Ok(tok) => (tok, false),
+                Err(outcome) => return Ok(outcome),
+            }
+        };
+
+        if let Err(wait_s) = acquire_trade_slot(RateBucketKind::Whisper, false) {
+            crate::poe_auth::zeroize_string(&mut token);
+            return Err(format_friendly_trade_error(Some(429), Some(wait_s), ""));
+        }
+
+        const WHISPER_URL: &str = "https://www.pathofexile.com/api/trade2/whisper";
+        let req = self
+            .attach_poe_auth_headers(self.http.post(WHISPER_URL), WHISPER_URL)
+            .set("Accept", "application/json")
+            .set("Content-Type", "application/json")
+            .set("X-Requested-With", "XMLHttpRequest")
+            .set("Origin", "https://www.pathofexile.com")
+            .set("Referer", "https://www.pathofexile.com/trade2");
+
+        let payload = if continue_anyway {
+            json!({ "token": token, "continue": true })
+        } else {
+            json!({ "token": token })
+        };
+
+        let result = match req.send_json(payload) {
+            Ok(resp) => {
+                update_trade_rate_headers_with_account(
+                    RateBucketKind::Whisper,
+                    Some(200),
+                    resp.header("x-rate-limit-ip"),
+                    resp.header("x-rate-limit-ip-state"),
+                    resp.header("x-rate-limit-account"),
+                    resp.header("x-rate-limit-account-state"),
+                    resp.header("retry-after"),
+                );
+                let body = resp.into_string().unwrap_or_default();
+                classify_whisper_http_result(
+                    200,
+                    &body,
+                    None,
+                    continue_anyway,
+                    clean_id,
+                    &target.seller_ign,
+                    &target.item_name,
+                )
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let retry_s = update_trade_rate_headers_with_account(
+                    RateBucketKind::Whisper,
+                    Some(code),
+                    resp.header("x-rate-limit-ip"),
+                    resp.header("x-rate-limit-ip-state"),
+                    resp.header("x-rate-limit-account"),
+                    resp.header("x-rate-limit-account-state"),
+                    resp.header("retry-after"),
+                );
+                let body = resp.into_string().unwrap_or_default();
+                classify_whisper_http_result(
+                    code,
+                    &body,
+                    retry_s,
+                    continue_anyway,
+                    clean_id,
+                    &target.seller_ign,
+                    &target.item_name,
+                )
+            }
+            Err(ureq::Error::Transport(t)) => {
+                Err(format_friendly_trade_error(None, None, &t.to_string()))
+            }
+        };
+
+        let result = if matches!(result, Ok(HideoutTravelOutcome::SessionExpired(_))) {
+            // Confirm against `/my-account` before ever declaring a connected session expired.
+            match self
+                .poe_session
+                .as_ref()
+                .map(crate::poe_auth::verify_poe_session_live)
+            {
+                Some(Ok(crate::poe_auth::AccountVerifyResult::SignedIn { .. })) => Err(
+                    "Path of Exile rejected the Hideout travel request — make sure you are logged in to the game in this league and try again."
+                        .to_string(),
+                ),
+                Some(Err(verify_err)) => Err(verify_err),
+                _ => result,
+            }
+        } else {
+            result
+        };
+
+        if matches!(result, Ok(HideoutTravelOutcome::InDemand { .. })) && !clean_id.is_empty() {
+            self.pending_in_demand_hideout = Some((clean_id.to_string(), token, Instant::now()));
+        } else {
+            crate::poe_auth::zeroize_string(&mut token);
+        }
+        result
+    }
+
+    fn resolve_fresh_hideout_token(
+        &mut self,
+        target: &HideoutTravelTarget,
+    ) -> std::result::Result<std::result::Result<String, HideoutTravelOutcome>, String> {
+        let clean_id = target.listing_id.trim();
+        let clean_qid = target.query_id.trim();
+        if !clean_id.is_empty() && !clean_qid.is_empty() {
+            let first = self.fetch_authenticated_hideout_token(clean_id, clean_qid)?;
+            match first {
+                Ok(tok) => Ok(Ok(tok)),
+                Err(HideoutTravelOutcome::SessionExpired(msg)) => {
+                    // Never wipe a saved session on a guess: confirm directly with /my-account!
+                    let Some(ref sess) = self.poe_session else {
+                        return Ok(Err(HideoutTravelOutcome::SessionExpired(msg)));
+                    };
+                    match crate::poe_auth::verify_poe_session_live(sess) {
+                        Ok(crate::poe_auth::AccountVerifyResult::SignedOut) => {
+                            Ok(Err(HideoutTravelOutcome::SessionExpired(msg)))
+                        }
+                        Err(verify_err) => Err(verify_err),
+                        Ok(crate::poe_auth::AccountVerifyResult::SignedIn { .. }) => {
+                            // Session IS valid! Re-lookup this single listing authenticated so GGG
+                            // issues a session-bound query_id + hideout_token.
+                            match self.authenticated_single_listing_hideout_lookup(target)? {
+                                Ok(tok) => Ok(Ok(tok)),
+                                Err(HideoutTravelOutcome::ItemGone(gone)) => {
+                                    Ok(Err(HideoutTravelOutcome::ItemGone(gone)))
+                                }
+                                Err(_) => Err(
+                                    "Path of Exile did not issue a Hideout pass for this listing — try Site or Whisper instead."
+                                        .to_string(),
+                                ),
+                            }
+                        }
+                    }
+                }
+                Err(HideoutTravelOutcome::ItemGone(gone)) => {
+                    // If an older query_id lapsed on GGG's server, try one authenticated lookup
+                    // before declaring the item sold.
+                    if !target.seller_account.trim().is_empty() {
+                        if let Ok(second) = self.authenticated_single_listing_hideout_lookup(target)
+                        {
+                            match second {
+                                Ok(tok) => return Ok(Ok(tok)),
+                                Err(HideoutTravelOutcome::ItemGone(g2)) => {
+                                    return Ok(Err(HideoutTravelOutcome::ItemGone(g2)));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Ok(Err(HideoutTravelOutcome::ItemGone(gone)))
+                }
+                Err(other) => Ok(Err(other)),
+            }
+        } else if let Some(tok) = target
+            .fallback_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Ok(Ok(tok.to_string()))
+        } else {
+            Err("No listing ID available for Hideout travel — click Search to refresh listings."
+                .to_string())
         }
     }
 
@@ -2897,14 +4825,16 @@ impl TradeClient {
             &self.stat_index,
             Some(&self.item_catalog),
         );
-        self.execute_trade2_search(
+        let mut res = self.execute_trade2_search(
             league,
             &q.core_currency,
             q.divine_to_exalted,
             q.divine_to_chaos,
             query_body,
             "No items found — loosen budget, level cap, or stat filters",
-        )
+        )?;
+        sort_market_listings_locally(&mut res.listings, &q.sort, &q.custom_stats);
+        Ok(res)
     }
 
     /// Fetch the next batch of up to 10 live listings from an existing search result (pagination).
@@ -3211,21 +5141,112 @@ pub fn clean_poe2_mod_markup(raw: &str) -> String {
     out
 }
 
-fn parse_mod_array(arr: Option<&Vec<Value>>) -> (Vec<ListingMod>, Vec<ListingMod>) {
+fn normalize_fetch_stat_hash(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.strip_prefix("stat.").unwrap_or(trimmed).to_string())
+}
+
+/// Parse `item.extended.hashes.<domain>` (`[["explicit.stat_...", [0]], ...]`) into a map from
+/// mod line index to all matching normalized Trade2 stat IDs.
+fn extract_domain_hashes(item: &Value, domain: &str) -> HashMap<usize, Vec<String>> {
+    let mut out: HashMap<usize, Vec<String>> = HashMap::new();
+    let Some(entries) = item
+        .pointer(&format!("/extended/hashes/{domain}"))
+        .and_then(|v| v.as_array())
+    else {
+        return out;
+    };
+    for pair in entries {
+        let Some(pair_arr) = pair.as_array() else {
+            continue;
+        };
+        let Some(raw_id) = pair_arr.first().and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(stat_id) = normalize_fetch_stat_hash(raw_id) else {
+            continue;
+        };
+        let Some(indices) = pair_arr.get(1).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for idx_val in indices {
+            if let Some(idx) = idx_val.as_u64().map(|n| n as usize) {
+                let slot = out.entry(idx).or_default();
+                if !slot.iter().any(|s| s == &stat_id) {
+                    slot.push(stat_id.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract the deterministic numeric roll from a cleaned PoE2 mod line:
+/// - Single signed integer/decimal (`"+42 to Strength"` -> `42.0`, `"-10% to Fire Res"` -> `-10.0`, `"Regenerate 12.5 Life"` -> `12.5`)
+/// - Damage/value range (`"Adds 14 to 28 Fire Damage"` -> `21.0`)
+fn extract_mod_numeric_value(cleaned_text: &str) -> Option<f64> {
+    let chars: Vec<char> = cleaned_text.chars().collect();
+    let mut nums: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let is_neg = chars[i] == '-'
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_digit()
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric());
+        if is_neg || chars[i].is_ascii_digit() {
+            let start = i;
+            if is_neg {
+                i += 1;
+            }
+            let mut seen_dot = false;
+            while i < chars.len() {
+                if chars[i].is_ascii_digit() {
+                    i += 1;
+                } else if chars[i] == '.' && !seen_dot && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let slice: String = chars[start..i].iter().collect();
+            if let Ok(v) = slice.parse::<f64>() {
+                if v.is_finite() {
+                    nums.push(v);
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    match nums.len() {
+        0 => None,
+        1 => Some(nums[0]),
+        _ => Some((nums[0] + nums[1]) / 2.0),
+    }
+}
+
+fn parse_mod_array_with_hashes(
+    arr: Option<&Vec<Value>>,
+    idx_hashes: &HashMap<usize, Vec<String>>,
+    stat_values: &mut HashMap<String, f64>,
+) -> (Vec<ListingMod>, Vec<ListingMod>) {
     let mut normal = Vec::new();
     let mut fractured = Vec::new();
     let Some(items) = arr else {
         return (normal, fractured);
     };
-    for m in items {
-        if let Some(s) = m.as_str() {
+    for (idx, m) in items.iter().enumerate() {
+        let mut all_ids: Vec<String> = Vec::new();
+        let (cleaned, tier, is_frac) = if let Some(s) = m.as_str() {
             let cleaned = clean_poe2_mod_markup(s).trim().to_string();
-            if !cleaned.is_empty() {
-                normal.push(ListingMod {
-                    text: cleaned,
-                    tier: None,
-                });
+            if cleaned.is_empty() {
+                continue;
             }
+            (cleaned, None, false)
         } else if let Some(obj) = m.as_object() {
             let Some(desc) = obj.get("description").and_then(|v| v.as_str()) else {
                 continue;
@@ -3233,6 +5254,11 @@ fn parse_mod_array(arr: Option<&Vec<Value>>) -> (Vec<ListingMod>, Vec<ListingMod
             let cleaned = clean_poe2_mod_markup(desc).trim().to_string();
             if cleaned.is_empty() {
                 continue;
+            }
+            if let Some(hash_str) = obj.get("hash").and_then(|v| v.as_str()) {
+                if let Some(norm) = normalize_fetch_stat_hash(hash_str) {
+                    all_ids.push(norm);
+                }
             }
             let tier = obj
                 .get("mods")
@@ -3249,18 +5275,115 @@ fn parse_mod_array(arr: Option<&Vec<Value>>) -> (Vec<ListingMod>, Vec<ListingMod
                 || m.pointer("/flags/fractured")
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false);
-            let lm = ListingMod {
-                text: cleaned,
-                tier,
-            };
-            if is_frac {
-                fractured.push(lm);
-            } else {
-                normal.push(lm);
+            (cleaned, tier, is_frac)
+        } else {
+            continue;
+        };
+
+        if let Some(ext_ids) = idx_hashes.get(&idx) {
+            for id in ext_ids {
+                if !all_ids.iter().any(|existing| existing == id) {
+                    all_ids.push(id.clone());
+                }
             }
+        }
+        if !all_ids.is_empty() {
+            if let Some(val) = extract_mod_numeric_value(&cleaned) {
+                for id in &all_ids {
+                    *stat_values.entry(id.clone()).or_insert(0.0) += val;
+                }
+            }
+        }
+
+        let lm = ListingMod {
+            text: cleaned,
+            tier,
+            stat_id: all_ids.into_iter().next(),
+        };
+        if is_frac {
+            fractured.push(lm);
+        } else {
+            normal.push(lm);
         }
     }
     (normal, fractured)
+}
+
+/// Populate verified PoE2 `pseudo.*` total stats from exact domain-level `stat_<n>` values
+/// (summing across `explicit`, `implicit`, `fractured`, `rune`, `enchant`, and `desecrated`).
+fn compute_pseudo_stat_totals(stat_values: &mut HashMap<String, f64>) {
+    if stat_values.is_empty() {
+        return;
+    }
+    let sum_suffix = |suffix: &str| -> f64 {
+        stat_values
+            .iter()
+            .filter(|(k, _)| stat_numeric_suffix(k) == Some(suffix))
+            .map(|(_, &v)| v)
+            .sum()
+    };
+
+    let str_only = sum_suffix("stat_4080418644");
+    let dex_only = sum_suffix("stat_3261801346");
+    let int_only = sum_suffix("stat_328541901");
+    let str_dex = sum_suffix("stat_538848803");
+    let str_int = sum_suffix("stat_1535626285");
+    let dex_int = sum_suffix("stat_2300185227");
+    let all_attr = sum_suffix("stat_1379411836");
+
+    let total_str = str_only + str_dex + str_int + all_attr;
+    let total_dex = dex_only + str_dex + dex_int + all_attr;
+    let total_int = int_only + str_int + dex_int + all_attr;
+    let total_attrs = total_str + total_dex + total_int;
+
+    let fire_only = sum_suffix("stat_3372524247");
+    let cold_only = sum_suffix("stat_4220027924");
+    let light_only = sum_suffix("stat_1671376347");
+    let chaos_only = sum_suffix("stat_2923486259");
+    let fire_cold = sum_suffix("stat_2915988346");
+    let fire_light = sum_suffix("stat_3441501978");
+    let cold_light = sum_suffix("stat_4277795662");
+    let all_ele = sum_suffix("stat_2901986750");
+
+    let total_fire = fire_only + fire_cold + fire_light + all_ele;
+    let total_cold = cold_only + fire_cold + cold_light + all_ele;
+    let total_light = light_only + fire_light + cold_light + all_ele;
+    let total_ele = total_fire + total_cold + total_light;
+    let total_res = total_ele + chaos_only;
+
+    let flat_life = sum_suffix("stat_3299347043");
+    let total_life = flat_life + 2.0 * total_str;
+    let flat_mana = sum_suffix("stat_1050105434");
+    let total_mana = flat_mana + 2.0 * total_int;
+
+    let total_es = sum_suffix("stat_3489782002") + sum_suffix("stat_4052037485");
+    let inc_es = sum_suffix("stat_2482852589");
+    let inc_ms = sum_suffix("stat_2250533757");
+
+    let mut set_nz = |key: &str, val: f64| {
+        if val.abs() > 1e-9 {
+            stat_values.insert(key.to_string(), val);
+        }
+    };
+    set_nz("pseudo.pseudo_total_strength", total_str);
+    set_nz("pseudo.pseudo_total_dexterity", total_dex);
+    set_nz("pseudo.pseudo_total_intelligence", total_int);
+    set_nz("pseudo.pseudo_total_all_attributes", all_attr);
+    set_nz("pseudo.pseudo_total_attributes", total_attrs);
+
+    set_nz("pseudo.pseudo_total_fire_resistance", total_fire);
+    set_nz("pseudo.pseudo_total_cold_resistance", total_cold);
+    set_nz("pseudo.pseudo_total_lightning_resistance", total_light);
+    set_nz("pseudo.pseudo_total_chaos_resistance", chaos_only);
+    set_nz("pseudo.pseudo_total_all_elemental_resistances", all_ele);
+    set_nz("pseudo.pseudo_total_elemental_resistance", total_ele);
+    set_nz("pseudo.pseudo_total_resistance", total_res);
+
+    set_nz("pseudo.pseudo_total_life", total_life);
+    set_nz("pseudo.pseudo_total_mana", total_mana);
+    set_nz("pseudo.pseudo_total_energy_shield", total_es);
+    set_nz("pseudo.pseudo_increased_energy_shield", inc_es);
+    set_nz("pseudo.pseudo_increased_movement_speed", inc_ms);
 }
 
 pub fn parse_trade2_fetch_entry(
@@ -3322,19 +5445,19 @@ pub fn parse_trade2_fetch_entry(
         .and_then(|iso| chrono::DateTime::parse_from_rfc3339(iso).ok())
         .map(|dt| dt.timestamp());
     let online_val = entry.pointer("/listing/account/online");
-    let online = online_val.map(|v| !v.is_null()).unwrap_or(false);
+    let online = online_val.is_some_and(|v| v.is_object() || v.as_bool() == Some(true));
     let afk = online_val
         .and_then(|v| v.get("status"))
         .and_then(|s| s.as_str())
         .map(|s| s.eq_ignore_ascii_case("afk"))
         .unwrap_or(false);
     let gold_fee = entry.pointer("/listing/fee").and_then(|n| n.as_u64());
-    let instant_buyout = gold_fee.is_some()
-        || entry
-            .pointer("/listing/method")
-            .and_then(|s| s.as_str())
-            .map(|m| m.eq_ignore_ascii_case("psapi"))
-            .unwrap_or(false);
+    let hideout_token = entry
+        .pointer("/listing/hideout_token")
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let instant_buyout = gold_fee.is_some() || hideout_token.is_some();
 
     let item = entry.get("item")?;
     let item_name = clean_poe2_mod_markup(
@@ -3458,14 +5581,46 @@ pub fn parse_trade2_fetch_entry(
         .and_then(|n| n.as_u64())
         .map(|v| v as u32);
 
-    let (enchant_mods, _) = parse_mod_array(item.get("enchantMods").and_then(|a| a.as_array()));
-    let (rune_mods, _) = parse_mod_array(item.get("runeMods").and_then(|a| a.as_array()));
-    let (implicit_mods, _) = parse_mod_array(item.get("implicitMods").and_then(|a| a.as_array()));
-    let (mut fractured_mods, _) =
-        parse_mod_array(item.get("fracturedMods").and_then(|a| a.as_array()));
-    let (explicit_mods, extra_frac) =
-        parse_mod_array(item.get("explicitMods").and_then(|a| a.as_array()));
+    let mut stat_values: HashMap<String, f64> = HashMap::new();
+    let enchant_hashes = extract_domain_hashes(item, "enchant");
+    let rune_hashes = extract_domain_hashes(item, "rune");
+    let implicit_hashes = extract_domain_hashes(item, "implicit");
+    let fractured_hashes = extract_domain_hashes(item, "fractured");
+    let explicit_hashes = extract_domain_hashes(item, "explicit");
+    let desecrated_hashes = extract_domain_hashes(item, "desecrated");
+
+    let (enchant_mods, _) = parse_mod_array_with_hashes(
+        item.get("enchantMods").and_then(|a| a.as_array()),
+        &enchant_hashes,
+        &mut stat_values,
+    );
+    let (rune_mods, _) = parse_mod_array_with_hashes(
+        item.get("runeMods").and_then(|a| a.as_array()),
+        &rune_hashes,
+        &mut stat_values,
+    );
+    let (implicit_mods, _) = parse_mod_array_with_hashes(
+        item.get("implicitMods").and_then(|a| a.as_array()),
+        &implicit_hashes,
+        &mut stat_values,
+    );
+    let (mut fractured_mods, _) = parse_mod_array_with_hashes(
+        item.get("fracturedMods").and_then(|a| a.as_array()),
+        &fractured_hashes,
+        &mut stat_values,
+    );
+    let (explicit_mods, extra_frac) = parse_mod_array_with_hashes(
+        item.get("explicitMods").and_then(|a| a.as_array()),
+        &explicit_hashes,
+        &mut stat_values,
+    );
     fractured_mods.extend(extra_frac);
+    let _ = parse_mod_array_with_hashes(
+        item.get("desecratedMods").and_then(|a| a.as_array()),
+        &desecrated_hashes,
+        &mut stat_values,
+    );
+    compute_pseudo_stat_totals(&mut stat_values);
 
     let short_cur = shorten_currency(&currency);
     let price_div = listing_to_divines(amount, &short_cur, div_to_ex, div_to_chaos);
@@ -3505,7 +5660,9 @@ pub fn parse_trade2_fetch_entry(
         fractured_mods,
         explicit_mods,
         whisper,
+        hideout_token,
         icon_url,
+        stat_values,
     })
 }
 
@@ -4200,13 +6357,28 @@ pub fn build_market_search_json_with_catalog(
     stat_index: &HashMap<String, String>,
     catalog: Option<&ItemCatalog>,
 ) -> Value {
+    build_market_search_json_with_options(q, stat_index, catalog, false)
+}
+
+/// Build an official PoE2 Trade2 search payload.
+/// - `use_server_weight == false` (default for anonymous searches): emits anonymous-safe `and` /
+///   `count` stat groups + `stat.<primary>` (or `price: asc` for Best Value) so GGG never rejects
+///   anonymous searches for weight-group complexity, followed by deterministic local combo ranking.
+/// - `use_server_weight == true`: emits official GGG Trade2 `stats[0]` (`and`) + `stats[1]`
+///   (`"type": "weight"`, `"value": {"min": 1}`) + flat `"sort": {"statgroup.<idx>": "desc"}`
+///   without clobbering existing `and` min/max filters.
+#[allow(dead_code)]
+pub fn build_market_search_json_with_options(
+    q: &MarketSearchQuery,
+    stat_index: &HashMap<String, String>,
+    catalog: Option<&ItemCatalog>,
+    use_server_weight: bool,
+) -> Value {
     let mut query = serde_json::Map::new();
-    let status_opt = if q.instant_buyout_only {
-        "securable"
-    } else {
-        q.status.trade2_option()
-    };
-    query.insert("status".to_string(), json!({ "option": status_opt }));
+    query.insert(
+        "status".to_string(),
+        json!({ "option": q.status.trade2_option() }),
+    );
 
     let term = q.name_query.trim();
     if !term.is_empty() {
@@ -4330,16 +6502,134 @@ pub fn build_market_search_json_with_catalog(
             }
         }
     }
-    query.insert(
-        "stats".to_string(),
-        json!([{ "type": "and", "filters": stat_entries }]),
-    );
 
-    let sort_obj = match q.sort {
-        MarketSort::PriceAsc => json!({ "price": "asc" }),
-        MarketSort::DpsDesc => json!({ "dps": "desc" }),
-        MarketSort::Newest => json!({ "indexed": "desc" }),
+    let sanitize_combo = |entries: &[SortStatWeight]| -> Vec<(String, f64)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for e in entries {
+            let tid = e.stat_id.trim();
+            if tid.is_empty() || !seen.insert(tid.to_string()) {
+                continue;
+            }
+            out.push((tid.to_string(), sanitize_weight(e.weight)));
+        }
+        out
     };
+    let weight_num_json = |w: f64| -> Value {
+        if (w - w.round()).abs() < 1e-6 {
+            json!(w.round() as i64)
+        } else {
+            json!(w)
+        }
+    };
+
+    let mut extra_groups: Vec<Value> = Vec::new();
+    let sort_obj = match &q.sort {
+        MarketSort::PriceAsc => json!({ "price": "asc" }),
+        MarketSort::PriceDesc => json!({ "price": "desc" }),
+        MarketSort::Newest => json!({ "indexed": "desc" }),
+        MarketSort::DpsDesc => json!({ "dps": "desc" }),
+        MarketSort::PdpsDesc => json!({ "pdps": "desc" }),
+        MarketSort::EdpsDesc => json!({ "edps": "desc" }),
+        MarketSort::ArmourDesc => json!({ "ar": "desc" }),
+        MarketSort::EvasionDesc => json!({ "ev": "desc" }),
+        MarketSort::EsDesc => json!({ "es": "desc" }),
+        MarketSort::IlvlDesc => json!({ "ilvl": "desc" }),
+        MarketSort::StatDesc { stat_id, .. } | MarketSort::StatAsc { stat_id, .. } => {
+            let tid = stat_id.trim();
+            if tid.is_empty() {
+                json!({ "price": "asc" })
+            } else {
+                if used_ids.insert(tid.to_string()) {
+                    stat_entries.push(json!({ "id": tid, "value": {} }));
+                }
+                let dir = if matches!(q.sort, MarketSort::StatDesc { .. }) {
+                    "desc"
+                } else {
+                    "asc"
+                };
+                json!({ format!("stat.{tid}"): dir })
+            }
+        }
+        MarketSort::WeightedCombo { entries } => {
+            let clean = sanitize_combo(entries);
+            if clean.is_empty() {
+                json!({ "price": "asc" })
+            } else if use_server_weight {
+                let weight_filters: Vec<Value> = clean
+                    .iter()
+                    .map(|(id, w)| json!({ "id": id, "value": { "weight": weight_num_json(*w) } }))
+                    .collect();
+                let weight_idx = 1 + extra_groups.len();
+                extra_groups.push(json!({
+                    "type": "weight",
+                    "value": { "min": 1 },
+                    "filters": weight_filters
+                }));
+                json!({ format!("statgroup.{weight_idx}"): "desc" })
+            } else if clean.len() <= 2 {
+                for (id, _) in &clean {
+                    if used_ids.insert(id.clone()) {
+                        stat_entries.push(json!({ "id": id, "value": {} }));
+                    }
+                }
+                let primary = primary_combo_stat_id(entries).unwrap_or(&clean[0].0);
+                json!({ format!("stat.{primary}"): "desc" })
+            } else {
+                let count_filters: Vec<Value> = clean
+                    .iter()
+                    .map(|(id, _)| json!({ "id": id, "value": {} }))
+                    .collect();
+                extra_groups.push(json!({
+                    "type": "count",
+                    "value": { "min": 2 },
+                    "filters": count_filters
+                }));
+                let primary = primary_combo_stat_id(entries).unwrap_or(&clean[0].0);
+                json!({ format!("stat.{primary}"): "desc" })
+            }
+        }
+        MarketSort::ComboValueDesc { entries } => {
+            let clean = sanitize_combo(entries);
+            if !clean.is_empty() {
+                if use_server_weight {
+                    let weight_filters: Vec<Value> = clean
+                        .iter()
+                        .map(|(id, w)| {
+                            json!({ "id": id, "value": { "weight": weight_num_json(*w) } })
+                        })
+                        .collect();
+                    extra_groups.push(json!({
+                        "type": "weight",
+                        "value": { "min": 1 },
+                        "filters": weight_filters
+                    }));
+                } else if clean.len() <= 2 {
+                    for (id, _) in &clean {
+                        if used_ids.insert(id.clone()) {
+                            stat_entries.push(json!({ "id": id, "value": {} }));
+                        }
+                    }
+                } else {
+                    let count_filters: Vec<Value> = clean
+                        .iter()
+                        .map(|(id, _)| json!({ "id": id, "value": {} }))
+                        .collect();
+                    extra_groups.push(json!({
+                        "type": "count",
+                        "value": { "min": 2 },
+                        "filters": count_filters
+                    }));
+                }
+            }
+            json!({ "price": "asc" })
+        }
+    };
+
+    let mut stat_groups = Vec::with_capacity(1 + extra_groups.len());
+    stat_groups.push(json!({ "type": "and", "filters": stat_entries }));
+    stat_groups.extend(extra_groups);
+    query.insert("stats".to_string(), Value::Array(stat_groups));
 
     json!({
         "query": Value::Object(query),
@@ -4412,12 +6702,10 @@ pub fn item_to_trade2_category(item: &ParsedPoe2Item) -> Option<&'static str> {
 
 pub fn build_trade2_query_json(state: &PriceCheckState) -> Value {
     let mut query = serde_json::Map::new();
-    let status_opt = if state.instant_buyout_only {
-        "securable"
-    } else {
-        "available"
-    };
-    query.insert("status".to_string(), json!({ "option": status_opt }));
+    query.insert(
+        "status".to_string(),
+        json!({ "option": state.status.trade2_option() }),
+    );
 
     let is_unique = state.item.rarity.eq_ignore_ascii_case("unique");
     if is_unique || matches!(state.item.category, ItemCategory::Currency | ItemCategory::SkillGem) {
@@ -5164,7 +7452,9 @@ Item Level: 60
             fractured_mods: Vec::new(),
             explicit_mods: Vec::new(),
             whisper: None,
+            hideout_token: None,
             icon_url: None,
+            stat_values: HashMap::new(),
         };
         let listings = vec![
             make_l(5.0),
@@ -5225,6 +7515,7 @@ Item Level: 60
             "listing": {
                 "method": "psapi",
                 "fee": 14200,
+                "hideout_token": "jwt_hideout_demo_token_xyz",
                 "indexed": "2026-12-21T03:00:00Z",
                 "price": { "amount": 45, "currency": "exalted" },
                 "account": { "name": "ForgeMaster#9911", "lastCharacterName": "ForgeLord", "online": {} },
@@ -5264,6 +7555,7 @@ Item Level: 60
         assert_eq!(l.seller_ign, "ForgeLord");
         assert!(l.instant_buyout);
         assert_eq!(l.gold_fee, Some(14200));
+        assert_eq!(l.hideout_token.as_deref(), Some("jwt_hideout_demo_token_xyz"));
         assert_eq!(l.req_level, Some(58));
         assert_eq!(l.quality, Some(20));
         assert_eq!(l.dps, Some(412.5));
@@ -5435,7 +7727,9 @@ Item Level: 4";
             rune_mods: vec![],
             fractured_mods: vec![],
             whisper: None,
+            hideout_token: None,
             icon_url: Some(url.into()),
+            stat_values: HashMap::new(),
         };
 
         // Category results contain ONLY wrong bases -> MUST return None (never show wrong art!)
@@ -5582,7 +7876,7 @@ Item Level: 4";
             &stat_index,
         );
         pc_rare.filter_ilvl = true;
-        pc_rare.online_only = true;
+        pc_rare.status = MarketStatusFilter::Online;
 
         let mut mq = MarketSearchQuery::default_for(
             "Conquerors of Wraeclast".to_string(),
@@ -5806,6 +8100,1016 @@ Item Level: 81
             early_pc.stat_filters.iter().filter(|f| f.enabled).collect();
         assert_eq!(hydrated_enabled.len(), 3);
         assert!(hydrated_enabled.iter().any(|f| f.min_value == Some(30.0)));
+    }
+
+    #[test]
+    fn classifies_hideout_fetch_and_whisper_protocol_edge_cases() {
+        // 1) Authenticated fetch with hideout_token -> Ok(token)
+        let ok_fetch = r#"{"result":[{"id":"abc","listing":{"fee":9500,"hideout_token":"jwt.tok.123"}}]}"#;
+        assert_eq!(
+            classify_authenticated_fetch_hideout_token(ok_fetch, "abc"),
+            Ok(Ok("jwt.tok.123".to_string()))
+        );
+
+        // 2) Authenticated fetch where GGG ignored an expired POESESSID (fee present, hideout_token absent) -> SessionExpired!
+        let lapsed_fetch = r#"{"result":[{"id":"abc","listing":{"fee":9500}}]}"#;
+        assert!(matches!(
+            classify_authenticated_fetch_hideout_token(lapsed_fetch, "abc"),
+            Ok(Err(HideoutTravelOutcome::SessionExpired(_)))
+        ));
+
+        // 3) Null / bought listing -> ItemGone
+        let gone_fetch = r#"{"result":[null]}"#;
+        assert!(matches!(
+            classify_authenticated_fetch_hideout_token(gone_fetch, "abc"),
+            Ok(Err(HideoutTravelOutcome::ItemGone(_)))
+        ));
+
+        // 4) Whisper HTTP 200 {"success": true} -> Teleported
+        assert!(matches!(
+            classify_whisper_http_result(200, r#"{"success":true}"#, None, false, "abc", "Exile", "Ingenuity"),
+            Ok(HideoutTravelOutcome::Teleported(_))
+        ));
+
+        // 5) Whisper HTTP 200 {"success": false} on 1st click -> InDemand; on 2nd click (continue:true) -> ItemGone
+        assert!(matches!(
+            classify_whisper_http_result(200, r#"{"success":false}"#, None, false, "abc", "Exile", "Ingenuity"),
+            Ok(HideoutTravelOutcome::InDemand { ref listing_id, .. }) if listing_id == "abc"
+        ));
+        assert!(matches!(
+            classify_whisper_http_result(200, r#"{"success":false}"#, None, true, "abc", "Exile", "Ingenuity"),
+            Ok(HideoutTravelOutcome::ItemGone(_))
+        ));
+
+        // 6) GGG JSON 401/403 -> SessionExpired, whereas Cloudflare HTML 403 preserves session!
+        assert!(matches!(
+            classify_whisper_http_result(401, r#"{"error":{"code":8,"message":"Unauthorized"}}"#, None, false, "abc", "Exile", "Ingenuity"),
+            Ok(HideoutTravelOutcome::SessionExpired(_))
+        ));
+        assert!(matches!(
+            classify_whisper_http_result(403, r#"{"error":{"code":6,"message":"Forbidden"}}"#, None, false, "abc", "Exile", "Ingenuity"),
+            Ok(HideoutTravelOutcome::SessionExpired(_))
+        ));
+        assert!(
+            classify_whisper_http_result(403, "<!DOCTYPE html><title>Just a moment...</title>", None, false, "abc", "Exile", "Ingenuity").is_err(),
+            "Cloudflare HTML 403 must return transient Err rather than wiping saved session"
+        );
+
+        // 7) HTTP 400 with actionable GGG game-client message surfaces directly instead of ItemGone
+        let not_in_game = classify_whisper_http_result(
+            400,
+            r#"{"error":{"code":6,"message":"You must be logged in to the game to use this feature"}}"#,
+            None,
+            false,
+            "abc",
+            "Exile",
+            "Ingenuity",
+        );
+        assert_eq!(
+            not_in_game.err().as_deref(),
+            Some("You must be logged in to the game to use this feature")
+        );
+        assert!(matches!(
+            classify_whisper_http_result(
+                404,
+                r#"{"error":{"code":1,"message":"Resource not found; item is no longer available"}}"#,
+                None,
+                false,
+                "abc",
+                "Exile",
+                "Ingenuity"
+            ),
+            Ok(HideoutTravelOutcome::ItemGone(_))
+        ));
+
+        // 8) Single-listing lookup expands short display currency tags back into Trade2 API IDs
+        assert_eq!(expand_trade_currency("ex"), "exalted");
+        assert_eq!(expand_trade_currency("div"), "divine");
+        assert_eq!(expand_trade_currency("c"), "chaos");
+        assert_eq!(expand_trade_currency("mir"), "mirror");
+        assert_eq!(expand_trade_currency("exalted"), "exalted");
+
+        let unique_target = HideoutTravelTarget {
+            listing_id: "id_unique".into(),
+            query_id: "q1".into(),
+            league: "Conquerors of Wraeclast".into(),
+            seller_account: "Exile#7756".into(),
+            seller_ign: "Exile".into(),
+            item_name: "Ingenuity — Utility Belt".into(),
+            base_type: "Utility Belt".into(),
+            rarity: "Unique".into(),
+            item_level: 82,
+            price_amount: 5.0,
+            price_currency: "div".into(),
+            fallback_token: None,
+        };
+        let uq = build_single_listing_lookup_json(&unique_target);
+        assert_eq!(uq.pointer("/query/type").and_then(|v| v.as_str()), Some("Utility Belt"));
+        assert_eq!(uq.pointer("/query/name").and_then(|v| v.as_str()), Some("Ingenuity"));
+        assert_eq!(
+            uq.pointer("/query/filters/trade_filters/filters/account/input").and_then(|v| v.as_str()),
+            Some("Exile#7756")
+        );
+        assert_eq!(
+            uq.pointer("/query/filters/trade_filters/filters/price/option").and_then(|v| v.as_str()),
+            Some("divine")
+        );
+        assert_eq!(
+            uq.pointer("/query/filters/type_filters/filters/ilvl/min").and_then(|v| v.as_u64()),
+            Some(82)
+        );
+
+        let rare_target = HideoutTravelTarget {
+            rarity: "Rare".into(),
+            item_name: "Havoc Curtain — Wyrmscale Coat".into(),
+            base_type: "Wyrmscale Coat".into(),
+            price_currency: "ex".into(),
+            ..unique_target
+        };
+        let rq = build_single_listing_lookup_json(&rare_target);
+        assert!(rq.pointer("/query/name").is_none(), "Rare single-listing lookup must not send random rare name");
+        assert_eq!(
+            rq.pointer("/query/filters/trade_filters/filters/price/option").and_then(|v| v.as_str()),
+            Some("exalted")
+        );
+    }
+
+    #[test]
+    fn market_sort_core_keys_use_verified_trade2_names() {
+        let idx = HashMap::new();
+        let cases: &[(MarketSort, &str, &str)] = &[
+            (MarketSort::PriceAsc, "price", "asc"),
+            (MarketSort::PriceDesc, "price", "desc"),
+            (MarketSort::Newest, "indexed", "desc"),
+            (MarketSort::DpsDesc, "dps", "desc"),
+            (MarketSort::PdpsDesc, "pdps", "desc"),
+            (MarketSort::EdpsDesc, "edps", "desc"),
+            (MarketSort::ArmourDesc, "ar", "desc"),
+            (MarketSort::EvasionDesc, "ev", "desc"),
+            (MarketSort::EsDesc, "es", "desc"),
+            (MarketSort::IlvlDesc, "ilvl", "desc"),
+        ];
+        for (sort, expected_key, expected_dir) in cases {
+            let mut mq = MarketSearchQuery::default_for(
+                "Conquerors of Wraeclast".into(),
+                "exalted".into(),
+                None,
+            );
+            mq.sort = sort.clone();
+            let body = build_market_search_json(&mq, &idx);
+            let sort_obj = body.get("sort").and_then(|v| v.as_object()).unwrap();
+            assert_eq!(sort_obj.len(), 1, "sort={sort:?}");
+            assert_eq!(
+                sort_obj.get(*expected_key).and_then(|v| v.as_str()),
+                Some(*expected_dir),
+                "expected {expected_key}:{expected_dir} for {sort:?}, got {sort_obj:?}"
+            );
+            // Must never emit invalid Trade2 keys `"armour"` or `"evasion"`
+            assert!(sort_obj.get("armour").is_none());
+            assert!(sort_obj.get("evasion").is_none());
+        }
+    }
+
+    #[test]
+    fn market_sort_single_stat_injects_or_preserves_and_filters() {
+        let idx = HashMap::new();
+        let mut mq = MarketSearchQuery::default_for(
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+        );
+        mq.sort = MarketSort::StatDesc {
+            stat_id: "pseudo.pseudo_total_strength".into(),
+            label: "+# total to Strength".into(),
+            short_label: "Str".into(),
+        };
+        let body = build_market_search_json(&mq, &idx);
+        assert_eq!(
+            body.pointer("/sort/stat.pseudo.pseudo_total_strength")
+                .and_then(|v| v.as_str()),
+            Some("desc")
+        );
+        let and_filters = body
+            .pointer("/query/stats/0/filters")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(and_filters.len(), 1);
+        assert_eq!(
+            and_filters[0].get("id").and_then(|v| v.as_str()),
+            Some("pseudo.pseudo_total_strength")
+        );
+        assert_eq!(
+            and_filters[0].get("value").and_then(|v| v.as_object()).map(|o| o.len()),
+            Some(0)
+        );
+
+        // When the stat is ALREADY filtered by the user, keep their min/max and never duplicate it!
+        mq.custom_stats.push(MarketStatEntry {
+            trade_stat_id: "pseudo.pseudo_total_strength".into(),
+            group: "PSEUDO".into(),
+            label: "+# total to Strength".into(),
+            min_value: Some(30.0),
+            max_value: Some(60.0),
+            enabled: true,
+        });
+        mq.sort = MarketSort::StatAsc {
+            stat_id: "pseudo.pseudo_total_strength".into(),
+            label: "+# total to Strength".into(),
+            short_label: "Str".into(),
+        };
+        let body_asc = build_market_search_json(&mq, &idx);
+        assert_eq!(
+            body_asc
+                .pointer("/sort/stat.pseudo.pseudo_total_strength")
+                .and_then(|v| v.as_str()),
+            Some("asc")
+        );
+        let and_filters2 = body_asc
+            .pointer("/query/stats/0/filters")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(and_filters2.len(), 1);
+        assert_eq!(
+            and_filters2[0].pointer("/value/min").and_then(|v| v.as_f64()),
+            Some(30.0)
+        );
+        assert_eq!(
+            and_filters2[0].pointer("/value/max").and_then(|v| v.as_f64()),
+            Some(60.0)
+        );
+    }
+
+    #[test]
+    fn market_sort_weighted_combo_emits_server_weight_and_anonymous_hybrid() {
+        let idx = HashMap::new();
+        let str_w = SortStatWeight::new("pseudo.pseudo_total_strength", "+# total to Strength", 1.0);
+        let fire_w = SortStatWeight::new(
+            "pseudo.pseudo_total_fire_resistance",
+            "+#% total to Fire Resistance",
+            2.0,
+        );
+        let cold_w = SortStatWeight::new(
+            "pseudo.pseudo_total_cold_resistance",
+            "+#% total to Cold Resistance",
+            1.0,
+        );
+
+        // 1) Official server-side weighted mode WITH existing `and` min/max filters:
+        //    must keep `and` at index 0 untouched, append `weight` at index 1, and sort `statgroup.1: desc`!
+        let mut mq = MarketSearchQuery::default_for(
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+        );
+        mq.custom_stats.push(MarketStatEntry {
+            trade_stat_id: "pseudo.pseudo_total_life".into(),
+            group: "PSEUDO".into(),
+            label: "+# total maximum Life".into(),
+            min_value: Some(80.0),
+            max_value: None,
+            enabled: true,
+        });
+        mq.sort = MarketSort::WeightedCombo {
+            entries: vec![str_w.clone(), fire_w.clone()],
+        };
+
+        let weighted = build_market_search_json_with_options(&mq, &idx, None, true);
+        assert_eq!(
+            weighted.pointer("/query/stats/0/type").and_then(|v| v.as_str()),
+            Some("and")
+        );
+        assert_eq!(
+            weighted
+                .pointer("/query/stats/0/filters/0/id")
+                .and_then(|v| v.as_str()),
+            Some("pseudo.pseudo_total_life")
+        );
+        assert_eq!(
+            weighted
+                .pointer("/query/stats/0/filters/0/value/min")
+                .and_then(|v| v.as_f64()),
+            Some(80.0)
+        );
+        assert_eq!(
+            weighted.pointer("/query/stats/1/type").and_then(|v| v.as_str()),
+            Some("weight")
+        );
+        assert_eq!(
+            weighted
+                .pointer("/query/stats/1/value/min")
+                .and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            weighted
+                .pointer("/query/stats/1/filters/0/id")
+                .and_then(|v| v.as_str()),
+            Some("pseudo.pseudo_total_strength")
+        );
+        assert_eq!(
+            weighted
+                .pointer("/query/stats/1/filters/0/value/weight")
+                .and_then(|v| v.as_f64()),
+            Some(1.0)
+        );
+        assert_eq!(
+            weighted
+                .pointer("/query/stats/1/filters/1/value/weight")
+                .and_then(|v| v.as_f64()),
+            Some(2.0)
+        );
+        assert_eq!(
+            weighted.pointer("/sort/statgroup.1").and_then(|v| v.as_str()),
+            Some("desc")
+        );
+
+        // 2) Server-side weighted mode WITHOUT existing `and` filters still indexes cleanly at statgroup.1
+        let mut mq_no_and = mq.clone();
+        mq_no_and.custom_stats.clear();
+        let weighted_empty_and =
+            build_market_search_json_with_options(&mq_no_and, &idx, None, true);
+        assert_eq!(
+            weighted_empty_and
+                .pointer("/query/stats/0/filters")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(0)
+        );
+        assert_eq!(
+            weighted_empty_and
+                .pointer("/query/stats/1/type")
+                .and_then(|v| v.as_str()),
+            Some("weight")
+        );
+        assert_eq!(
+            weighted_empty_and
+                .pointer("/sort/statgroup.1")
+                .and_then(|v| v.as_str()),
+            Some("desc")
+        );
+
+        // 3) Default anonymous-safe mode (2-stat combo): NEVER emits `type: weight`, injects missing
+        //    combo stats into `and` without clobbering existing filters, and sorts by highest-weight stat!
+        mq.custom_stats.push(MarketStatEntry {
+            trade_stat_id: "pseudo.pseudo_total_fire_resistance".into(),
+            group: "PSEUDO".into(),
+            label: "+#% total to Fire Resistance".into(),
+            min_value: Some(25.0),
+            max_value: None,
+            enabled: true,
+        });
+        let anon_two = build_market_search_json(&mq, &idx);
+        assert_eq!(
+            anon_two
+                .pointer("/query/stats")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(1)
+        );
+        let anon_filters = anon_two
+            .pointer("/query/stats/0/filters")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        // Life >= 80, Fire Res >= 25 (preserved!), Strength {} (injected!)
+        assert_eq!(anon_filters.len(), 3);
+        assert!(anon_filters.iter().any(|f| {
+            f.get("id").and_then(|v| v.as_str()) == Some("pseudo.pseudo_total_fire_resistance")
+                && f.pointer("/value/min").and_then(|v| v.as_f64()) == Some(25.0)
+        }));
+        assert!(anon_filters.iter().any(|f| {
+            f.get("id").and_then(|v| v.as_str()) == Some("pseudo.pseudo_total_strength")
+        }));
+        // Fire has weight 2.0 > Str 1.0 -> sorts by Fire Res descending!
+        assert_eq!(
+            anon_two
+                .pointer("/sort/stat.pseudo.pseudo_total_fire_resistance")
+                .and_then(|v| v.as_str()),
+            Some("desc")
+        );
+
+        // 4) Default anonymous-safe mode (3-stat combo): keeps `and` at 0, appends `count` (min: 2) at 1!
+        mq.sort = MarketSort::WeightedCombo {
+            entries: vec![str_w, fire_w, cold_w],
+        };
+        let anon_three = build_market_search_json(&mq, &idx);
+        assert_eq!(
+            anon_three.pointer("/query/stats/0/type").and_then(|v| v.as_str()),
+            Some("and")
+        );
+        assert_eq!(
+            anon_three.pointer("/query/stats/1/type").and_then(|v| v.as_str()),
+            Some("count")
+        );
+        assert_eq!(
+            anon_three
+                .pointer("/query/stats/1/value/min")
+                .and_then(|v| v.as_u64()),
+            Some(2)
+        );
+        assert_eq!(
+            anon_three
+                .pointer("/query/stats/1/filters")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(3)
+        );
+        assert_eq!(
+            anon_three
+                .pointer("/sort/stat.pseudo.pseudo_total_fire_resistance")
+                .and_then(|v| v.as_str()),
+            Some("desc")
+        );
+    }
+
+    #[test]
+    fn market_sort_presets_labels_shorthands_and_error_formatting() {
+        let mut idx = HashMap::new();
+        idx.insert(
+            "pseudo:+# total to strength".into(),
+            "pseudo.pseudo_total_strength".into(),
+        );
+        idx.insert(
+            "pseudo:+#% total to fire resistance".into(),
+            "pseudo.pseudo_total_fire_resistance".into(),
+        );
+        idx.insert(
+            "pseudo:+#% total elemental resistance".into(),
+            "pseudo.pseudo_total_elemental_resistance".into(),
+        );
+        idx.insert(
+            "pseudo:+# total maximum life".into(),
+            "pseudo.pseudo_total_life".into(),
+        );
+        idx.insert(
+            "pseudo:+# total attributes".into(),
+            "pseudo.pseudo_total_attributes".into(),
+        );
+        idx.insert(
+            "explicit:#% increased movement speed".into(),
+            "explicit.stat_2250533757".into(),
+        );
+
+        // Shorthand queries in search_stat_index work seamlessly
+        let str_hits = search_stat_index(&idx, "str", 5);
+        assert_eq!(
+            str_hits.first().map(|h| h.0.as_str()),
+            Some("pseudo.pseudo_total_strength")
+        );
+        let fire_hits = search_stat_index(&idx, "fire res", 5);
+        assert_eq!(
+            fire_hits.first().map(|h| h.0.as_str()),
+            Some("pseudo.pseudo_total_fire_resistance")
+        );
+        let ele_hits = search_stat_index(&idx, "ele res", 5);
+        assert_eq!(
+            ele_hits.first().map(|h| h.0.as_str()),
+            Some("pseudo.pseudo_total_elemental_resistance")
+        );
+        let ms_hits = search_stat_index(&idx, "ms", 5);
+        assert_eq!(
+            ms_hits.first().map(|h| h.0.as_str()),
+            Some("explicit.stat_2250533757")
+        );
+
+        // Presets resolve cleanly both WITH stat_index and with an empty stat_index
+        let empty = HashMap::new();
+        for preset in MarketSortPreset::ALL {
+            let s1 = resolve_sort_preset(*preset, &idx);
+            let s2 = resolve_sort_preset(*preset, &empty);
+            assert_eq!(s1, s2);
+            assert!(s1.is_custom_or_combo());
+        }
+        let str_fire = resolve_sort_preset(MarketSortPreset::StrFireRes, &idx);
+        assert_eq!(str_fire.short_button_label(), "Sort: Str + Fire ↓ ▾");
+        assert_eq!(str_fire.combo_entries().len(), 2);
+
+        // ComboValueDesc emits price: asc + stat filters and allows 0-API-call local toggle!
+        let val_same = MarketSort::ComboValueDesc {
+            entries: str_fire.combo_entries().to_vec(),
+        };
+        assert!(val_same.can_resort_locally_from(&str_fire));
+        assert!(str_fire.can_resort_locally_from(&val_same));
+        assert!(MarketSort::ComboValueDesc { entries: vec![] }
+            .can_resort_locally_from(&MarketSort::PriceAsc));
+        assert!(!val_same.can_resort_locally_from(&MarketSort::PriceAsc));
+        assert!(!MarketSort::PriceDesc.can_resort_locally_from(&MarketSort::PriceAsc));
+
+        // Single-stat <-> 1-entry ComboValueDesc with same stat_id must also re-sort locally (0 API calls)!
+        let stat_str_desc = MarketSort::StatDesc {
+            stat_id: "pseudo.pseudo_total_strength".into(),
+            label: "+# total to Strength".into(),
+            short_label: "Str".into(),
+        };
+        let stat_str_asc = MarketSort::StatAsc {
+            stat_id: "pseudo.pseudo_total_strength".into(),
+            label: "+# total to Strength".into(),
+            short_label: "Str".into(),
+        };
+        let val_str_only = MarketSort::ComboValueDesc {
+            entries: vec![SortStatWeight::new(
+                "pseudo.pseudo_total_strength",
+                "+# total to Strength",
+                1.0,
+            )],
+        };
+        let val_fire_only = MarketSort::ComboValueDesc {
+            entries: vec![SortStatWeight::new(
+                "pseudo.pseudo_total_fire_resistance",
+                "+#% total to Fire Resistance",
+                1.0,
+            )],
+        };
+        assert!(val_str_only.can_resort_locally_from(&stat_str_desc));
+        assert!(stat_str_desc.can_resort_locally_from(&val_str_only));
+        assert!(val_str_only.can_resort_locally_from(&stat_str_asc));
+        assert!(stat_str_asc.can_resort_locally_from(&val_str_only));
+        assert!(!val_fire_only.can_resort_locally_from(&stat_str_desc));
+        assert!(!val_same.can_resort_locally_from(&stat_str_desc));
+        assert!(!stat_str_asc.can_resort_locally_from(&stat_str_desc));
+
+        let mut mq = MarketSearchQuery::default_for(
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+        );
+        mq.sort = val_same;
+        let val_json = build_market_search_json(&mq, &idx);
+        assert_eq!(
+            val_json.pointer("/sort/price").and_then(|v| v.as_str()),
+            Some("asc")
+        );
+        assert_eq!(
+            val_json
+                .pointer("/query/stats/0/filters")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(2)
+        );
+        mq.reset_filters();
+        assert_eq!(mq.sort, MarketSort::PriceAsc);
+
+        // Weight cycling & short labels
+        let mut w = SortStatWeight::new("pseudo.pseudo_total_strength", "+# total to Strength", 1.0);
+        assert_eq!(w.short_label, "Str");
+        assert_eq!(w.weight_label(), "1x");
+        w.cycle_weight();
+        assert_eq!(w.weight_label(), "2x");
+        w.cycle_weight();
+        assert_eq!(w.weight_label(), "3x");
+        w.cycle_weight();
+        assert_eq!(w.weight_label(), "1x");
+
+        // HTTP 400 too-complex friendly error never leaks raw JSON
+        let friendly = format_friendly_trade_error(
+            Some(400),
+            None,
+            r#"{"error":{"code":2,"message":"Query is too complex. Please reduce the amount of filters used."}}"#,
+        );
+        assert!(friendly.contains("too many combined filters"));
+        assert!(!friendly.contains("code\":2"));
+    }
+
+    #[test]
+    fn fetch_entry_extracts_stat_values_pseudo_totals_badges_and_value_ranking() {
+        // 1) Rich PoE2 object-style mods with `"hash": "stat.<domain>.stat_<n>"`, hybrid attributes,
+        //    dual/all resists, fractured mod, and `Adds X to Y` range average!
+        let rich_entry = json!({
+            "id": "item_rich",
+            "listing": {
+                "indexed": "2026-12-23T01:00:00Z",
+                "price": { "amount": 30, "currency": "exalted" },
+                "account": { "name": "Crafter#1", "lastCharacterName": "Crafter", "online": {} }
+            },
+            "item": {
+                "name": "Titan Band",
+                "baseType": "Ruby Ring",
+                "rarity": "Rare",
+                "ilvl": 82,
+                "implicitMods": [
+                    {
+                        "description": "+20% to [Fire] Resistance",
+                        "hash": "stat.implicit.stat_3372524247"
+                    }
+                ],
+                "explicitMods": [
+                    {
+                        "description": "+25 to [Strength]",
+                        "hash": "stat.explicit.stat_4080418644",
+                        "domain": "fractured",
+                        "flags": { "fractured": true }
+                    },
+                    {
+                        "description": "+10 to [Strength] and [Dexterity]",
+                        "hash": "stat.explicit.stat_538848803"
+                    },
+                    {
+                        "description": "+8 to all Attributes",
+                        "hash": "stat.explicit.stat_1379411836"
+                    },
+                    {
+                        "description": "+15% to [Fire] and [Cold] Resistances",
+                        "hash": "stat.explicit.stat_2915988346"
+                    },
+                    {
+                        "description": "+10% to all Elemental Resistances",
+                        "hash": "stat.explicit.stat_2901986750"
+                    },
+                    {
+                        "description": "+50 to maximum [Life]",
+                        "hash": "stat.explicit.stat_3299347043"
+                    },
+                    {
+                        "description": "Adds 14 to 28 [Fire] Damage to Attacks",
+                        "hash": "stat.explicit.stat_1573130764"
+                    }
+                ]
+            }
+        });
+        let rich = parse_trade2_fetch_entry(&rich_entry, 300.0, 25.0).unwrap();
+        assert_eq!(
+            rich.implicit_mods[0].stat_id.as_deref(),
+            Some("implicit.stat_3372524247")
+        );
+        // Str = 25 + 10 + 8 = 43; Dex = 10 + 8 = 18; Int = 8; Total Attrs = 69
+        assert_eq!(rich.stat_value("pseudo.pseudo_total_strength"), Some(43.0));
+        assert_eq!(rich.stat_value("pseudo.pseudo_total_dexterity"), Some(18.0));
+        assert_eq!(rich.stat_value("pseudo.pseudo_total_intelligence"), Some(8.0));
+        assert_eq!(rich.stat_value("pseudo.pseudo_total_attributes"), Some(69.0));
+        // Fire = 20 (imp) + 15 (F+C) + 10 (All) = 45; Cold = 15 + 10 = 25; Light = 10; Ele = 80
+        assert_eq!(rich.stat_value("pseudo.pseudo_total_fire_resistance"), Some(45.0));
+        assert_eq!(rich.stat_value("pseudo.pseudo_total_cold_resistance"), Some(25.0));
+        assert_eq!(rich.stat_value("pseudo.pseudo_total_lightning_resistance"), Some(10.0));
+        assert_eq!(rich.stat_value("pseudo.pseudo_total_elemental_resistance"), Some(80.0));
+        // Total Life = 50 flat + 2 * 43 Str = 136
+        assert_eq!(rich.stat_value("pseudo.pseudo_total_life"), Some(136.0));
+        // Adds 14 to 28 -> average 21.0
+        assert_eq!(rich.stat_value("explicit.stat_1573130764"), Some(21.0));
+
+        // 2) String-array mods with `extended.hashes` fallback (legacy/string shape)
+        let string_entry = json!({
+            "id": "item_whale",
+            "listing": {
+                "indexed": "2026-12-23T00:00:00Z",
+                "price": { "amount": 5, "currency": "divine" },
+                "account": { "name": "Whale#2", "lastCharacterName": "Whale", "online": {} }
+            },
+            "item": {
+                "name": "Goliath Band",
+                "baseType": "Iron Ring",
+                "rarity": "Rare",
+                "ilvl": 84,
+                "explicitMods": [
+                    "+55 to Strength",
+                    "+45% to Fire Resistance"
+                ],
+                "extended": {
+                    "hashes": {
+                        "explicit": [
+                            ["explicit.stat_4080418644", [0]],
+                            ["explicit.stat_3372524247", [1]]
+                        ]
+                    }
+                }
+            }
+        });
+        let whale = parse_trade2_fetch_entry(&string_entry, 300.0, 25.0).unwrap();
+        assert_eq!(whale.stat_value("pseudo.pseudo_total_strength"), Some(55.0));
+        assert_eq!(whale.stat_value("pseudo.pseudo_total_fire_resistance"), Some(45.0));
+
+        // 3) Synthetic listing with empty `stat_values` falls back cleanly via `to_parsed_item()`
+        let mut synthetic = whale.clone();
+        synthetic.id = "item_synth".into();
+        synthetic.stat_values.clear();
+        assert_eq!(synthetic.stat_value("pseudo.pseudo_total_strength"), Some(55.0));
+        assert_eq!(
+            synthetic.stat_value("pseudo.pseudo_total_fire_resistance"),
+            Some(45.0)
+        );
+
+        // 4) WeightedCombo vs ComboValueDesc local ranking + badge readouts!
+        //    `rich`: Str 43 + Fire 45 = Score 88 @ 30 ex (0.10 div) -> 880/div!
+        //    `whale`: Str 55 + Fire 45 = Score 100 @ 5.00 div -> 20/div!
+        let combo = resolve_sort_preset(MarketSortPreset::StrFireRes, &HashMap::new());
+        let badge_rich = rich.sort_badge(&combo, &[]).unwrap();
+        assert_eq!(badge_rich.headline, "Score 88");
+        assert_eq!(badge_rich.inline_row_text(), "Score 88 · Str 43 · Fire 45");
+        assert!(!badge_rich.is_value_metric);
+
+        let mut list = vec![rich.clone(), whale.clone()];
+        sort_market_listings_locally(&mut list, &combo, &[]);
+        assert_eq!(list[0].id, "item_whale", "WeightedCombo puts Score 100 ahead of Score 88");
+        assert_eq!(list[1].id, "item_rich");
+
+        let value_sort = MarketSort::ComboValueDesc {
+            entries: combo.combo_entries().to_vec(),
+        };
+        let val_badge = rich.sort_badge(&value_sort, &[]).unwrap();
+        assert!(val_badge.is_value_metric);
+        assert_eq!(val_badge.headline, "880/div");
+        assert_eq!(val_badge.inline_row_text(), "880/div · Str 43 · Fire 45");
+        assert_eq!(
+            val_badge.compact_row_text().as_deref(),
+            Some("880/div (43/45)"),
+            "value metric compact mode must use `/` rather than `+`"
+        );
+        assert_eq!(
+            val_badge.inspector_detail_text().as_deref(),
+            Some("·  Str 43  ·  Fire Res 45")
+        );
+
+        // 4b) Boosted 2x weight must surface clearly (`×2`) across inline, compact, and inspector readouts!
+        //     `rich`: Str 43×1 + Fire 45×2 = 133 @ 0.10 div -> 1.3k/div
+        let weighted_2x = MarketSort::WeightedCombo {
+            entries: vec![
+                SortStatWeight::new("pseudo.pseudo_total_strength", "+# total to Strength", 1.0),
+                SortStatWeight::new(
+                    "pseudo.pseudo_total_fire_resistance",
+                    "+#% total to Fire Resistance",
+                    2.0,
+                ),
+            ],
+        };
+        let badge_2x = rich.sort_badge(&weighted_2x, &[]).unwrap();
+        assert_eq!(badge_2x.headline, "Score 133");
+        assert_eq!(badge_2x.breakdown_weights, vec![1.0, 2.0]);
+        assert_eq!(badge_2x.inline_row_text(), "Score 133 · Str 43 · Fire 45×2");
+        assert_eq!(
+            badge_2x.compact_row_text().as_deref(),
+            Some("Score 133 (43+45×2)")
+        );
+        assert_eq!(
+            badge_2x.inspector_detail_text().as_deref(),
+            Some("·  Str 43  ·  Fire Res 45×2")
+        );
+
+        let val_2x = MarketSort::ComboValueDesc {
+            entries: weighted_2x.combo_entries().to_vec(),
+        };
+        let val_badge_2x = rich.sort_badge(&val_2x, &[]).unwrap();
+        assert_eq!(val_badge_2x.headline, "1.3k/div");
+        assert_eq!(val_badge_2x.inline_row_text(), "1.3k/div · Str 43 · Fire 45×2");
+        assert_eq!(
+            val_badge_2x.compact_row_text().as_deref(),
+            Some("1.3k/div (43/45×2)")
+        );
+        assert_eq!(
+            val_badge_2x.inspector_detail_text().as_deref(),
+            Some("·  Str 43  ·  Fire Res 45×2")
+        );
+
+        sort_market_listings_locally(&mut list, &value_sort, &[]);
+        assert_eq!(
+            list[0].id, "item_rich",
+            "Best Value puts 880/div bargain ahead of 20/div expensive item!"
+        );
+        assert_eq!(list[1].id, "item_whale");
+
+        // 5) Best Value with empty entries falls back cleanly to active custom_stats or DPS/Defence!
+        let custom_filters = vec![MarketStatEntry {
+            trade_stat_id: "pseudo.pseudo_total_fire_resistance".into(),
+            group: "PSEUDO".into(),
+            label: "+#% total to Fire Resistance".into(),
+            min_value: Some(20.0),
+            max_value: None,
+            enabled: true,
+        }];
+        let auto_val = MarketSort::ComboValueDesc { entries: vec![] };
+        let auto_badge = rich.sort_badge(&auto_val, &custom_filters).unwrap();
+        assert_eq!(auto_badge.headline, "450/div");
+        assert!(auto_badge.is_value_metric);
+    }
+
+    #[test]
+    fn market_status_filter_all_five_modes_queries_transfer_and_live_parser_fixes() {
+        // 1) Official PoE2 Trade2 status order, defaults, option round-trips, labels, and 5-way cycle
+        assert_eq!(MarketStatusFilter::default(), MarketStatusFilter::Available);
+        assert_eq!(
+            MarketStatusFilter::ALL,
+            [
+                MarketStatusFilter::Available,
+                MarketStatusFilter::InstantBuyout,
+                MarketStatusFilter::OnlineLeague,
+                MarketStatusFilter::Online,
+                MarketStatusFilter::Any,
+            ]
+        );
+
+        let expected = [
+            (
+                MarketStatusFilter::Available,
+                "available",
+                "Instant Buyout and In Person",
+                "Merchant tabs + online in-person sellers",
+                "Buyout + In Person ▾",
+                "Buyout + Online ▾",
+                "Buyout + In Person",
+                MarketStatusFilter::InstantBuyout,
+            ),
+            (
+                MarketStatusFilter::InstantBuyout,
+                "securable",
+                "Instant Buyout",
+                "Merchant tabs only (buy anytime, even offline)",
+                "Instant Buyout ▾",
+                "Instant Buyout ▾",
+                "Instant Buyout",
+                MarketStatusFilter::OnlineLeague,
+            ),
+            (
+                MarketStatusFilter::OnlineLeague,
+                "onlineleague",
+                "In Person (Online in League)",
+                "Whisper sellers online in this league",
+                "Online in League ▾",
+                "In League ▾",
+                "Online in League",
+                MarketStatusFilter::Online,
+            ),
+            (
+                MarketStatusFilter::Online,
+                "online",
+                "In Person (Online)",
+                "Whisper sellers online in any league",
+                "In Person (Online) ▾",
+                "In Person ▾",
+                "In Person (Online)",
+                MarketStatusFilter::Any,
+            ),
+            (
+                MarketStatusFilter::Any,
+                "any",
+                "Any",
+                "All listings, including offline sellers",
+                "Any Status ▾",
+                "Any Status ▾",
+                "Any Status",
+                MarketStatusFilter::Available,
+            ),
+        ];
+
+        for (mode, opt, official, desc, btn, compact, lbl, next_mode) in expected {
+            assert_eq!(mode.trade2_option(), opt);
+            assert_eq!(MarketStatusFilter::from_trade2_option(opt), Some(mode));
+            assert_eq!(
+                MarketStatusFilter::from_trade2_option(&format!("  {}  ", opt.to_ascii_uppercase())),
+                Some(mode)
+            );
+            assert_eq!(mode.official_label(), official);
+            assert_eq!(mode.description(), desc);
+            assert_eq!(mode.button_label(), btn);
+            assert_eq!(mode.compact_button_label(), compact);
+            assert_eq!(mode.label(), lbl);
+            assert_eq!(mode.cycle(), next_mode);
+
+            let serialized = serde_json::to_string(&mode).unwrap();
+            let roundtrip: MarketStatusFilter = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(roundtrip, mode);
+        }
+        assert_eq!(MarketStatusFilter::from_trade2_option("unknown"), None);
+        assert_eq!(MarketStatusFilter::from_trade2_option(""), None);
+
+        // 2) All 5 modes emit exact Trade2 `query.status.option` in Price Check, Market Search,
+        //    and transfer losslessly via `apply_from_price_check`.
+        let raw_item = "Item Class: Belts\nRarity: Unique\nIngenuity\nUtility Belt\n--------\nItem Level: 80";
+        let parsed = parse_poe2_item(raw_item, None);
+        let stat_index = HashMap::new();
+        let mut pc = PriceCheckState::build(
+            raw_item.to_string(),
+            parsed,
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            None,
+            &stat_index,
+        );
+        assert_eq!(pc.status, MarketStatusFilter::Available);
+
+        let mut mq = MarketSearchQuery::default_for(
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            Some(80),
+        );
+        for mode in MarketStatusFilter::ALL {
+            pc.status = mode;
+            let pc_json = build_trade2_query_json(&pc);
+            assert_eq!(
+                pc_json.pointer("/query/status/option").and_then(|v| v.as_str()),
+                Some(mode.trade2_option())
+            );
+
+            mq.apply_from_price_check(&pc, &stat_index);
+            assert_eq!(mq.status, mode);
+
+            let mq_json = build_market_search_json(&mq, &stat_index);
+            assert_eq!(
+                mq_json.pointer("/query/status/option").and_then(|v| v.as_str()),
+                Some(mode.trade2_option())
+            );
+        }
+
+        // 3) Live GGG API parser bug fixes:
+        //    - `"online": false` must parse as offline (`false`), not `true`.
+        //    - `"method": "psapi"` without `fee`/`hideout_token` must NOT set `instant_buyout = true`.
+        let offline_in_person = json!({
+            "id": "inperson_offline_1",
+            "listing": {
+                "method": "psapi",
+                "fee": null,
+                "indexed": "2026-12-21T03:00:00Z",
+                "price": { "amount": 10, "currency": "exalted" },
+                "account": {
+                    "name": "OfflineExile#1111",
+                    "lastCharacterName": "OfflineChar",
+                    "online": false
+                },
+                "whisper": "@OfflineChar Hi, I would like to buy your item"
+            },
+            "item": {
+                "name": "Pragmatism",
+                "baseType": "Maji Platemail",
+                "rarity": "Unique",
+                "ilvl": 75,
+                "identified": true
+            }
+        });
+        let parsed_offline =
+            parse_trade2_fetch_entry(&offline_in_person, 300.0, 25.0).expect("must parse offline in-person");
+        assert!(!parsed_offline.online, "`online: false` must parse as offline");
+        assert!(!parsed_offline.afk);
+        assert!(
+            !parsed_offline.instant_buyout,
+            "`method: psapi` with `fee: null` and no hideout_token must NOT be instant_buyout"
+        );
+        assert_eq!(parsed_offline.gold_fee, None);
+        assert_eq!(parsed_offline.hideout_token, None);
+
+        // Online in-person listing (`method: "psapi"`, no `fee`, `online: {league, status: "afk"}`)
+        let online_in_person_afk = json!({
+            "id": "inperson_online_afk",
+            "listing": {
+                "method": "psapi",
+                "indexed": "2026-12-21T03:00:00Z",
+                "price": { "amount": 12, "currency": "exalted" },
+                "account": {
+                    "name": "LeagueExile#2222",
+                    "lastCharacterName": "LeagueChar",
+                    "online": { "league": "Conquerors of Wraeclast", "status": "afk" }
+                },
+                "whisper": "@LeagueChar Hi"
+            },
+            "item": {
+                "name": "Pragmatism",
+                "baseType": "Maji Platemail",
+                "rarity": "Unique",
+                "ilvl": 75,
+                "identified": true
+            }
+        });
+        let parsed_online_afk =
+            parse_trade2_fetch_entry(&online_in_person_afk, 300.0, 25.0).expect("must parse online afk");
+        assert!(parsed_online_afk.online);
+        assert!(parsed_online_afk.afk);
+        assert!(!parsed_online_afk.instant_buyout);
+
+        // Instant Buyout listing with offline seller (`online: null`, `fee: 14200`, no `hideout_token`)
+        let buyout_offline_seller = json!({
+            "id": "buyout_anon_1",
+            "listing": {
+                "method": "psapi",
+                "fee": 14200,
+                "indexed": "2026-12-21T03:00:00Z",
+                "price": { "amount": 1, "currency": "divine" },
+                "account": {
+                    "name": "MerchantTab#3333",
+                    "lastCharacterName": "MerchantChar",
+                    "online": null
+                }
+            },
+            "item": {
+                "name": "Pragmatism",
+                "baseType": "Maji Platemail",
+                "rarity": "Unique",
+                "ilvl": 75,
+                "identified": true
+            }
+        });
+        let parsed_buyout =
+            parse_trade2_fetch_entry(&buyout_offline_seller, 300.0, 25.0).expect("must parse buyout");
+        assert!(!parsed_buyout.online);
+        assert!(parsed_buyout.instant_buyout);
+        assert_eq!(parsed_buyout.gold_fee, Some(14200));
+
+        // 4) `classify_authenticated_fetch_hideout_token` must treat `"method": "psapi"` without
+        //    a numeric `fee` (absent or `null`) as switched to in-person (`ItemGone`), NOT `SessionExpired`.
+        let psapi_null_fee = r#"{"result":[{"id":"abc","listing":{"method":"psapi","fee":null}}]}"#;
+        assert!(matches!(
+            classify_authenticated_fetch_hideout_token(psapi_null_fee, "abc"),
+            Ok(Err(HideoutTravelOutcome::ItemGone(_)))
+        ));
+        let psapi_no_fee = r#"{"result":[{"id":"abc","listing":{"method":"psapi"}}]}"#;
+        assert!(matches!(
+            classify_authenticated_fetch_hideout_token(psapi_no_fee, "abc"),
+            Ok(Err(HideoutTravelOutcome::ItemGone(_)))
+        ));
     }
 
     #[test]

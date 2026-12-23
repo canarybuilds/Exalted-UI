@@ -9,7 +9,7 @@
 **Instant price checks, browser-free live market search, search-engine item & skill lookups, automatic dungeon run tracking, and trade-only floating chat — built from scratch in pure Rust for zero bloat and razor-sharp visuals.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4a64a.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.0.13-2f6feb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.0.14-2f6feb.svg)](CHANGELOG.md)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20X11%20%7C%20Windows%20Win32-2ea043.svg)](#installation)
 [![ToS Compliant](https://img.shields.io/badge/PoE2%20ToS-Zero%20Memory%20Reading-2ea043.svg)](SECURITY.md)
 
@@ -52,14 +52,14 @@ Most game overlays ship an entire embedded web browser just to draw a popup wind
 ## Everything You Need In-Game — Without Alt-Tabbing
 
 ### Instant Price Checks, 7-Day Trends, Augment Simulator & Market Handoff (`Ctrl + D`)
-Price check any hovered item in milliseconds with outlier-trimmed fair value estimates, 7-day trend line graphs, 4,053+ searchable stat filters, online-only filtering, lazy-loaded seller listings, a live Quality 20% + Rune/Soul Core simulator, and one-click **Shop Market →** handoff carrying your active filters straight into live Market search.
+Price check any hovered item in milliseconds with outlier-trimmed fair value estimates, 7-day trend line graphs, 4,053+ searchable stat filters, Divine/Exalted/Chaos currency filters, all 5 official PoE2 **Trade Status** modes (*Instant Buyout and In Person*, *Instant Buyout*, *In Person (Online in League)*, *In Person (Online)*, and *Any*), one-click **Hideout** teleport on Instant Buyout sellers, lazy-loaded seller listings, a live Quality 20% + Rune/Soul Core simulator, and one-click **Shop Market →** handoff carrying your active filters and trade status straight into live Market search.
 
 | Dark Theme | Light Theme |
 | :---: | :---: |
 | ![Price Check Dark](docs/images/price-check.png) | ![Price Check Light](docs/images/light/price-check.png) |
 
-### Browser-Free Live Market Search & Equipped Gear Diff (`Ctrl + S`)
-Clean search bar and core filters up front, with 4,053+ Trade2 modifiers tucked behind **Advanced Filters**. Inspect listings with full PoE2 item art beside stats, compare upgrades directly against your equipped gear, save reusable searches, and whisper sellers in one click — without opening Chrome.
+### Browser-Free Live Market Search, Smart Sorting & Equipped Gear Diff (`Ctrl + S`)
+Clean search bar and core filters up front (including Path of Exile 2's full 5-mode **Trade Status** menu synced across Search, Advanced Filters, and Results), with 4,053+ Trade2 modifiers tucked behind **Advanced Filters**. Open the one-click **Sort** menu on results to rank by Price, Newest, **Best Value**, DPS/pDPS/eDPS, Armour/Evasion/ES, Item Level, active search stats, or custom weighted multi-stat combinations (such as Strength + Fire Resistance with 1x/2x/3x weights and Quick Combos) with live score readouts on rows and in the inspector — re-ranking compatible views locally with zero extra API calls. Inspect listings with full PoE2 item art beside stats, compare upgrades directly against your equipped gear, save reusable searches (including custom sorts and trade status), teleport straight to Instant Buyout sellers via one-click **Hideout**, or whisper in-person sellers in one click — without opening Chrome.
 
 | Market Home (Dark) | Market Home (Light) |
 | :---: | :---: |
@@ -95,7 +95,7 @@ Filters strictly trade whispers and active trade-partner party/friend events int
 | ![Floating Trade Chat Dark](docs/images/trade-chat.png) | ![Floating Trade Chat Light](docs/images/light/trade-chat.png) |
 
 ### Slim Horizontal/Vertical Top Bar, Live Preview, Always-On System Tray & Clean Settings
-Customize your floating Top Bar in **Settings → Top Bar & Tray** (drag edges to resize live, switch between Horizontal and true slim bottom-to-top Vertical layouts with a real vertical opacity slider, tick **Preview** to watch changes live on your actual bar on screen, and pick size presets & buttons), access quick tabs and actions anytime from the always-on system tray icon (with optional **Show in taskbar always** tick box, unchecked by default), track permanent Act 1–4 + Interlude campaign rewards, write drive-backed notes in a full desktop **My Notes** editor, browse the in-app **Changelog**, and stay current with SHA-256 verified silent background updates.
+Customize your floating Top Bar in **Settings → Top Bar & Tray** (drag edges to resize live, switch between Horizontal and true slim bottom-to-top Vertical layouts with a real vertical opacity slider, tick **Preview** to watch changes live on your actual bar on screen, and pick size presets & buttons), access quick tabs and actions anytime from the always-on system tray icon (with optional **Show in taskbar always** tick box, unchecked by default), track permanent Act 1–4 + Interlude campaign rewards, write drive-backed notes in a full desktop **My Notes** editor, browse the in-app **Changelog** and quick **Website** link in **Settings → About**, and stay current with SHA-256 verified silent background updates.
 
 | Top Bar & Tray Customization (Dark) | Top Bar & Tray Customization (Light) |
 | :---: | :---: |
@@ -175,7 +175,7 @@ powershell -ExecutionPolicy Bypass -File packaging/windows/build-windows.ps1
 
 - **Zero memory reading, zero injection, zero macros:** Strictly complies with Grinding Gear Games' third-party tool guidelines (one user action = one game action).
 - **Zero telemetry:** No analytics, no tracking, no background phone-home. Network requests occur only for official PoE2 Trade API queries, public PoE2 economy/wiki lookups, GitHub release checks, or an optional user-configured AI advisor endpoint.
-- **Local-first storage:** Settings, notes, history, and run logs stay on your drive (`~/.config/exalted-ui/` on Linux, `%APPDATA%\exalted-ui\` on Windows). Optional API keys use owner-only file permissions (`0600` on Unix).
+- **Local-first storage & optional encrypted PoE2 Hideout sign-in:** Settings, notes, history, and run logs stay on your drive (`~/.config/exalted-ui/` on Linux, `%APPDATA%\exalted-ui\` on Windows). Routine Price Checks and Market Searches run 100% anonymously; if you opt in to **Connect PoE2 Account** in **Settings → General** for one-click Instant Buyout **Hideout** travel, your session is encrypted locally via Windows DPAPI / Linux keyring (`0600`), locked strictly to official `https://www.pathofexile.com/api/trade2/` requests, and wiped anytime with **Disconnect**. Official release binaries also include verifiable GitHub Actions build provenance attestations.
 
 See [SECURITY.md](SECURITY.md) for security details and vulnerability reporting.
 

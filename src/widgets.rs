@@ -284,9 +284,34 @@ pub struct SavedMarketSearch {
     pub min_evasion: Option<u32>,
     pub min_es: Option<u32>,
     pub instant_buyout_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_id: Option<String>,
     pub sort_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_spec: Option<crate::trade::MarketSort>,
     pub active_stats: Vec<(String, f64)>,
     pub custom_stats: Vec<SavedCustomStat>,
+}
+
+impl SavedMarketSearch {
+    #[allow(dead_code)]
+    pub fn resolved_sort(&self) -> crate::trade::MarketSort {
+        self.sort_spec
+            .clone()
+            .unwrap_or_else(|| crate::trade::MarketSort::from_id(&self.sort_id))
+    }
+
+    #[allow(dead_code)]
+    pub fn resolved_status(&self) -> crate::trade::MarketStatusFilter {
+        self.status_id
+            .as_deref()
+            .and_then(crate::trade::MarketStatusFilter::from_trade2_option)
+            .unwrap_or(if self.instant_buyout_only {
+                crate::trade::MarketStatusFilter::InstantBuyout
+            } else {
+                crate::trade::MarketStatusFilter::Available
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -951,5 +976,164 @@ mod tests {
         let raw = serde_json::to_string(&hk).unwrap();
         let parsed: CustomHotkeys = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed, hk);
+    }
+
+    #[test]
+    fn saved_market_search_preserves_legacy_configs_and_persists_combo_sorts() {
+        use crate::trade::{MarketSort, SortStatWeight};
+
+        // 1) Legacy widgets.json SavedMarketSearch without `sort_spec` must deserialize cleanly
+        let legacy_json = r#"{
+            "label": "2H Sword · Rare · ≤25 ex",
+            "timestamp": "Dec 21 18:41",
+            "name_query": "",
+            "category_id": "weapon.twosword",
+            "rarity": "rare",
+            "max_price": 25.0,
+            "max_price_currency": "exalted",
+            "sort_id": "dps",
+            "custom_stats": [["pseudo.pseudo_total_life", "PSEUDO", "+# Life", 60.0, null]]
+        }"#;
+        let legacy: SavedMarketSearch = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.sort_spec.is_none());
+        assert_eq!(legacy.sort_id, "dps");
+        assert_eq!(legacy.resolved_sort(), MarketSort::DpsDesc);
+
+        // Missing both sort_id and sort_spec defaults safely to PriceAsc
+        let minimal: SavedMarketSearch = serde_json::from_str(r#"{"label":"Any"}"#).unwrap();
+        assert_eq!(minimal.resolved_sort(), MarketSort::PriceAsc);
+
+        // 2) New WeightedCombo sort persists losslessly via `sort_spec`
+        let combo = MarketSort::WeightedCombo {
+            entries: vec![
+                SortStatWeight::new("pseudo.pseudo_total_strength", "+# total to Strength", 1.0),
+                SortStatWeight::new(
+                    "pseudo.pseudo_total_fire_resistance",
+                    "+#% total to Fire Resistance",
+                    2.0,
+                ),
+            ],
+        };
+        let saved = SavedMarketSearch {
+            label: "Boots · Str + Fire Res".to_string(),
+            category_id: "armour.boots".to_string(),
+            sort_id: combo.id(),
+            sort_spec: Some(combo.clone()),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&saved).unwrap();
+        assert!(encoded.contains("\"weighted_combo\""));
+        let decoded: SavedMarketSearch = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.resolved_sort(), combo);
+        assert_eq!(decoded.sort_spec, Some(combo));
+
+        // 3) StatDesc & ComboValueDesc also roundtrip cleanly, and `sort_spec: None` is omitted
+        let value_sort = MarketSort::ComboValueDesc {
+            entries: vec![SortStatWeight::new(
+                "pseudo.pseudo_total_life",
+                "+# total maximum Life",
+                1.0,
+            )],
+        };
+        let saved_val = SavedMarketSearch {
+            sort_id: value_sort.id(),
+            sort_spec: Some(value_sort.clone()),
+            ..Default::default()
+        };
+        let decoded_val: SavedMarketSearch =
+            serde_json::from_str(&serde_json::to_string(&saved_val).unwrap()).unwrap();
+        assert_eq!(decoded_val.resolved_sort(), value_sort);
+
+        let plain = SavedMarketSearch {
+            sort_id: "price".to_string(),
+            sort_spec: None,
+            ..Default::default()
+        };
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("sort_spec"));
+
+        // 4) Full WidgetsConfig with legacy saved_market_searches loads with zero error
+        let legacy_cfg = r#"{"saved_market_searches":[{"label":"Old","sort_id":"newest"}]}"#;
+        let cfg: WidgetsConfig = serde_json::from_str(legacy_cfg).unwrap();
+        assert_eq!(cfg.saved_market_searches.len(), 1);
+        assert_eq!(
+            cfg.saved_market_searches[0].resolved_sort(),
+            MarketSort::Newest
+        );
+    }
+
+    #[test]
+    fn saved_market_search_resolved_status_legacy_and_five_mode_roundtrip() {
+        use crate::trade::MarketStatusFilter;
+
+        // 1) Legacy JSON without `status_id` falls back to `instant_buyout_only`
+        let legacy_default: SavedMarketSearch =
+            serde_json::from_str(r#"{"label":"Legacy Default","instant_buyout_only":false}"#)
+                .unwrap();
+        assert!(legacy_default.status_id.is_none());
+        assert_eq!(legacy_default.resolved_status(), MarketStatusFilter::Available);
+
+        let legacy_omitted: SavedMarketSearch =
+            serde_json::from_str(r#"{"label":"Legacy Minimal"}"#).unwrap();
+        assert_eq!(legacy_omitted.resolved_status(), MarketStatusFilter::Available);
+
+        let legacy_buyout: SavedMarketSearch =
+            serde_json::from_str(r#"{"label":"Legacy Buyout","instant_buyout_only":true}"#)
+                .unwrap();
+        assert!(legacy_buyout.status_id.is_none());
+        assert_eq!(
+            legacy_buyout.resolved_status(),
+            MarketStatusFilter::InstantBuyout
+        );
+
+        // Unknown `status_id` falls back safely to `instant_buyout_only`
+        let unknown_status: SavedMarketSearch = serde_json::from_str(
+            r#"{"label":"Unknown","instant_buyout_only":true,"status_id":"bogus"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unknown_status.resolved_status(),
+            MarketStatusFilter::InstantBuyout
+        );
+
+        // Case-insensitive `status_id` overrides legacy `instant_buyout_only`
+        let upper_status: SavedMarketSearch = serde_json::from_str(
+            r#"{"label":"Case","instant_buyout_only":true,"status_id":"OnlineLeague"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            upper_status.resolved_status(),
+            MarketStatusFilter::OnlineLeague
+        );
+
+        // 2) All 5 modes round-trip cleanly via `status_id`, and `status_id: None` is omitted
+        for mode in MarketStatusFilter::ALL {
+            let saved = SavedMarketSearch {
+                label: format!("Mode {}", mode.trade2_option()),
+                instant_buyout_only: mode == MarketStatusFilter::InstantBuyout,
+                status_id: (mode != MarketStatusFilter::Available)
+                    .then(|| mode.trade2_option().to_string()),
+                ..Default::default()
+            };
+            let encoded = serde_json::to_string(&saved).unwrap();
+            if mode == MarketStatusFilter::Available {
+                assert!(!encoded.contains("status_id"));
+            } else {
+                assert!(encoded.contains(mode.trade2_option()));
+            }
+            let decoded: SavedMarketSearch = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded.resolved_status(), mode);
+        }
+
+        // Explicit `"available"` `status_id` also round-trips cleanly
+        let explicit_avail = SavedMarketSearch {
+            label: "Explicit Available".to_string(),
+            instant_buyout_only: false,
+            status_id: Some("available".to_string()),
+            ..Default::default()
+        };
+        let decoded_avail: SavedMarketSearch =
+            serde_json::from_str(&serde_json::to_string(&explicit_avail).unwrap()).unwrap();
+        assert_eq!(decoded_avail.resolved_status(), MarketStatusFilter::Available);
     }
 }

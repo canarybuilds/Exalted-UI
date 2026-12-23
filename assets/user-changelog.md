@@ -1,5 +1,19 @@
 # What's New in Exalted-UI
 
+## [0.0.14] - 2026-12-24
+
+### New
+- **Official PoE2 Trade Status menu across Price Check & Market:** Pick any of Path of Exile 2's 5 official trade status filters right from a single pop-up menu in Price Check, Market Search, Advanced Filters, and Market Results: Instant Buyout and In Person (default), Instant Buyout only, In Person (Online in League), In Person (Online), or Any (including offline sellers). Switching modes keeps your recent searches cached for fast back-and-forth checks, carries straight over when you click Shop Market ->, and saves cleanly with your Saved Searches.
+- **Smart Market sorting & multi-stat combinations:** Click the new Sort menu on Market Results to sort by Lowest or Highest Price, Newest, Best Value, DPS/pDPS/eDPS, Armour, Evasion, Energy Shield, Item Level, or any of your active search stats in one click. Looking for the strongest Strength + Fire Resistance upgrade? Search any of the 4,053+ PoE2 stats right inside the Sort menu, combine multiple stats with 1x / 2x / 3x priority weights (or pick a one-click Quick Combo), and see live score and value-per-Divine readouts directly on each listing row and in the item detail panel. Compatible sorts re-rank instantly without extra server requests, and custom sorts save cleanly with your Saved Searches.
+- **One-click Hideout travel for Instant Buyout items:** Instant Buyout (Merchant Tab) listings in both Price Check and Market Results now include a direct Hideout button (plus Travel to Hideout in the item detail panel) so you can teleport straight to offline or online sellers' hideouts without opening a web browser. If an item is in high demand, clicking Teleport Anyway confirms travel just like the official trade site, and older anonymous search results automatically refresh that individual listing when needed.
+- **Optional PoE2 Account connection with full privacy protection:** Connect your Path of Exile 2 account anytime in Settings -> General (100% optional — normal Price Checks and Market Searches continue to work anonymously without signing in). Clicking Connect PoE2 Account always shows a clear Privacy & Security Notice first before opening a temporary official pathofexile.com sign-in window that verifies your account live and closes right after login (with a masked Manual Session Paste option for minimal setups, encrypted local-only storage, and one-click Disconnect). Clicking Hideout before connecting brings you straight to Settings -> General and returns you to your item once connected.
+
+### Fixed
+- **Accurate online dots & Hideout buttons on In-Person listings:** Replaced the old Online Only toggle (which could wrongly hide offline Merchant's Tab buyouts) with the official Trade Status selector, fixed offline in-person sellers showing as online under Any status, and ensured Hideout buttons appear strictly on real Instant Buyout listings.
+
+### Improved
+- **Website link in About & cleaner window footer:** Added a quick Website button and clickable CanaryBuilds maintainer link inside Settings -> About, moved Exit Exalted-UI cleanly inside the Preferences section of Settings -> General instead of showing an Exit button in the bottom corner of every tab, and added cryptographic GitHub build provenance verification on official release downloads.
+
 ## [0.0.13] - 2026-12-23
 
 ### Fixed

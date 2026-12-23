@@ -4,6 +4,32 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.12] - 2026-12-23
+
+### Changed
+- **Plain-English In-App Changelog (`Settings → About → Changelog`):** Switched `EMBEDDED_CHANGELOG` to embed `assets/user-changelog.md` matching `docs/changelog.html`, keeping `CHANGELOG.md` on GitHub as the sole technical changelog.
+
+### Fixed
+- **Windows Round Loading Cursor (`IDC_APPSTARTING`) After Fresh Install or Update:**
+  - Added `win32_overlay::dismiss_startup_cursor()` at process startup in `src/main.rs` to initialize the main GUI thread's Win32 message queue and signal input-idle immediately (`PeekMessageW` + `PostThreadMessageW(WM_NULL)` + `GetMessageW`), clearing Windows' app-starting cursor in `<1ms`.
+  - Assigned `LoadCursorW(NULL, IDC_ARROW)` to both `ExaltedUiLayeredOverlayClass` and `ExaltedUITaskbarHost` `WNDCLASSEXW` registrations and explicitly handled `WM_SETCURSOR` in `overlay_wnd_proc`.
+  - Added a real Win32 message pump (`pump_messages()` + `wait_for_messages()` + `wake_thread()`) to the Windows gear-verdict overlay thread in `src/overlay.rs` so its top-level `HWND` responds immediately to Windows/Explorer/installer broadcasts instead of timing out.
+  - Pinned `PANGOCAIRO_BACKEND=win32` before thread creation on Windows so Pango always uses Windows' native font backend without Fontconfig disk scans.
+  - Switched `packaging/windows/exalted-ui.iss` compression to `lzma2/fast`, eliminated redundant `taskkill` + `Sleep` pauses when no running copy exists, and switched in-app update launches from invisible `/VERYSILENT` to automatic `/SILENT` with a compact progress bar.
+- **Pricing Accuracy & Anti-Price-Fixer Protection (`src/trade.rs`, `src/dashboard.rs`):**
+  - Enabled `"collapse": { "option": "true" }` in `trade_filters` on both Price Check and Market Search so one seller account cannot flood the first page with fake low-price listings.
+  - Upgraded `compute_price_estimate` to deduplicate by seller account, prioritize verified Instant Buyout listings whenever >= 3 are present, and trim bottom bait outliers.
+  - Defaulted clean uncorrupted items in Price Check to `CorruptedFilter::No` (excluding bricked Vaal'd 1 ex copies) and auto-enabled up to 2 primary positive numeric roll filters (`-10%` floor) on Unique items when no generic priority stats matched.
+  - Added `build_market_search_json_with_catalog` so exact Unique queries in Market Search resolve to `"name": "<CanonicalUnique>"` instead of fuzzy `"term"`.
+  - Fixed live Divine-equivalent sorting on fetched `PriceAsc` batches, added currency valuations for Greater/Perfect Exalted & Chaos Orbs, Fracturing Orbs, Mirror Shards, and Hinekora's Lock, matched exact base variants in `EconomyDatabase::find_exact`, clarified the Price Check Buyout toggle label, and updated the base-value card to display the active league and warn when filtered roll value exceeds the unrolled floor.
+- **Shared Process-Wide Trade2 Rate-Limit Protection (`src/trade.rs`, `src/dashboard.rs`):**
+  - Replaced separate per-thread `TradeRateBucket` instances with a shared `GlobalTradeRateLimiter` enforcing multi-window sliding-window headroom across all threads (interactive searches, metadata warmup, fetch, and background icon lookups).
+  - Respected full `Retry-After` cooldown durations (up to 3600s instead of clamping at 120s), persisted active IP cooldowns to `trade2_cooldown.json` across restarts, stopped auto-retrying into HTTP 429 responses, sequenced startup `/api/trade2/data/*` requests politely, coalesced rapid queued search clicks in `exalted-ui-trade`, extended query cache TTL to 120s, and formatted multi-minute countdowns clearly.
+- **`Restart to apply update` Exiting Without Relaunching (`src/actions.rs`, `src/dashboard.rs`):**
+  - Stored the clean target binary path in `StagedUpdate` on Linux and stripped Linux's `" (deleted)"` `/proc/self/exe` suffix after atomic binary replacement so relaunch always targets the live executable.
+  - Spawned the replacement process synchronously and verified launch success before exiting the old process (on both Linux and Windows, using `CREATE_NEW_PROCESS_GROUP` on Windows), increased `EXALTED_UI_RESTARTING` lock retry headroom to 3.6s, and set `EXALTED_UI_JUST_UPDATED=1` so Exalted-UI visibly reopens with a version confirmation banner after updating.
+- **`Settings → About` Up-to-Date Version Display:** Displayed the installed `APP_VERSION` instead of the remote release tag when the installed build is equal to or newer than the latest published release.
+
 ## [0.0.11] - 2026-12-23
 
 ### Added
@@ -21,7 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Applies every change to orientation, scale, opacity, buttons, presets, and Light/Dark theme live in real time and hides automatically when unticked, when leaving `Settings → Top Bar & Tray`, or when closing Settings so at most one top bar is ever visible.
 
 ### Changed
-- **Anti-Slop v1.1.0 Polish for `Settings → Top Bar & Tray` & Floating Top Bar:**
+- **Enhanced UI for `Settings → Top Bar & Tray` & Floating Top Bar:**
   - Replaced stacked bordered cards with borderless tonal surfaces (`draw_tonal_surface`, `r = 6px`) separated by clean `4px`-grid spacing, concentric inner controls (`r = 4px` / `r = 2px` segmented thumbs), crisp high-contrast vector checkboxes (`≥ 3:1` borders replacing Unicode ballot glyphs), quiet borderless inactive toggle chips vs. state-bordered active chips, and drawn vector chevrons.
 
 ## [0.0.10] - 2026-12-22

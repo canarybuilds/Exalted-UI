@@ -21,7 +21,8 @@ Before submitting code, please make sure your contribution follows all four core
    - Never remove, hide, or downgrade existing features, tabs, history views, item artwork layouts, or settings without explicit approval.
    - Read [AGENTS.md](AGENTS.md) for the complete protected feature inventory and ensure `regression_guard_all_features_and_options_preserved` passes on every PR.
 6. **Documentation, Website, Tutorial & Dual-Changelog Sync:**
-   - Keep **`CHANGELOG.md`** technically detailed for GitHub releases while keeping **`docs/changelog.html`** written in plain, player-friendly language for website visitors.
+   - Keep **`CHANGELOG.md`** as the only technically detailed changelog for GitHub releases, while keeping both the website changelog (**`docs/changelog.html`**) and the in-app changelog (**`assets/user-changelog.md`**) written in matching plain, easy-to-read language for players.
+   - Never use internal workflow jargon (such as "anti-slop") in public changelogs, release notes, or docs — simply say "enhanced" or describe the visual improvement plainly.
    - Whenever any user-facing feature, setting, shortcut, or UI view changes, update **`docs/tutorial.html`**, **`docs/index.html`**, **`README.md`**, and both dark & light screenshots (`docs/images/` and `docs/images/light/`) in the same PR/release, preserving clean mobile responsiveness across all website pages.
 
 ---

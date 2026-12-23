@@ -37,7 +37,6 @@ pub struct UpdateReleaseInfo {
 pub struct StagedUpdate {
     pub version: String,
     pub tag_name: String,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub installer_path: Option<PathBuf>,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub is_setup_installer: bool,
@@ -549,7 +548,7 @@ pub fn apply_staged_update_and_restart(
     staged: &StagedUpdate,
 ) -> std::result::Result<String, String> {
     use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     let Some(ref download_path) = staged.installer_path else {
         return Err("Staged update file is missing".to_string());
@@ -563,8 +562,9 @@ pub fn apply_staged_update_and_restart(
     if staged.is_setup_installer {
         let mut cmd = Command::new(download_path);
         cmd.env("EXALTED_UI_RESTARTING", "1");
+        cmd.env("EXALTED_UI_JUST_UPDATED", "1");
         cmd.args([
-            "/VERYSILENT",
+            "/SILENT",
             "/SUPPRESSMSGBOXES",
             "/NORESTART",
             "/CLOSEAPPLICATIONS",
@@ -579,14 +579,14 @@ pub fn apply_staged_update_and_restart(
                 }
             }
         }
-        cmd.creation_flags(DETACHED_PROCESS)
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed launching update installer: {e}"))?;
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(450));
+            std::thread::sleep(Duration::from_millis(120));
             std::process::exit(0);
         });
         return Ok(format!(
@@ -604,16 +604,17 @@ pub fn apply_staged_update_and_restart(
         return Err(format!("Failed installing updated executable: {e}"));
     }
     let _ = fs::remove_file(download_path);
-    let relaunch_exe = current_exe.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        let _ = Command::new(&relaunch_exe)
-            .env("EXALTED_UI_RESTARTING", "1")
-            .creation_flags(DETACHED_PROCESS)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+    Command::new(&current_exe)
+        .env("EXALTED_UI_RESTARTING", "1")
+        .env("EXALTED_UI_JUST_UPDATED", "1")
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed relaunching updated Exalted-UI: {e}"))?;
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(120));
         std::process::exit(0);
     });
     Ok(format!(
@@ -760,8 +761,9 @@ pub fn stage_github_update_in_background(
         return Err("Downloaded asset is not a valid Linux ELF executable".to_string());
     }
 
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
+    let current_exe = clean_live_exe_path(
+        std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?,
+    );
     let staged = current_exe.with_extension("new");
     fs::copy(&candidate_bin, &staged)
         .map_err(|e| format!("Failed staging update binary: {e}"))?;
@@ -775,9 +777,21 @@ pub fn stage_github_update_in_background(
     Ok(StagedUpdate {
         version: info.version.clone(),
         tag_name: info.tag_name.clone(),
-        installer_path: None,
+        installer_path: Some(current_exe),
         is_setup_installer: false,
     })
+}
+
+/// On Linux, `/proc/self/exe` appends `" (deleted)"` after an atomic `fs::rename` replaces the
+/// running binary on disk. Strip that kernel suffix so relaunch always targets the live binary.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn clean_live_exe_path(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
 }
 
 /// Restart Linux Exalted-UI to launch the already-swapped updated binary.
@@ -785,34 +799,52 @@ pub fn stage_github_update_in_background(
 pub fn apply_staged_update_and_restart(
     staged: &StagedUpdate,
 ) -> std::result::Result<String, String> {
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
+    let target_exe = staged
+        .installer_path
+        .clone()
+        .map(clean_live_exe_path)
+        .filter(|p| p.exists())
+        .or_else(|| std::env::current_exe().ok().map(clean_live_exe_path))
+        .ok_or_else(|| "Cannot locate updated Exalted-UI executable".to_string())?;
+    if !target_exe.exists() {
+        return Err(format!(
+            "Updated executable was not found at {}",
+            target_exe.display()
+        ));
+    }
+
     let is_systemd = Command::new("systemctl")
         .args(["--user", "is-active", "--quiet", "exalted-ui.service"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
     if is_systemd {
-        let _ = Command::new("sh")
+        Command::new("sh")
             .args([
                 "-c",
-                "sleep 0.35 && systemctl --user restart exalted-ui.service",
+                "sleep 0.25 && systemctl --user restart exalted-ui.service",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+            .map_err(|e| format!("Failed restarting systemd service: {e}"))?;
     } else {
         let relaunch_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(350));
-            let _ = Command::new(&current_exe)
-                .env("EXALTED_UI_RESTARTING", "1")
-                .args(&relaunch_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+        // Spawn the replacement binary synchronously BEFORE exiting so any launch error is
+        // surfaced cleanly instead of stopping the app without starting the new process.
+        // The child retries single-instance lock acquisition while this process exits ~120ms later.
+        Command::new(&target_exe)
+            .env("EXALTED_UI_RESTARTING", "1")
+            .env("EXALTED_UI_JUST_UPDATED", "1")
+            .args(&relaunch_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed restarting Exalted-UI: {e}"))?;
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(120));
             std::process::exit(0);
         });
     }
@@ -1225,6 +1257,14 @@ Note: ~price 5 exalted";
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
         assert!(parse_sha256_file("not-a-hash").is_none());
+        assert_eq!(
+            clean_live_exe_path(PathBuf::from("/usr/local/bin/exalted-ui (deleted)")),
+            PathBuf::from("/usr/local/bin/exalted-ui")
+        );
+        assert_eq!(
+            clean_live_exe_path(PathBuf::from("/usr/local/bin/exalted-ui")),
+            PathBuf::from("/usr/local/bin/exalted-ui")
+        );
     }
 
     #[test]

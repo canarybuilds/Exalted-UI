@@ -2,7 +2,7 @@
 ; Per-user install (no admin UAC prompt) with clean previous-install removal and silent upgrades.
 
 #ifndef AppVersion
-  #define AppVersion "0.0.9"
+  #define AppVersion "0.0.12"
 #endif
 
 [Setup]
@@ -22,7 +22,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
-Compression=lzma2/max
+Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
 SetupIconFile=..\..\assets\exalted-icon.ico
@@ -81,6 +81,7 @@ Filename: "{app}\exalted-ui.exe"; Flags: nowait skipifnotsilent
 [Code]
 const
   EXALTED_UNINST_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B8F4C712-9D6E-4A3F-8E21-5C7B3E91A4F0}_is1';
+  EXALTED_INSTANCE_MUTEX = 'Local\Exalted-UI-SingleInstance-v1';
 
 function IsSafeExaltedDir(const Dir: String): Boolean;
 var
@@ -96,6 +97,7 @@ var
   ResultCode: Integer;
 begin
   // Force-stop any running Exalted-UI instance so Windows releases all .exe and .dll locks cleanly.
+  // Only pause briefly if taskkill actually terminated a running process (exit code 0).
   Exec(
     ExpandConstant('{sys}\taskkill.exe'),
     '/F /T /IM exalted-ui.exe',
@@ -104,7 +106,10 @@ begin
     ewWaitUntilTerminated,
     ResultCode
   );
-  Sleep(350);
+  if ResultCode = 0 then
+  begin
+    Sleep(150);
+  end;
 end;
 
 procedure CleanPreviousInstallForRoot(RootKey: Integer);
@@ -128,7 +133,7 @@ begin
         ewWaitUntilTerminated,
         ResultCode
       );
-      Sleep(400);
+      Sleep(150);
     end;
   end;
 
@@ -145,8 +150,11 @@ begin
   StopRunningExaltedUI();
   CleanPreviousInstallForRoot(HKCU);
   CleanPreviousInstallForRoot(HKLM);
-  // Stop once more in case a relaunched instance appeared, then clear any leftover files in {app}.
-  StopRunningExaltedUI();
+  // Only stop a second time if an instance somehow relaunched during cleanup.
+  if CheckForMutexes(EXALTED_INSTANCE_MUTEX) then
+  begin
+    StopRunningExaltedUI();
+  end;
   TargetDir := ExpandConstant('{app}');
   if DirExists(TargetDir) and IsSafeExaltedDir(TargetDir) then
   begin

@@ -1,9 +1,10 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::Agent;
 
@@ -74,6 +75,17 @@ impl EconomyDatabase {
             .map(|b| b.trim().to_lowercase())
             .or_else(|| name.split(" — ").nth(1).map(|b| b.trim().to_lowercase()));
 
+        if let Some(ref b) = base {
+            if let Some(hit) = self.items.iter().find(|it| {
+                it.name.to_lowercase() == primary
+                    && it
+                        .variant
+                        .as_deref()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case(b))
+            }) {
+                return Some(hit);
+            }
+        }
         if let Some(hit) = self
             .items
             .iter()
@@ -177,6 +189,7 @@ pub enum FilterPreset {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct PriceEstimate {
+    pub median_div: f64,
     pub median_label: String,
     pub range_label: String,
     pub confidence: &'static str,
@@ -1405,9 +1418,45 @@ impl PriceCheckState {
             });
         }
 
+        // For Unique items whose value depends heavily on unique roll percentages (e.g. Ingenuity
+        // ring bonus rolls), auto-enable up to 2 primary positive numeric rolls (-10% floor) when
+        // no generic priority stats matched so high-roll Uniques don't match 1 ex min-roll copies.
+        if item.rarity.eq_ignore_ascii_case("unique")
+            && !stat_filters.iter().any(|f| f.enabled)
+        {
+            let mut enabled_unique_rolls = 0usize;
+            for f in &mut stat_filters {
+                if enabled_unique_rolls >= 2 {
+                    break;
+                }
+                let low_lbl = f.label.to_ascii_lowercase();
+                let is_drawback = low_lbl.contains("red.")
+                    || low_lbl.contains("reduced")
+                    || low_lbl.contains("less ")
+                    || low_lbl.contains("cannot")
+                    || low_lbl.starts_with('-');
+                if f.trade_stat_id.is_some() && f.rolled_value > 0.0 && !is_drawback {
+                    f.min_value = Some((f.rolled_value * 0.90).floor().max(1.0));
+                    f.enabled = true;
+                    enabled_unique_rolls += 1;
+                }
+            }
+        }
+
         let dps = item.stats.get(&StatId::TotalDps).copied();
         let filter_dps = item.slot == "Weapon" && dps.map(|d| d > 20.0).unwrap_or(false);
         let min_dps = dps.map(|d| (d * 0.85).floor());
+
+        let default_corrupted = if item.is_corrupted {
+            CorruptedFilter::Yes
+        } else if matches!(
+            item.category,
+            ItemCategory::Currency | ItemCategory::Waystone | ItemCategory::QuestItem
+        ) {
+            CorruptedFilter::Any
+        } else {
+            CorruptedFilter::No
+        };
 
         Self {
             raw_text,
@@ -1417,11 +1466,7 @@ impl PriceCheckState {
             filter_sockets: false,
             filter_dps,
             min_dps,
-            corrupted_filter: if item.is_corrupted {
-                CorruptedFilter::Yes
-            } else {
-                CorruptedFilter::Any
-            },
+            corrupted_filter: default_corrupted,
             instant_buyout_only: false,
             online_only: false,
             item,
@@ -1544,17 +1589,25 @@ pub fn listing_to_divines(amount: f64, currency: &str, div_to_ex: f64, div_to_ch
         return 0.0;
     }
     let ex_per_div = div_to_ex.max(1.0);
+    let c_per_div = div_to_chaos.max(1.0);
     match currency {
         "div" | "divine" => amount,
         "ex" | "exalted" => amount / ex_per_div,
-        "c" | "chaos" => amount / div_to_chaos.max(1.0),
+        "c" | "chaos" => amount / c_per_div,
+        "g.ex" | "greater-exalted-orb" => (amount * 5.0) / ex_per_div,
+        "p.ex" | "perfect-exalted-orb" => (amount * 20.0) / ex_per_div,
+        "g.c" | "greater-chaos-orb" => (amount * 4.0) / c_per_div,
+        "p.c" | "perfect-chaos-orb" => (amount * 12.0) / c_per_div,
         "vaal" => (amount * 0.65) / ex_per_div,
         "chance" => (amount * 0.50) / ex_per_div,
         "alch" | "alchemy" => (amount * 0.35) / ex_per_div,
         "regal" => (amount * 0.30) / ex_per_div,
         "aug" | "augmentation" => (amount * 0.03) / ex_per_div,
         "transmute" | "transmutation" => (amount * 0.02) / ex_per_div,
-        "annul" => (amount * 8.0) / ex_per_div,
+        "annul" => (amount * 12.0) / ex_per_div,
+        "frac" | "fracturing-orb" | "fracturing" => amount * 1.5,
+        "lock" | "hinekora-lock" => amount * 40.0,
+        "mir.sh" | "mirror-shard" => amount * 30.0,
         "mirror" | "mir" => amount * 600.0,
         _ => amount / ex_per_div,
     }
@@ -1582,29 +1635,82 @@ pub fn format_div_value(div_val: f64, core_currency: &str, div_to_ex: f64, div_t
     }
 }
 
-/// Anti-price-fixer market valuation: converts listings into comparable values, trims extreme
-/// outliers when sample size allows, flags suspected price-fixers (<55% of median), and builds
-/// a 6-bucket visual distribution histogram!
+/// Anti-price-fixer market valuation: deduplicates by seller account, prefers verified
+/// Instant Buyout listings over whisper-only bait when available, trims bottom outliers,
+/// flags suspected price-fixers (<55% of median), and builds a 6-bucket distribution histogram.
 pub fn compute_price_estimate(
     listings: &[TradeListing],
     core_currency: &str,
     div_to_ex: f64,
     div_to_chaos: f64,
 ) -> Option<PriceEstimate> {
-    let mut vals: Vec<f64> = listings
+    let valid: Vec<&TradeListing> = listings
         .iter()
-        .map(|l| l.price_div)
-        .filter(|v| v.is_finite() && *v > 0.0)
+        .filter(|l| l.price_div.is_finite() && l.price_div > 0.0)
         .collect();
-    if vals.is_empty() {
+    if valid.is_empty() {
         return None;
     }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = vals.len();
-    let lowest = vals[0];
 
-    // Drop the single lowest + highest extreme when >= 5 listings so 1-scroll price-fixers don't skew!
-    let trimmed: &[f64] = if n >= 5 { &vals[1..n - 1] } else { &vals[..] };
+    // Deduplicate by seller account (keeping each account's lowest listing once) whenever multiple
+    // sellers are present so one price-fixer spamming fake listings cannot hijack the median.
+    let mut per_acct: HashMap<String, &TradeListing> = HashMap::new();
+    for &l in &valid {
+        let key = if !l.seller_account.trim().is_empty() {
+            l.seller_account.trim().to_ascii_lowercase()
+        } else {
+            l.seller_ign.trim().to_ascii_lowercase()
+        };
+        per_acct
+            .entry(key)
+            .and_modify(|cur| {
+                if l.price_div < cur.price_div {
+                    *cur = l;
+                }
+            })
+            .or_insert(l);
+    }
+    let pool_listings: Vec<&TradeListing> = if per_acct.len() >= 3 {
+        per_acct.into_values().collect()
+    } else {
+        valid.clone()
+    };
+
+    // Overall lowest listing across the pool (used to detect fake 1-3 ex whisper-bait price fixers).
+    let mut all_vals: Vec<f64> = pool_listings.iter().map(|l| l.price_div).collect();
+    all_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let lowest = all_vals[0];
+
+    // Prefer Instant Buyout listings when >= 3 exist because Merchant Tab buyouts cannot be
+    // price-fixed by whisper-ignoring bots.
+    let buyout_vals: Vec<f64> = pool_listings
+        .iter()
+        .filter(|l| l.instant_buyout)
+        .map(|l| l.price_div)
+        .collect();
+    let vals: Vec<f64> = if buyout_vals.len() >= 3 {
+        let mut b = buyout_vals;
+        b.sort_by(|a, c| a.partial_cmp(c).unwrap_or(std::cmp::Ordering::Equal));
+        b
+    } else {
+        all_vals.clone()
+    };
+    let n = vals.len();
+
+    // Trim bottom outliers (1 when >=5, 2 when >=8) and single top outlier so bait listings don't skew.
+    let trim_lo = if n >= 8 {
+        2
+    } else if n >= 5 {
+        1
+    } else {
+        0
+    };
+    let trim_hi = if n >= 5 { 1 } else { 0 };
+    let trimmed: &[f64] = if n > trim_lo + trim_hi {
+        &vals[trim_lo..n - trim_hi]
+    } else {
+        &vals[..]
+    };
     let tn = trimmed.len();
     let median = if tn % 2 == 1 {
         trimmed[tn / 2]
@@ -1613,7 +1719,7 @@ pub fn compute_price_estimate(
     };
     let p25 = trimmed[tn / 4];
     let p75 = trimmed[(tn * 3) / 4];
-    let price_fixer_suspected = n >= 4 && lowest < median * 0.55;
+    let price_fixer_suspected = all_vals.len() >= 4 && lowest < median * 0.55;
 
     let spread_ratio = if median > 0.0 { (p75 - p25) / median } else { 1.0 };
     let confidence = if n >= 7 && spread_ratio <= 0.45 {
@@ -1626,10 +1732,10 @@ pub fn compute_price_estimate(
 
     // Build 6-bucket price histogram across all listings (so price-fixer gaps show visibly on the left!)
     let mut histogram = vec![0u32; 6];
-    let lo = vals[0];
-    let hi = vals[n - 1];
+    let lo = all_vals[0];
+    let hi = all_vals[all_vals.len() - 1];
     let span = (hi - lo).max(1e-9);
-    for &v in &vals {
+    for &v in &all_vals {
         let idx = (((v - lo) / span) * 5.999).clamp(0.0, 5.0) as usize;
         histogram[idx] += 1;
     }
@@ -1644,9 +1750,8 @@ pub fn compute_price_estimate(
     // Build chronological last-7-days price trend points (oldest -> newest) for clear line graph!
     let now_ts = now_epoch_s() as i64;
     let seven_days_ago = now_ts - 7 * 86_400;
-    let mut timed: Vec<(i64, f64)> = listings
+    let mut timed: Vec<(i64, f64)> = pool_listings
         .iter()
-        .filter(|l| l.price_div.is_finite() && l.price_div > 0.0)
         .filter_map(|l| l.indexed_epoch_s.map(|ts| (ts, l.price_div)))
         .filter(|(ts, _)| *ts >= seven_days_ago)
         .collect();
@@ -1699,11 +1804,12 @@ pub fn compute_price_estimate(
     };
 
     Some(PriceEstimate {
+        median_div: median,
         median_label,
         range_label,
         confidence,
         price_fixer_suspected,
-        sample_count: n,
+        sample_count: all_vals.len(),
         histogram,
         trend_points,
         trend_pct,
@@ -1806,21 +1912,92 @@ struct StaticIconCache {
     icons: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
+enum RateBucketKind {
+    Search,
+    Fetch,
+}
+
 struct TradeRateBucket {
     next_allowed_at: Instant,
     min_gap: Duration,
     last_call_at: Instant,
+    /// Learned `(max_hits, period_secs)` sliding-window rules from GGG's `X-Rate-Limit-Ip`.
+    rules: Vec<(usize, u64)>,
+    /// Recent request timestamps in this process for exact sliding-window pacing.
+    recent_hits: VecDeque<Instant>,
 }
 
 impl TradeRateBucket {
-    fn new(min_gap: Duration) -> Self {
-        let past = Instant::now() - Duration::from_secs(30);
+    fn new(min_gap: Duration, default_rules: Vec<(usize, u64)>) -> Self {
+        let past = Instant::now() - Duration::from_secs(60);
         Self {
             next_allowed_at: past,
             min_gap,
             last_call_at: past,
+            rules: default_rules,
+            recent_hits: VecDeque::with_capacity(64),
         }
+    }
+
+    fn prune_old(&mut self, now: Instant) {
+        let max_period = self
+            .rules
+            .iter()
+            .map(|&(_, p)| p)
+            .max()
+            .unwrap_or(60)
+            .max(60);
+        let cutoff = Duration::from_secs(max_period + 5);
+        while let Some(&front) = self.recent_hits.front() {
+            if now.saturating_duration_since(front) > cutoff {
+                self.recent_hits.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn required_wait(&mut self, now: Instant) -> Duration {
+        self.prune_old(now);
+        let mut wait = self.next_allowed_at.saturating_duration_since(now);
+        let since_last = now.saturating_duration_since(self.last_call_at);
+        if since_last < self.min_gap {
+            wait = wait.max(self.min_gap - since_last);
+        }
+        // Enforce every sliding window with 1 request of safety headroom so we NEVER cross GGG's limit!
+        for &(max_hits, period_secs) in &self.rules {
+            let safe_cap = max_hits.saturating_sub(1).max(1);
+            let window = Duration::from_secs(period_secs);
+            let in_window: Vec<Instant> = self
+                .recent_hits
+                .iter()
+                .copied()
+                .filter(|&t| now.saturating_duration_since(t) < window)
+                .collect();
+            if in_window.len() >= safe_cap {
+                let oldest_idx = in_window.len() - safe_cap;
+                let oldest = in_window[oldest_idx];
+                let expire_at = oldest + window + Duration::from_millis(350);
+                if expire_at > now {
+                    wait = wait.max(expire_at - now);
+                }
+            }
+        }
+        wait
+    }
+
+    fn recent_count_within(&self, now: Instant, window: Duration) -> usize {
+        self.recent_hits
+            .iter()
+            .filter(|&&t| now.saturating_duration_since(t) < window)
+            .count()
+    }
+
+    fn record_hit(&mut self, now: Instant) {
+        self.last_call_at = now;
+        self.recent_hits.push_back(now);
+        self.prune_old(now);
     }
 
     fn update_from_headers(
@@ -1828,46 +2005,258 @@ impl TradeRateBucket {
         limit_hdr: Option<&str>,
         state_hdr: Option<&str>,
         retry_after_hdr: Option<&str>,
-    ) {
+    ) -> Option<u64> {
         let now = Instant::now();
-        let wait = compute_ggg_rate_limit_wait(limit_hdr, state_hdr, retry_after_hdr);
+        let parsed_rules = parse_ggg_rate_limit_rules(limit_hdr);
+        if !parsed_rules.is_empty() {
+            self.rules = parsed_rules;
+        }
+        let (wait, penalty_secs) =
+            compute_ggg_rate_limit_wait(limit_hdr, state_hdr, retry_after_hdr);
         if !wait.is_zero() {
             let until = now + wait;
             if until > self.next_allowed_at {
                 self.next_allowed_at = until;
             }
         }
-    }
-
-    fn wait_or_fail_fast(&mut self) -> std::result::Result<(), u64> {
-        let now = Instant::now();
-        if self.next_allowed_at > now {
-            let rem = self.next_allowed_at.duration_since(now);
-            if rem > Duration::from_secs(6) {
-                return Err(rem.as_secs().max(1));
-            }
-            std::thread::sleep(rem);
-        }
-        let since = self.last_call_at.elapsed();
-        if since < self.min_gap {
-            std::thread::sleep(self.min_gap - since);
-        }
-        self.last_call_at = Instant::now();
-        Ok(())
+        penalty_secs
     }
 }
 
+struct GlobalTradeRateLimiter {
+    search: TradeRateBucket,
+    fetch: TradeRateBucket,
+    /// Unix epoch timestamp until which ALL `pathofexile.com` requests must pause (persisted across restarts!).
+    ip_cooldown_until_epoch: u64,
+    last_meta_call_at: Instant,
+}
+
+impl GlobalTradeRateLimiter {
+    fn new() -> Self {
+        Self {
+            // Conservative defaults matching PoE2 Trade2 IP quotas until real headers refine them.
+            search: TradeRateBucket::new(
+                Duration::from_millis(1600),
+                vec![(5, 10), (12, 60), (24, 300)],
+            ),
+            fetch: TradeRateBucket::new(
+                Duration::from_millis(850),
+                vec![(8, 5), (16, 15), (30, 60)],
+            ),
+            ip_cooldown_until_epoch: load_persisted_cooldown_epoch(),
+            last_meta_call_at: Instant::now() - Duration::from_secs(30),
+        }
+    }
+
+    fn active_ip_cooldown_secs(&mut self) -> Option<u64> {
+        let now_ep = now_epoch_s();
+        if self.ip_cooldown_until_epoch > now_ep {
+            Some(self.ip_cooldown_until_epoch - now_ep)
+        } else {
+            if self.ip_cooldown_until_epoch != 0 {
+                self.ip_cooldown_until_epoch = 0;
+                clear_persisted_cooldown();
+            }
+            None
+        }
+    }
+
+    fn record_ip_penalty(&mut self, secs: u64) {
+        let clamped = secs.clamp(5, 3600);
+        let until_epoch = now_epoch_s().saturating_add(clamped);
+        if until_epoch > self.ip_cooldown_until_epoch {
+            self.ip_cooldown_until_epoch = until_epoch;
+            if clamped > 5 {
+                save_persisted_cooldown_epoch(until_epoch);
+            }
+        }
+        let until_inst = Instant::now() + Duration::from_secs(clamped);
+        if until_inst > self.search.next_allowed_at {
+            self.search.next_allowed_at = until_inst;
+        }
+        if until_inst > self.fetch.next_allowed_at {
+            self.fetch.next_allowed_at = until_inst;
+        }
+    }
+}
+
+fn global_trade_limiter() -> &'static Mutex<GlobalTradeRateLimiter> {
+    static LIMITER: OnceLock<Mutex<GlobalTradeRateLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| Mutex::new(GlobalTradeRateLimiter::new()))
+}
+
+#[cfg(not(test))]
+fn cooldown_cache_path() -> PathBuf {
+    config_dir().join("trade2_cooldown.json")
+}
+
+#[cfg(not(test))]
+fn load_persisted_cooldown_epoch() -> u64 {
+    let Ok(raw) = fs::read_to_string(cooldown_cache_path()) else {
+        return 0;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return 0;
+    };
+    let until = v.get("until_epoch").and_then(|x| x.as_u64()).unwrap_or(0);
+    let now_ep = now_epoch_s();
+    if until > now_ep && until <= now_ep + 3600 {
+        until
+    } else {
+        let _ = fs::remove_file(cooldown_cache_path());
+        0
+    }
+}
+
+#[cfg(test)]
+fn load_persisted_cooldown_epoch() -> u64 {
+    0
+}
+
+#[cfg(not(test))]
+fn save_persisted_cooldown_epoch(until_epoch: u64) {
+    let _ = ensure_dirs();
+    let payload = json!({ "until_epoch": until_epoch });
+    let _ = fs::write(cooldown_cache_path(), payload.to_string());
+}
+
+#[cfg(test)]
+fn save_persisted_cooldown_epoch(_until_epoch: u64) {}
+
+#[cfg(not(test))]
+fn clear_persisted_cooldown() {
+    let _ = fs::remove_file(cooldown_cache_path());
+}
+
+#[cfg(test)]
+fn clear_persisted_cooldown() {}
+
+/// Acquire a shared process-wide Trade2 rate-limit slot.
+/// Paces short waits (<= 8s) automatically without ever tripping GGG's IP ban; fails fast
+/// locally (0 network calls) when a longer GGG cooldown is active!
+fn acquire_trade_slot(kind: RateBucketKind, is_background: bool) -> std::result::Result<(), u64> {
+    const MAX_AUTO_PACE: Duration = Duration::from_secs(8);
+    loop {
+        let sleep_dur = {
+            let Ok(mut lim) = global_trade_limiter().lock() else {
+                return Ok(());
+            };
+            if let Some(rem) = lim.active_ip_cooldown_secs() {
+                return Err(rem);
+            }
+            let now = Instant::now();
+            if is_background && lim.search.recent_count_within(now, Duration::from_secs(12)) >= 2 {
+                // Never let background icon lookups steal search quota from interactive searches!
+                return Err(12);
+            }
+            let bucket = match kind {
+                RateBucketKind::Search => &mut lim.search,
+                RateBucketKind::Fetch => &mut lim.fetch,
+            };
+            let wait = bucket.required_wait(now);
+            if wait.is_zero() {
+                bucket.record_hit(now);
+                return Ok(());
+            }
+            if is_background || wait > MAX_AUTO_PACE {
+                return Err(wait.as_secs().max(1));
+            }
+            wait
+        };
+        std::thread::sleep(sleep_dur);
+    }
+}
+
+/// Polite spacing guard for static `/api/trade2/data/*` metadata requests (never fires during a 429 cooldown).
+fn acquire_metadata_slot() -> bool {
+    let sleep_dur = {
+        let Ok(mut lim) = global_trade_limiter().lock() else {
+            return true;
+        };
+        if lim.active_ip_cooldown_secs().is_some() {
+            return false;
+        }
+        let now = Instant::now();
+        let gap = Duration::from_millis(450);
+        let since = now.saturating_duration_since(lim.last_meta_call_at);
+        if since < gap {
+            gap - since
+        } else {
+            lim.last_meta_call_at = now;
+            return true;
+        }
+    };
+    std::thread::sleep(sleep_dur);
+    if let Ok(mut lim) = global_trade_limiter().lock() {
+        if lim.active_ip_cooldown_secs().is_some() {
+            return false;
+        }
+        lim.last_meta_call_at = Instant::now();
+    }
+    true
+}
+
+fn update_trade_rate_headers(
+    kind: RateBucketKind,
+    status_code: Option<u16>,
+    limit_hdr: Option<&str>,
+    state_hdr: Option<&str>,
+    retry_after_hdr: Option<&str>,
+) -> Option<u64> {
+    let Ok(mut lim) = global_trade_limiter().lock() else {
+        return retry_after_hdr.and_then(|s| s.trim().parse::<u64>().ok());
+    };
+    let bucket = match kind {
+        RateBucketKind::Search => &mut lim.search,
+        RateBucketKind::Fetch => &mut lim.fetch,
+    };
+    let mut penalty = bucket.update_from_headers(limit_hdr, state_hdr, retry_after_hdr);
+    if status_code == Some(429) {
+        let pen_s = penalty.unwrap_or(30).max(5);
+        lim.record_ip_penalty(pen_s);
+        penalty = Some(pen_s);
+    } else if let Some(pen_s) = penalty {
+        if pen_s > 0 {
+            lim.record_ip_penalty(pen_s);
+        }
+    }
+    penalty
+}
+
+/// Parse `(max_hits, period_secs)` sliding-window rules from GGG's `X-Rate-Limit-Ip` header.
+fn parse_ggg_rate_limit_rules(limit_hdr: Option<&str>) -> Vec<(usize, u64)> {
+    let Some(lim) = limit_hdr else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in lim.split(',') {
+        let nums: Vec<u64> = part
+            .trim()
+            .split(':')
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect();
+        if nums.len() >= 2 && nums[0] >= 1 && nums[1] >= 1 {
+            out.push((nums[0] as usize, nums[1]));
+        }
+    }
+    out
+}
+
 /// Parse GGG's `X-Rate-Limit-Ip` (`max:period:penalty,...`), `X-Rate-Limit-Ip-State`
-/// (`cur:period:active_penalty,...`), and `Retry-After` headers into a safe pacing wait.
+/// (`cur:period:active_penalty,...`), and `Retry-After` headers into `(pacing_wait, active_penalty_secs)`.
 fn compute_ggg_rate_limit_wait(
     limit_hdr: Option<&str>,
     state_hdr: Option<&str>,
     retry_after_hdr: Option<&str>,
-) -> Duration {
+) -> (Duration, Option<u64>) {
     let mut wait_secs: f64 = 0.0;
+    let mut penalty_secs: Option<u64> = None;
+
     if let Some(ra) = retry_after_hdr {
         if let Ok(sec) = ra.trim().parse::<u64>() {
-            wait_secs = wait_secs.max(sec.clamp(1, 120) as f64);
+            let clamped = sec.clamp(1, 3600);
+            wait_secs = wait_secs.max(clamped as f64);
+            penalty_secs = Some(penalty_secs.map_or(clamped, |p| p.max(clamped)));
         }
     }
     if let (Some(lim), Some(st)) = (limit_hdr, state_hdr) {
@@ -1888,19 +2277,19 @@ fn compute_ggg_rate_limit_wait(
                 let cur_hits = s_nums[0];
                 let active_penalty = s_nums[2];
                 if active_penalty > 0 {
-                    wait_secs = wait_secs.max(active_penalty.min(120) as f64);
+                    let clamped = active_penalty.min(3600);
+                    wait_secs = wait_secs.max(clamped as f64);
+                    penalty_secs = Some(penalty_secs.map_or(clamped, |p| p.max(clamped)));
                 } else if max_hits >= 2 && cur_hits >= max_hits.saturating_sub(1) {
-                    let pace = if period_secs <= 12 {
-                        (period_secs as f64 / max_hits as f64).clamp(1.6, 3.2)
-                    } else {
-                        ((period_secs as f64 / max_hits as f64) * 0.75).clamp(2.0, 5.0)
-                    };
+                    // Leave genuine breathing room proportional to the sliding window period so
+                    // we never trip the long 60s/300s penalty bucket!
+                    let pace = (period_secs as f64 / max_hits as f64).clamp(2.0, 12.0);
                     wait_secs = wait_secs.max(pace);
                 }
             }
         }
     }
-    Duration::from_secs_f64(wait_secs)
+    (Duration::from_secs_f64(wait_secs), penalty_secs)
 }
 
 /// Convert raw HTTP / Winsock / transport errors into clear everyday messages for players.
@@ -1911,10 +2300,22 @@ pub fn format_friendly_trade_error(
 ) -> String {
     if let Some(429) = code {
         return match retry_after_secs.filter(|&s| s > 0) {
+            Some(s) if s >= 60 => {
+                let mins = s / 60;
+                let rem = s % 60;
+                let dur = if rem == 0 {
+                    format!("{mins}m")
+                } else {
+                    format!("{mins}m {rem}s")
+                };
+                format!(
+                    "PoE2 Trade rate limit reached — ready again in {dur}. Please wait for the timer (retrying early can extend the cooldown)."
+                )
+            }
             Some(s) => format!(
-                "PoE2 Trade rate limit reached — ready again in {s}s. Wait a moment and click Retry."
+                "PoE2 Trade rate limit reached — ready again in {s}s. Wait for the timer before clicking Retry."
             ),
-            None => "PoE2 Trade rate limit reached — please wait a few seconds and click Retry."
+            None => "PoE2 Trade rate limit reached — please wait a moment before clicking Retry."
                 .to_string(),
         };
     }
@@ -1945,7 +2346,7 @@ pub fn format_friendly_trade_error(
     }
 }
 
-/// Official PoE2 Trade2 + Economy client with built-in rate-limit throttling & 60s query cache (zero async runtime).
+/// Official PoE2 Trade2 + Economy client with shared process-wide rate-limit throttling & 120s query cache.
 pub struct TradeClient {
     http: Agent,
     pub leagues: Vec<String>,
@@ -1954,8 +2355,6 @@ pub struct TradeClient {
     pub static_icons: HashMap<String, String>,
     pub item_catalog: ItemCatalog,
     query_cache: HashMap<String, (Instant, TradeSearchResult)>,
-    search_bucket: TradeRateBucket,
-    fetch_bucket: TradeRateBucket,
 }
 
 impl TradeClient {
@@ -1983,17 +2382,31 @@ impl TradeClient {
             static_icons,
             item_catalog,
             query_cache: HashMap::new(),
-            search_bucket: TradeRateBucket::new(Duration::from_millis(1250)),
-            fetch_bucket: TradeRateBucket::new(Duration::from_millis(650)),
         }
     }
 
     pub fn refresh_leagues(&mut self) -> Result<&[String]> {
-        let resp = self
+        if !acquire_metadata_slot() {
+            return Ok(&self.leagues);
+        }
+        let resp = match self
             .http
             .get("https://www.pathofexile.com/api/trade2/data/leagues")
             .call()
-            .map_err(|e| anyhow!("failed fetching PoE2 leagues: {e}"))?;
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(429, r)) => {
+                update_trade_rate_headers(
+                    RateBucketKind::Fetch,
+                    Some(429),
+                    r.header("x-rate-limit-ip"),
+                    r.header("x-rate-limit-ip-state"),
+                    r.header("retry-after"),
+                );
+                return Ok(&self.leagues);
+            }
+            Err(e) => return Err(anyhow!("failed fetching PoE2 leagues: {e}")),
+        };
         let v: Value = resp.into_json()?;
         if let Some(arr) = v.get("result").and_then(|r| r.as_array()) {
             let parsed: Vec<String> = arr
@@ -2113,15 +2526,26 @@ impl TradeClient {
     }
 
     pub fn ensure_stat_index(&mut self) {
-        if !self.stat_index.is_empty() {
+        if !self.stat_index.is_empty() || !acquire_metadata_slot() {
             return;
         }
-        let Ok(resp) = self
+        let resp = match self
             .http
             .get("https://www.pathofexile.com/api/trade2/data/stats")
             .call()
-        else {
-            return;
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(429, r)) => {
+                update_trade_rate_headers(
+                    RateBucketKind::Fetch,
+                    Some(429),
+                    r.header("x-rate-limit-ip"),
+                    r.header("x-rate-limit-ip-state"),
+                    r.header("retry-after"),
+                );
+                return;
+            }
+            Err(_) => return,
         };
         let Ok(v) = resp.into_json::<Value>() else {
             return;
@@ -2155,15 +2579,26 @@ impl TradeClient {
     /// Load or fetch official PoE2 Trade2 static PNG icons (673+ Currency, Runes, Soul Cores,
     /// Fragments, Essences, Waystones, Omens) directly from `web.poecdn.com` with zero search rate limit.
     pub fn ensure_static_icons(&mut self) {
-        if !self.static_icons.is_empty() {
+        if !self.static_icons.is_empty() || !acquire_metadata_slot() {
             return;
         }
-        let Ok(resp) = self
+        let resp = match self
             .http
             .get("https://www.pathofexile.com/api/trade2/data/static")
             .call()
-        else {
-            return;
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(429, r)) => {
+                update_trade_rate_headers(
+                    RateBucketKind::Fetch,
+                    Some(429),
+                    r.header("x-rate-limit-ip"),
+                    r.header("x-rate-limit-ip-state"),
+                    r.header("retry-after"),
+                );
+                return;
+            }
+            Err(_) => return,
         };
         let Ok(v) = resp.into_json::<Value>() else {
             return;
@@ -2202,15 +2637,26 @@ impl TradeClient {
 
     /// Load or fetch official PoE2 canonical item base & unique names (`trade2/data/items`).
     pub fn ensure_item_catalog(&mut self) {
-        if self.item_catalog.is_fresh() {
+        if self.item_catalog.is_fresh() || !acquire_metadata_slot() {
             return;
         }
-        let Ok(resp) = self
+        let resp = match self
             .http
             .get("https://www.pathofexile.com/api/trade2/data/items")
             .call()
-        else {
-            return;
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(429, r)) => {
+                update_trade_rate_headers(
+                    RateBucketKind::Fetch,
+                    Some(429),
+                    r.header("x-rate-limit-ip"),
+                    r.header("x-rate-limit-ip-state"),
+                    r.header("retry-after"),
+                );
+                return;
+            }
+            Err(_) => return,
         };
         let Ok(v) = resp.into_json::<Value>() else {
             return;
@@ -2274,7 +2720,11 @@ impl TradeClient {
     /// Execute a browser-free Live Market buyer search directly against PoE2 Trade2!
     pub fn search_market(&mut self, q: &MarketSearchQuery) -> Result<TradeSearchResult> {
         let league = map_ssf_to_trade_league(&q.league);
-        let query_body = build_market_search_json(q, &self.stat_index);
+        let query_body = build_market_search_json_with_catalog(
+            q,
+            &self.stat_index,
+            Some(&self.item_catalog),
+        );
         self.execute_trade2_search(
             league,
             &q.core_currency,
@@ -2321,9 +2771,9 @@ impl TradeClient {
         let enc_league = url_encode(&league);
         let cache_key = format!("{}::{}::{}", league, core_currency, query_body);
 
-        // Instant <0.1ms cache hit for repeated checks within 60 seconds!
+        // Instant <0.1ms cache hit for repeated checks within 120 seconds (cuts GGG API quota use!).
         if let Some((ts, cached_res)) = self.query_cache.get(&cache_key) {
-            if ts.elapsed() < Duration::from_secs(60) {
+            if ts.elapsed() < Duration::from_secs(120) {
                 let mut res = cached_res.clone();
                 res.cached = true;
                 res.elapsed_ms = 0;
@@ -2331,8 +2781,9 @@ impl TradeClient {
             }
         }
 
-        // Respect proactive GGG search rate-limit bucket (auto-paces short gaps; fails fast on long bans).
-        if let Err(wait_s) = self.search_bucket.wait_or_fail_fast() {
+        // Respect shared process-wide GGG search rate-limit bucket (auto-paces short gaps;
+        // fails fast locally during active cooldowns so we NEVER extend an IP ban!).
+        if let Err(wait_s) = acquire_trade_slot(RateBucketKind::Search, false) {
             return Err(anyhow!(format_friendly_trade_error(
                 Some(429),
                 Some(wait_s),
@@ -2352,7 +2803,9 @@ impl TradeClient {
             }
             match req.send_json(&query_body) {
                 Ok(resp) => {
-                    self.search_bucket.update_from_headers(
+                    update_trade_rate_headers(
+                        RateBucketKind::Search,
+                        Some(200),
                         resp.header("x-rate-limit-ip"),
                         resp.header("x-rate-limit-ip-state"),
                         resp.header("retry-after"),
@@ -2361,22 +2814,14 @@ impl TradeClient {
                     break;
                 }
                 Err(ureq::Error::Status(code, resp)) => {
-                    let retry_s = resp
-                        .header("retry-after")
-                        .and_then(|v| v.trim().parse::<u64>().ok());
-                    self.search_bucket.update_from_headers(
+                    let retry_s = update_trade_rate_headers(
+                        RateBucketKind::Search,
+                        Some(code),
                         resp.header("x-rate-limit-ip"),
                         resp.header("x-rate-limit-ip-state"),
                         resp.header("retry-after"),
                     );
-                    if code == 429 && attempt == 0 {
-                        let wait_s = retry_s.unwrap_or(3);
-                        if wait_s <= 6 {
-                            std::thread::sleep(Duration::from_secs(wait_s));
-                            self.search_bucket.last_call_at = Instant::now();
-                            continue;
-                        }
-                    }
+                    // NEVER auto-retry into an HTTP 429 — retrying early can reset/extend GGG's IP penalty!
                     if matches!(code, 502..=504) && attempt == 0 {
                         std::thread::sleep(Duration::from_millis(700));
                         continue;
@@ -2450,9 +2895,18 @@ impl TradeClient {
         }
 
         let first_count = all_ids.len().min(10);
-        let listings = self
+        let mut listings = self
             .fetch_listings_batch(&query_id, &all_ids[..first_count], div_to_ex, div_to_chaos)
             .unwrap_or_default();
+        // When sorting by lowest price, re-order the fetched batch by live Divine-equivalent value
+        // so stale server-side currency ratios never place 1 div ahead of lower Exalted listings.
+        if query_body.pointer("/sort/price").and_then(|v| v.as_str()) == Some("asc") {
+            listings.sort_by(|a, b| {
+                a.price_div
+                    .partial_cmp(&b.price_div)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
 
         let estimate =
             compute_price_estimate(&listings, core_currency, div_to_ex, div_to_chaos);
@@ -2486,7 +2940,7 @@ impl TradeClient {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        if let Err(wait_s) = self.fetch_bucket.wait_or_fail_fast() {
+        if let Err(wait_s) = acquire_trade_slot(RateBucketKind::Fetch, false) {
             return Err(anyhow!(format_friendly_trade_error(
                 Some(429),
                 Some(wait_s),
@@ -2507,7 +2961,9 @@ impl TradeClient {
             }
             match req.call() {
                 Ok(fresp) => {
-                    self.fetch_bucket.update_from_headers(
+                    update_trade_rate_headers(
+                        RateBucketKind::Fetch,
+                        Some(200),
                         fresp.header("x-rate-limit-ip"),
                         fresp.header("x-rate-limit-ip-state"),
                         fresp.header("retry-after"),
@@ -2516,22 +2972,13 @@ impl TradeClient {
                     break;
                 }
                 Err(ureq::Error::Status(code, resp)) => {
-                    let retry_s = resp
-                        .header("retry-after")
-                        .and_then(|v| v.trim().parse::<u64>().ok());
-                    self.fetch_bucket.update_from_headers(
+                    let retry_s = update_trade_rate_headers(
+                        RateBucketKind::Fetch,
+                        Some(code),
                         resp.header("x-rate-limit-ip"),
                         resp.header("x-rate-limit-ip-state"),
                         resp.header("retry-after"),
                     );
-                    if code == 429 && attempt == 0 {
-                        let wait_s = retry_s.unwrap_or(2);
-                        if wait_s <= 6 {
-                            std::thread::sleep(Duration::from_secs(wait_s));
-                            self.fetch_bucket.last_call_at = Instant::now();
-                            continue;
-                        }
-                    }
                     if matches!(code, 502..=504) && attempt == 0 {
                         std::thread::sleep(Duration::from_millis(600));
                         continue;
@@ -3155,7 +3602,7 @@ impl TradeClient {
         let trade_league = map_ssf_to_trade_league(league);
         let enc_league = url_encode(&trade_league);
         let search_url = format!("https://www.pathofexile.com/api/trade2/search/poe2/{enc_league}");
-        if self.search_bucket.wait_or_fail_fast().is_err() {
+        if acquire_trade_slot(RateBucketKind::Search, true).is_err() {
             return None;
         }
         let sresp = match self
@@ -3165,15 +3612,19 @@ impl TradeClient {
             .send_json(payload)
         {
             Ok(r) => {
-                self.search_bucket.update_from_headers(
+                update_trade_rate_headers(
+                    RateBucketKind::Search,
+                    Some(200),
                     r.header("x-rate-limit-ip"),
                     r.header("x-rate-limit-ip-state"),
                     r.header("retry-after"),
                 );
                 r
             }
-            Err(ureq::Error::Status(_, r)) => {
-                self.search_bucket.update_from_headers(
+            Err(ureq::Error::Status(code, r)) => {
+                update_trade_rate_headers(
+                    RateBucketKind::Search,
+                    Some(code),
                     r.header("x-rate-limit-ip"),
                     r.header("x-rate-limit-ip-state"),
                     r.header("retry-after"),
@@ -3196,7 +3647,7 @@ impl TradeClient {
             return None;
         }
 
-        if self.fetch_bucket.wait_or_fail_fast().is_err() {
+        if acquire_trade_slot(RateBucketKind::Fetch, true).is_err() {
             return None;
         }
         let fetch_url = format!(
@@ -3205,15 +3656,19 @@ impl TradeClient {
         );
         let fresp = match self.http.get(&fetch_url).call() {
             Ok(r) => {
-                self.fetch_bucket.update_from_headers(
+                update_trade_rate_headers(
+                    RateBucketKind::Fetch,
+                    Some(200),
                     r.header("x-rate-limit-ip"),
                     r.header("x-rate-limit-ip-state"),
                     r.header("retry-after"),
                 );
                 r
             }
-            Err(ureq::Error::Status(_, r)) => {
-                self.fetch_bucket.update_from_headers(
+            Err(ureq::Error::Status(code, r)) => {
+                update_trade_rate_headers(
+                    RateBucketKind::Fetch,
+                    Some(code),
                     r.header("x-rate-limit-ip"),
                     r.header("x-rate-limit-ip-state"),
                     r.header("retry-after"),
@@ -3560,9 +4015,18 @@ pub fn fetch_and_cache_item_icon(cache_key: &str, url: &str) -> Option<Vec<u8>> 
     Some(bytes)
 }
 
+#[cfg(test)]
 pub fn build_market_search_json(
     q: &MarketSearchQuery,
     stat_index: &HashMap<String, String>,
+) -> Value {
+    build_market_search_json_with_catalog(q, stat_index, None)
+}
+
+pub fn build_market_search_json_with_catalog(
+    q: &MarketSearchQuery,
+    stat_index: &HashMap<String, String>,
+    catalog: Option<&ItemCatalog>,
 ) -> Value {
     let mut query = serde_json::Map::new();
     let status_opt = if q.instant_buyout_only {
@@ -3574,7 +4038,13 @@ pub fn build_market_search_json(
 
     let term = q.name_query.trim();
     if !term.is_empty() {
-        query.insert("term".to_string(), json!(term));
+        // When the query matches an exact official PoE2 Unique name (e.g. "ingenuity" -> "Ingenuity"),
+        // send `"name"` just like the trade site's dropdown so Support Gems and unrelated Rares don't mix in.
+        if let Some(canon_unique) = catalog.and_then(|c| c.resolve_unique(term)) {
+            query.insert("name".to_string(), json!(canon_unique));
+        } else {
+            query.insert("term".to_string(), json!(term));
+        }
     }
 
     let mut filters = serde_json::Map::new();
@@ -3599,14 +4069,21 @@ pub fn build_market_search_json(
         );
     }
 
+    let mut trade_filters = serde_json::Map::new();
+    // Always collapse duplicate listings per seller account so one price-fixer cannot flood the page.
+    trade_filters.insert("collapse".to_string(), json!({ "option": "true" }));
     if let Some((max_amt, ref cur)) = q.max_price {
         if max_amt > 0.0 {
-            filters.insert(
-                "trade_filters".to_string(),
-                json!({ "filters": { "price": { "max": max_amt, "option": cur } } }),
+            trade_filters.insert(
+                "price".to_string(),
+                json!({ "max": max_amt, "option": cur }),
             );
         }
     }
+    filters.insert(
+        "trade_filters".to_string(),
+        json!({ "filters": trade_filters }),
+    );
 
     let mut equip_filters = serde_json::Map::new();
     if let Some(dps) = q.min_dps.filter(|&d| d > 0.0) {
@@ -3835,6 +4312,12 @@ pub fn build_trade2_query_json(state: &PriceCheckState) -> Value {
     if !misc_filters.is_empty() {
         filters.insert("misc_filters".to_string(), json!({ "filters": misc_filters }));
     }
+
+    // Collapse duplicate listings per seller account so 1 price-fixer cannot flood Price Check.
+    filters.insert(
+        "trade_filters".to_string(),
+        json!({ "filters": { "collapse": { "option": "true" } } }),
+    );
 
     if !filters.is_empty() {
         query.insert("filters".to_string(), Value::Object(filters));
@@ -4120,6 +4603,13 @@ fn shorten_currency(c: &str) -> String {
         "exalted" => "ex".to_string(),
         "divine" => "div".to_string(),
         "chaos" => "c".to_string(),
+        "greater-exalted-orb" => "g.ex".to_string(),
+        "perfect-exalted-orb" => "p.ex".to_string(),
+        "greater-chaos-orb" => "g.c".to_string(),
+        "perfect-chaos-orb" => "p.c".to_string(),
+        "fracturing-orb" => "frac".to_string(),
+        "hinekora-lock" => "lock".to_string(),
+        "mirror-shard" => "mir.sh".to_string(),
         "regal" => "regal".to_string(),
         "alch" | "alchemy" => "alch".to_string(),
         "aug" | "augmentation" => "aug".to_string(),
@@ -4127,7 +4617,7 @@ fn shorten_currency(c: &str) -> String {
         "vaal" => "vaal".to_string(),
         "chance" => "chance".to_string(),
         "annul" => "annul".to_string(),
-        "mirror" => "mir".to_string(),
+        "mirror" | "mir" => "mir".to_string(),
         other => other.to_string(),
     }
 }
@@ -4398,6 +4888,33 @@ Item Level: 60
         assert_eq!(est.confidence, "HIGH");
         assert_eq!(est.median_label, "100 ex");
         assert_eq!(est.histogram.len(), 6);
+
+        // Real-world PoE2 price-fixer scenario: 3 fake in-person 1-3 ex whisper-bait listings
+        // + 4 real Instant Buyout 5 div listings -> must estimate 5.00 div & flag price fixer!
+        let make_seller = |acct: &str, amt: f64, cur: &str, buyout: bool| {
+            let mut l = make_l(amt);
+            l.seller_account = acct.to_string();
+            l.seller_ign = acct.to_string();
+            l.price_amount = amt;
+            l.price_currency = cur.to_string();
+            l.price_div = listing_to_divines(amt, cur, 300.0, 25.0);
+            l.instant_buyout = buyout;
+            l
+        };
+        let bait_plus_buyout = vec![
+            make_seller("FixerA#1", 1.0, "ex", false),
+            make_seller("FixerA#1", 1.0, "ex", false),
+            make_seller("FixerB#2", 2.0, "ex", false),
+            make_seller("FixerC#3", 3.0, "ex", false),
+            make_seller("Real1#10", 5.0, "div", true),
+            make_seller("Real2#20", 5.0, "div", true),
+            make_seller("Real3#30", 5.2, "div", true),
+            make_seller("Real4#40", 5.5, "div", true),
+        ];
+        let est2 = compute_price_estimate(&bait_plus_buyout, "exalted", 300.0, 25.0).unwrap();
+        assert!(est2.price_fixer_suspected);
+        assert!(est2.median_div >= 4.9, "median_div={}", est2.median_div);
+        assert!(est2.median_label.contains("div"), "label={}", est2.median_label);
     }
 
     #[test]
@@ -4703,25 +5220,42 @@ Item Level: 4";
     #[test]
     fn parses_ggg_rate_limits_and_formats_friendly_errors() {
         // Proactive pacing right before hitting GGG's 5-per-10s bucket
-        let w1 = compute_ggg_rate_limit_wait(
+        let (w1, p1) = compute_ggg_rate_limit_wait(
             Some("5:10:60,15:60:300"),
             Some("4:10:0,4:60:0"),
             None,
         );
         assert!(w1 >= Duration::from_millis(1500) && w1 <= Duration::from_secs(4));
+        assert!(p1.is_none());
 
-        // Active penalty or Retry-After header respected cleanly
-        let w2 = compute_ggg_rate_limit_wait(
+        // Active penalty or Retry-After header respected cleanly (including long multi-minute bans!)
+        let (w2, p2) = compute_ggg_rate_limit_wait(
             Some("5:10:60"),
             Some("5:10:42"),
             Some("45"),
         );
         assert_eq!(w2, Duration::from_secs(45));
+        assert_eq!(p2, Some(45));
+
+        let (w3, p3) = compute_ggg_rate_limit_wait(None, None, Some("460"));
+        assert_eq!(w3, Duration::from_secs(460));
+        assert_eq!(p3, Some(460));
+
+        // Sliding-window bucket enforces 1-request safety headroom before hitting GGG's window cap.
+        let mut bucket = TradeRateBucket::new(Duration::from_millis(100), vec![(5, 10)]);
+        let t0 = Instant::now();
+        for _ in 0..4 {
+            bucket.record_hit(t0);
+        }
+        assert!(bucket.required_wait(t0 + Duration::from_millis(500)) >= Duration::from_secs(9));
 
         // Friendly errors NEVER leak raw JSON or Windows Winsock error codes!
         let e429 = format_friendly_trade_error(Some(429), Some(18), "{\"error\":{\"code\":3}}");
         assert!(e429.contains("rate limit") && e429.contains("18s"));
         assert!(!e429.contains("code\":3"));
+
+        let e429_long = format_friendly_trade_error(Some(429), Some(460), "");
+        assert!(e429_long.contains("7m 40s") && e429_long.contains("retrying early"));
 
         let e10060 = format_friendly_trade_error(
             None,
@@ -4814,6 +5348,86 @@ Item Level: 4";
         let q_focus = mq.apply_from_price_check(&pc_focus, &stat_index);
         assert_eq!(q_focus, "Siphoning Focus");
         assert_eq!(mq.category, MarketCategory::Any);
+    }
+
+    #[test]
+    fn unique_price_check_auto_enables_primary_rolls_uncorrupted_and_collapse() {
+        let raw = "\
+Item Class: Belts
+Rarity: Unique
+Ingenuity
+Utility Belt
+--------
+Item Level: 81
+--------
+5% reduced Charm Charges gained
+30% increased bonuses gained from left Equipped Ring
+30% increased bonuses gained from right Equipped Ring";
+        let item = parse_poe2_item(raw, None);
+        let mut idx = HashMap::new();
+        idx.insert(
+            "explicit:#% reduced charm charges gained".to_string(),
+            "explicit.stat_3585532255".to_string(),
+        );
+        idx.insert(
+            "explicit:#% increased bonuses gained from left equipped ring".to_string(),
+            "explicit.stat_513747733".to_string(),
+        );
+        idx.insert(
+            "explicit:#% increased bonuses gained from right equipped ring".to_string(),
+            "explicit.stat_3885501357".to_string(),
+        );
+
+        let pc = PriceCheckState::build(
+            raw.to_string(),
+            item,
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            None,
+            &idx,
+        );
+        // Clean uncorrupted Unique must default to Uncorrupted Only (excludes bricked 1ex copies).
+        assert_eq!(pc.corrupted_filter, CorruptedFilter::No);
+        // Must auto-enable both positive ring-bonus rolls (at >=27%) and skip the "reduced" drawback!
+        let enabled: Vec<&TradeStatFilter> =
+            pc.stat_filters.iter().filter(|f| f.enabled).collect();
+        assert_eq!(enabled.len(), 2, "enabled={enabled:?}");
+        assert!(enabled.iter().all(|f| f.min_value == Some(27.0)));
+
+        let q = build_trade2_query_json(&pc);
+        assert_eq!(
+            q.pointer("/query/filters/misc_filters/filters/corrupted/option")
+                .and_then(|v| v.as_str()),
+            Some("false")
+        );
+        assert_eq!(
+            q.pointer("/query/filters/trade_filters/filters/collapse/option")
+                .and_then(|v| v.as_str()),
+            Some("true")
+        );
+
+        // Market Search with item catalog resolves exact Unique name ("ingenuity" -> name: "Ingenuity")
+        let mut cat = ItemCatalog::default();
+        cat.uniques_lower
+            .insert("ingenuity".to_string(), "Ingenuity".to_string());
+        let mut mq = MarketSearchQuery::default_for(
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            None,
+        );
+        mq.name_query = "ingenuity".to_string();
+        let mjson = build_market_search_json_with_catalog(&mq, &idx, Some(&cat));
+        assert_eq!(
+            mjson.pointer("/query/name").and_then(|v| v.as_str()),
+            Some("Ingenuity")
+        );
+        assert!(mjson.pointer("/query/term").is_none());
+        assert_eq!(
+            mjson
+                .pointer("/query/filters/trade_filters/filters/collapse/option")
+                .and_then(|v| v.as_str()),
+            Some("true")
+        );
     }
 
     #[test]

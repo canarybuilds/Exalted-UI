@@ -1,0 +1,105 @@
+# What's New in Exalted-UI
+
+## [0.0.12] - 2026-12-23
+
+### Improved
+- **More accurate prices & stronger price-fixer protection:** Collapsed duplicate spam listings per seller account on both Price Check and Market Search, prioritized verified Instant Buyout listings in price estimates, locked exact Unique names in Market Search to the Unique item itself, defaulted clean uncorrupted items in Price Check to uncorrupted-only, auto-checked key positive rolls on Unique items, fixed Exalted/Divine sorting and high-tier currency valuations, and clearly labeled the active league and unrolled base floor in Price Check.
+- **Smarter rate-limit protection:** One shared traffic limiter now paces all searches, icon lookups, and startup data across Path of Exile 2's short and long limits, skips superseded rapid filter clicks, keeps recent searches cached for 2 minutes, remembers active cooldowns even after restarting, and shows clear minutes-and-seconds countdowns without retrying early.
+- **Plain-English in-app changelogs:** Settings -> About -> Changelog now shows the same easy-to-read player release notes as the website.
+
+### Fixed
+- **Windows spinning loading cursor after install or update:** Launching Exalted-UI on Windows now clears the round loading cursor right away, keeps a clean arrow pointer over all overlay windows, prevents background overlay stalls, locks text rendering to Windows' fast built-in font system, unpacks installer updates faster, and shows a compact automatic progress bar during in-app updates.
+- **Restart to apply update now relaunches reliably:** Fixed a bug where clicking Restart to apply update closed the app without starting the updated version, and automatically shows the app back on screen with an updated version banner once it restarts.
+- **Settings -> About version display:** Fixed About showing an older release version when your installed copy was already up to date or newer.
+
+## [0.0.11] - 2026-12-23
+
+### New
+- **One-click Shop Market in Price tab:** Click Shop Market -> right from any Price Check to jump straight into the Market tab and start a live search with your checked item and active filters (stats, minimum rolls, item level, sockets, DPS, corrupted, and online status) already filled in.
+- **Real-time standalone Preview tickbox:** Tick Preview in Settings -> Top Bar & Tray to keep your real floating bar visible right where it sits on screen while you customize it — every layout, size, opacity, button, and theme tweak updates live in front of you.
+
+### Improved
+- **True slim Vertical Top Bar:** The Vertical layout is now just as slim as the Horizontal bar instead of a wide box. Everything flows cleanly from bottom to top — drag handle and orb at the bottom, buttons and live stats reading upward, a real up-and-down vertical transparency slider, Menu, and a right-facing hide chevron at the top that tucks neatly into the right edge of your screen.
+- **Enhanced Top Bar & Tray settings layout:** Cleaner spacing, crisp drawn checkboxes, calmer borderless sections, and sharper vector controls in both Dark and Light themes.
+
+## [0.0.10] - 2026-12-22
+
+### New
+- **Resizable & customizable Top Bar:** Drag any edge or corner of the floating bar to resize it, or open Settings -> Top Bar & Tray to switch between Horizontal and Vertical layouts, pick size presets, adjust opacity, and choose exactly which buttons and readouts appear.
+- **Always-on system tray icon & taskbar option:** Exalted-UI stays cleanly in your system tray while running with right-click shortcuts to open tabs, toggle the top bar, check for updates, or exit. By default, the taskbar entry only shows while the window is open — tick Show in taskbar always in Settings if you prefer it pinned.
+- **Party & Friend requests inside Trade Chat:** When a player you're trading with sends a party invite or friend request, a highlighted banner appears right inside their chat history, and their minimized pill turns Purple (PARTY) or Cyan (FRIEND) so you can tell it apart from normal replies at a glance.
+- **Granted skills, large artwork & History tab in Info:** Armours, gloves, boots, and weapons now display their granted skills and base defences beside large item artwork, and your search & inspect history has its own dedicated History tab.
+- **In-app Changelog viewer & smooth skeleton loaders:** Click Changelog in Settings -> About to read release notes right inside the overlay, with smooth animated loaders and a clear "Taking longer than usual..." notice if game servers are slow.
+
+### Improved
+- **Trade chat starts open in warm Trade Orange:** Trade windows now open and stay open until you minimize them, styled in warm orange with clearly visible unread badges both in the open header and on glowing orange minimized pills.
+
+### Fixed
+- **No more rate-limit errors, long stalls, or missing currency icons:** Searches pace requests automatically, never wait behind background updates, retry smoothly on server hiccups with a one-click Retry button, and load missing icons like Divine Orbs reliably.
+
+## [0.0.9] - 2026-12-22
+
+### New
+- **Up to 24 active trade chats:** Minimized chat pills wrap neatly into extra columns instead of dropping older trades after 8.
+- **One-click offline dismissal:** Sellers who go offline turn muted gray and show a direct x button on their minimized pill so you can close them without reopening.
+
+### Fixed
+- **Live offline detection:** Correctly catches Path of Exile 2's offline whisper notices right away.
+
+## [0.0.8] - 2026-12-22
+
+### New
+- **Search-engine Info tab:** Search any single word or PoE2 shorthand like spirit, ms, es, crit, or fire ring to discover uniques, gems, skills, bosses, and quests with match highlights and one-click Shop Market handoff.
+
+### Fixed
+- **Clean trade whispers:** Fixed a bug where sending multiple whispers could stack previous player names in PoE2 chat.
+
+## [0.0.7] - 2026-12-22
+
+### New
+- **Real text editor for My Notes:** Full arrow-key navigation, Shift selection, copy/paste, undo/redo, and drag selection saved directly to your drive.
+- **Richer Gem & Skill cards:** Shows uncut gem level, Support tier, character requirements, Spirit cost, tags, and where granted skills come from.
+- **Single-instance protection & clean installs:** Prevents duplicate copies from running and cleanly replaces old files on reinstall while keeping your settings and notes safe.
+
+### Fixed
+- **Overlay blocks clicks to the game:** Clicking inside Exalted-UI no longer clicks items or the ground behind it, and Ctrl + A works in every search and text field.
+
+## [0.0.6] - 2026-12-22
+
+### Improved
+- **Minimalist Market home:** Focused the Market screen on a clean search bar and core options, tucking deep stats and modifiers neatly under Advanced Filters.
+- **Clear shortcut hints:** Added full-width shortcut reminder bars on Price and Info tabs so you always know which key checks hovered items.
+
+## [0.0.5] - 2026-12-22
+
+### New
+- **Silent background updates:** Downloads and verifies new versions quietly while you play, then shows a small refresh icon to restart whenever you're ready.
+
+### Fixed
+- **Full Market & Price results:** Switched default searches to include Merchant's Tab Instant Buyout listings alongside online sellers so popular uniques return full results.
+
+## [0.0.4] - 2026-12-22
+
+### New
+- **Custom shortcuts in Settings:** Click any shortcut in Settings -> General to rebind it live with no restart, unbind with Backspace, or restore defaults in one click.
+
+## [0.0.3] - 2026-12-21
+
+### Fixed
+- **Windows live searches:** Fixed a secure connection error that prevented Price Check, Market, and Info lookups from loading on Windows.
+
+## [0.0.2] - 2026-12-21
+
+### New
+- **Windows installer & auto-updates:** Added a one-click Windows setup installer, Online Only toggles with green/gray dots, and a smooth HUD transparency slider.
+
+### Improved
+- **PoE2 Trade item layout:** Placed tall item artwork cleanly on the left side of stats and modifiers just like the official trade site.
+
+### Fixed
+- **Windows hotkeys & clean window launch:** Improved Ctrl + D reliability on Windows, hid the background command window, and fixed missing item artwork.
+
+## [0.0.1] - 2026-12-21
+
+### New
+- **First open-source release:** Instant Price Checks with 7-day trends & Augment Simulator, browser-free Market Search, Info & Waystone Checker, automatic Dungeon Run Tracker & Rankings, Trade-only Chat windows, Campaign Rewards checklist, Notes, Dark/Light themes, and native Controller support for Linux and Windows.

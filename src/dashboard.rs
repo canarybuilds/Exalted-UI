@@ -230,7 +230,7 @@ enum TradeWorkResp {
 
 const ICON_WORKER_THREADS: usize = 4;
 const MAX_ICON_SURFACES: usize = 256;
-const EMBEDDED_CHANGELOG: &str = include_str!("../CHANGELOG.md");
+const EMBEDDED_CHANGELOG: &str = include_str!("../assets/user-changelog.md");
 
 /// Routes requests across dedicated worker threads so slow startup warmups, poe2wiki lookups,
 /// or 9 MB background auto-update downloads NEVER block interactive Price Checks or Market searches!
@@ -286,7 +286,46 @@ fn spawn_trade_worker(
         .name("exalted-ui-trade".to_string())
         .spawn(move || {
             let mut client = TradeClient::new();
-            while let Ok(req) = trade_rx.recv() {
+            let mut pending: std::collections::VecDeque<TradeWorkReq> =
+                std::collections::VecDeque::new();
+            loop {
+                let first = match pending.pop_front() {
+                    Some(r) => r,
+                    None => match trade_rx.recv() {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    },
+                };
+                // Coalesce queued rapid filter/search clicks so only the newest SearchTrade /
+                // SearchMarket runs against PoE2 Trade2 (saves API quota & prevents 429 bans!).
+                let mut req = first;
+                if matches!(
+                    req,
+                    TradeWorkReq::SearchTrade { .. } | TradeWorkReq::SearchMarket { .. }
+                ) {
+                    while let Ok(next) = trade_rx.try_recv() {
+                        match (&req, &next) {
+                            (
+                                TradeWorkReq::SearchTrade { .. },
+                                TradeWorkReq::SearchTrade { .. },
+                            )
+                            | (
+                                TradeWorkReq::SearchMarket { .. },
+                                TradeWorkReq::SearchMarket { .. },
+                            ) => {
+                                req = next;
+                            }
+                            (_, TradeWorkReq::Shutdown) => {
+                                req = next;
+                                pending.clear();
+                                break;
+                            }
+                            _ => {
+                                pending.push_back(next);
+                            }
+                        }
+                    }
+                }
                 match req {
                     TradeWorkReq::Shutdown => break,
                     TradeWorkReq::SearchTrade { request_id, state } => {
@@ -386,63 +425,54 @@ fn spawn_trade_worker(
                 match req {
                     TradeWorkReq::Shutdown => break,
                     TradeWorkReq::Warmup { league, force } => {
-                        // Fetch startup caches in parallel so first launch finishes in ~1-2s instead of stalling!
+                        // Fetch economy (separate host) in parallel with ONE polite sequential
+                        // PoE2 Trade2 metadata pass so startup never fires a 4-way burst at GGG!
                         let need_leagues = force || client.economy.is_none();
                         let need_stats = client.stat_index.is_empty();
                         let need_static = client.static_icons.is_empty();
                         let need_cat = !client.item_catalog.is_fresh();
                         let league_clone = league.clone();
 
-                        let (res_lg, res_eco, res_st, res_ic, res_cat) = std::thread::scope(|s| {
-                            let h_lg = s.spawn(|| {
-                                if need_leagues {
+                        let (res_eco, (res_lg, res_st, res_ic, res_cat)) =
+                            std::thread::scope(|s| {
+                                let h_eco = s.spawn(|| {
                                     let mut c = TradeClient::new();
-                                    let _ = c.refresh_leagues();
-                                    Some(c.leagues)
-                                } else {
-                                    None
-                                }
-                            });
-                            let h_eco = s.spawn(|| {
-                                let mut c = TradeClient::new();
-                                let _ = c.ensure_economy(&league_clone, force);
-                                c.economy
-                            });
-                            let h_st = s.spawn(|| {
-                                if need_stats {
+                                    let _ = c.ensure_economy(&league_clone, force);
+                                    c.economy
+                                });
+                                let h_ggg = s.spawn(|| {
                                     let mut c = TradeClient::new();
-                                    c.ensure_stat_index();
-                                    Some(c.stat_index)
-                                } else {
-                                    None
-                                }
+                                    let lg = if need_leagues {
+                                        let _ = c.refresh_leagues();
+                                        Some(c.leagues.clone())
+                                    } else {
+                                        None
+                                    };
+                                    let st = if need_stats {
+                                        c.ensure_stat_index();
+                                        Some(c.stat_index.clone())
+                                    } else {
+                                        None
+                                    };
+                                    let ic = if need_static {
+                                        c.ensure_static_icons();
+                                        Some(c.static_icons.clone())
+                                    } else {
+                                        None
+                                    };
+                                    let cat = if need_cat {
+                                        c.ensure_item_catalog();
+                                        Some(c.item_catalog.clone())
+                                    } else {
+                                        None
+                                    };
+                                    (lg, st, ic, cat)
+                                });
+                                (
+                                    h_eco.join().ok().flatten(),
+                                    h_ggg.join().ok().unwrap_or((None, None, None, None)),
+                                )
                             });
-                            let h_ic = s.spawn(|| {
-                                if need_static {
-                                    let mut c = TradeClient::new();
-                                    c.ensure_static_icons();
-                                    Some(c.static_icons)
-                                } else {
-                                    None
-                                }
-                            });
-                            let h_cat = s.spawn(|| {
-                                if need_cat {
-                                    let mut c = TradeClient::new();
-                                    c.ensure_item_catalog();
-                                    Some(c.item_catalog)
-                                } else {
-                                    None
-                                }
-                            });
-                            (
-                                h_lg.join().ok().flatten(),
-                                h_eco.join().ok().flatten(),
-                                h_st.join().ok().flatten(),
-                                h_ic.join().ok().flatten(),
-                                h_cat.join().ok().flatten(),
-                            )
-                        });
 
                         if let Some(lg) = res_lg {
                             if !lg.is_empty() {
@@ -2968,6 +2998,10 @@ impl DashboardRuntime {
         let mut state = DashboardState::new(widgets, initial_trade.leagues, initial_trade.economy);
         state.stat_index = stat_index.clone();
         state.static_icons = static_icons;
+        let just_updated = std::env::var_os("EXALTED_UI_JUST_UPDATED").is_some();
+        if just_updated {
+            state.status_banner = Some(format!("Updated to Exalted-UI v{APP_VERSION}!"));
+        }
         let (trade_tx, icon_tx, trade_rx, worker_joins) = spawn_trade_worker(wake_target);
         let _ = trade_tx.send(TradeWorkReq::Warmup {
             league: league_for_warmup,
@@ -2991,7 +3025,7 @@ impl DashboardRuntime {
             game_window_title,
             last_anchor: None,
             anchor_stale: true,
-            user_opened_once: false,
+            user_opened_once: just_updated,
             custom_pos: saved_pos,
             drag_offset: None,
             hud_drag: None,
@@ -3014,7 +3048,7 @@ impl DashboardRuntime {
             cached_surface: None,
             state,
             hitboxes: Vec::new(),
-            dirty: false,
+            dirty: just_updated,
             last_hud_tick: Instant::now(),
             last_cursor_blink: Instant::now(),
             last_loading_tick: Instant::now(),
@@ -3105,6 +3139,10 @@ impl DashboardRuntime {
         let mut state = DashboardState::new(widgets, initial_trade.leagues, initial_trade.economy);
         state.stat_index = stat_index.clone();
         state.static_icons = static_icons;
+        let just_updated = std::env::var_os("EXALTED_UI_JUST_UPDATED").is_some();
+        if just_updated {
+            state.status_banner = Some(format!("Updated to Exalted-UI v{APP_VERSION}!"));
+        }
 
         // Spawn lightweight non-blocking background Trade2 / Economy / Icon workers & warm up caches silently!
         let (trade_tx, icon_tx, trade_rx, worker_joins) = spawn_trade_worker(wake_write_fd);
@@ -3129,7 +3167,7 @@ impl DashboardRuntime {
             game_window_title,
             last_anchor: None,
             anchor_stale: true,
-            user_opened_once: false,
+            user_opened_once: just_updated,
             custom_pos: saved_pos,
             drag_offset: None,
             hud_drag: None,
@@ -3164,7 +3202,7 @@ impl DashboardRuntime {
             preview_h: 0,
             preview_surface: None,
             in_tray: false,
-            dirty: false,
+            dirty: just_updated,
             last_hud_tick: Instant::now(),
             last_cursor_blink: Instant::now(),
             last_loading_tick: Instant::now(),
@@ -3804,11 +3842,10 @@ impl DashboardRuntime {
                         }
                     }
                     Ok(Some(info)) => {
-                        let ver = info.version.clone();
                         self.state.update_status = UpdateCheckStatus::UpToDate(info);
                         if was_manual {
                             self.state.status_banner =
-                                Some(format!("Exalted-UI is up to date (v{ver})"));
+                                Some(format!("Exalted-UI is up to date (v{APP_VERSION})"));
                         }
                     }
                     Ok(None) => {
@@ -7685,10 +7722,9 @@ impl DashboardRuntime {
                             .trade_tx
                             .send(TradeWorkReq::InstallUpdate(Box::new(info)));
                     }
-                    UpdateCheckStatus::UpToDate(info) => {
+                    UpdateCheckStatus::UpToDate(_) => {
                         self.state.status_banner = Some(format!(
-                            "Already on latest version v{} (click View Releases to inspect)",
-                            info.version
+                            "Already on latest version v{APP_VERSION} (click Releases to inspect)"
                         ));
                     }
                     UpdateCheckStatus::Checking
@@ -8874,8 +8910,8 @@ fn draw_hud_opacity_slider(
     Ok(())
 }
 
-/// Anti-slop slim HUD bar button (borderless tonal fill at rest, interactive state border on hover;
-/// supports horizontal and true 90°-clockwise rotated vertical orientation).
+/// Slim HUD bar button (borderless tonal fill at rest, interactive state border on hover;
+/// supports horizontal and bottom-to-top rotated vertical orientation).
 #[allow(clippy::too_many_arguments)]
 fn draw_hud_bar_button(
     cr: &CairoCtx,
@@ -11218,7 +11254,7 @@ fn render_tab_price_check(
         by,
         buy_w,
         21.0,
-        if pc.instant_buyout_only { "✓ Buyout" } else { "Available" },
+        if pc.instant_buyout_only { "✓ Buyout Only" } else { "Buyout + All" },
         if pc.instant_buyout_only { (0.21, 0.16, 0.08) } else { (0.12, 0.14, 0.20) },
         if pc.instant_buyout_only { (0.86, 0.71, 0.39) } else { (0.42, 0.48, 0.58) },
         UiAction::ToggleInstantBuyout,
@@ -11572,31 +11608,49 @@ fn render_tab_price_check(
             .as_ref()
             .map(|db| db.format_price(eco.primary_value_div, &pc.core_currency))
             .unwrap_or_else(|| format!("{:.2} div", eco.primary_value_div));
-        draw_text(
+        let live_higher = pc
+            .trade_result
+            .as_ref()
+            .and_then(|r| r.estimate.as_ref())
+            .filter(|est| est.median_div > eco.primary_value_div * 1.8 && est.median_div > 0.0);
+        let headline = if live_higher.is_some() {
+            format!("BASE FLOOR (ALL ROLLS): {price_str}")
+        } else {
+            format!("BASE VALUE ({}): {price_str}", pc.league)
+        };
+        draw_text_single_line(
             cr,
             right_x + 12.0,
             ry + 7.0,
-            &format!("MARKET VALUE: {price_str}"),
-            "Cantarell Bold 11.5",
+            right_w - 24.0,
+            &headline,
+            "Cantarell Bold 10.6",
             (0.98, 0.86, 0.46),
-            (right_w - 24.0) as i32,
         );
         let ch_col = if eco.sparkline_change >= 0.0 {
             (0.36, 0.96, 0.62)
         } else {
             (1.0, 0.46, 0.42)
         };
-        draw_text(
+        let sub_line = if let Some(est) = live_higher {
+            format!(
+                "Your roll/filters value higher (~{})  ·  7d {:+.1}%",
+                est.median_label, eco.sparkline_change
+            )
+        } else {
+            format!(
+                "7d Trend: {:+.1}%  ·  Vol: {:.0} div",
+                eco.sparkline_change, eco.volume_div
+            )
+        };
+        draw_text_single_line(
             cr,
             right_x + 12.0,
             ry + 28.0,
-            &format!(
-                "7d Trend: {:+.1}%  ·  Vol: {:.0} div",
-                eco.sparkline_change, eco.volume_div
-            ),
-            "Cantarell Bold 9",
+            right_w - 24.0,
+            &sub_line,
+            "Cantarell Bold 8.8",
             ch_col,
-            (right_w - 24.0) as i32,
         );
         draw_sparkline(
             cr,
@@ -12610,7 +12664,7 @@ fn render_changelog_popup(
             parsed.push(ClLine::Version(clean));
         } else if let Some(rest) = line.strip_prefix("### ") {
             let col = match rest.to_ascii_lowercase().as_str() {
-                "added" => pal.good,
+                "added" | "new" => pal.good,
                 "fixed" => pal.warn,
                 _ => pal.accent_strong,
             };
@@ -19588,7 +19642,7 @@ fn render_tab_settings(
     Ok(())
 }
 
-/// Anti-slop borderless tonal surface step (`AS-B02`: background shift replaces boxed card borders).
+/// Borderless tonal surface step (background shift replaces boxed card borders).
 fn draw_tonal_surface(
     cr: &CairoCtx,
     x: f64,
@@ -19604,9 +19658,9 @@ fn draw_tonal_surface(
     Ok(())
 }
 
-/// Anti-slop vector checkbox (`AS-B08`: ≥ 3:1 border contrast on unchecked box, crisp vector checkmark).
+/// Vector checkbox (high-contrast unchecked border with crisp drawn checkmark).
 #[allow(clippy::too_many_arguments)]
-fn draw_antislop_checkbox(
+fn draw_vector_checkbox(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
     hover_pos: Option<(f64, f64)>,
@@ -19676,9 +19730,9 @@ fn draw_antislop_checkbox(
     Ok(())
 }
 
-/// Anti-slop toggle chip (`AS-B07`: borderless quiet recessed fill when off; semantic state border + dot when on).
+/// Toggle chip (borderless quiet recessed fill when off; semantic state border + dot when on).
 #[allow(clippy::too_many_arguments)]
-fn draw_antislop_toggle_chip(
+fn draw_toggle_chip(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
     hover_pos: Option<(f64, f64)>,
@@ -19743,9 +19797,9 @@ fn draw_antislop_toggle_chip(
     Ok(())
 }
 
-/// Anti-slop concentric 2-way segmented control (`AS-R05`: `r_outer = 4`, uniform `2px` inset -> `r_inner = 2`).
+/// Concentric 2-way segmented control (`r_outer = 4`, uniform `2px` inset -> `r_inner = 2`).
 #[allow(clippy::too_many_arguments)]
-fn draw_antislop_segmented_pair(
+fn draw_segmented_pair(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
     hover_pos: Option<(f64, f64)>,
@@ -19807,9 +19861,9 @@ fn draw_antislop_segmented_pair(
     Ok(())
 }
 
-/// Anti-slop quiet action button (borderless recessed fill at rest, interactive state border on hover/active).
+/// Quiet action button (borderless recessed fill at rest, interactive state border on hover/active).
 #[allow(clippy::too_many_arguments)]
-fn draw_antislop_quiet_button(
+fn draw_quiet_button(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
     hover_pos: Option<(f64, f64)>,
@@ -19861,8 +19915,8 @@ fn draw_antislop_quiet_button(
     Ok(())
 }
 
-/// Settings -> Top Bar & Tray customization view (Anti-Slop v1.1.0: borderless tonal surfaces,
-/// 4px grid, concentric radii, crisp vector checkboxes, and a real standalone floating Preview window).
+/// Settings -> Top Bar & Tray customization view (enhanced layout with borderless tonal surfaces,
+/// clean 4px grid spacing, concentric radii, crisp vector checkboxes, and a real standalone floating Preview window).
 fn render_settings_topbar_view(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -19906,7 +19960,7 @@ fn render_settings_topbar_view(
     let pv_cb_w = 88.0;
     let reset_x = x + w - pad - reset_w;
     let pv_cb_x = reset_x - 8.0 - pv_cb_w;
-    draw_antislop_checkbox(
+    draw_vector_checkbox(
         cr,
         hitboxes,
         state.hover_pos,
@@ -19919,7 +19973,7 @@ fn render_settings_topbar_view(
         show_preview,
         UiAction::ToggleHudPreview,
     )?;
-    draw_antislop_quiet_button(
+    draw_quiet_button(
         cr,
         hitboxes,
         state.hover_pos,
@@ -19936,7 +19990,7 @@ fn render_settings_topbar_view(
     // Row 1: Top bar (`On | Off`) + Layout (`Horizontal | Vertical`)
     let r1_y = y + 44.0;
     draw_text_exact(cr, c1_x, r1_y + 5.0, "Top bar", "Cantarell 8.5", pal.ink_3, lbl_w as i32);
-    draw_antislop_segmented_pair(
+    draw_segmented_pair(
         cr,
         hitboxes,
         state.hover_pos,
@@ -19953,7 +20007,7 @@ fn render_settings_topbar_view(
     )?;
 
     draw_text_exact(cr, c2_x, r1_y + 5.0, "Layout", "Cantarell 8.5", pal.ink_3, lbl_w as i32);
-    draw_antislop_segmented_pair(
+    draw_segmented_pair(
         cr,
         hitboxes,
         state.hover_pos,
@@ -19992,7 +20046,7 @@ fn render_settings_topbar_view(
     ];
     let sb_w = (ctrl_w - sz_gap * 5.0) / 6.0;
     for (i, (lbl, active, act)) in sz_btns.into_iter().enumerate() {
-        draw_antislop_quiet_button(
+        draw_quiet_button(
             cr,
             hitboxes,
             state.hover_pos,
@@ -20070,7 +20124,7 @@ fn render_settings_topbar_view(
     .into_iter()
     .enumerate()
     {
-        draw_antislop_quiet_button(
+        draw_quiet_button(
             cr,
             hitboxes,
             state.hover_pos,
@@ -20111,7 +20165,7 @@ fn render_settings_topbar_view(
     let b_r2_y = b_r1_y + 32.0;
     for (row_y, items) in [(b_r1_y, row1_items), (b_r2_y, row2_items)] {
         for (i, (name, on, act)) in items.into_iter().enumerate() {
-            draw_antislop_toggle_chip(
+            draw_toggle_chip(
                 cr,
                 hitboxes,
                 state.hover_pos,
@@ -20136,7 +20190,7 @@ fn render_settings_topbar_view(
     let tb_always = state.widgets.show_in_taskbar_always;
     let cb_y = c3_y + 36.0;
     let cb_w = 176.0;
-    draw_antislop_checkbox(
+    draw_vector_checkbox(
         cr,
         hitboxes,
         state.hover_pos,
@@ -20281,13 +20335,20 @@ fn render_settings_about_view(
             false,
             true,
         ),
-        UpdateCheckStatus::UpToDate(info) => (
-            format!("Up to date ({})", info.tag_name),
-            None,
-            pal.good,
-            false,
-            false,
-        ),
+        UpdateCheckStatus::UpToDate(info) => {
+            let sub = if !info.version.eq_ignore_ascii_case(APP_VERSION) {
+                Some(format!("Latest published release: {}", info.tag_name))
+            } else {
+                None
+            };
+            (
+                format!("Up to date (v{APP_VERSION})"),
+                sub,
+                pal.good,
+                false,
+                false,
+            )
+        }
         UpdateCheckStatus::UpdateAvailable(info) => (
             format!("Update available: {} ({})", info.release_name, info.tag_name),
             Some(info.notes_summary.clone()),
@@ -22804,6 +22865,7 @@ mod tests {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         for rel in [
             "CHANGELOG.md",
+            "assets/user-changelog.md",
             "README.md",
             "docs/index.html",
             "docs/tutorial.html",

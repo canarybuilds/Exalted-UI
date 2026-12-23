@@ -147,6 +147,16 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        // Pin Pango to Windows' native GDI/DirectWrite font backend before any thread or
+        // Cairo/Pango call runs so it never triggers a slow Fontconfig disk scan after
+        // installing or updating.
+        std::env::set_var("PANGOCAIRO_BACKEND", "win32");
+        // Immediately satisfy Windows GUI startup feedback so the round loading cursor
+        // clears right away when launched from the installer, updater, or desktop.
+        win32_overlay::dismiss_startup_cursor();
+    }
     actions::cleanup_stale_update_artifacts();
     let cli = Cli::parse();
     let cfg = load_or_create_config()?;
@@ -1814,7 +1824,7 @@ fn acquire_linux_lock_file(path: &std::path::Path, wake_existing: bool) -> Optio
         let _ = std::fs::create_dir_all(parent);
     }
     let max_attempts = if std::env::var_os("EXALTED_UI_RESTARTING").is_some() {
-        16
+        30
     } else {
         1
     };

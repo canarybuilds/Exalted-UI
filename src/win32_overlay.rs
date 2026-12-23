@@ -34,23 +34,23 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, LoadIconW,
-    MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
-    GWL_USERDATA, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDI_APPLICATION, MA_ACTIVATE,
-    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, QS_ALLINPUT, SC_MAXIMIZE,
-    SC_RESTORE,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZE, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_POPUP, WS_SYSMENU,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, LoadCursorW,
+    LoadIconW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostThreadMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, GWL_EXSTYLE, GWL_USERDATA, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    IDC_ARROW, IDI_APPLICATION, MA_ACTIVATE, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SC_MAXIMIZE, SC_RESTORE, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    ULW_ALPHA, WM_APP, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_PAINT,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZE,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -127,6 +127,21 @@ pub fn wake_thread(thread_id: u32) {
         unsafe {
             PostThreadMessageW(thread_id, WM_EXALTED_WAKE, 0, 0);
         }
+    }
+}
+
+/// Signal Windows input-idle on the main GUI thread immediately at startup so the OS
+/// clears the `IDC_APPSTARTING` round loading cursor right away instead of holding it
+/// for several seconds after launching from Explorer, Start Menu, or the installer.
+pub fn dismiss_startup_cursor() {
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        let tid = GetCurrentThreadId();
+        if PostThreadMessageW(tid, WM_NULL, 0, 0) != 0 {
+            let _ = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+        }
+        PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE);
     }
 }
 
@@ -261,6 +276,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return HTTRANSPARENT as LRESULT;
             }
             return HTCLIENT as LRESULT;
+        }
+        WM_SETCURSOR => {
+            if ((lparam as u32) & 0xffff) == HTCLIENT {
+                SetCursor(LoadCursorW(ptr::null_mut(), IDC_ARROW));
+                return 1;
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_MOUSEACTIVATE => {
             // In FullWindow interactive mode, activate Exalted-UI BEFORE mouse down fires so
@@ -461,7 +483,7 @@ fn ensure_window_class_registered() -> Result<Vec<u16>> {
                 cbWndExtra: 0,
                 hInstance: hinst,
                 hIcon: ptr::null_mut(),
-                hCursor: ptr::null_mut(),
+                hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
                 hbrBackground: ptr::null_mut(),
                 lpszMenuName: ptr::null(),
                 lpszClassName: class_name.as_ptr(),
@@ -1036,7 +1058,7 @@ impl Win32TaskbarTrayHost {
                 cbWndExtra: 0,
                 hInstance: hinst,
                 hIcon: hicon,
-                hCursor: ptr::null_mut(),
+                hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
                 hbrBackground: ptr::null_mut(),
                 lpszMenuName: ptr::null(),
                 lpszClassName: class_name.as_ptr(),
@@ -1133,7 +1155,7 @@ impl Win32SingleInstance {
     pub fn acquire(name: &str, wake_existing: bool) -> Option<Self> {
         let wide_name = wide_null(name);
         let max_attempts = if std::env::var_os("EXALTED_UI_RESTARTING").is_some() {
-            16
+            30
         } else {
             1
         };

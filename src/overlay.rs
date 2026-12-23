@@ -1,9 +1,9 @@
-#[cfg(target_os = "linux")]
-use anyhow::anyhow;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use cairo::{Context as CairoCtx, Format, ImageSurface};
 use pango::{EllipsizeMode, FontDescription, WrapMode};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
@@ -62,31 +62,58 @@ pub enum OverlayCommand {
 
 pub struct OverlayHandle {
     tx: Sender<OverlayCommand>,
+    #[cfg(target_os = "windows")]
+    thread_id: u32,
     join: Option<JoinHandle<()>>,
 }
 
 impl OverlayHandle {
     pub fn spawn(cfg: AppConfig, dark_mode: bool) -> Result<Self> {
-        let (tx, rx) = mpsc::channel();
-        let join = thread::Builder::new()
-            .name("poe2-x11-overlay".to_string())
-            .spawn(move || {
-                if let Err(err) = run_overlay_thread(cfg, dark_mode, rx) {
-                    eprintln!("[overlay] X11 overlay thread exited with error: {err:#}");
-                }
-            })?;
-        Ok(Self {
-            tx,
-            join: Some(join),
-        })
+        #[cfg(target_os = "linux")]
+        {
+            let (tx, rx) = mpsc::channel();
+            let join = thread::Builder::new()
+                .name("exalted-ui-overlay".to_string())
+                .spawn(move || {
+                    if let Err(err) = run_overlay_thread(cfg, dark_mode, rx) {
+                        eprintln!("[overlay] X11 overlay thread exited with error: {err:#}");
+                    }
+                })?;
+            Ok(Self {
+                tx,
+                join: Some(join),
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let (tx, rx) = mpsc::channel();
+            let (ready_tx, ready_rx) = mpsc::channel::<Result<u32>>();
+            let join = thread::Builder::new()
+                .name("exalted-ui-win-overlay".to_string())
+                .spawn(move || {
+                    run_overlay_thread(cfg, dark_mode, rx, ready_tx);
+                })?;
+            let thread_id = ready_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| anyhow!("Windows overlay init timed out"))??;
+            Ok(Self {
+                tx,
+                thread_id,
+                join: Some(join),
+            })
+        }
     }
 
     pub fn send(&self, cmd: OverlayCommand) {
         let _ = self.tx.send(cmd);
+        #[cfg(target_os = "windows")]
+        crate::win32_overlay::wake_thread(self.thread_id);
     }
 
     pub fn shutdown(mut self) {
         let _ = self.tx.send(OverlayCommand::Shutdown);
+        #[cfg(target_os = "windows")]
+        crate::win32_overlay::wake_thread(self.thread_id);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -360,6 +387,88 @@ impl NativeOverlayWindow {
     }
 }
 
+fn handle_overlay_command(
+    cmd: OverlayCommand,
+    cfg: &AppConfig,
+    dark_mode: &mut bool,
+    win: &mut NativeOverlayWindow,
+    hide_at: &mut Option<Instant>,
+) -> bool {
+    match cmd {
+        OverlayCommand::Shutdown => {
+            win.hide();
+            return false;
+        }
+        OverlayCommand::Hide => {
+            win.hide();
+            *hide_at = None;
+        }
+        OverlayCommand::SetDarkMode(dark) => {
+            *dark_mode = dark;
+        }
+        OverlayCommand::ShowStatus {
+            title,
+            subtitle,
+            anchor,
+            tooltip_rect,
+            ttl,
+        } => {
+            let pal = ThemePalette::for_dark(*dark_mode);
+            if let Ok(mut surf) = render_status_card(
+                cfg.overlay_width as i32,
+                cfg.overlay_opacity,
+                &title,
+                &subtitle,
+                pal.accent,
+                &pal,
+            ) {
+                let _ = win.show_surface(cfg, &mut surf, anchor, tooltip_rect);
+                *hide_at = ttl.map(|d| Instant::now() + d);
+            }
+        }
+        OverlayCommand::ShowError {
+            title,
+            message,
+            anchor,
+            tooltip_rect,
+            ttl,
+        } => {
+            let pal = ThemePalette::for_dark(*dark_mode);
+            if let Ok(mut surf) = render_status_card(
+                cfg.overlay_width as i32,
+                cfg.overlay_opacity,
+                &title,
+                &message,
+                pal.bad,
+                &pal,
+            ) {
+                let _ = win.show_surface(cfg, &mut surf, anchor, tooltip_rect);
+                *hide_at = ttl.map(|d| Instant::now() + d);
+            }
+        }
+        OverlayCommand::ShowVerdict {
+            verdict,
+            footer,
+            anchor,
+            tooltip_rect,
+            ttl,
+        } => {
+            if let Ok(mut surf) = render_verdict_card(
+                cfg.overlay_width as i32,
+                cfg.overlay_opacity,
+                &verdict,
+                &footer,
+                *dark_mode,
+            ) {
+                let _ = win.show_surface(cfg, &mut surf, anchor, tooltip_rect);
+                *hide_at = ttl.map(|d| Instant::now() + d);
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
 fn run_overlay_thread(
     cfg: AppConfig,
     mut dark_mode: bool,
@@ -396,80 +505,80 @@ fn run_overlay_thread(
         let Some(cmd) = next_cmd else {
             continue;
         };
-
-        match cmd {
-            OverlayCommand::Shutdown => {
-                win.hide();
-                break;
-            }
-            OverlayCommand::Hide => {
-                win.hide();
-                hide_at = None;
-            }
-            OverlayCommand::SetDarkMode(dark) => {
-                dark_mode = dark;
-            }
-            OverlayCommand::ShowStatus {
-                title,
-                subtitle,
-                anchor,
-                tooltip_rect,
-                ttl,
-            } => {
-                let pal = ThemePalette::for_dark(dark_mode);
-                if let Ok(mut surf) = render_status_card(
-                    cfg.overlay_width as i32,
-                    cfg.overlay_opacity,
-                    &title,
-                    &subtitle,
-                    pal.accent,
-                    &pal,
-                ) {
-                    let _ = win.show_surface(&cfg, &mut surf, anchor, tooltip_rect);
-                    hide_at = ttl.map(|d| Instant::now() + d);
-                }
-            }
-            OverlayCommand::ShowError {
-                title,
-                message,
-                anchor,
-                tooltip_rect,
-                ttl,
-            } => {
-                let pal = ThemePalette::for_dark(dark_mode);
-                if let Ok(mut surf) = render_status_card(
-                    cfg.overlay_width as i32,
-                    cfg.overlay_opacity,
-                    &title,
-                    &message,
-                    pal.bad,
-                    &pal,
-                ) {
-                    let _ = win.show_surface(&cfg, &mut surf, anchor, tooltip_rect);
-                    hide_at = ttl.map(|d| Instant::now() + d);
-                }
-            }
-            OverlayCommand::ShowVerdict {
-                verdict,
-                footer,
-                anchor,
-                tooltip_rect,
-                ttl,
-            } => {
-                if let Ok(mut surf) = render_verdict_card(
-                    cfg.overlay_width as i32,
-                    cfg.overlay_opacity,
-                    &verdict,
-                    &footer,
-                    dark_mode,
-                ) {
-                    let _ = win.show_surface(&cfg, &mut surf, anchor, tooltip_rect);
-                    hide_at = ttl.map(|d| Instant::now() + d);
-                }
-            }
+        if !handle_overlay_command(cmd, &cfg, &mut dark_mode, &mut win, &mut hide_at) {
+            break;
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn run_overlay_thread(
+    cfg: AppConfig,
+    mut dark_mode: bool,
+    rx: Receiver<OverlayCommand>,
+    ready_tx: Sender<Result<u32>>,
+) {
+    use crate::win32_overlay::{
+        current_thread_id, drain_win32_events, pump_messages, wait_for_messages,
+    };
+
+    let tid = current_thread_id();
+    let mut win = match NativeOverlayWindow::create(cfg.overlay_width, 140) {
+        Ok(w) => {
+            let _ = ready_tx.send(Ok(tid));
+            w
+        }
+        Err(e) => {
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+    };
+    let mut hide_at: Option<Instant> = None;
+
+    loop {
+        let mut should_exit = false;
+        loop {
+            match rx.try_recv() {
+                Ok(cmd) => {
+                    if !handle_overlay_command(cmd, &cfg, &mut dark_mode, &mut win, &mut hide_at) {
+                        should_exit = true;
+                        break;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    should_exit = true;
+                    break;
+                }
+            }
+        }
+        if should_exit {
+            break;
+        }
+
+        // Actively pump Win32 messages for this thread's top-level overlay HWND so Windows /
+        // Explorer / installer broadcasts never stall waiting on an unpumped window queue.
+        pump_messages();
+        let _ = drain_win32_events();
+
+        let timeout_ms = if let Some(deadline) = hide_at {
+            let now = Instant::now();
+            if now >= deadline {
+                win.hide();
+                hide_at = None;
+                u32::MAX
+            } else {
+                deadline
+                    .duration_since(now)
+                    .as_millis()
+                    .clamp(1, u32::MAX as u128) as u32
+            }
+        } else {
+            u32::MAX
+        };
+        wait_for_messages(timeout_ms);
+    }
 }
 
 /// Semantic verdict badge `(pill_bg, pill_border, accent_ink, label)` for Dark & Light themes.

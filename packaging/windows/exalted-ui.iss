@@ -2,7 +2,7 @@
 ; Per-user install (no admin UAC prompt) with clean previous-install removal and silent upgrades.
 
 #ifndef AppVersion
-  #define AppVersion "0.0.12"
+  #define AppVersion "0.0.13"
 #endif
 
 [Setup]
@@ -92,15 +92,28 @@ begin
   Result := (CleanDir <> '') and (CompareText(Leaf, 'Exalted-UI') = 0);
 end;
 
+procedure WaitForExaltedMutexClear(MaxWaitMs: Integer);
+var
+  Elapsed: Integer;
+begin
+  Elapsed := 0;
+  while CheckForMutexes(EXALTED_INSTANCE_MUTEX) and (Elapsed < MaxWaitMs) do
+  begin
+    Sleep(50);
+    Elapsed := Elapsed + 50;
+  end;
+end;
+
 procedure StopRunningExaltedUI();
 var
   ResultCode: Integer;
 begin
   // Force-stop any running Exalted-UI instance so Windows releases all .exe and .dll locks cleanly.
-  // Only pause briefly if taskkill actually terminated a running process (exit code 0).
+  // Never pass /T (tree-kill): during silent self-updates this installer is spawned as a child of
+  // exalted-ui.exe, so /T would terminate the installer itself before any files are updated.
   Exec(
     ExpandConstant('{sys}\taskkill.exe'),
-    '/F /T /IM exalted-ui.exe',
+    '/F /IM exalted-ui.exe',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
@@ -108,6 +121,7 @@ begin
   );
   if ResultCode = 0 then
   begin
+    WaitForExaltedMutexClear(1000);
     Sleep(150);
   end;
 end;
@@ -133,7 +147,7 @@ begin
         ewWaitUntilTerminated,
         ResultCode
       );
-      Sleep(150);
+      Sleep(200);
     end;
   end;
 
@@ -147,6 +161,13 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   TargetDir: String;
 begin
+  // During silent self-updates, give the previous exalted-ui.exe process a short window to exit
+  // cleanly on its own before stopping any lingering instance or running an older uninstaller
+  // (older installers/uninstallers may still carry /T, so exalted-ui.exe must be gone first).
+  if WizardSilent then
+  begin
+    WaitForExaltedMutexClear(1200);
+  end;
   StopRunningExaltedUI();
   CleanPreviousInstallForRoot(HKCU);
   CleanPreviousInstallForRoot(HKLM);

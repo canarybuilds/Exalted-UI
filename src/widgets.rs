@@ -563,6 +563,7 @@ pub fn load_widgets_config() -> WidgetsConfig {
     } else {
         WidgetsConfig::default()
     };
+    cfg.core_currency = "exalted".to_string();
     cfg.window_width = cfg.window_width.clamp(680, 1280);
     cfg.window_height = cfg.window_height.clamp(480, 940);
     cfg.hud_opacity = cfg.hud_opacity.clamp(0.20, 1.0);

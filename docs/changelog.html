@@ -17,7 +17,7 @@
       <a class="brand" href="index.html">
         <img src="icon.png" alt="Exalted-UI icon" width="24" height="24" />
         <span class="brand-name">Exalted-UI</span>
-        <span class="brand-ver">0.0.12</span>
+        <span class="brand-ver">0.0.13</span>
       </a>
       <nav class="nav" aria-label="Primary">
         <a href="index.html">Home</a>
@@ -50,7 +50,28 @@
     </section>
 
     <div class="cl-list">
-      <article class="cl-release cl-release--latest" id="v0-0-12">
+      <article class="cl-release cl-release--latest" id="v0-0-13">
+        <div class="cl-release-head">
+          <div class="cl-release-title">
+            <span class="cl-ver">v0.0.13</span>
+            <h2>Reliable Windows Auto-Updates, Exact Unique Roll Filters &amp; Top Bar Containment</h2>
+          </div>
+          <span class="cl-date">December 23, 2026</span>
+        </div>
+        <p class="cl-summary">
+          Fixes Windows Restart to apply update so silent updates install and relaunch cleanly, upgrades Unique Price Check rolls and missing belt modifiers, adds one-click Divine/Exalted/Chaos currency filters, and keeps compact Top Bars neatly contained.
+        </p>
+        <ul class="cl-items">
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>Windows Restart to apply update now installs cleanly:</strong> Fixed a Windows installer bug where clicking Restart to apply update closed the app without running the update. Exalted-UI now hands off immediately to the installer, safely upgrades even from older versions (v0.0.11 and v0.0.12), and includes a Windows permission fallback.</span></li>
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>Exact Unique rolls &amp; missing belt mods in Price Check:</strong> Unique price checks now auto-filter using your exact rolled values (so a 30% / 30% Ingenuity searches 30% / 30% instead of loosening to 27%), and belt Charm Slots, negative Charm Charge rolls, and other plural or tagged Path of Exile 2 modifiers now appear properly instead of getting skipped.</span></li>
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>First-session Market Search &amp; early Price Check accuracy:</strong> Fixed a fresh-install bug where the first session could fall back to broad keyword searches for Uniques or miss Unique roll filters if you price-checked right after opening the app.</span></li>
+          <li><span class="cl-tag cl-tag--improved">Improved</span><span><strong>One-click Currency filter in Price Check &amp; Market Search:</strong> Pick Any, Divine, Exalted, or Chaos right on the Price Check filter row or beside Max Price in Market Search — even without typing a max price — to view Divine-only listings in a single click.</span></li>
+          <li><span class="cl-tag cl-tag--improved">Improved</span><span><strong>Always-visible stat minimums &amp; 1-point stepping:</strong> Each stat filter row in Price Check now pins its minimum value (such as ≥30) cleanly on the right so long mod names never cut it off, and the minus/plus buttons step by 1 on small-range rolls.</span></li>
+          <li><span class="cl-tag cl-tag--fixed">Fixed</span><span><strong>Short Top Bar overflow &amp; cleaner General Settings:</strong> Compact Horizontal and Vertical Top Bars now clip and condense extra pinned readouts cleanly inside the bar, and Settings → General removed the redundant Currency display toggle for a tidier two-row layout.</span></li>
+        </ul>
+      </article>
+
+      <article class="cl-release" id="v0-0-12">
         <div class="cl-release-head">
           <div class="cl-release-title">
             <span class="cl-ver">v0.0.12</span>
@@ -243,7 +264,7 @@
   <footer class="footer">
     <div class="wrap footer-inner">
       <div class="footer-meta">
-        <span>Exalted-UI 0.0.12 · MIT License</span>
+        <span>Exalted-UI 0.0.13 · MIT License</span>
         <span class="footer-legal">Path of Exile 2 is a registered trademark of Grinding Gear Games. Independent community tool.</span>
       </div>
       <div class="footer-links">

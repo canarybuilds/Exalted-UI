@@ -777,7 +777,7 @@ impl MarketSearchQuery {
             category: MarketCategory::Any,
             rarity: MarketRarityFilter::Any,
             max_price: None,
-            max_price_currency: "exalted".to_string(),
+            max_price_currency: "any".to_string(),
             min_dps: None,
             min_armour: None,
             min_evasion: None,
@@ -801,6 +801,7 @@ impl MarketSearchQuery {
         self.category = MarketCategory::Any;
         self.rarity = MarketRarityFilter::Any;
         self.max_price = None;
+        self.max_price_currency = "any".to_string();
         self.min_dps = None;
         self.min_armour = None;
         self.min_evasion = None;
@@ -821,10 +822,11 @@ impl MarketSearchQuery {
 
     pub fn cycle_budget_currency(&mut self) {
         self.max_price_currency = match self.max_price_currency.as_str() {
-            "exalted" => "divine".to_string(),
-            "divine" => "chaos".to_string(),
+            "any" | "" => "divine".to_string(),
+            "divine" => "exalted".to_string(),
+            "exalted" => "chaos".to_string(),
             "chaos" => "regal".to_string(),
-            _ => "exalted".to_string(),
+            _ => "any".to_string(),
         };
         if let Some((amt, _)) = self.max_price {
             self.max_price = Some((amt, self.max_price_currency.clone()));
@@ -834,9 +836,10 @@ impl MarketSearchQuery {
     pub fn short_budget_currency(&self) -> &'static str {
         match self.max_price_currency.as_str() {
             "divine" => "div",
+            "exalted" => "ex",
             "chaos" => "chaos",
             "regal" => "regal",
-            _ => "ex",
+            _ => "Any",
         }
     }
 
@@ -885,13 +888,21 @@ impl MarketSearchQuery {
             parts.push(self.rarity.label().to_string());
         }
         if let Some((a, ref c)) = self.max_price {
-            let u = match c.as_str() {
-                "divine" => "div",
-                "chaos" => "c",
-                "regal" => "regal",
-                _ => "ex",
-            };
-            parts.push(format!("≤{a:.0} {u}"));
+            match c.as_str() {
+                "divine" => parts.push(format!("≤{a:.0} div")),
+                "exalted" => parts.push(format!("≤{a:.0} ex")),
+                "chaos" => parts.push(format!("≤{a:.0} c")),
+                "regal" => parts.push(format!("≤{a:.0} regal")),
+                _ => parts.push(format!("≤{a:.0}")),
+            }
+        } else {
+            match self.max_price_currency.as_str() {
+                "divine" => parts.push("div only".to_string()),
+                "exalted" => parts.push("ex only".to_string()),
+                "chaos" => parts.push("chaos only".to_string()),
+                "regal" => parts.push("regal only".to_string()),
+                _ => {}
+            }
         }
         if let Some(lv) = self.effective_max_req_level() {
             parts.push(format!("Lv≤{lv}"));
@@ -930,6 +941,7 @@ impl MarketSearchQuery {
         self.divine_to_exalted = pc.divine_to_exalted;
         self.divine_to_chaos = pc.divine_to_chaos;
         self.corrupted = pc.corrupted_filter;
+        self.max_price_currency = pc.price_currency.clone();
         self.instant_buyout_only = pc.instant_buyout_only;
         self.status = if pc.instant_buyout_only {
             MarketStatusFilter::InstantBuyout
@@ -1272,6 +1284,7 @@ pub struct PriceCheckState {
     pub filter_dps: bool,
     pub min_dps: Option<f64>,
     pub corrupted_filter: CorruptedFilter,
+    pub price_currency: String,
     pub instant_buyout_only: bool,
     pub online_only: bool,
     pub stat_filters: Vec<TradeStatFilter>,
@@ -1382,7 +1395,11 @@ impl PriceCheckState {
                 continue;
             }
 
-            let trade_id = lookup_exact_mod_template(stat_index, &template, is_implicit);
+            let (trade_id, inverted) =
+                match lookup_exact_mod_template_with_sign(stat_index, &template, is_implicit) {
+                    Some((id, inv)) => (Some(id), inv),
+                    None => (None, false),
+                };
             if let Some(ref tid) = trade_id {
                 if seen_stat_ids.contains(tid) {
                     continue;
@@ -1395,15 +1412,18 @@ impl PriceCheckState {
             }
             seen_templates.insert(template.clone());
 
-            let rolled = if nums.len() >= 2 {
+            let raw_rolled = if nums.len() >= 2 {
                 ((nums[0] + nums[1]) / 2.0).round()
             } else if nums.len() == 1 {
                 nums[0]
             } else {
                 0.0
             };
+            let rolled = if inverted { -raw_rolled } else { raw_rolled };
             let min_v = if rolled > 0.0 {
                 Some((rolled * 0.80).floor().max(1.0))
+            } else if rolled < 0.0 {
+                Some(rolled.floor())
             } else {
                 None
             };
@@ -1418,27 +1438,99 @@ impl PriceCheckState {
             });
         }
 
-        // For Unique items whose value depends heavily on unique roll percentages (e.g. Ingenuity
-        // ring bonus rolls), auto-enable up to 2 primary positive numeric rolls (-10% floor) when
-        // no generic priority stats matched so high-roll Uniques don't match 1 ex min-roll copies.
+        // Belt Charm Slots property (`Charm Slots: 2 (augmented)`): surface as a filterable stat
+        // even when PoE2 prints it in the belt header instead of repeating a `Has # Charm Slots` line.
+        if item.slot == "Belt" {
+            if let Some(&slots) = item.stats.get(&StatId::CharmSlots) {
+                if slots >= 1.0 {
+                    let already_has_charm_slot = stat_filters.iter().any(|f| {
+                        let low = f.label.to_ascii_lowercase();
+                        low.contains("charm slot")
+                            || matches!(
+                                f.trade_stat_id.as_deref(),
+                                Some(
+                                    "explicit.stat_2582079000"
+                                        | "implicit.stat_1416292992"
+                                        | "explicit.stat_554899692"
+                                )
+                            )
+                    });
+                    if !already_has_charm_slot {
+                        // On PoE2 Trade2, belt Charm Slots (`Has 1-3 Charm Slots`) are indexed as an implicit stat.
+                        let trade_id = lookup_exact_mod_template(
+                            stat_index,
+                            "has # charm slot",
+                            true,
+                        );
+                        if trade_id.is_some() || stat_index.is_empty() {
+                            stat_filters.push(TradeStatFilter {
+                                label: format!(
+                                    "Has {:.0} Charm Slot{}",
+                                    slots,
+                                    if slots > 1.0 { "s" } else { "" }
+                                ),
+                                trade_stat_id: trade_id,
+                                rolled_value: slots,
+                                min_value: Some(slots.floor()),
+                                max_value: None,
+                                enabled: false,
+                                is_custom: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // For Unique items whose value depends heavily on exact unique roll values (e.g. Ingenuity
+        // 30%/30% ring bonuses and Charm Slots), auto-enable up to 3 primary positive explicit rolls
+        // at their EXACT rolled value so max-roll Uniques don't match 1-10 ex mid-roll copies.
         if item.rarity.eq_ignore_ascii_case("unique")
             && !stat_filters.iter().any(|f| f.enabled)
         {
+            let is_drawback_label = |lbl: &str| {
+                let low = lbl.to_ascii_lowercase();
+                low.contains("red.")
+                    || low.contains("reduced")
+                    || low.contains("less ")
+                    || low.contains("cannot")
+                    || low.starts_with('-')
+            };
             let mut enabled_unique_rolls = 0usize;
             for f in &mut stat_filters {
-                if enabled_unique_rolls >= 2 {
+                if enabled_unique_rolls >= 3 {
                     break;
                 }
-                let low_lbl = f.label.to_ascii_lowercase();
-                let is_drawback = low_lbl.contains("red.")
-                    || low_lbl.contains("reduced")
-                    || low_lbl.contains("less ")
-                    || low_lbl.contains("cannot")
-                    || low_lbl.starts_with('-');
-                if f.trade_stat_id.is_some() && f.rolled_value > 0.0 && !is_drawback {
-                    f.min_value = Some((f.rolled_value * 0.90).floor().max(1.0));
+                let is_charm_slot = f.label.to_ascii_lowercase().contains("charm slot");
+                if f.label.starts_with("[Imp]") && !is_charm_slot {
+                    continue;
+                }
+                if is_charm_slot && f.rolled_value < 2.0 {
+                    continue;
+                }
+                if f.trade_stat_id.is_some()
+                    && f.rolled_value > 0.0
+                    && !is_drawback_label(&f.label)
+                {
+                    f.min_value = Some(f.rolled_value.floor().max(1.0));
                     f.enabled = true;
                     enabled_unique_rolls += 1;
+                }
+            }
+            // Fall back to positive implicits only when no explicit unique rolls matched.
+            if enabled_unique_rolls == 0 {
+                for f in &mut stat_filters {
+                    if enabled_unique_rolls >= 2 {
+                        break;
+                    }
+                    if f.trade_stat_id.is_some()
+                        && f.rolled_value > 0.0
+                        && !is_drawback_label(&f.label)
+                    {
+                        f.min_value = Some(f.rolled_value.floor().max(1.0));
+                        f.enabled = true;
+                        enabled_unique_rolls += 1;
+                    }
                 }
             }
         }
@@ -1467,6 +1559,7 @@ impl PriceCheckState {
             filter_dps,
             min_dps,
             corrupted_filter: default_corrupted,
+            price_currency: "any".to_string(),
             instant_buyout_only: false,
             online_only: false,
             item,
@@ -1484,6 +1577,53 @@ impl PriceCheckState {
         }
     }
 
+    /// Rebuild stat filters when `stat_index` finishes loading after an early Ctrl+D check,
+    /// preserving any custom user-added stat filters while restoring official Trade2 stat IDs
+    /// and auto-enabled Unique primary roll filters.
+    pub fn hydrate_missing_stat_ids(&mut self, stat_index: &HashMap<String, String>) -> bool {
+        if stat_index.is_empty()
+            || !self.stat_filters.iter().all(|f| f.trade_stat_id.is_none())
+        {
+            return false;
+        }
+        let custom: Vec<TradeStatFilter> = self
+            .stat_filters
+            .iter()
+            .filter(|f| f.is_custom)
+            .cloned()
+            .collect();
+        let rebuilt = Self::build(
+            self.raw_text.clone(),
+            self.item.clone(),
+            self.league.clone(),
+            self.core_currency.clone(),
+            None,
+            stat_index,
+        );
+        let mut next = custom;
+        next.extend(rebuilt.stat_filters);
+        self.stat_filters = next;
+        true
+    }
+
+    pub fn cycle_price_currency(&mut self) {
+        self.price_currency = match self.price_currency.as_str() {
+            "any" | "" => "divine".to_string(),
+            "divine" => "exalted".to_string(),
+            "exalted" => "chaos".to_string(),
+            _ => "any".to_string(),
+        };
+    }
+
+    pub fn short_price_currency(&self) -> &'static str {
+        match self.price_currency.as_str() {
+            "divine" => "div",
+            "exalted" => "ex",
+            "chaos" => "chaos",
+            _ => "Any",
+        }
+    }
+
     pub fn adjust_filter_min(&mut self, idx: usize, delta: f64) {
         if let Some(f) = self.stat_filters.get_mut(idx) {
             if f.is_custom {
@@ -1494,6 +1634,9 @@ impl PriceCheckState {
                 } else {
                     f.min_value = Some(next);
                 }
+            } else if f.rolled_value < 0.0 {
+                let cur = f.min_value.unwrap_or(f.rolled_value);
+                f.min_value = Some(cur + delta);
             } else {
                 let cur = f.min_value.unwrap_or(f.rolled_value);
                 f.min_value = Some((cur + delta).max(1.0));
@@ -1537,27 +1680,30 @@ impl PriceCheckState {
         }
     }
 
-    /// 1-click filter presets: Smart (-20% top stats), Strict (-10% all stats), Base Only, or Clear.
+    /// 1-click filter presets: Smart (-20% top stats, -10% on Uniques), Strict (-10% / exact on Uniques), Base Only, or Clear.
     pub fn apply_preset(&mut self, preset: FilterPreset) {
+        let is_unique = self.item.rarity.eq_ignore_ascii_case("unique");
         match preset {
             FilterPreset::Smart => {
                 self.filter_ilvl = false;
                 self.filter_sockets = false;
                 self.filter_dps = self.item.slot == "Weapon" && self.min_dps.map(|d| d > 20.0).unwrap_or(false);
+                let mult = if is_unique { 0.90 } else { 0.80 };
                 for (i, f) in self.stat_filters.iter_mut().enumerate() {
                     if !f.is_custom && f.rolled_value > 0.0 {
-                        f.min_value = Some((f.rolled_value * 0.80).floor().max(1.0));
+                        f.min_value = Some((f.rolled_value * mult).floor().max(1.0));
                     }
-                    f.enabled = f.is_custom || i < 4;
+                    f.enabled = f.is_custom || (i < 4 && f.rolled_value >= 0.0);
                 }
             }
             FilterPreset::Strict => {
                 self.filter_ilvl = self.min_ilvl.is_some();
                 self.filter_sockets = self.min_sockets.map(|s| s > 0).unwrap_or(false);
                 self.filter_dps = self.item.slot == "Weapon" && self.min_dps.is_some();
+                let mult = if is_unique { 1.0 } else { 0.90 };
                 for f in &mut self.stat_filters {
                     if !f.is_custom && f.rolled_value > 0.0 {
-                        f.min_value = Some((f.rolled_value * 0.90).floor().max(1.0));
+                        f.min_value = Some((f.rolled_value * mult).floor().max(1.0));
                     }
                     f.enabled = true;
                 }
@@ -1575,6 +1721,7 @@ impl PriceCheckState {
                 self.filter_sockets = false;
                 self.filter_dps = false;
                 self.corrupted_filter = CorruptedFilter::Any;
+                self.price_currency = "any".to_string();
                 for f in &mut self.stat_filters {
                     f.enabled = false;
                 }
@@ -2428,6 +2575,10 @@ impl TradeClient {
                     return Ok(self.economy.as_ref().unwrap());
                 }
             }
+            if let Some(cached) = load_economy_cache().filter(|db| db.is_fresh(league)) {
+                self.economy = Some(cached);
+                return Ok(self.economy.as_ref().unwrap());
+            }
         }
         let enc_league = url_encode(league);
         let url = format!("https://api.exiledexchange2.dev/proxy/{enc_league}/overviewData.json");
@@ -2526,7 +2677,14 @@ impl TradeClient {
     }
 
     pub fn ensure_stat_index(&mut self) {
-        if !self.stat_index.is_empty() || !acquire_metadata_slot() {
+        if !self.stat_index.is_empty() {
+            return;
+        }
+        if let Some(cached) = load_stat_index_cache().filter(|m| !m.is_empty()) {
+            self.stat_index = cached;
+            return;
+        }
+        if !acquire_metadata_slot() {
             return;
         }
         let resp = match self
@@ -2579,7 +2737,14 @@ impl TradeClient {
     /// Load or fetch official PoE2 Trade2 static PNG icons (673+ Currency, Runes, Soul Cores,
     /// Fragments, Essences, Waystones, Omens) directly from `web.poecdn.com` with zero search rate limit.
     pub fn ensure_static_icons(&mut self) {
-        if !self.static_icons.is_empty() || !acquire_metadata_slot() {
+        if !self.static_icons.is_empty() {
+            return;
+        }
+        if let Some(cached) = load_static_icons_cache().filter(|c| !c.icons.is_empty()) {
+            self.static_icons = cached.icons;
+            return;
+        }
+        if !acquire_metadata_slot() {
             return;
         }
         let resp = match self
@@ -2637,7 +2802,14 @@ impl TradeClient {
 
     /// Load or fetch official PoE2 canonical item base & unique names (`trade2/data/items`).
     pub fn ensure_item_catalog(&mut self) {
-        if self.item_catalog.is_fresh() || !acquire_metadata_slot() {
+        if self.item_catalog.is_fresh() {
+            return;
+        }
+        if let Some(cached) = load_item_catalog_cache() {
+            self.item_catalog = cached;
+            return;
+        }
+        if !acquire_metadata_slot() {
             return;
         }
         let resp = match self
@@ -4072,13 +4244,22 @@ pub fn build_market_search_json_with_catalog(
     let mut trade_filters = serde_json::Map::new();
     // Always collapse duplicate listings per seller account so one price-fixer cannot flood the page.
     trade_filters.insert("collapse".to_string(), json!({ "option": "true" }));
-    if let Some((max_amt, ref cur)) = q.max_price {
+    let mut price_obj = serde_json::Map::new();
+    let cur_opt = q
+        .max_price
+        .as_ref()
+        .map(|(_, c)| c.as_str())
+        .unwrap_or(q.max_price_currency.as_str());
+    if matches!(cur_opt, "divine" | "exalted" | "chaos" | "regal") {
+        price_obj.insert("option".to_string(), json!(cur_opt));
+    }
+    if let Some((max_amt, _)) = q.max_price {
         if max_amt > 0.0 {
-            trade_filters.insert(
-                "price".to_string(),
-                json!({ "max": max_amt, "option": cur }),
-            );
+            price_obj.insert("max".to_string(), json!(max_amt));
         }
+    }
+    if !price_obj.is_empty() {
+        trade_filters.insert("price".to_string(), Value::Object(price_obj));
     }
     filters.insert(
         "trade_filters".to_string(),
@@ -4314,9 +4495,17 @@ pub fn build_trade2_query_json(state: &PriceCheckState) -> Value {
     }
 
     // Collapse duplicate listings per seller account so 1 price-fixer cannot flood Price Check.
+    let mut trade_filters = serde_json::Map::new();
+    trade_filters.insert("collapse".to_string(), json!({ "option": "true" }));
+    if matches!(state.price_currency.as_str(), "divine" | "exalted" | "chaos") {
+        trade_filters.insert(
+            "price".to_string(),
+            json!({ "option": state.price_currency }),
+        );
+    }
     filters.insert(
         "trade_filters".to_string(),
-        json!({ "filters": { "collapse": { "option": "true" } } }),
+        json!({ "filters": trade_filters }),
     );
 
     if !filters.is_empty() {
@@ -4415,9 +4604,9 @@ fn lookup_trade_stat_id(
 
 /// Exact lookup of any normalized mod template (e.g. `# to stun threshold`, `#% increased armour and evasion`)
 /// against all ~4,053 official Path of Exile 2 Trade2 stats!
-pub fn lookup_exact_mod_template(
+fn find_stat_template_direct(
     stat_index: &HashMap<String, String>,
-    template: &str,
+    cand: &str,
     is_implicit: bool,
 ) -> Option<String> {
     let prefixes = if is_implicit {
@@ -4426,16 +4615,119 @@ pub fn lookup_exact_mod_template(
         ["explicit:", "implicit:"]
     };
     for pref in prefixes {
-        let k1 = format!("{pref}{template}");
+        let k1 = format!("{pref}{cand}");
         if let Some(id) = stat_index.get(&k1) {
             return Some(id.clone());
         }
-        let k2 = format!("{pref}+{template}");
+        let k2 = format!("{pref}+{cand}");
         if let Some(id) = stat_index.get(&k2) {
             return Some(id.clone());
         }
+        for qual in [
+            "(global)",
+            "(local)",
+            "(armour)",
+            "(weapons)",
+            "(jewellery)",
+            "(jewel)",
+            "(charm)",
+            "(flask)",
+        ] {
+            let q1 = format!("{pref}{cand} {qual}");
+            if let Some(id) = stat_index.get(&q1) {
+                return Some(id.clone());
+            }
+            let q2 = format!("{pref}+{cand} {qual}");
+            if let Some(id) = stat_index.get(&q2) {
+                return Some(id.clone());
+            }
+        }
     }
     None
+}
+
+fn singularize_mod_template(template: &str) -> Option<String> {
+    let mut changed = false;
+    let words: Vec<&str> = template
+        .split(' ')
+        .map(|w| {
+            let next = match w {
+                "slots" => "slot",
+                "charges" => "charge",
+                "seconds" => "second",
+                "targets" => "target",
+                "stacks" => "stack",
+                "sockets" => "socket",
+                "projectiles" => "projectile",
+                "times" => "time",
+                "uses" => "use",
+                "levels" => "level",
+                _ => w,
+            };
+            if next != w {
+                changed = true;
+            }
+            next
+        })
+        .collect();
+    if changed {
+        Some(words.join(" "))
+    } else {
+        None
+    }
+}
+
+fn invert_mod_polarity(template: &str) -> Option<String> {
+    if template.contains("increased ") {
+        Some(template.replacen("increased ", "reduced ", 1))
+    } else if template.contains("reduced ") {
+        Some(template.replacen("reduced ", "increased ", 1))
+    } else if template.contains("more ") {
+        Some(template.replacen("more ", "less ", 1))
+    } else if template.contains("less ") {
+        Some(template.replacen("less ", "more ", 1))
+    } else {
+        None
+    }
+}
+
+/// Match a normalized PoE2 modifier template against the official Trade2 stat index, handling
+/// plural/singular forms (`Has 2 Charm Slots` -> `has # charm slot`), parenthetical qualifiers
+/// (`(global)`, `(local)`, etc.), and polarity-inverted negative rolls (`reduced` <-> `increased`).
+/// Returns `(trade_stat_id, inverted)` where `inverted == true` means the roll sign should be negated.
+pub fn lookup_exact_mod_template_with_sign(
+    stat_index: &HashMap<String, String>,
+    template: &str,
+    is_implicit: bool,
+) -> Option<(String, bool)> {
+    if let Some(id) = find_stat_template_direct(stat_index, template, is_implicit) {
+        return Some((id, false));
+    }
+    let singular = singularize_mod_template(template);
+    if let Some(ref s) = singular {
+        if let Some(id) = find_stat_template_direct(stat_index, s, is_implicit) {
+            return Some((id, false));
+        }
+    }
+    if let Some(inv) = invert_mod_polarity(template) {
+        if let Some(id) = find_stat_template_direct(stat_index, &inv, is_implicit) {
+            return Some((id, true));
+        }
+        if let Some(inv_s) = singularize_mod_template(&inv) {
+            if let Some(id) = find_stat_template_direct(stat_index, &inv_s, is_implicit) {
+                return Some((id, true));
+            }
+        }
+    }
+    None
+}
+
+pub fn lookup_exact_mod_template(
+    stat_index: &HashMap<String, String>,
+    template: &str,
+    is_implicit: bool,
+) -> Option<String> {
+    lookup_exact_mod_template_with_sign(stat_index, template, is_implicit).map(|(id, _)| id)
 }
 
 /// Extract modifier lines from raw Path of Exile 2 item text (skipping header, properties,
@@ -5358,16 +5650,33 @@ Rarity: Unique
 Ingenuity
 Utility Belt
 --------
+Charm Slots: 2 (augmented)
+--------
 Item Level: 81
 --------
-5% reduced Charm Charges gained
+20% of Flask Recovery applied Instantly (implicit)
+--------
+12% reduced Charm Charges gained
+8% increased Charm Charges used
 30% increased bonuses gained from left Equipped Ring
 30% increased bonuses gained from right Equipped Ring";
         let item = parse_poe2_item(raw, None);
         let mut idx = HashMap::new();
         idx.insert(
-            "explicit:#% reduced charm charges gained".to_string(),
+            "implicit:#% of flask recovery applied instantly".to_string(),
+            "implicit.stat_462041840".to_string(),
+        );
+        idx.insert(
+            "implicit:has # charm slot".to_string(),
+            "implicit.stat_1416292992".to_string(),
+        );
+        idx.insert(
+            "explicit:#% increased charm charges gained".to_string(),
             "explicit.stat_3585532255".to_string(),
+        );
+        idx.insert(
+            "explicit:#% reduced charm charges used".to_string(),
+            "explicit.stat_1570770415".to_string(),
         );
         idx.insert(
             "explicit:#% increased bonuses gained from left equipped ring".to_string(),
@@ -5378,7 +5687,7 @@ Item Level: 81
             "explicit.stat_3885501357".to_string(),
         );
 
-        let pc = PriceCheckState::build(
+        let mut pc = PriceCheckState::build(
             raw.to_string(),
             item,
             "Conquerors of Wraeclast".to_string(),
@@ -5388,11 +5697,29 @@ Item Level: 81
         );
         // Clean uncorrupted Unique must default to Uncorrupted Only (excludes bricked 1ex copies).
         assert_eq!(pc.corrupted_filter, CorruptedFilter::No);
-        // Must auto-enable both positive ring-bonus rolls (at >=27%) and skip the "reduced" drawback!
+        // All 6 mods (implicit flask, 2 inverted charm charge mods, 2 ring bonuses, + Charm Slots) must appear!
+        assert_eq!(pc.stat_filters.len(), 6, "filters={:?}", pc.stat_filters);
+        let gained = pc
+            .stat_filters
+            .iter()
+            .find(|f| f.trade_stat_id.as_deref() == Some("explicit.stat_3585532255"))
+            .expect("inverted charm charges gained matched");
+        assert_eq!(gained.rolled_value, -12.0);
+        assert!(!gained.enabled);
+        let used = pc
+            .stat_filters
+            .iter()
+            .find(|f| f.trade_stat_id.as_deref() == Some("explicit.stat_1570770415"))
+            .expect("inverted charm charges used matched");
+        assert_eq!(used.rolled_value, -8.0);
+        assert!(!used.enabled);
+
+        // Must auto-enable exact primary explicit rolls (30% left, 30% right, 2 Charm Slots) and skip drawbacks/implicit!
         let enabled: Vec<&TradeStatFilter> =
             pc.stat_filters.iter().filter(|f| f.enabled).collect();
-        assert_eq!(enabled.len(), 2, "enabled={enabled:?}");
-        assert!(enabled.iter().all(|f| f.min_value == Some(27.0)));
+        assert_eq!(enabled.len(), 3, "enabled={enabled:?}");
+        assert!(enabled.iter().any(|f| f.min_value == Some(30.0)));
+        assert!(enabled.iter().any(|f| f.min_value == Some(2.0)));
 
         let q = build_trade2_query_json(&pc);
         assert_eq!(
@@ -5404,6 +5731,19 @@ Item Level: 81
             q.pointer("/query/filters/trade_filters/filters/collapse/option")
                 .and_then(|v| v.as_str()),
             Some("true")
+        );
+        assert!(
+            q.pointer("/query/filters/trade_filters/filters/price")
+                .is_none()
+        );
+        pc.cycle_price_currency();
+        assert_eq!(pc.price_currency, "divine");
+        let q_div = build_trade2_query_json(&pc);
+        assert_eq!(
+            q_div
+                .pointer("/query/filters/trade_filters/filters/price/option")
+                .and_then(|v| v.as_str()),
+            Some("divine")
         );
 
         // Market Search with item catalog resolves exact Unique name ("ingenuity" -> name: "Ingenuity")
@@ -5428,6 +5768,44 @@ Item Level: 81
                 .and_then(|v| v.as_str()),
             Some("true")
         );
+        assert!(
+            mjson
+                .pointer("/query/filters/trade_filters/filters/price")
+                .is_none(),
+            "default Any currency with no max must omit price filter"
+        );
+
+        // Selecting Divine currency without a max budget must filter strictly to Divine listings
+        mq.max_price_currency = "divine".to_string();
+        let mjson_div = build_market_search_json_with_catalog(&mq, &idx, Some(&cat));
+        assert_eq!(
+            mjson_div
+                .pointer("/query/filters/trade_filters/filters/price/option")
+                .and_then(|v| v.as_str()),
+            Some("divine")
+        );
+        assert!(
+            mjson_div
+                .pointer("/query/filters/trade_filters/filters/price/max")
+                .is_none()
+        );
+
+        // Early Ctrl+D before stat_index loads must recover Unique roll filters once hydrated
+        let empty_idx = HashMap::new();
+        let mut early_pc = PriceCheckState::build(
+            raw.to_string(),
+            parse_poe2_item(raw, None),
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            None,
+            &empty_idx,
+        );
+        assert!(early_pc.stat_filters.iter().all(|f| !f.enabled));
+        assert!(early_pc.hydrate_missing_stat_ids(&idx));
+        let hydrated_enabled: Vec<&TradeStatFilter> =
+            early_pc.stat_filters.iter().filter(|f| f.enabled).collect();
+        assert_eq!(hydrated_enabled.len(), 3);
+        assert!(hydrated_enabled.iter().any(|f| f.min_value == Some(30.0)));
     }
 
     #[test]

@@ -560,39 +560,44 @@ pub fn apply_staged_update_and_restart(
         std::env::current_exe().map_err(|e| format!("Cannot locate current executable: {e}"))?;
 
     if staged.is_setup_installer {
-        let mut cmd = Command::new(download_path);
-        cmd.env("EXALTED_UI_RESTARTING", "1");
-        cmd.env("EXALTED_UI_JUST_UPDATED", "1");
-        cmd.args([
-            "/SILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/CLOSEAPPLICATIONS",
-            "/SP-",
-        ]);
+        let mut args: Vec<String> = vec![
+            "/SILENT".to_string(),
+            "/SUPPRESSMSGBOXES".to_string(),
+            "/NORESTART".to_string(),
+            "/CLOSEAPPLICATIONS".to_string(),
+            "/SP-".to_string(),
+        ];
         if let Some(parent) = current_exe.parent() {
             if !parent.join("unins000.exe").exists() {
                 let probe = parent.join(".exalted-update-write-test");
                 if fs::write(&probe, b"ok").is_ok() {
                     let _ = fs::remove_file(&probe);
-                    cmd.arg(format!("/DIR={}", parent.display()));
+                    args.push(format!("/DIR={}", parent.display()));
                 }
             }
         }
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP)
+        let mut cmd = Command::new(download_path);
+        cmd.env("EXALTED_UI_RESTARTING", "1");
+        cmd.env("EXALTED_UI_JUST_UPDATED", "1");
+        cmd.args(&args);
+        if let Err(spawn_err) = cmd
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("Failed launching update installer: {e}"))?;
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(120));
-            std::process::exit(0);
-        });
-        return Ok(format!(
-            "Restarting to apply Exalted-UI v{}...",
-            staged.version
-        ));
+        {
+            // Fall back to ShellExecuteW if CreateProcess fails (for example, Windows Installer
+            // Detection or a protected install folder requiring elevation, OS error 740).
+            std::env::set_var("EXALTED_UI_RESTARTING", "1");
+            std::env::set_var("EXALTED_UI_JUST_UPDATED", "1");
+            win32_shell_execute(download_path, &args).map_err(|shell_err| {
+                format!("Failed launching update installer: {spawn_err} ({shell_err})")
+            })?;
+        }
+        // Exit immediately once the installer has launched so Windows releases our executable,
+        // DLL handles, and single-instance mutex before the installer begins replacing files.
+        std::process::exit(0);
     }
 
     let old_exe = current_exe.with_extension("old.exe");
@@ -613,14 +618,7 @@ pub fn apply_staged_update_and_restart(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Failed relaunching updated Exalted-UI: {e}"))?;
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(120));
-        std::process::exit(0);
-    });
-    Ok(format!(
-        "Restarting to apply Exalted-UI v{}...",
-        staged.version
-    ))
+    std::process::exit(0)
 }
 
 /// Download, verify, and immediately install a newer Exalted-UI release for Windows.
@@ -983,6 +981,80 @@ pub fn open_path_in_system(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn quote_win32_shell_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn win32_shell_execute(exe_path: &Path, args: &[String]) -> Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = exe_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let joined_args = args
+        .iter()
+        .map(String::as_str)
+        .map(quote_win32_shell_arg)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params: Vec<u16> = joined_args
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_ptr = if joined_args.is_empty() {
+        std::ptr::null()
+    } else {
+        params.as_ptr()
+    };
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            params_ptr,
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret as isize) <= 32 {
+        return Err(anyhow!("ShellExecuteW failed (code {})", ret as isize));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn win32_shell_open(target: &str) -> Result<()> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -1264,6 +1336,36 @@ Note: ~price 5 exalted";
         assert_eq!(
             clean_live_exe_path(PathBuf::from("/usr/local/bin/exalted-ui")),
             PathBuf::from("/usr/local/bin/exalted-ui")
+        );
+        assert_eq!(quote_win32_shell_arg("/SILENT"), "/SILENT");
+        assert_eq!(
+            quote_win32_shell_arg(r"/DIR=C:\Program Files\Exalted-UI"),
+            r#""/DIR=C:\Program Files\Exalted-UI""#
+        );
+        assert_eq!(
+            quote_win32_shell_arg(r"/DIR=C:\My Apps\Exalted-UI\"),
+            r#""/DIR=C:\My Apps\Exalted-UI\\""#
+        );
+    }
+
+    #[test]
+    fn windows_installer_never_uses_tree_kill_during_self_update() {
+        let iss_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("packaging")
+            .join("windows")
+            .join("exalted-ui.iss");
+        let iss = fs::read_to_string(&iss_path).expect("read Windows Inno Setup script");
+        assert!(
+            iss.contains("'/F /IM exalted-ui.exe'"),
+            "Windows installer must terminate only exalted-ui.exe without /T"
+        );
+        assert!(
+            !iss.contains("/F /T /IM exalted-ui.exe") && !iss.contains("/T /F /IM exalted-ui.exe"),
+            "Windows installer must NEVER use taskkill /T or silent self-updates kill themselves"
+        );
+        assert!(
+            iss.contains("WaitForExaltedMutexClear"),
+            "Windows installer must wait for self-updating app to release its mutex before cleanup"
         );
     }
 

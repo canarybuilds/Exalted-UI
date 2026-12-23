@@ -9,7 +9,7 @@
 **Instant price checks, browser-free live market search, search-engine item & skill lookups, automatic dungeon run tracking, and trade-only floating chat — built from scratch in pure Rust for zero bloat and razor-sharp visuals.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4a64a.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.0.12-2f6feb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.0.13-2f6feb.svg)](CHANGELOG.md)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20X11%20%7C%20Windows%20Win32-2ea043.svg)](#installation)
 [![ToS Compliant](https://img.shields.io/badge/PoE2%20ToS-Zero%20Memory%20Reading-2ea043.svg)](SECURITY.md)
 

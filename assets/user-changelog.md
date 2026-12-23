@@ -1,5 +1,18 @@
 # What's New in Exalted-UI
 
+## [0.0.13] - 2026-12-23
+
+### Fixed
+- **Windows Restart to apply update now installs cleanly:** Fixed a Windows installer bug where clicking Restart to apply update closed the app without running the update. The app now hands off immediately to the installer, safely finishes upgrading even from older versions (v0.0.11 and v0.0.12), and includes a Windows permission fallback.
+- **Exact Unique rolls & missing belt mods in Price Check:** Unique price checks now auto-filter using your exact rolled values (so a 30% / 30% Ingenuity searches 30% / 30% instead of loosening to 27%), and belt Charm Slots, negative Charm Charge rolls, and other plural or tagged Path of Exile 2 modifiers now appear properly in the stat filter list instead of getting skipped.
+- **First-session Market Search & early Price Check accuracy:** Fixed a fresh-install bug where the first session could fall back to broad keyword searches for Uniques or miss Unique roll filters if you price-checked right after opening the app.
+- **Short Top Bar overflow with pinned info:** Resizing the Top Bar short with extra pinned readouts enabled now keeps all buttons and stats cleanly inside the bar without spilling past the border in both Horizontal and Vertical layouts.
+
+### Improved
+- **One-click Currency filter in Price Check & Market Search:** Pick Any, Divine, Exalted, or Chaos right on the Price Check filter row or beside Max Price in Market Search — even without typing a max price — so you can view Divine-only listings in a single click.
+- **Always-visible stat minimums & 1-point stepping:** Each stat filter row in Price Check now pins its minimum value (such as >=30) cleanly on the right so long mod names never cut it off, and the minus/plus buttons step by 1 on small-range rolls.
+- **Cleaner Settings -> General:** Removed the redundant Currency display toggle (defaulting sub-Divine estimates cleanly to Exalted Orbs) for a tidier two-row preferences layout.
+
 ## [0.0.12] - 2026-12-23
 
 ### Improved

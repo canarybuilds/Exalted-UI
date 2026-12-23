@@ -331,30 +331,7 @@ fn spawn_trade_worker(
                     TradeWorkReq::SearchTrade { request_id, state } => {
                         client.ensure_stat_index();
                         let mut query_state = *state;
-                        if !client.stat_index.is_empty()
-                            && query_state
-                                .stat_filters
-                                .iter()
-                                .all(|f| f.trade_stat_id.is_none())
-                        {
-                            let rebuilt = PriceCheckState::build(
-                                query_state.raw_text.clone(),
-                                query_state.item.clone(),
-                                query_state.league.clone(),
-                                query_state.core_currency.clone(),
-                                client.economy.as_ref(),
-                                &client.stat_index,
-                            );
-                            for (dst, src) in query_state
-                                .stat_filters
-                                .iter_mut()
-                                .zip(rebuilt.stat_filters.iter())
-                            {
-                                if dst.trade_stat_id.is_none() {
-                                    dst.trade_stat_id = src.trade_stat_id.clone();
-                                }
-                            }
-                        }
+                        query_state.hydrate_missing_stat_ids(&client.stat_index);
                         let res = client
                             .search_trade(&query_state)
                             .map_err(|e| format!("{e}"));
@@ -382,6 +359,7 @@ fn spawn_trade_worker(
                     }
                     TradeWorkReq::SearchMarket { request_id, query } => {
                         client.ensure_stat_index();
+                        client.ensure_item_catalog();
                         let res = client
                             .search_market(&query)
                             .map_err(|e| format!("{e}"));
@@ -978,6 +956,7 @@ enum UiAction {
     ToggleFilterDps,
     ToggleFilterSockets,
     CycleCorruptedFilter,
+    CyclePriceCurrency,
     ToggleInstantBuyout,
     TogglePriceOnlineOnly,
     ToggleQ20,
@@ -1095,7 +1074,6 @@ enum UiAction {
     StartRecordHotkey(HotkeyAction),
     ResetHotkeys,
     CycleLeague,
-    ToggleCoreCurrency,
     ToggleStashScroll,
     ToggleTradeWhispers,
     ToggleFloatingTab,
@@ -3560,6 +3538,9 @@ impl DashboardRuntime {
                 if !stat_index.is_empty() {
                     self.state.stat_index = stat_index.clone();
                     self.stat_index = stat_index;
+                    if let Some(ref mut pc) = self.state.price_check {
+                        pc.hydrate_missing_stat_ids(&self.stat_index);
+                    }
                 }
                 if !static_icons.is_empty() {
                     self.state.static_icons = static_icons;
@@ -4364,8 +4345,12 @@ impl DashboardRuntime {
         self.state.search_query = s.name_query;
         self.state.market_query.category = MarketCategory::from_id(&s.category_id);
         self.state.market_query.rarity = MarketRarityFilter::from_id(&s.rarity);
-        let cur = if s.max_price_currency.is_empty() {
-            "exalted".to_string()
+        let cur = if s.max_price_currency.is_empty()
+            || (s.max_price.is_none()
+                && ((s.max_price_currency == "exalted" && !s.label.contains("ex only"))
+                    || (s.max_price_currency == "regal" && !s.label.contains("regal only"))))
+        {
+            "any".to_string()
         } else {
             s.max_price_currency
         };
@@ -6951,6 +6936,12 @@ impl DashboardRuntime {
                     pc.corrupted_filter = pc.corrupted_filter.cycle();
                 }
             }
+            UiAction::CyclePriceCurrency => {
+                if let Some(ref mut pc) = self.state.price_check {
+                    pc.cycle_price_currency();
+                }
+                self.dispatch_trade_search();
+            }
             UiAction::ToggleInstantBuyout => {
                 if let Some(ref mut pc) = self.state.price_check {
                     pc.instant_buyout_only = !pc.instant_buyout_only;
@@ -7755,15 +7746,6 @@ impl DashboardRuntime {
                     self.ensure_economy_loaded(true);
                 }
             }
-            UiAction::ToggleCoreCurrency => {
-                self.state.widgets.core_currency = if self.state.widgets.core_currency == "exalted"
-                {
-                    "chaos".to_string()
-                } else {
-                    "exalted".to_string()
-                };
-                let _ = save_widgets_config(&self.state.widgets);
-            }
             UiAction::ToggleStashScroll => {
                 self.state.widgets.stash_scroll_enabled = !self.state.widgets.stash_scroll_enabled;
                 let _ = save_widgets_config(&self.state.widgets);
@@ -8550,6 +8532,106 @@ fn hud_opacity_from_pointer(
     (0.20 + frac * 0.80).clamp(0.20, 1.00)
 }
 
+fn build_hud_telemetry_parts(
+    state: &DashboardState,
+    vertical: bool,
+    compact: bool,
+    pal: &ThemePalette,
+) -> (Vec<(String, Rgb)>, bool) {
+    let mut parts: Vec<(String, Rgb)> = Vec::new();
+    let mut xp_ok = true;
+    if state.widgets.xp_pinned {
+        let xp = calc_xp_penalty(state.effective_level(), state.live_area_level);
+        xp_ok = (xp.exp_multiplier_pct - 100.0).abs() < 0.05 && xp.over_ideal >= 0;
+        let col = if xp_ok { pal.good } else { pal.bad };
+        let xp_txt = if compact {
+            format!(
+                "Lv{}·A{} {:.0}%",
+                xp.player_level, xp.area_level, xp.exp_multiplier_pct
+            )
+        } else if vertical {
+            format!(
+                "Lv {} · A{} · XP {:.0}% ({:+})",
+                xp.player_level, xp.area_level, xp.exp_multiplier_pct, xp.over_ideal
+            )
+        } else {
+            format!(
+                "Lv {} · Area {} · XP {:.1}%{} · Over {:+}",
+                xp.player_level,
+                xp.area_level,
+                xp.exp_multiplier_pct,
+                if xp.has_high_level_caveat { "*" } else { "" },
+                xp.over_ideal
+            )
+        };
+        parts.push((xp_txt, col));
+    }
+
+    if state.widgets.stopwatch_pinned {
+        let div_ex = state
+            .economy
+            .as_ref()
+            .map(|d| d.divine_to_exalted)
+            .unwrap_or(120.0);
+        if let Some(ref run) = state.runs.active {
+            let timer_s = format_duration_mmss(run.active_secs());
+            let val_s = format_ex_value(run.total_value_ex(), div_ex);
+            let (icon, col) = match run.status {
+                RunStatus::Running => ("▶", pal.good),
+                RunStatus::PausedTown => (if compact { "⏸" } else { "⏸ TOWN" }, pal.warn),
+                RunStatus::PausedAfk => (if compact { "⏸" } else { "⏸ AFK" }, pal.warn),
+                RunStatus::PausedManual => ("⏸", pal.ink_2),
+            };
+            let run_txt = if compact {
+                format!("{icon} {timer_s} · {val_s}")
+            } else {
+                let short_zone: String = run
+                    .zone_name
+                    .chars()
+                    .take(if vertical { 12 } else { 16 })
+                    .collect();
+                format!("{icon} {short_zone} {timer_s} · {val_s}")
+            };
+            parts.push((run_txt, col));
+        } else {
+            parts.push((
+                if compact {
+                    "RUNS".to_string()
+                } else {
+                    "RUNS (F7)".to_string()
+                },
+                pal.ink_2,
+            ));
+        }
+    }
+    (parts, xp_ok)
+}
+
+fn measure_hud_telemetry_span(
+    cr: &CairoCtx,
+    parts: &[(String, Rgb)],
+    mono_font: &str,
+    sep_gap: f64,
+    dot_gap: f64,
+    item_gap: f64,
+) -> f64 {
+    if parts.is_empty() {
+        return 0.0;
+    }
+    let mut total = dot_gap;
+    for (i, (txt, _)) in parts.iter().enumerate() {
+        if i > 0 {
+            total += sep_gap;
+        }
+        let lay = pangocairo::functions::create_layout(cr);
+        lay.set_font_description(Some(&cached_font_desc(mono_font)));
+        lay.set_text(txt);
+        let (tw, _) = lay.pixel_size();
+        total += tw as f64 + item_gap;
+    }
+    total
+}
+
 fn measure_pinned_hud_layout(state: &DashboardState) -> HudLayoutMetrics {
     measure_pinned_hud_layout_ex(state, false)
 }
@@ -8625,21 +8707,28 @@ fn measure_pinned_hud_layout_ex(
         }
     }
     if show_stats {
-        if vertical {
+        let dummy_pal = ThemePalette::for_dark(state.widgets.dark_mode);
+        let (stat_parts, _) = build_hud_telemetry_parts(state, vertical, false, &dummy_pal);
+        let chars_est: f64 = stat_parts
+            .iter()
+            .map(|(t, _)| t.chars().count() as f64 * 7.1 + 14.0)
+            .sum();
+        let min_floor = if vertical {
             if state.widgets.xp_pinned && state.widgets.stopwatch_pinned {
-                auto_len += sc(320.0);
+                320.0
             } else if state.widgets.xp_pinned {
-                auto_len += sc(182.0);
+                182.0
             } else {
-                auto_len += sc(152.0);
+                152.0
             }
         } else if state.widgets.xp_pinned && state.widgets.stopwatch_pinned {
-            auto_len += sc(496.0);
+            496.0
         } else if state.widgets.xp_pinned {
-            auto_len += sc(324.0);
+            324.0
         } else {
-            auto_len += sc(196.0);
-        }
+            196.0
+        };
+        auto_len += sc((chars_est + 24.0).max(min_floor));
     }
     if btns.show_league_rate {
         auto_len += sc(86.0);
@@ -9183,51 +9272,8 @@ fn render_pinned_hud_surface(
     let has_expandable = state.has_expandable_pinned_panels();
     let collapsed = has_expandable && state.widgets.pinned_hud_collapsed;
 
-    let mut parts: Vec<(String, Rgb)> = Vec::new();
-    let mut xp_ok = true;
-    if state.widgets.xp_pinned {
-        let xp = calc_xp_penalty(state.effective_level(), state.live_area_level);
-        xp_ok = (xp.exp_multiplier_pct - 100.0).abs() < 0.05 && xp.over_ideal >= 0;
-        let col = if xp_ok { pal.good } else { pal.bad };
-        let xp_txt = if vertical {
-            format!(
-                "Lv {} · A{} · XP {:.0}% ({:+})",
-                xp.player_level, xp.area_level, xp.exp_multiplier_pct, xp.over_ideal
-            )
-        } else {
-            format!(
-                "Lv {} · Area {} · XP {:.1}%{} · Over {:+}",
-                xp.player_level,
-                xp.area_level,
-                xp.exp_multiplier_pct,
-                if xp.has_high_level_caveat { "*" } else { "" },
-                xp.over_ideal
-            )
-        };
-        parts.push((xp_txt, col));
-    }
-
-    if state.widgets.stopwatch_pinned {
-        let div_ex = state
-            .economy
-            .as_ref()
-            .map(|d| d.divine_to_exalted)
-            .unwrap_or(120.0);
-        if let Some(ref run) = state.runs.active {
-            let short_zone: String = run.zone_name.chars().take(if vertical { 12 } else { 16 }).collect();
-            let timer_s = format_duration_mmss(run.active_secs());
-            let val_s = format_ex_value(run.total_value_ex(), div_ex);
-            let (icon, col) = match run.status {
-                RunStatus::Running => ("▶", pal.good),
-                RunStatus::PausedTown => ("⏸ TOWN", pal.warn),
-                RunStatus::PausedAfk => ("⏸ AFK", pal.warn),
-                RunStatus::PausedManual => ("⏸", pal.ink_2),
-            };
-            parts.push((format!("{icon} {short_zone} {timer_s} · {val_s}"), col));
-        } else {
-            parts.push(("RUNS (F7)".to_string(), pal.ink_2));
-        }
-    }
+    let (parts, xp_ok) = build_hud_telemetry_parts(state, vertical, false, &pal);
+    let (compact_parts, _) = build_hud_telemetry_parts(state, vertical, true, &pal);
 
     let div_rate_label = state.economy.as_ref().map(|d| {
         if d.divine_to_exalted >= 1.0 {
@@ -9273,6 +9319,18 @@ fn render_pinned_hud_surface(
         cr.set_line_width(1.0);
         cr.stroke()?;
 
+        // Hard interior clip so short bars with many pinned items can NEVER draw outside the bar border!
+        cr.save()?;
+        rounded_rect(
+            &cr,
+            1.0,
+            1.0,
+            (bw - 2.0).max(1.0),
+            (bh - 2.0).max(1.0),
+            (outer_r - 0.5).max(1.0),
+        );
+        cr.clip();
+
         let show_menu = (preview_bar_only || state.widgets.floating_tab_enabled)
             && btns.show_menu_btn
             && (!parts.is_empty() || !quick_btns.is_empty() || btns.show_league_rate || !btns.show_brand);
@@ -9283,7 +9341,7 @@ fn render_pinned_hud_surface(
             // Top:    right-facing `>` hide chevron -> update -> Menu -> HUD -> vertical slider (`◐` at bottom, knob going up!)
             let grip_h = (20.0 * s).clamp(16.0, 26.0);
             let resize_rim = 6.0;
-            let grip_top = bh - resize_rim - grip_h;
+            let grip_top = (bh - resize_rim - grip_h).max(4.0);
             let inner_w = (bw - pad_cross * 2.0).max(16.0);
             let btn_x = (bw - inner_w) / 2.0;
             let mid_x = bw / 2.0;
@@ -9313,86 +9371,95 @@ fn render_pinned_hud_surface(
                 }
             }
 
-            // Top-anchored controls (walking DOWNWARD from y = 4.0, mirroring Horizontal's right-anchored controls!)
+            // Top-anchored controls (walking DOWNWARD from y = 4.0, strictly bounded above `grip_top`!)
             let mut top_edge = 4.0;
+            let top_limit = (grip_top - 4.0).max(top_edge);
 
             // 1) VERY TOP: Right-facing Hide chevron (`▸`, tucks bar to right edge!)
             if btns.show_hide_btn {
                 let hide_h = (22.0 * s).clamp(18.0, 32.0);
-                draw_hud_chevron_button(
-                    &cr,
-                    &mut hitboxes,
-                    hover,
-                    &pal,
-                    btn_x,
-                    top_edge,
-                    inner_w,
-                    hide_h,
-                    inner_r,
-                    true,
-                    UiAction::ToggleHideFloatingBar,
-                )?;
-                top_edge += hide_h + gap;
+                if top_edge + hide_h <= top_limit {
+                    draw_hud_chevron_button(
+                        &cr,
+                        &mut hitboxes,
+                        hover,
+                        &pal,
+                        btn_x,
+                        top_edge,
+                        inner_w,
+                        hide_h,
+                        inner_r,
+                        true,
+                        UiAction::ToggleHideFloatingBar,
+                    )?;
+                    top_edge += hide_h + gap;
+                }
             }
 
             // 2) Optional Update-Ready Refresh icon (`↻`)
             let mut hud_refresh_hovered = false;
             if matches!(state.update_status, UpdateCheckStatus::ReadyToRestart(_)) {
                 let ref_h = (22.0 * s).clamp(18.0, 30.0);
-                hud_refresh_hovered = draw_refresh_icon_button(
-                    &cr,
-                    &mut hitboxes,
-                    hover,
-                    btn_x,
-                    top_edge,
-                    inner_w,
-                    ref_h,
-                    &pal,
-                )?;
-                top_edge += ref_h + gap;
+                if top_edge + ref_h <= top_limit {
+                    hud_refresh_hovered = draw_refresh_icon_button(
+                        &cr,
+                        &mut hitboxes,
+                        hover,
+                        btn_x,
+                        top_edge,
+                        inner_w,
+                        ref_h,
+                        &pal,
+                    )?;
+                    top_edge += ref_h + gap;
+                }
             }
 
             // 3) Optional `Menu` button (vertical bottom-to-top)
             if show_menu {
                 let menu_h = (46.0 * s).clamp(36.0, 72.0);
-                draw_hud_bar_button(
-                    &cr,
-                    &mut hitboxes,
-                    hover,
-                    btn_x,
-                    top_edge,
-                    inner_w,
-                    menu_h,
-                    inner_r,
-                    "Menu",
-                    &btn_font,
-                    ButtonTone::Neutral,
-                    true,
-                    UiAction::OpenFromFloatingTab(None),
-                );
-                top_edge += menu_h + gap;
+                if top_edge + menu_h <= top_limit {
+                    draw_hud_bar_button(
+                        &cr,
+                        &mut hitboxes,
+                        hover,
+                        btn_x,
+                        top_edge,
+                        inner_w,
+                        menu_h,
+                        inner_r,
+                        "Menu",
+                        &btn_font,
+                        ButtonTone::Neutral,
+                        true,
+                        UiAction::OpenFromFloatingTab(None),
+                    );
+                    top_edge += menu_h + gap;
+                }
             }
 
             // 4) Expandable HUD collapse toggle ONLY when Notes/Rewards pinned
             if has_expandable {
                 let hud_btn_h = (50.0 * s).clamp(42.0, 78.0);
-                let hud_lbl = if collapsed { "HUD ▾" } else { "HUD ▴" };
-                draw_hud_bar_button(
-                    &cr,
-                    &mut hitboxes,
-                    hover,
-                    btn_x,
-                    top_edge,
-                    inner_w,
-                    hud_btn_h,
-                    inner_r,
-                    hud_lbl,
-                    &btn_font,
-                    if collapsed { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-                    true,
-                    UiAction::ToggleCollapsePinnedHud,
-                );
-                top_edge += hud_btn_h + gap;
+                if top_edge + hud_btn_h <= top_limit {
+                    let hud_lbl = if collapsed { "HUD ▾" } else { "HUD ▴" };
+                    draw_hud_bar_button(
+                        &cr,
+                        &mut hitboxes,
+                        hover,
+                        btn_x,
+                        top_edge,
+                        inner_w,
+                        hud_btn_h,
+                        inner_r,
+                        hud_lbl,
+                        &btn_font,
+                        if collapsed { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                        true,
+                        UiAction::ToggleCollapsePinnedHud,
+                    );
+                    top_edge += hud_btn_h + gap;
+                }
             }
 
             // 5) TRUE Bottom-to-Top Vertical Transparency Slider (`◐` at bottom, knob going UP to 100%!)
@@ -9417,28 +9484,33 @@ fn render_pinned_hud_surface(
 
             // Bottom-to-top flow (walking UPWARD from `grip_top` toward `top_edge`!)
             let mut ly = grip_top;
-            if btns.show_brand && ly - 16.0 >= top_edge {
+            if btns.show_brand {
                 let ico_sz = (18.0 * s).clamp(14.0, inner_w.max(14.0));
-                ly -= ico_sz;
-                draw_brand_mark(&cr, (bw - ico_sz) / 2.0, ly, ico_sz, &pal)?;
-                ly -= 5.0 * s;
+                if ly - ico_sz >= top_edge {
+                    ly -= ico_sz;
+                    draw_brand_mark(&cr, (bw - ico_sz) / 2.0, ly, ico_sz, &pal)?;
+                    ly -= 5.0 * s;
+                }
             }
 
             if hud_refresh_hovered {
-                let avail = (ly - top_edge).max(24.0);
-                let lay_u = pangocairo::functions::create_layout(&cr);
-                lay_u.set_font_description(Some(&cached_font_desc(&title_font)));
-                lay_u.set_width((avail * pango::SCALE as f64) as i32);
-                lay_u.set_ellipsize(pango::EllipsizeMode::End);
-                lay_u.set_text("Restart to apply update");
-                let (tw, th) = lay_u.pixel_size();
-                cr.save()?;
-                cr.translate(mid_x, ly - tw as f64 / 2.0);
-                cr.rotate(-std::f64::consts::FRAC_PI_2);
-                cr.move_to(-(tw as f64) / 2.0, -(th as f64) / 2.0);
-                cr.set_source_rgba(pal.good.0, pal.good.1, pal.good.2, 1.0);
-                pangocairo::functions::show_layout(&cr, &lay_u);
-                cr.restore()?;
+                let avail = ly - top_edge;
+                if avail >= 24.0 {
+                    let lay_u = pangocairo::functions::create_layout(&cr);
+                    lay_u.set_font_description(Some(&cached_font_desc(&title_font)));
+                    lay_u.set_width((avail * pango::SCALE as f64) as i32);
+                    lay_u.set_ellipsize(pango::EllipsizeMode::End);
+                    lay_u.set_height(-1);
+                    lay_u.set_text("Restart to apply update");
+                    let (tw, th) = lay_u.pixel_size();
+                    cr.save()?;
+                    cr.translate(mid_x, ly - tw as f64 / 2.0);
+                    cr.rotate(-std::f64::consts::FRAC_PI_2);
+                    cr.move_to(-(tw as f64) / 2.0, -(th as f64) / 2.0);
+                    cr.set_source_rgba(pal.good.0, pal.good.1, pal.good.2, 1.0);
+                    pangocairo::functions::show_layout(&cr, &lay_u);
+                    cr.restore()?;
+                }
             } else {
                 // Optional Divine rate pill (bottom-to-top, facing right!)
                 if btns.show_league_rate && ly - 52.0 >= top_edge {
@@ -9459,6 +9531,7 @@ fn render_pinned_hud_surface(
                     ))));
                     lay_r.set_width(((rh - 8.0).max(20.0) * pango::SCALE as f64) as i32);
                     lay_r.set_ellipsize(pango::EllipsizeMode::End);
+                    lay_r.set_height(-1);
                     lay_r.set_text(rate_txt);
                     let (tw, th) = lay_r.pixel_size();
                     cr.save()?;
@@ -9504,6 +9577,7 @@ fn render_pinned_hud_surface(
                         lay_t.set_font_description(Some(&cached_font_desc(&title_font)));
                         lay_t.set_width((avail * pango::SCALE as f64) as i32);
                         lay_t.set_ellipsize(pango::EllipsizeMode::End);
+                        lay_t.set_height(-1);
                         lay_t.set_text("Exalted-UI");
                         let (tw, th) = lay_t.pixel_size();
                         cr.save()?;
@@ -9514,10 +9588,25 @@ fn render_pinned_hud_surface(
                         pangocairo::functions::show_layout(&cr, &lay_t);
                         cr.restore()?;
                     }
-                } else if !parts.is_empty() && ly - top_edge >= 40.0 {
+                } else if !parts.is_empty() && ly - top_edge >= 34.0 {
                     let avail = (ly - top_edge).max(20.0);
                     let dot_gap = 11.0 * s.min(1.25);
                     let sep_gap = 10.0 * s;
+                    let item_gap = 4.0 * s;
+                    let full_need = measure_hud_telemetry_span(
+                        &cr,
+                        &parts,
+                        &mono_font,
+                        sep_gap + 6.0 * s,
+                        dot_gap,
+                        item_gap,
+                    );
+                    let active_parts = if full_need <= avail {
+                        &parts
+                    } else {
+                        &compact_parts
+                    };
+
                     cr.save()?;
                     cr.rectangle(0.0, top_edge, bw, avail);
                     cr.clip();
@@ -9534,10 +9623,10 @@ fn render_pinned_hud_surface(
                         Some(dot_halo),
                     )?;
                     let mut cursor_y = ly - dot_gap;
-                    for (i, (txt, col)) in parts.iter().enumerate() {
+                    for (i, (txt, col)) in active_parts.iter().enumerate() {
                         if i > 0 {
                             cursor_y -= 3.0 * s;
-                            if cursor_y - sep_gap <= top_edge {
+                            if cursor_y - sep_gap - 18.0 <= top_edge {
                                 break;
                             }
                             let sep = pangocairo::functions::create_layout(&cr);
@@ -9554,13 +9643,14 @@ fn render_pinned_hud_surface(
                             cursor_y -= sep_gap + 3.0 * s;
                         }
                         let rem = (cursor_y - top_edge).max(0.0);
-                        if rem < 16.0 {
+                        if rem < 18.0 {
                             break;
                         }
                         let lay_s = pangocairo::functions::create_layout(&cr);
                         lay_s.set_font_description(Some(&cached_font_desc(&mono_font)));
                         lay_s.set_width((rem * pango::SCALE as f64) as i32);
                         lay_s.set_ellipsize(pango::EllipsizeMode::End);
+                        lay_s.set_height(-1);
                         lay_s.set_text(txt);
                         let (tw, th) = lay_s.pixel_size();
                         let twf = tw as f64;
@@ -9572,7 +9662,7 @@ fn render_pinned_hud_surface(
                         cr.set_source_rgba(col.0, col.1, col.2, 1.0);
                         pangocairo::functions::show_layout(&cr, &lay_s);
                         cr.restore()?;
-                        cursor_y -= twf + 4.0 * s;
+                        cursor_y -= twf + item_gap;
                     }
                     cr.restore()?;
                 }
@@ -9609,90 +9699,99 @@ fn render_pinned_hud_surface(
                 }
             }
 
-            // Right-side controls (leaving 12px clean resize rim on far right!)
-            let mut right_edge = bw - 12.0;
+            // Right-side controls (strictly bounded right of `grip_w + 4.0`, leaving 12px clean resize rim!)
+            let mut right_edge = (bw - 12.0).max(grip_w);
+            let right_min = grip_w + 4.0;
 
             // 1) Slide-up Hide chevron (`▴`)
             if btns.show_hide_btn {
                 let hide_w = (22.0 * s).clamp(18.0, 32.0);
-                right_edge -= hide_w;
-                draw_hud_chevron_button(
-                    &cr,
-                    &mut hitboxes,
-                    hover,
-                    &pal,
-                    right_edge,
-                    btn_y,
-                    hide_w,
-                    btn_h,
-                    inner_r,
-                    false,
-                    UiAction::ToggleHideFloatingBar,
-                )?;
-                right_edge -= gap;
+                if right_edge - hide_w >= right_min {
+                    right_edge -= hide_w;
+                    draw_hud_chevron_button(
+                        &cr,
+                        &mut hitboxes,
+                        hover,
+                        &pal,
+                        right_edge,
+                        btn_y,
+                        hide_w,
+                        btn_h,
+                        inner_r,
+                        false,
+                        UiAction::ToggleHideFloatingBar,
+                    )?;
+                    right_edge -= gap;
+                }
             }
 
             // 2) Optional Update-Ready Refresh icon (`↻`)
             let mut hud_refresh_hovered = false;
             if matches!(state.update_status, UpdateCheckStatus::ReadyToRestart(_)) {
                 let ref_w = (22.0 * s).clamp(18.0, 30.0);
-                right_edge -= ref_w;
-                hud_refresh_hovered = draw_refresh_icon_button(
-                    &cr,
-                    &mut hitboxes,
-                    hover,
-                    right_edge,
-                    btn_y,
-                    ref_w,
-                    btn_h,
-                    &pal,
-                )?;
-                right_edge -= gap;
+                if right_edge - ref_w >= right_min {
+                    right_edge -= ref_w;
+                    hud_refresh_hovered = draw_refresh_icon_button(
+                        &cr,
+                        &mut hitboxes,
+                        hover,
+                        right_edge,
+                        btn_y,
+                        ref_w,
+                        btn_h,
+                        &pal,
+                    )?;
+                    right_edge -= gap;
+                }
             }
 
             // 3) Optional `Menu` button
             if show_menu {
                 let menu_w = (46.0 * s).clamp(36.0, 72.0);
-                right_edge -= menu_w;
-                draw_hud_bar_button(
-                    &cr,
-                    &mut hitboxes,
-                    hover,
-                    right_edge,
-                    btn_y,
-                    menu_w,
-                    btn_h,
-                    inner_r,
-                    "Menu",
-                    &btn_font,
-                    ButtonTone::Neutral,
-                    false,
-                    UiAction::OpenFromFloatingTab(None),
-                );
-                right_edge -= gap;
+                if right_edge - menu_w >= right_min {
+                    right_edge -= menu_w;
+                    draw_hud_bar_button(
+                        &cr,
+                        &mut hitboxes,
+                        hover,
+                        right_edge,
+                        btn_y,
+                        menu_w,
+                        btn_h,
+                        inner_r,
+                        "Menu",
+                        &btn_font,
+                        ButtonTone::Neutral,
+                        false,
+                        UiAction::OpenFromFloatingTab(None),
+                    );
+                    right_edge -= gap;
+                }
             }
 
             // 4) Expandable HUD collapse toggle ONLY when Notes/Rewards pinned
             if has_expandable {
                 let hud_btn_w = (50.0 * s).clamp(42.0, 78.0);
-                right_edge -= hud_btn_w;
-                let hud_lbl = if collapsed { "HUD ▾" } else { "HUD ▴" };
-                draw_hud_bar_button(
-                    &cr,
-                    &mut hitboxes,
-                    hover,
-                    right_edge,
-                    btn_y,
-                    hud_btn_w,
-                    btn_h,
-                    inner_r,
-                    hud_lbl,
-                    &btn_font,
-                    if collapsed { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-                    false,
-                    UiAction::ToggleCollapsePinnedHud,
-                );
-                right_edge -= gap;
+                if right_edge - hud_btn_w >= right_min {
+                    right_edge -= hud_btn_w;
+                    let hud_lbl = if collapsed { "HUD ▾" } else { "HUD ▴" };
+                    draw_hud_bar_button(
+                        &cr,
+                        &mut hitboxes,
+                        hover,
+                        right_edge,
+                        btn_y,
+                        hud_btn_w,
+                        btn_h,
+                        inner_r,
+                        hud_lbl,
+                        &btn_font,
+                        if collapsed { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                        false,
+                        UiAction::ToggleCollapsePinnedHud,
+                    );
+                    right_edge -= gap;
+                }
             }
 
             // 5) Inline Horizontal Transparency Slider (`◐ ---●--`)
@@ -9718,22 +9817,27 @@ fn render_pinned_hud_surface(
 
             // Left-to-right flow clipped cleanly before `right_edge`
             let mut lx = grip_w;
-            if btns.show_brand && lx + 16.0 <= right_edge {
+            if btns.show_brand {
                 let ico_sz = (18.0 * s).clamp(14.0, btn_h.max(14.0));
-                draw_brand_mark(&cr, lx, (bh - ico_sz) / 2.0, ico_sz, &pal)?;
-                lx += ico_sz + 5.0 * s;
+                if lx + ico_sz <= right_edge {
+                    draw_brand_mark(&cr, lx, (bh - ico_sz) / 2.0, ico_sz, &pal)?;
+                    lx += ico_sz + 5.0 * s;
+                }
             }
 
             if hud_refresh_hovered {
-                draw_text_single_line(
-                    &cr,
-                    lx,
-                    (bh - 13.0 * s) / 2.0,
-                    (right_edge - lx).max(30.0),
-                    "Restart to apply update",
-                    &title_font,
-                    pal.good,
-                );
+                let avail = right_edge - lx;
+                if avail >= 24.0 {
+                    draw_text_single_line(
+                        &cr,
+                        lx,
+                        (bh - 13.0 * s) / 2.0,
+                        avail,
+                        "Restart to apply update",
+                        &title_font,
+                        pal.good,
+                    );
+                }
             } else {
                 // Optional Divine rate pill
                 if btns.show_league_rate && lx + 52.0 <= right_edge {
@@ -9753,6 +9857,7 @@ fn render_pinned_hud_surface(
                     ))));
                     lay_r.set_width(((rw - 8.0).max(20.0) * pango::SCALE as f64) as i32);
                     lay_r.set_ellipsize(pango::EllipsizeMode::End);
+                    lay_r.set_height(-1);
                     lay_r.set_text(rate_txt);
                     let (tw, th) = lay_r.pixel_size();
                     cr.move_to(lx + (rw - tw as f64) / 2.0, btn_y + (btn_h - th as f64) / 2.0);
@@ -9785,7 +9890,7 @@ fn render_pinned_hud_surface(
                     lx += qbw + gap;
                 }
 
-                // Compact title OR Live XP / Runs stats
+                // Compact title OR Live XP / Runs stats (true single-line ellipsized, NEVER wrapping!)
                 if parts.is_empty() && quick_btns.is_empty() && !btns.show_league_rate {
                     if right_edge - lx >= 36.0 {
                         draw_text_single_line(
@@ -9798,35 +9903,62 @@ fn render_pinned_hud_surface(
                             pal.ink,
                         );
                     }
-                } else if !parts.is_empty() && right_edge - lx >= 44.0 {
+                } else if !parts.is_empty() && right_edge - lx >= 36.0 {
+                    let dot_gap = 11.0 * s.min(1.25);
+                    let sep_gap = 10.0 * s;
+                    let item_gap = 6.0 * s;
+                    let total_avail = (right_edge - lx).max(20.0);
+                    let full_need = measure_hud_telemetry_span(
+                        &cr,
+                        &parts,
+                        &mono_font,
+                        sep_gap,
+                        dot_gap,
+                        item_gap,
+                    );
+                    let active_parts = if full_need <= total_avail {
+                        &parts
+                    } else {
+                        &compact_parts
+                    };
+
+                    cr.save()?;
+                    cr.rectangle(lx, 0.0, total_avail, bh);
+                    cr.clip();
+
                     let dot_col = if xp_ok { pal.good } else { pal.bad };
                     let dot_halo = if xp_ok { pal.good_soft } else { pal.bad_soft };
                     draw_status_dot(&cr, lx + 4.0, bh / 2.0, 2.8 * s.min(1.25), dot_col, Some(dot_halo))?;
-                    lx += 11.0 * s.min(1.25);
-
-                    let avail = (right_edge - lx).max(24.0);
-                    let combined_parts: Vec<(&str, Rgb)> =
-                        parts.iter().map(|(t, c)| (t.as_str(), *c)).collect();
-                    cr.save()?;
-                    cr.rectangle(lx, 0.0, avail, bh);
-                    cr.clip();
-                    let ty = ((bh - 13.5 * s) / 2.0).max(2.0);
-                    let mut tx = lx;
-                    for (i, (txt, col)) in combined_parts.into_iter().enumerate() {
+                    let mut tx = lx + dot_gap;
+                    for (i, (txt, col)) in active_parts.iter().enumerate() {
                         if i > 0 {
-                            draw_text_exact(&cr, tx, ty, "·", &title_font, pal.ink_4, 18);
-                            tx += 10.0 * s;
+                            if right_edge - tx < sep_gap + 18.0 {
+                                break;
+                            }
+                            let sep = pangocairo::functions::create_layout(&cr);
+                            sep.set_font_description(Some(&cached_font_desc(&title_font)));
+                            sep.set_text("·");
+                            let (_, sth) = sep.pixel_size();
+                            cr.move_to(tx, ((bh - sth as f64) / 2.0).max(1.0));
+                            cr.set_source_rgba(pal.ink_4.0, pal.ink_4.1, pal.ink_4.2, 1.0);
+                            pangocairo::functions::show_layout(&cr, &sep);
+                            tx += sep_gap;
                         }
-                        let (tw, _) = draw_text_exact(
-                            &cr,
-                            tx,
-                            ty,
-                            txt,
-                            &mono_font,
-                            col,
-                            ((right_edge - tx).max(24.0)) as i32,
-                        );
-                        tx += tw as f64 + 8.0 * s;
+                        let rem = right_edge - tx;
+                        if rem < 18.0 {
+                            break;
+                        }
+                        let lay_s = pangocairo::functions::create_layout(&cr);
+                        lay_s.set_font_description(Some(&cached_font_desc(&mono_font)));
+                        lay_s.set_width((rem * pango::SCALE as f64) as i32);
+                        lay_s.set_ellipsize(pango::EllipsizeMode::End);
+                        lay_s.set_height(-1);
+                        lay_s.set_text(txt);
+                        let (tw, th) = lay_s.pixel_size();
+                        cr.move_to(tx, ((bh - th as f64) / 2.0).max(1.0));
+                        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
+                        pangocairo::functions::show_layout(&cr, &lay_s);
+                        tx += tw as f64 + item_gap;
                     }
                     cr.restore()?;
                 }
@@ -9834,6 +9966,8 @@ fn render_pinned_hud_surface(
 
             draw_hud_resize_grip(&cr, hover, &pal, bw, bh)?;
         }
+
+        cr.restore()?;
     }
 
     if preview_bar_only {
@@ -11176,60 +11310,65 @@ fn render_tab_price_check(
     // Compact chip toggles row (iLvl, DPS/Sock, Corrupted, Instant Buyout)
     let mut bx = x + 10.0;
     let by = ly + 28.0;
+    let has_mid = pc.min_dps.is_some() || pc.min_sockets.is_some();
     if let Some(ilvl) = pc.min_ilvl {
+        let iw = if has_mid { 48.0 } else { 54.0 };
         draw_button(
             cr,
             hitboxes,
             state.hover_pos,
             bx,
             by,
-            68.0,
+            iw,
             21.0,
             &format!("{}i{ilvl}+", if pc.filter_ilvl { "✓" } else { "" }),
             if pc.filter_ilvl { (0.12, 0.26, 0.18) } else { (0.12, 0.14, 0.20) },
             if pc.filter_ilvl { (0.30, 0.90, 0.56) } else { (0.42, 0.48, 0.58) },
             UiAction::ToggleFilterIlvl,
         );
-        bx += 72.0;
+        bx += iw + 4.0;
     }
     if let Some(dps) = pc.min_dps {
+        let dw = 66.0;
         draw_button(
             cr,
             hitboxes,
             state.hover_pos,
             bx,
             by,
-            78.0,
+            dw,
             21.0,
             &format!("{}DPS{dps:.0}+", if pc.filter_dps { "✓" } else { "" }),
             if pc.filter_dps { (0.12, 0.26, 0.18) } else { (0.12, 0.14, 0.20) },
             if pc.filter_dps { (0.30, 0.90, 0.56) } else { (0.42, 0.48, 0.58) },
             UiAction::ToggleFilterDps,
         );
-        bx += 82.0;
+        bx += dw + 4.0;
     } else if let Some(sk) = pc.min_sockets {
+        let sw = 62.0;
         draw_button(
             cr,
             hitboxes,
             state.hover_pos,
             bx,
             by,
-            74.0,
+            sw,
             21.0,
             &format!("{}Sock {sk}+", if pc.filter_sockets { "✓" } else { "" }),
             if pc.filter_sockets { (0.12, 0.26, 0.18) } else { (0.12, 0.14, 0.20) },
             if pc.filter_sockets { (0.30, 0.90, 0.56) } else { (0.42, 0.48, 0.58) },
             UiAction::ToggleFilterSockets,
         );
-        bx += 78.0;
+        bx += sw + 4.0;
     }
+    let corr_w = if has_mid { 62.0 } else { 68.0 };
     draw_button(
         cr,
         hitboxes,
         state.hover_pos,
         bx,
         by,
-        74.0,
+        corr_w,
         21.0,
         pc.corrupted_filter.label(),
         if pc.corrupted_filter != crate::trade::CorruptedFilter::Any {
@@ -11244,8 +11383,36 @@ fn render_tab_price_check(
         },
         UiAction::CycleCorruptedFilter,
     );
-    bx += 78.0;
-    let buy_w = (x + left_w - 10.0 - bx).max(66.0);
+    bx += corr_w + 4.0;
+    let cur_active = !pc.price_currency.is_empty() && pc.price_currency != "any";
+    let cur_w = if has_mid { 48.0 } else { 56.0 };
+    let cur_lbl = if cur_active {
+        format!("{} ▾", pc.short_price_currency())
+    } else {
+        "Any ▾".to_string()
+    };
+    draw_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        bx,
+        by,
+        cur_w,
+        21.0,
+        &cur_lbl,
+        if cur_active { (0.21, 0.16, 0.08) } else { (0.12, 0.14, 0.20) },
+        if cur_active { (0.86, 0.71, 0.39) } else { (0.42, 0.48, 0.58) },
+        UiAction::CyclePriceCurrency,
+    );
+    bx += cur_w + 4.0;
+    let buy_w = (x + left_w - 10.0 - bx).max(58.0);
+    let buy_lbl = if buy_w < 84.0 {
+        if pc.instant_buyout_only { "✓ Buyout" } else { "Buyout+" }
+    } else if pc.instant_buyout_only {
+        "✓ Buyout Only"
+    } else {
+        "Buyout + All"
+    };
     draw_button(
         cr,
         hitboxes,
@@ -11254,7 +11421,7 @@ fn render_tab_price_check(
         by,
         buy_w,
         21.0,
-        if pc.instant_buyout_only { "✓ Buyout Only" } else { "Buyout + All" },
+        buy_lbl,
         if pc.instant_buyout_only { (0.21, 0.16, 0.08) } else { (0.12, 0.14, 0.20) },
         if pc.instant_buyout_only { (0.86, 0.71, 0.39) } else { (0.42, 0.48, 0.58) },
         UiAction::ToggleInstantBuyout,
@@ -11381,12 +11548,11 @@ fn render_tab_price_check(
     let max_rows = (((btn_y - fy) / 26.0).floor().max(1.0)) as usize;
     let skip_n = state.price_scroll.min(pc.stat_filters.len().saturating_sub(1));
     for (idx, f) in pc.stat_filters.iter().enumerate().skip(skip_n).take(max_rows) {
-        let min_txt = match f.min_value {
-            Some(m) => format!(" (≥{m:.0})"),
-            None if f.is_custom => " (any)".to_string(),
+        let min_badge = match f.min_value {
+            Some(m) => format!("≥{m:.0}"),
+            None if f.is_custom => "any".to_string(),
             None => String::new(),
         };
-        let lbl = format!("{}{min_txt}", f.label);
 
         // Left-side dedicated square checkbox stuck flush to the left (mirroring − / + on the right!)
         let cb_x = x + 10.0;
@@ -11462,16 +11628,33 @@ fn render_tab_price_check(
         cr.set_source_rgba(rbd.0, rbd.1, rbd.2, 0.96);
         cr.set_line_width(if row_hov { 1.15 } else { 0.95 });
         cr.stroke()?;
+
+        // Pin the minimum value badge (e.g. `≥30`) on the right so long mod names NEVER hide it!
+        let badge_reserve = if !min_badge.is_empty() {
+            let blay = pangocairo::functions::create_layout(cr);
+            blay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.0")));
+            blay.set_text(&min_badge);
+            let (btw, bth) = blay.pixel_size();
+            let bx_badge = row_x + row_w - btw as f64 - 7.0;
+            cr.move_to(bx_badge, fy + ((cb_h - bth as f64) / 2.0).max(1.0));
+            let bcol = if f.enabled { pal.ink } else { pal.ink_3 };
+            cr.set_source_rgba(bcol.0, bcol.1, bcol.2, 0.98);
+            pangocairo::functions::show_layout(cr, &blay);
+            btw as f64 + 14.0
+        } else {
+            6.0
+        };
+
         let rlay = pangocairo::functions::create_layout(cr);
         rlay.set_font_description(Some(&cached_font_desc(if f.enabled {
             "Cantarell Bold 8.3"
         } else {
             "Cantarell 8.3"
         })));
-        rlay.set_width(((row_w - 14.0).max(20.0) * pango::SCALE as f64) as i32);
+        rlay.set_width(((row_w - 8.0 - badge_reserve).max(20.0) * pango::SCALE as f64) as i32);
         rlay.set_ellipsize(pango::EllipsizeMode::End);
         rlay.set_height(-1);
-        rlay.set_text(&lbl);
+        rlay.set_text(&f.label);
         let (_, rth) = rlay.pixel_size();
         cr.move_to(row_x + 8.0, fy + ((cb_h - rth as f64) / 2.0).max(1.0));
         cr.set_source_rgba(rtxt.0, rtxt.1, rtxt.2, 1.0);
@@ -11484,7 +11667,12 @@ fn render_tab_price_check(
             action: UiAction::ToggleStatFilter(idx),
         });
 
-        // Right-side − and + min-value controls (+ delete `×` for custom user-added stat options!)
+        // Right-side − and + min-value controls (step by 1 on small-range rolls like 20-30% or Charm Slots!)
+        let step = if f.rolled_value.abs() <= 40.0 && f.min_value.unwrap_or(0.0).abs() <= 40.0 {
+            1.0
+        } else {
+            5.0
+        };
         let minus_x = x + left_w - right_ctrl_w;
         draw_toned_button(
             cr,
@@ -11496,7 +11684,7 @@ fn render_tab_price_check(
             23.0,
             "−",
             ButtonTone::Neutral,
-            UiAction::AdjustStatMin(idx, -2.0),
+            UiAction::AdjustStatMin(idx, -step),
         );
         draw_toned_button(
             cr,
@@ -11508,7 +11696,7 @@ fn render_tab_price_check(
             23.0,
             "+",
             ButtonTone::Neutral,
-            UiAction::AdjustStatMin(idx, 2.0),
+            UiAction::AdjustStatMin(idx, step),
         );
         if f.is_custom {
             draw_toned_button(
@@ -15852,7 +16040,13 @@ fn render_market_filters_builder(
             max_cur_w,
             opt_h,
             mq.short_budget_currency(),
-            ButtonTone::WarnSoft,
+            if mq.max_price.is_some()
+                || (!mq.max_price_currency.is_empty() && mq.max_price_currency != "any")
+            {
+                ButtonTone::WarnSoft
+            } else {
+                ButtonTone::Neutral
+            },
             UiAction::CycleMarketBudgetCurrency,
         );
 
@@ -15887,6 +16081,7 @@ fn render_market_filters_builder(
             || mq.category != MarketCategory::Any
             || mq.rarity != MarketRarityFilter::Any
             || mq.max_price.is_some()
+            || (!mq.max_price_currency.is_empty() && mq.max_price_currency != "any")
             || adv_count > 0;
         let reset_w = 60.0;
         let total_row_w = if has_any { adv_w + 8.0 + reset_w } else { adv_w };
@@ -16248,7 +16443,13 @@ fn render_market_filters_builder(
             70.0,
             23.0,
             mq.short_budget_currency(),
-            ButtonTone::WarnSoft,
+            if mq.max_price.is_some()
+                || (!mq.max_price_currency.is_empty() && mq.max_price_currency != "any")
+            {
+                ButtonTone::WarnSoft
+            } else {
+                ButtonTone::Neutral
+            },
             UiAction::CycleMarketBudgetCurrency,
         );
         draw_toned_button(
@@ -16991,12 +17192,18 @@ fn render_market_history_view(
                 meta_bits.push(h_entry.rarity.clone());
             }
             if let Some(mp) = h_entry.max_price {
-                let cur = if h_entry.max_price_currency.is_empty() {
-                    "ex"
+                let cur = if h_entry.max_price_currency.is_empty()
+                    || h_entry.max_price_currency == "any"
+                {
+                    ""
                 } else {
                     &h_entry.max_price_currency
                 };
-                meta_bits.push(format!("≤ {mp:.0} {cur}"));
+                if cur.is_empty() {
+                    meta_bits.push(format!("≤ {mp:.0}"));
+                } else {
+                    meta_bits.push(format!("≤ {mp:.0} {cur}"));
+                }
             }
             if !h_entry.custom_stats.is_empty() {
                 meta_bits.push(format!("{} stat(s)", h_entry.custom_stats.len()));
@@ -19290,8 +19497,8 @@ fn render_tab_settings(
     let lbl_w = 88.0;
     let ctrl_w = (col_w - lbl_w).max(110.0);
 
-    // ── CARD 1: Preferences (Clean, calm 3-row preferences + single minimal HUD strip) ──
-    let pref_h = 204.0;
+    // ── CARD 1: Preferences (Clean, calm 2-row preferences + single minimal HUD strip) ──
+    let pref_h = 170.0;
     draw_card_surface(cr, x, body_y, w, pref_h, pal.surface, pal.line, 3.0)?;
     draw_text_exact(
         cr,
@@ -19370,28 +19577,52 @@ fn render_tab_settings(
         action: UiAction::SetDarkMode(true),
     });
 
-    // Row 2 Left: Currency
+    // Row 2 Left: Minimize Target (`Taskbar | System Tray`) + Row 2 Right: Stash Scroll
     let r2_y = r1_y + row_h + 8.0;
-    draw_text_exact(cr, c1_x, r2_y + 6.0, "Currency", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
-    let curr_lbl = if state.widgets.core_currency.eq_ignore_ascii_case("divine") {
-        "Divine Orbs"
-    } else if state.widgets.core_currency.eq_ignore_ascii_case("chaos") {
-        "Chaos Orbs"
+    draw_text_exact(cr, c1_x, r2_y + 5.0, "Minimize", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
+    let min_x = c1_x + lbl_w;
+    draw_segmented_track(cr, min_x, r2_y, ctrl_w, row_h, 3.0, &pal)?;
+    let tb_x = min_x + 3.0;
+    let tr_x = min_x + 3.0 + seg_tw;
+    let to_tray = state.widgets.minimize_to_tray;
+    if !to_tray {
+        draw_segmented_active(cr, tb_x, r2_y + 2.5, seg_tw, row_h - 5.0, 2.5, &pal)?;
     } else {
-        "Exalted Orbs"
+        draw_segmented_active(cr, tr_x, r2_y + 2.5, seg_tw, row_h - 5.0, 2.5, &pal)?;
+    }
+    let draw_min_lbl = |sx: f64, label: &str, active: bool| {
+        let hov = state.hover_pos.is_some_and(|(mx, my)| {
+            mx >= sx && mx <= sx + seg_tw && my >= r2_y && my <= r2_y + row_h
+        });
+        let lay = pangocairo::functions::create_layout(cr);
+        lay.set_font_description(Some(&cached_font_desc(if active {
+            "Cantarell Bold 8.4"
+        } else {
+            "Cantarell 8.4"
+        })));
+        lay.set_text(label);
+        let (tw, th) = lay.pixel_size();
+        let col = if active || hov { pal.ink } else { pal.ink_3 };
+        cr.move_to(sx + (seg_tw - tw as f64) / 2.0, r2_y + (row_h - th as f64) / 2.0);
+        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
+        pangocairo::functions::show_layout(cr, &lay);
     };
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        c1_x + lbl_w,
-        r2_y,
-        ctrl_w,
-        row_h,
-        &format!("{curr_lbl}  ▾"),
-        ButtonTone::Neutral,
-        UiAction::ToggleCoreCurrency,
-    );
+    draw_min_lbl(tb_x, "Taskbar", !to_tray);
+    draw_min_lbl(tr_x, "System Tray", to_tray);
+    hitboxes.push(HitBox {
+        x: tb_x,
+        y: r2_y,
+        w: seg_tw,
+        h: row_h,
+        action: UiAction::SetMinimizeToTray(false),
+    });
+    hitboxes.push(HitBox {
+        x: tr_x,
+        y: r2_y,
+        w: seg_tw,
+        h: row_h,
+        action: UiAction::SetMinimizeToTray(true),
+    });
 
     // Row 2 Right: Stash Scroll
     draw_text_exact(cr, c2_x, r2_y + 6.0, "Stash Scroll", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
@@ -19416,68 +19647,8 @@ fn render_tab_settings(
         UiAction::ToggleStashScroll,
     );
 
-    // Row 3 Left: Minimize Target (`Taskbar | Tray`) + Right: clean inline status hint
-    let r3_y = r2_y + row_h + 8.0;
-    draw_text_exact(cr, c1_x, r3_y + 5.0, "Minimize", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
-    let min_x = c1_x + lbl_w;
-    draw_segmented_track(cr, min_x, r3_y, ctrl_w, row_h, 3.0, &pal)?;
-    let tb_x = min_x + 3.0;
-    let tr_x = min_x + 3.0 + seg_tw;
-    let to_tray = state.widgets.minimize_to_tray;
-    if !to_tray {
-        draw_segmented_active(cr, tb_x, r3_y + 2.5, seg_tw, row_h - 5.0, 2.5, &pal)?;
-    } else {
-        draw_segmented_active(cr, tr_x, r3_y + 2.5, seg_tw, row_h - 5.0, 2.5, &pal)?;
-    }
-    let draw_min_lbl = |sx: f64, label: &str, active: bool| {
-        let hov = state.hover_pos.is_some_and(|(mx, my)| {
-            mx >= sx && mx <= sx + seg_tw && my >= r3_y && my <= r3_y + row_h
-        });
-        let lay = pangocairo::functions::create_layout(cr);
-        lay.set_font_description(Some(&cached_font_desc(if active {
-            "Cantarell Bold 8.4"
-        } else {
-            "Cantarell 8.4"
-        })));
-        lay.set_text(label);
-        let (tw, th) = lay.pixel_size();
-        let col = if active || hov { pal.ink } else { pal.ink_3 };
-        cr.move_to(sx + (seg_tw - tw as f64) / 2.0, r3_y + (row_h - th as f64) / 2.0);
-        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-        pangocairo::functions::show_layout(cr, &lay);
-    };
-    draw_min_lbl(tb_x, "Taskbar", !to_tray);
-    draw_min_lbl(tr_x, "System Tray", to_tray);
-    hitboxes.push(HitBox {
-        x: tb_x,
-        y: r3_y,
-        w: seg_tw,
-        h: row_h,
-        action: UiAction::SetMinimizeToTray(false),
-    });
-    hitboxes.push(HitBox {
-        x: tr_x,
-        y: r3_y,
-        w: seg_tw,
-        h: row_h,
-        action: UiAction::SetMinimizeToTray(true),
-    });
-    draw_text_single_line(
-        cr,
-        c2_x,
-        r3_y + 5.5,
-        col_w,
-        if to_tray {
-            "Hide sends Exalted-UI to the system tray"
-        } else {
-            "Stays in taskbar · use Tray button anytime"
-        },
-        "Cantarell 8.0",
-        pal.ink_3,
-    );
-
     // Subtle divider + clean 6-pill HUD strip
-    let div_y = r3_y + row_h + 10.0;
+    let div_y = r2_y + row_h + 10.0;
     draw_divider(cr, x + pad, x + w - pad, div_y, &pal)?;
     draw_text_exact(
         cr,
@@ -22860,6 +23031,37 @@ mod tests {
         let mut hud_surf2 = ImageSurface::create(Format::ARgb32, hw2, hh2).unwrap();
         let hud_exp_hbs = render_pinned_hud_into(&mut hud_surf2, &state, 0.92).unwrap();
         assert!(hud_exp_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleCollapsePinnedHud)), "Expanded pinned HUD must expose collapse chevron toggle");
+
+        // Short Horizontal & Vertical Top Bars with heavy pinned info must NEVER overflow bar bounds!
+        state.widgets.xp_pinned = true;
+        state.widgets.stopwatch_pinned = true;
+        state.widgets.hud_buttons.show_league_rate = true;
+        state.widgets.hud_buttons.show_price_btn = true;
+        state.widgets.hud_buttons.show_market_btn = true;
+        state.widgets.hud_buttons.show_menu_btn = true;
+        state.widgets.hud_buttons.show_opacity_slider = true;
+        state.widgets.hud_buttons.show_hide_btn = true;
+        state.widgets.hud_orientation = HudOrientation::Horizontal;
+        state.widgets.hud_custom_width = Some(150);
+        let lay_short_h = measure_pinned_hud_layout_ex(&state, true);
+        let mut surf_short_h = ImageSurface::create(Format::ARgb32, lay_short_h.total_w, lay_short_h.total_h).unwrap();
+        let hbs_short_h = render_pinned_hud_surface(&mut surf_short_h, &state, 0.92, true).unwrap();
+        for hb in &hbs_short_h {
+            assert!(hb.x >= 0.0 && hb.y >= 0.0 && hb.x + hb.w <= lay_short_h.bar_w as f64 + 0.5 && hb.y + hb.h <= lay_short_h.bar_h as f64 + 0.5, "Horizontal short bar hitbox overflowed: {hb:?} vs {}x{}", lay_short_h.bar_w, lay_short_h.bar_h);
+        }
+        state.widgets.hud_orientation = HudOrientation::Vertical;
+        state.widgets.hud_custom_width = None;
+        state.widgets.hud_custom_height = Some(150);
+        let lay_short_v = measure_pinned_hud_layout_ex(&state, true);
+        let mut surf_short_v = ImageSurface::create(Format::ARgb32, lay_short_v.total_w, lay_short_v.total_h).unwrap();
+        let hbs_short_v = render_pinned_hud_surface(&mut surf_short_v, &state, 0.92, true).unwrap();
+        for hb in &hbs_short_v {
+            assert!(hb.x >= 0.0 && hb.y >= 0.0 && hb.x + hb.w <= lay_short_v.bar_w as f64 + 0.5 && hb.y + hb.h <= lay_short_v.bar_h as f64 + 0.5, "Vertical short bar hitbox overflowed: {hb:?} vs {}x{}", lay_short_v.bar_w, lay_short_v.bar_h);
+        }
+        state.widgets.hud_orientation = HudOrientation::Horizontal;
+        state.widgets.hud_custom_width = None;
+        state.widgets.hud_custom_height = None;
+        state.widgets.hud_buttons = HudBarButtons::default();
 
         // 10) Mandatory Documentation, Website, Tutorial & Dual-Changelog Sync Guard
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -4,6 +4,32 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.13] - 2026-12-23
+
+### Added
+- **Standalone Price Currency Filtering in Price Check & Market Search (`src/trade.rs`, `src/dashboard.rs`):**
+  - Added `PriceCheckState.price_currency` (`"any"` default, cycling `"divine"` / `"exalted"` / `"chaos"`) with a compact currency selector directly on the Price Check filter row (`UiAction::CyclePriceCurrency`) that emits `trade_filters.filters.price.option` and transfers into Market Search via `Shop Market →`.
+  - Updated `MarketSearchQuery.max_price_currency` to default to `"any"` and emit `trade_filters.filters.price.option` even when `max_price` is empty (preserving backward compatibility for legacy saved searches).
+
+### Changed
+- **Simplified `Settings → General` Preferences (`src/dashboard.rs`, `src/widgets.rs`):** Removed the redundant `Currency` display toggle (`UiAction::ToggleCoreCurrency`), normalized sub-Divine estimate formatting to Exalted Orbs in `load_widgets_config()`, and tightened Card 1 (`Preferences`) from 3 rows (`204px`) to a balanced 2-row grid (`170px`).
+
+### Fixed
+- **Windows `Restart to apply update` Self-Termination Bug (`packaging/windows/exalted-ui.iss`, `src/actions.rs`):**
+  - Removed the `/T` (process-tree kill) switch from `StopRunningExaltedUI()` (`taskkill.exe /F /IM exalted-ui.exe` only) so silent self-updates spawned as a child of `exalted-ui.exe` never terminate themselves before copying files.
+  - Added `WaitForExaltedMutexClear()` during `WizardSilent` installs inside `PrepareToInstall()` so an exiting older `exalted-ui.exe` (v0.0.11/v0.0.12) releases `Local\Exalted-UI-SingleInstance-v1` cleanly before `CleanPreviousInstallForRoot()` invokes any older `unins000.exe` that still carried `/T`.
+  - Switched `apply_staged_update_and_restart()` on Windows to exit immediately (`std::process::exit(0)`) after verifying spawn success, added a `ShellExecuteW` fallback (`win32_shell_execute` + `CommandLineToArgvW`-compliant `quote_win32_shell_arg`) for `CreateProcess` elevation errors (OS error 740), and added a regression test asserting `exalted-ui.iss` never uses `/T`.
+- **Unique Price Check Exact Rolls, Missing Belt Mods & UI Visibility (`src/trade.rs`, `src/dashboard.rs`):**
+  - Upgraded `lookup_exact_mod_template_with_sign()` to match singular/plural PoE2 unit nouns (`Has 2 Charm Slots` → `has # charm slot`), parenthetical Trade2 qualifiers (`(global)`, `(local)`, `(armour)`, `(weapons)`, `(jewellery)`, `(jewel)`, `(charm)`, `(flask)`), and polarity-inverted negative rolls (`reduced` ↔ `increased`, `more` ↔ `less`) with negated `rolled_value`.
+  - Surfaced belt `Charm Slots: N` properties as filterable `implicit.stat_1416292992` (`Has # Charm Slots`) stat filters and updated Unique auto-filtering to enable up to 3 primary positive rolls (including 2+ Charm Slots) at their **exact** rolled value instead of `-10%`.
+  - Pinned the minimum value badge (`≥30`) right-aligned inside Price Check stat rows so long modifier labels never ellipsize it away, and switched `−`/`+` buttons to smart stepping (`1.0` for values `<= 40`, `5.0` above) with negative-value adjustment support.
+- **Fresh-Install `item_catalog` & Early `Ctrl+D` Stat Hydration (`src/trade.rs`, `src/dashboard.rs`):**
+  - Made `ensure_economy()`, `ensure_stat_index()`, `ensure_static_icons()`, and `ensure_item_catalog()` check local disk cache before contacting GGG so `exalted-ui-trade` immediately shares metadata downloaded by `exalted-ui-bg` with zero extra API calls.
+  - Added `client.ensure_item_catalog()` to `TradeWorkReq::SearchMarket` so fresh installs resolve exact Unique names (`"name": "<Unique>"`) on their very first session.
+  - Added `PriceCheckState::hydrate_missing_stat_ids()` for both `TradeWorkReq::SearchTrade` and `TradeWorkResp::EconomySynced`, replacing misaligned `.zip()` stat-ID copying so early `Ctrl+D` checks cleanly restore official Trade2 stat IDs and auto-enabled Unique rolls.
+- **Short Top Bar Pinned Telemetry Overflow (`src/dashboard.rs`):**
+  - Added `build_hud_telemetry_parts()` (full + compact modes), `measure_hud_telemetry_span()`, hard rounded-interior Cairo clipping, strict bounds checks on all right/top-anchored controls, and single-line ellipsized Pango rendering so compact Horizontal and Vertical Top Bars never overflow past their bounds when multiple readouts are pinned, backed by a regression test.
+
 ## [0.0.12] - 2026-12-23
 
 ### Changed

@@ -12565,7 +12565,7 @@ fn render_tab_price_check(
         .ceil()
         .clamp(
             if compact_hdr { 82.0 } else { 96.0 },
-            if compact_hdr { 120.0 } else { 150.0 },
+            if compact_hdr { 136.0 } else { 166.0 },
         );
     let open_trade_w = if pc.trade_result.is_some() {
         if compact_hdr { 76.0 } else { 84.0 }
@@ -12582,7 +12582,7 @@ fn render_tab_price_check(
     };
     let hdr_btn_y = ry + 3.0;
 
-    let hdr_max_w = (status_x - (right_x + 10.0) - 6.0).max(72.0);
+    let hdr_max_w = (status_x - (right_x + 10.0) - 6.0).max(62.0);
     let hdr_status = if pc.is_searching {
         let full = "▾ LIVE TRADE2  ·  ● Searching...".to_string();
         if measure_single_line_width(cr, &full, "Cantarell Bold 8.2") <= hdr_max_w {
@@ -17937,7 +17937,7 @@ fn render_market_results_view(
         .ceil()
         .clamp(
             if compact_bar { 82.0 } else { 96.0 },
-            if compact_bar { 122.0 } else { 150.0 },
+            if compact_bar { 138.0 } else { 168.0 },
         );
     let load_w = if has_more { 68.0 } else { 0.0 };
     let sort_w = if has_more {

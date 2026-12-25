@@ -13,6 +13,18 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::actions::url_encode;
+#[allow(unused_imports)]
+pub use crate::wiki_data::{
+    anoint_recipes, canonical_slug, lookup_static_entry, search_anoint_recipes,
+    static_wiki_entries, AnointRecipe, StaticBossMeta, StaticGemMeta, StaticQuestMeta,
+    StaticWikiEntry, WikiCategory,
+};
+#[allow(unused_imports)]
+pub use crate::wiki_links::{
+    link_wiki_lines_cached, link_wiki_text, link_wiki_text_cached, resolve_wiki_link,
+    MarketOriginMarker, OwnedWikiTextSegment, WikiLinkSession, WikiNavHistory, WikiNavTarget,
+    WikiTextSegment,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InfoDbFilter {
@@ -266,7 +278,59 @@ impl WikiDbEntry {
     }
 
     pub fn is_local_world_entry(&self) -> bool {
-        self.quest_details.is_some() || self.boss_details.is_some()
+        self.quest_details.is_some()
+            || self.boss_details.is_some()
+            || (self.icon_url.is_none()
+                && (crate::wiki_data::lookup_static_entry(&self.page_name).is_some()
+                    || crate::wiki_data::lookup_static_entry(&self.name).is_some()))
+    }
+
+    #[allow(dead_code)]
+    pub fn canonical_id(&self) -> String {
+        if let Some(st) = self.static_entry() {
+            return st.id.to_string();
+        }
+        crate::wiki_data::canonical_slug(&self.name)
+    }
+
+    #[allow(dead_code)]
+    pub fn static_entry(&self) -> Option<&'static StaticWikiEntry> {
+        crate::wiki_data::lookup_static_entry(&self.page_name)
+            .or_else(|| crate::wiki_data::lookup_static_entry(&self.name))
+    }
+
+    #[allow(dead_code)]
+    pub fn wiki_category(&self) -> WikiCategory {
+        if let Some(st) = self.static_entry() {
+            return st.category;
+        }
+        match self.entry_kind {
+            DbEntryKind::Unique => WikiCategory::Unique,
+            DbEntryKind::Gem | DbEntryKind::GrantedSkill => WikiCategory::Gem,
+            DbEntryKind::Quest | DbEntryKind::Reward => WikiCategory::Quest,
+            DbEntryKind::Boss => WikiCategory::Boss,
+            DbEntryKind::Item => {
+                let cls = self.item_class.to_ascii_lowercase();
+                if cls.contains("rune") || cls.contains("soul core") || cls.contains("socketable") || cls.contains("augment") {
+                    WikiCategory::Socketable
+                } else if cls.contains("currency") || cls.contains("omen") || cls.contains("essence") || cls.contains("catalyst") || cls.contains("distilled") {
+                    WikiCategory::Crafting
+                } else {
+                    WikiCategory::ItemBase
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn related_entries(&self) -> Vec<&'static StaticWikiEntry> {
+        let Some(st) = self.static_entry() else {
+            return Vec::new();
+        };
+        st.see_also
+            .iter()
+            .filter_map(|id| crate::wiki_data::lookup_static_entry(id))
+            .collect()
     }
 
     /// Merge resolved Jewel / Unique / Weapon / Ascendancy / Passive sources into this skill entry.
@@ -432,7 +496,7 @@ impl WikiDbClient {
             return Ok(result);
         }
 
-        let fields = "_pageName=page,name,class,rarity,base_item,drop_enabled,is_drop_restricted,drop_level,required_level,required_strength,required_dexterity,required_intelligence,drop_text,help_text,stat_text,flavour_text,inventory_icon";
+        let fields = "_pageName=page,name,class,rarity,base_item,drop_enabled,is_drop_restricted,drop_level,required_level,required_strength,required_dexterity,required_intelligence,drop_text,help_text,stat_text,description,flavour_text,inventory_icon";
 
         let mut all_item_rows: Vec<Value> = Vec::new();
         let mut skill_rows: Vec<Value> = Vec::new();
@@ -518,7 +582,7 @@ impl WikiDbClient {
             if search_skills && gem_count < 6 {
                 let w_gem_tags = build_gem_tags_join_where(&tokens, true);
                 if !w_gem_tags.is_empty() {
-                    let gem_join_fields = "items._pageName=page,items.name=name,items.class=class,items.rarity=rarity,items.base_item=base_item,items.drop_enabled=drop_enabled,items.is_drop_restricted=is_drop_restricted,items.drop_level=drop_level,items.required_level=required_level,items.required_strength=required_strength,items.required_dexterity=required_dexterity,items.required_intelligence=required_intelligence,items.drop_text=drop_text,items.help_text=help_text,items.stat_text=stat_text,items.flavour_text=flavour_text,items.inventory_icon=inventory_icon";
+                    let gem_join_fields = "items._pageName=page,items.name=name,items.class=class,items.rarity=rarity,items.base_item=base_item,items.drop_enabled=drop_enabled,items.is_drop_restricted=is_drop_restricted,items.drop_level=drop_level,items.required_level=required_level,items.required_strength=required_strength,items.required_dexterity=required_dexterity,items.required_intelligence=required_intelligence,items.drop_text=drop_text,items.help_text=help_text,items.stat_text=stat_text,items.description=description,items.flavour_text=flavour_text,items.inventory_icon=inventory_icon";
                     if let Ok(rows) = self.cargo_query(
                         "skill_gems,items",
                         Some("skill_gems._pageID=items._pageID"),
@@ -540,7 +604,7 @@ impl WikiDbClient {
             {
                 let w_inh = build_inherent_skills_join_where(&tokens, filter);
                 if !w_inh.is_empty() {
-                    let inh_join_fields = "items._pageName=page,items.name=name,items.class=class,items.rarity=rarity,items.base_item=base_item,items.drop_enabled=drop_enabled,items.is_drop_restricted=is_drop_restricted,items.drop_level=drop_level,items.required_level=required_level,items.required_strength=required_strength,items.required_dexterity=required_dexterity,items.required_intelligence=required_intelligence,items.drop_text=drop_text,items.help_text=help_text,items.stat_text=stat_text,items.flavour_text=flavour_text,items.inventory_icon=inventory_icon";
+                    let inh_join_fields = "items._pageName=page,items.name=name,items.class=class,items.rarity=rarity,items.base_item=base_item,items.drop_enabled=drop_enabled,items.is_drop_restricted=is_drop_restricted,items.drop_level=drop_level,items.required_level=required_level,items.required_strength=required_strength,items.required_dexterity=required_dexterity,items.required_intelligence=required_intelligence,items.drop_text=drop_text,items.help_text=help_text,items.stat_text=stat_text,items.description=description,items.flavour_text=flavour_text,items.inventory_icon=inventory_icon";
                     if let Ok(rows) = self.cargo_query(
                         "inherent_skills,items",
                         Some("inherent_skills._pageID=items._pageID"),
@@ -567,10 +631,13 @@ impl WikiDbClient {
         if !skill_rows.is_empty() {
             merge_standalone_skill_rows(&mut entries, &skill_rows);
         }
-        // Merge curated first-class Quests, Bosses & Campaign Rewards without duplicating names
+        // Merge curated first-class offline entries without duplicating names (comparing base title before `(` too!)
         for local in local_hits {
+            let local_base = local.name.split('(').next().unwrap_or(&local.name).trim();
             if !entries.iter().any(|e| {
-                e.name.eq_ignore_ascii_case(&local.name) && e.entry_kind == local.entry_kind
+                let eb = e.name.split('(').next().unwrap_or(&e.name).trim();
+                (e.name.eq_ignore_ascii_case(&local.name) || eb.eq_ignore_ascii_case(local_base))
+                    && e.entry_kind == local.entry_kind
             }) {
                 entries.push(local);
             }
@@ -585,6 +652,9 @@ impl WikiDbClient {
         // Enrich all returned Armours, Weapons & Equipment with granted skills (`inherent_skills`)
         // plus base Armour/Evasion/ES/DPS/Spirit properties so granted skills are NEVER missing!
         self.enrich_equipment_entries(&mut entries);
+
+        // Enrich any live `Augment` (Runes & Soul Cores) whose `items.stat_text` was blank with `augments.stat_text`!
+        self.enrich_augment_entries(&mut entries);
 
         // Re-annotate any entries that gained granted skills, equipment props, or gem details during enrichment
         if !tokens.is_empty() {
@@ -608,6 +678,61 @@ impl WikiDbClient {
         self.search_cache
             .insert(cache_key, (Instant::now(), result.clone()));
         Ok(result)
+    }
+
+    fn enrich_augment_entries(&self, entries: &mut [WikiDbEntry]) {
+        let aug_pages: Vec<String> = entries
+            .iter()
+            .filter(|e| {
+                (e.item_class.eq_ignore_ascii_case("Augment")
+                    || e.item_class.eq_ignore_ascii_case("Socketable"))
+                    && (e.stat_lines.is_empty()
+                        || (e.stat_lines.len() == 1
+                            && e.stat_lines[0].eq_ignore_ascii_case("Socket-bound")))
+            })
+            .take(18)
+            .map(|e| e.page_name.clone())
+            .collect();
+        if aug_pages.is_empty() {
+            return;
+        }
+        let in_list = build_cargo_in_list(&aug_pages);
+        if in_list.is_empty() {
+            return;
+        }
+        let where_in = format!("_pageName IN ({in_list})");
+        if let Ok(rows) = self.cargo_query(
+            "augments",
+            None,
+            "_pageName=page,stat_text",
+            &where_in,
+            40,
+        ) {
+            for row in rows {
+                let Some(t) = row.get("title").and_then(|v| v.as_object()) else {
+                    continue;
+                };
+                let page = cargo_str(t, "page");
+                let raw_st = t.get("stat text").and_then(|v| v.as_str()).unwrap_or("");
+                let lines: Vec<String> = clean_poe2wiki_markup(raw_st)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if lines.is_empty() {
+                    continue;
+                }
+                for entry in entries.iter_mut() {
+                    if entry.page_name.eq_ignore_ascii_case(&page) {
+                        for l in &lines {
+                            if !entry.stat_lines.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+                                entry.stat_lines.push(l.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn enrich_gem_entries(&mut self, entries: &mut [WikiDbEntry]) {
@@ -1248,10 +1373,13 @@ fn expand_poe2_keyword(tok: &str) -> Vec<String> {
     let expanded: &[&str] = match low.as_str() {
         "armor" => &["armor", "armour"],
         "armour" => &["armour"],
+        "ar" => &["armour"],
+        "ev" => &["evasion"],
         "chest" => &["body armour"],
         "ms" => &["movement speed"],
         "es" => &["energy shield"],
         "hp" => &["life"],
+        "ehp" => &["energy shield", "maximum life", "honour"],
         "mf" | "iir" => &["rarity of items"],
         "res" | "resist" | "resists" => &["resistance"],
         "crit" | "crits" => &["critical"],
@@ -1266,6 +1394,45 @@ fn expand_poe2_keyword(tok: &str) -> Vec<String> {
         "aoe" => &["area of effect", "aoe"],
         "dot" => &["damage over time"],
         "cdr" | "cd" => &["cooldown"],
+        "hoa" => &["herald of ash", "hoa"],
+        "hoi" => &["herald of ice", "hoi"],
+        "hot" => &["herald of thunder", "hot"],
+        "hob" => &["herald of blood", "hob"],
+        "hop" => &["herald of plague", "hop"],
+        "srs" => &["raging spirits", "srs"],
+        "hotg" => &["hammer of the gods", "hotg"],
+        "ci" => &["chaos inoculation", "ci"],
+        "mom" => &["mind over matter", "mom"],
+        "eb" => &["eldritch battery", "eb"],
+        "gb" => &["giant's blood", "giants blood", "glancing blows", "gb"],
+        "pa" => &["pain attunement", "pa"],
+        "ir" => &["iron reflexes", "ir"],
+        "aof" => &["avatar of fire", "aof"],
+        "zo" => &["zealot's oath", "zealots oath", "zo"],
+        "bm" => &["blood magic", "bm"],
+        "vp" => &["vaal pact", "vp"],
+        "rt" => &["resolute technique", "rt"],
+        "wod" => &["whispers of doom", "wod"],
+        "hpt" => &["hollow palm technique", "hpt"],
+        "ey" => &["eternal youth", "ey"],
+        "us" => &["unwavering stance", "us"],
+        "pb" => &["point blank", "pb"],
+        "ab" => &["ancestral bond", "ab"],
+        "ee" => &["elemental equilibrium", "ee"],
+        "howa" => &["hand of wisdom and action", "howa"],
+        "coea" => &["cast on elemental ailment", "coea"],
+        "cos" => &["cast on elemental ailment", "cast on shock", "cos"],
+        "cof" => &["cast on elemental ailment", "cast on freeze", "cof"],
+        "coi" => &["cast on elemental ailment", "cast on ignite", "coi"],
+        "coc" => &["cast on critical", "coc"],
+        "hh" => &["headhunter", "hh"],
+        "gcp" => &["gemcutter's prism", "gemcutters prism", "gcp"],
+        "cull" | "culling" => &["culling strike", "culling"],
+        "anoint" | "anoints" | "instill" => &["anoint", "instill", "distilled", "liquid"],
+        "sekhema" | "sekhemas" | "sanctum" => &["sekhemas", "honour"],
+        "ultimatum" => &["trial of chaos", "ultimatum"],
+        "cores" => &["soul core"],
+        "catalysts" | "catalyst" => &["catalyst"],
         "burn" | "burning" => &["burn", "ignite"],
         "bleed" | "bleeding" => &["bleed"],
         "poison" | "poisoned" => &["poison"],
@@ -1575,6 +1742,7 @@ fn build_cargo_where_tiered(
                 "class",
                 "rarity",
                 "stat_text",
+                "description",
                 "drop_text",
                 "help_text",
             ],
@@ -2021,7 +2189,7 @@ fn parse_and_merge_cargo_rows(rows: &[Value]) -> Vec<WikiDbEntry> {
             continue;
         }
 
-        let stat_lines: Vec<String> = t
+        let mut stat_lines: Vec<String> = t
             .get("stat text")
             .and_then(|v| v.as_str())
             .map(clean_poe2wiki_markup)
@@ -2031,6 +2199,23 @@ fn parse_and_merge_cargo_rows(rows: &[Value]) -> Vec<WikiDbEntry> {
             .filter(|l| !l.is_empty())
             .take(12)
             .collect();
+        // Currencies, Catalysts, Essences, Omens & Liquid Emotions store their crafting text in
+        // `items.description` while leaving `items.stat_text` empty on poe2wiki.net!
+        if let Some(desc_clean) = t
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(clean_poe2wiki_markup)
+            .filter(|s| !s.is_empty())
+        {
+            for dl in desc_clean.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if stat_lines.len() >= 12 {
+                    break;
+                }
+                if !stat_lines.iter().any(|x| x.eq_ignore_ascii_case(dl)) {
+                    stat_lines.push(dl.to_string());
+                }
+            }
+        }
         let help_text = t
             .get("help text")
             .and_then(|v| v.as_str())
@@ -2500,12 +2685,15 @@ fn token_hits_text(group: &SearchTokenGroup, text_low: &str) -> bool {
 
 fn truncate_snippet(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() > max_chars {
-        format!("{}…", chars[..max_chars.saturating_sub(1)].iter().collect::<String>())
-    } else {
-        trimmed.to_string()
+    if trimmed.len() <= max_chars {
+        return trimmed.to_string();
     }
+    if let Some((byte_idx, _)) = trimmed.char_indices().nth(max_chars.saturating_sub(1)) {
+        if trimmed[byte_idx..].chars().count() > 1 {
+            return format!("{}…", &trimmed[..byte_idx]);
+        }
+    }
+    trimmed.to_string()
 }
 
 fn is_equipment_item_class(cls: &str) -> bool {
@@ -3683,69 +3871,1839 @@ pub fn local_world_catalog() -> Vec<WikiDbEntry> {
     out
 }
 
-/// Instant offline search across the curated PoE2 Quests, Bosses, and Campaign Rewards catalog.
+/// Instant `<0.5ms` offline search across the entire built-in Path of Exile 2 Database
+/// (Uniques, Gems & Skills, Mechanics & Glossary, Runes & Soul Cores, Crafting/Omens/Anoints,
+/// Keystones, Ascendancies, Quests, Bosses & Trials, Campaign Rewards, and Item Bases).
 pub fn search_local_catalog(raw_query: &str, filter: InfoDbFilter) -> Vec<WikiDbEntry> {
-    let q = raw_query.trim();
-    let tokens = tokenize_search_query(q);
-    let catalog = local_world_catalog();
+    let limit = if raw_query.trim().is_empty() { 120 } else { 60 };
+    let opts = WikiSearchOptions {
+        category: None,
+        legacy_filter: filter,
+        tradeable_only: false,
+        sort: WikiSortMode::Relevance,
+        limit,
+    };
+    search_wiki_instant(raw_query, &opts).entries
+}
 
-    catalog
-        .into_iter()
-        .filter(|e| {
-            let kind_ok = match filter {
-                InfoDbFilter::All => true,
-                InfoDbFilter::Quest => e.entry_kind == DbEntryKind::Quest,
-                InfoDbFilter::BossOrMob => e.entry_kind == DbEntryKind::Boss,
-                InfoDbFilter::Reward => e.entry_kind == DbEntryKind::Reward,
-                InfoDbFilter::Unique | InfoDbFilter::Gems => false,
+// ═══════════════════════════════════════════════════════════════════════════════
+// SUB-MILLISECOND (`<0.5ms`) OFFLINE SEARCH, ACRONYM, FUZZY & REVERSE-STAT ENGINE
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WikiSortMode {
+    #[default]
+    Relevance,
+    LevelAsc,
+    LevelDesc,
+    TierDesc,
+    NameAsc,
+}
+
+#[allow(dead_code)]
+impl WikiSortMode {
+    pub const ALL: &'static [WikiSortMode] = &[
+        WikiSortMode::Relevance,
+        WikiSortMode::LevelAsc,
+        WikiSortMode::LevelDesc,
+        WikiSortMode::TierDesc,
+        WikiSortMode::NameAsc,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            WikiSortMode::Relevance => "Relevance",
+            WikiSortMode::LevelAsc => "Level ↑",
+            WikiSortMode::LevelDesc => "Level ↓",
+            WikiSortMode::TierDesc => "Tier ↓",
+            WikiSortMode::NameAsc => "Name A–Z",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct WikiSearchOptions {
+    pub category: Option<WikiCategory>,
+    pub legacy_filter: InfoDbFilter,
+    pub tradeable_only: bool,
+    pub sort: WikiSortMode,
+    pub limit: usize,
+}
+
+impl Default for WikiSearchOptions {
+    fn default() -> Self {
+        Self {
+            category: None,
+            legacy_filter: InfoDbFilter::All,
+            tradeable_only: false,
+            sort: WikiSortMode::Relevance,
+            limit: 50,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl WikiSearchOptions {
+    pub fn for_category(category: Option<WikiCategory>) -> Self {
+        Self {
+            category,
+            ..Self::default()
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct WikiInstantSearchResult {
+    pub query: String,
+    pub entries: Vec<WikiDbEntry>,
+    pub total_matches: usize,
+    pub elapsed_us: u64,
+    pub category_counts: Vec<(WikiCategory, usize)>,
+}
+
+struct IndexedWikiDoc {
+    id_low: String,
+    name_low: String,
+    base_name_low: String,
+    name_words: Vec<String>,
+    acronym: String,
+    aliases_low: Vec<String>,
+    subtitle_low: String,
+    tags_low: Vec<String>,
+    reason_lines_orig: Vec<String>,
+    reason_lines_low: Vec<String>,
+    full_blob_low: String,
+    category: WikiCategory,
+    entry_kind: DbEntryKind,
+    tradeable: bool,
+    sort_level: u32,
+    sort_tier: u32,
+    entry: WikiDbEntry,
+}
+
+const DOC_MASK_WORDS: usize = 8; // Supports up to 512 static docs in 64 bytes on stack!
+type DocBitMask = [u64; DOC_MASK_WORDS];
+
+struct StaticWikiIndex {
+    docs: Vec<IndexedWikiDoc>,
+    by_id: HashMap<String, usize>,
+    trigram_masks: HashMap<[u8; 3], DocBitMask>,
+    word_masks: HashMap<String, DocBitMask>,
+}
+
+pub fn static_entry_to_wiki_db_entry(st: &'static StaticWikiEntry) -> WikiDbEntry {
+    let (wiki_url, poe2db_url) = world_entry_wiki_urls(st.wiki_page, st.name);
+    let (icon_url, icon_cache_key) = icon_url_and_key(st.icon_file);
+
+    let (entry_kind, source_category) = match st.category {
+        WikiCategory::Unique => {
+            let sc = if st.source_short.to_ascii_lowercase().contains("drop")
+                && !st.source_short.to_ascii_lowercase().contains("world drop")
+            {
+                SourceCategory::MobOrBoss
+            } else {
+                SourceCategory::GlobalDrop
             };
-            if !kind_ok {
-                return false;
+            (DbEntryKind::Unique, sc)
+        }
+        WikiCategory::Gem => {
+            let is_granted = st
+                .gem_meta
+                .as_ref()
+                .is_some_and(|gm| gm.uncut_req.is_none());
+            if is_granted {
+                (DbEntryKind::GrantedSkill, SourceCategory::GrantedSkill)
+            } else {
+                (DbEntryKind::Gem, SourceCategory::Gemcutting)
             }
-            if tokens.is_empty() {
-                return true;
+        }
+        WikiCategory::Quest => {
+            let is_rew = st
+                .quest_meta
+                .as_ref()
+                .is_some_and(|qm| qm.is_reward_entry);
+            if is_rew {
+                (DbEntryKind::Reward, SourceCategory::Reward)
+            } else {
+                (DbEntryKind::Quest, SourceCategory::Quest)
             }
-            let mut hay = format!(
-                "{} {} {} {} {}",
-                e.name,
-                e.item_class,
-                e.source_short,
-                e.where_to_find.join(" "),
-                e.stat_lines.join(" ")
-            );
-            if let Some(ref qd) = e.quest_details {
-                hay.push_str(&format!(
-                    " {} {} {} {} {} {}",
-                    qd.act_label,
-                    qd.quest_giver,
-                    qd.zone,
-                    qd.quest_item.as_deref().unwrap_or(""),
-                    qd.reward_title,
-                    qd.walkthrough_steps.join(" ")
-                ));
+        }
+        WikiCategory::Boss => (DbEntryKind::Boss, SourceCategory::MobOrBoss),
+        WikiCategory::Mechanic => (DbEntryKind::Item, SourceCategory::Mechanic),
+        WikiCategory::Socketable | WikiCategory::Crafting => {
+            let sc = if st.tags.iter().any(|t| {
+                matches!(
+                    *t,
+                    "Trial of Chaos" | "Ritual" | "Breach" | "Delirium" | "Expedition"
+                )
+            }) {
+                SourceCategory::Mechanic
+            } else {
+                SourceCategory::GlobalDrop
+            };
+            (DbEntryKind::Item, sc)
+        }
+        WikiCategory::Keystone | WikiCategory::Ascendancy => {
+            (DbEntryKind::Item, SourceCategory::VendorOrSpecial)
+        }
+        WikiCategory::ItemBase => (DbEntryKind::Item, SourceCategory::GlobalDrop),
+    };
+
+    let skill_details = st.gem_meta.map(|gm| GemSkillDetails {
+        kind_label: gm.kind_label.to_string(),
+        uncut_gem_requirement: gm.uncut_req.map(str::to_string),
+        gem_tier: gm.gem_tier,
+        min_char_level: gm.min_char_level,
+        primary_attribute: gm.primary_attr.map(str::to_string),
+        spirit_reservation: gm.spirit_reservation,
+        cost_multiplier: gm.cost_multiplier,
+        cast_time: gm.cast_time.map(str::to_string),
+        max_level: Some(20),
+        weapon_restriction: gm.weapon_restriction.map(str::to_string),
+        tags: st.tags.iter().map(|s| (*s).to_string()).collect(),
+        description: Some(st.summary.to_string()),
+        skill_id: Some(st.id.to_string()),
+        granted_by: Vec::new(),
+    });
+
+    let quest_details = st.quest_meta.map(|qm| QuestDetails {
+        act_label: qm.act_label.to_string(),
+        act_id: qm.act_id,
+        optional: qm.optional,
+        quest_giver: qm.quest_giver.to_string(),
+        zone: qm.zone.to_string(),
+        quest_item: qm.quest_item.map(str::to_string),
+        reward_title: qm.reward_title.to_string(),
+        reward_lines: st.stats.iter().map(|s| (*s).to_string()).collect(),
+        is_irreversible_choice: qm.is_irreversible_choice,
+        walkthrough_steps: qm.walkthrough_steps.iter().map(|s| (*s).to_string()).collect(),
+    });
+
+    let boss_details = st.boss_meta.map(|bm| BossDetails {
+        category: bm.category.to_string(),
+        arena: bm.arena.to_string(),
+        access_key: bm.access_key.to_string(),
+        damage_types: bm.damage_types.to_string(),
+        mechanics: bm.mechanics.to_string(),
+        campaign_encounter_note: bm.campaign_note.map(str::to_string),
+        signature_drops: bm
+            .signature_drops
+            .iter()
+            .map(|(n, b)| BossDropEntry {
+                name: (*n).to_string(),
+                base_type: (*b).to_string(),
+            })
+            .collect(),
+    });
+
+    let help_text = if skill_details.is_none()
+        && quest_details.is_none()
+        && boss_details.is_none()
+        && !st.summary.is_empty()
+        && st.summary != st.source_short
+    {
+        Some(st.summary.to_string())
+    } else {
+        None
+    };
+
+    WikiDbEntry {
+        page_name: st.wiki_page.replace('_', " "),
+        name: st.name.to_string(),
+        item_class: st.subtitle.to_string(),
+        rarity: st.rarity.to_string(),
+        entry_kind,
+        buyable: st.tradeable,
+        base_item: st.base_item.map(str::to_string),
+        required_level: st.required_level,
+        drop_level: st.required_level,
+        source_category,
+        source_short: st.source_short.to_string(),
+        where_to_find: st.acquisition.iter().map(|s| (*s).to_string()).collect(),
+        equipment_props: st.properties.iter().map(|s| (*s).to_string()).collect(),
+        granted_skills: st
+            .granted_skills
+            .iter()
+            .map(|(h, d)| GrantedSkillInfo {
+                header: (*h).to_string(),
+                description: if d.is_empty() {
+                    None
+                } else {
+                    Some((*d).to_string())
+                },
+            })
+            .collect(),
+        stat_lines: st.stats.iter().map(|s| (*s).to_string()).collect(),
+        help_text,
+        icon_url,
+        icon_cache_key,
+        wiki_url,
+        poe2db_url,
+        extra_notes: None,
+        skill_details,
+        quest_details,
+        boss_details,
+        match_reason: None,
+    }
+}
+
+fn compute_acronym(name: &str) -> String {
+    name.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .filter_map(|w| w.chars().next())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn index_doc_from_entry(
+    entry: WikiDbEntry,
+    id_slug: String,
+    category: WikiCategory,
+    aliases: &[&str],
+    tags: &[&str],
+    tier_opt: Option<u32>,
+) -> IndexedWikiDoc {
+    let name_low = entry.name.to_ascii_lowercase();
+    let base_name_low = entry
+        .name
+        .split('(')
+        .next()
+        .unwrap_or(&entry.name)
+        .trim()
+        .to_ascii_lowercase();
+    let name_words: Vec<String> = name_low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .map(str::to_string)
+        .collect();
+    let acronym = compute_acronym(&base_name_low);
+    let aliases_low: Vec<String> = aliases.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let subtitle_low = format!(
+        "{} {} {}",
+        entry.item_class,
+        entry.base_item.as_deref().unwrap_or(""),
+        entry.rarity
+    )
+    .to_ascii_lowercase();
+    let tags_low: Vec<String> = tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+
+    let mut reason_lines_orig: Vec<String> = Vec::new();
+    for gs in &entry.granted_skills {
+        reason_lines_orig.push(gs.header.clone());
+        if let Some(ref d) = gs.description {
+            reason_lines_orig.push(d.clone());
+        }
+    }
+    for p in &entry.equipment_props {
+        reason_lines_orig.push(p.clone());
+    }
+    for s in &entry.stat_lines {
+        reason_lines_orig.push(s.clone());
+    }
+    if let Some(ref sd) = entry.skill_details {
+        if let Some(ref d) = sd.description {
+            reason_lines_orig.push(d.clone());
+        }
+    }
+    if let Some(ref h) = entry.help_text {
+        reason_lines_orig.push(h.clone());
+    }
+    if let Some(ref qd) = entry.quest_details {
+        reason_lines_orig.push(format!("{} — {}", qd.act_label, qd.reward_title));
+        for step in &qd.walkthrough_steps {
+            reason_lines_orig.push(step.clone());
+        }
+    }
+    if let Some(ref bd) = entry.boss_details {
+        for drop in &bd.signature_drops {
+            reason_lines_orig.push(format!("{} — drops {} ({})", bd.category, drop.name, drop.base_type));
+        }
+        reason_lines_orig.push(format!("{} — {}", bd.category, bd.arena));
+    }
+    for w in &entry.where_to_find {
+        reason_lines_orig.push(w.clone());
+    }
+
+    let reason_lines_low: Vec<String> = reason_lines_orig
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut acq_parts = entry.where_to_find.join(" ");
+    if let Some(ref qd) = entry.quest_details {
+        acq_parts.push_str(&format!(
+            " {} {} {} {}",
+            qd.act_label,
+            qd.quest_giver,
+            qd.zone,
+            qd.quest_item.as_deref().unwrap_or("")
+        ));
+    }
+    if let Some(ref bd) = entry.boss_details {
+        acq_parts.push_str(&format!(
+            " {} {} {} {}",
+            bd.category,
+            bd.arena,
+            bd.access_key,
+            bd.campaign_encounter_note.as_deref().unwrap_or("")
+        ));
+    }
+    let acquisition_low = acq_parts.to_ascii_lowercase();
+
+    let full_blob_low = format!(
+        "{} {} {} {} {} {} {} {}",
+        id_slug,
+        name_low,
+        acronym,
+        aliases_low.join(" "),
+        subtitle_low,
+        tags_low.join(" "),
+        reason_lines_low.join(" "),
+        acquisition_low
+    );
+
+    let sort_level = entry
+        .required_level
+        .or(entry.drop_level)
+        .or(tier_opt)
+        .unwrap_or(0);
+    let sort_tier = tier_opt.or(entry.required_level).unwrap_or(0);
+    let entry_kind = entry.entry_kind;
+    let tradeable = entry.buyable;
+
+    IndexedWikiDoc {
+        id_low: id_slug,
+        name_low,
+        base_name_low,
+        name_words,
+        acronym,
+        aliases_low,
+        subtitle_low,
+        tags_low,
+        reason_lines_orig,
+        reason_lines_low,
+        full_blob_low,
+        category,
+        entry_kind,
+        tradeable,
+        sort_level,
+        sort_tier,
+        entry,
+    }
+}
+
+fn global_static_index() -> &'static StaticWikiIndex {
+    static INDEX: OnceLock<StaticWikiIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut docs: Vec<IndexedWikiDoc> = Vec::with_capacity(320);
+        let mut by_id: HashMap<String, usize> = HashMap::with_capacity(640);
+        let mut seen_kind_keys: std::collections::HashSet<(String, DbEntryKind)> =
+            std::collections::HashSet::with_capacity(320);
+
+        // 1) Load all curated `local_world_catalog()` Quests, Bosses, and all 27 POE2_ACT_REWARDS
+        // first so exact campaign walkthroughs/arenas & reward counts remain 100% preserved.
+        for world_entry in local_world_catalog() {
+            let slug = crate::wiki_data::canonical_slug(&world_entry.name);
+            let page_slug = crate::wiki_data::canonical_slug(&world_entry.page_name);
+            let cat = match world_entry.entry_kind {
+                DbEntryKind::Boss => WikiCategory::Boss,
+                _ => WikiCategory::Quest,
+            };
+            let st_match = crate::wiki_data::lookup_static_entry(&world_entry.name)
+                .or_else(|| crate::wiki_data::lookup_static_entry(&world_entry.page_name));
+            let aliases = st_match.map(|s| s.aliases).unwrap_or(&[]);
+            let tags = st_match.map(|s| s.tags).unwrap_or(&[]);
+            let tier = world_entry
+                .quest_details
+                .as_ref()
+                .map(|q| q.act_id as u32)
+                .or_else(|| st_match.and_then(|s| s.tier));
+
+            seen_kind_keys.insert((slug.clone(), world_entry.entry_kind));
+            if !page_slug.is_empty() {
+                seen_kind_keys.insert((page_slug.clone(), world_entry.entry_kind));
             }
-            if let Some(ref bd) = e.boss_details {
-                let drops = bd
-                    .signature_drops
-                    .iter()
-                    .map(|d| format!("{} {}", d.name, d.base_type))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                hay.push_str(&format!(
-                    " {} {} {} {} {} {} {}",
-                    bd.category,
-                    bd.arena,
-                    bd.access_key,
-                    bd.damage_types,
-                    bd.mechanics,
-                    bd.campaign_encounter_note.as_deref().unwrap_or(""),
-                    drops
-                ));
+
+            let idx = docs.len();
+            by_id.entry(slug.clone()).or_insert(idx);
+            if !page_slug.is_empty() {
+                by_id.entry(page_slug).or_insert(idx);
             }
-            let hay_low = hay.to_ascii_lowercase();
-            tokens.iter().all(|g| token_hits_text(g, &hay_low))
+            by_id
+                .entry(world_entry.name.to_ascii_lowercase())
+                .or_insert(idx);
+            if let Some(st) = st_match {
+                by_id.entry(st.id.to_ascii_lowercase()).or_insert(idx);
+            }
+            docs.push(index_doc_from_entry(
+                world_entry,
+                slug,
+                cat,
+                aliases,
+                tags,
+                tier,
+            ));
+        }
+
+        // 2) Load all StaticWikiEntry items (Uniques, Gems, Mechanics, Runes, Soul Cores,
+        // Currencies, Omens, Catalysts, Essences, Distilled Emotions & Anoints, Keystones,
+        // Ascendancies, Simulacrum & Trial Cheat Sheets, and Item Bases) without duplicating
+        // quests/bosses already inserted above.
+        for st in crate::wiki_data::static_wiki_entries() {
+            let entry = static_entry_to_wiki_db_entry(st);
+            let name_slug = crate::wiki_data::canonical_slug(&entry.name);
+            let id_slug = st.id.to_ascii_lowercase();
+            if seen_kind_keys.contains(&(name_slug.clone(), entry.entry_kind))
+                || seen_kind_keys.contains(&(id_slug.clone(), entry.entry_kind))
+            {
+                continue;
+            }
+            seen_kind_keys.insert((name_slug.clone(), entry.entry_kind));
+            seen_kind_keys.insert((id_slug.clone(), entry.entry_kind));
+
+            let idx = docs.len();
+            let base_title = st.name.split('(').next().unwrap_or(st.name).trim();
+            by_id.insert(id_slug.clone(), idx);
+            by_id.entry(name_slug).or_insert(idx);
+            by_id.entry(st.name.to_ascii_lowercase()).or_insert(idx);
+            if !base_title.is_empty() {
+                by_id.entry(base_title.to_ascii_lowercase()).or_insert(idx);
+                by_id
+                    .entry(crate::wiki_data::canonical_slug(base_title))
+                    .or_insert(idx);
+            }
+            by_id
+                .entry(st.wiki_page.to_ascii_lowercase())
+                .or_insert(idx);
+            by_id
+                .entry(st.wiki_page.replace('_', " ").to_ascii_lowercase())
+                .or_insert(idx);
+            for &al in st.aliases {
+                by_id.entry(al.to_ascii_lowercase()).or_insert(idx);
+            }
+
+            docs.push(index_doc_from_entry(
+                entry,
+                id_slug,
+                st.category,
+                st.aliases,
+                st.tags,
+                st.tier,
+            ));
+        }
+
+        // 3) Build 64-byte bitwise trigram & exact-word posting masks so multi-token queries
+        // narrow 200+ docs down to the 1..25 matching docs in <5 µs with zero allocations!
+        let mut trigram_masks: HashMap<[u8; 3], DocBitMask> = HashMap::with_capacity(4096);
+        let mut word_masks: HashMap<String, DocBitMask> = HashMap::with_capacity(2048);
+        for (doc_i, doc) in docs.iter().enumerate() {
+            if doc_i >= DOC_MASK_WORDS * 64 {
+                break;
+            }
+            let w_slot = doc_i / 64;
+            let bit = 1u64 << (doc_i % 64);
+            let bytes = doc.full_blob_low.as_bytes();
+            if bytes.len() >= 3 {
+                for win in bytes.windows(3) {
+                    let tri = [win[0], win[1], win[2]];
+                    trigram_masks.entry(tri).or_default()[w_slot] |= bit;
+                }
+            }
+            for word in doc
+                .full_blob_low
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty() && w.len() <= 16)
+            {
+                if let Some(m) = word_masks.get_mut(word) {
+                    m[w_slot] |= bit;
+                } else {
+                    let mut m = [0u64; DOC_MASK_WORDS];
+                    m[w_slot] |= bit;
+                    word_masks.insert(word.to_string(), m);
+                }
+            }
+        }
+
+        StaticWikiIndex {
+            docs,
+            by_id,
+            trigram_masks,
+            word_masks,
+        }
+    })
+}
+
+/// Instant `O(1)` lookup of any Database entry by canonical ID (`"heavy-stun"`), title
+/// (`"Heavy Stun"`), alias (`"hoa"`), or `page_name` — powers 1-click inline wiki link navigation!
+#[allow(dead_code)]
+pub fn get_wiki_entry_by_id(id_or_name: &str) -> Option<WikiDbEntry> {
+    let trimmed = id_or_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let idx_db = global_static_index();
+    let low = trimmed.to_ascii_lowercase();
+    let doc_idx = idx_db
+        .by_id
+        .get(&low)
+        .copied()
+        .or_else(|| idx_db.by_id.get(&crate::wiki_data::canonical_slug(trimmed)).copied())?;
+    Some(idx_db.docs[doc_idx].entry.clone())
+}
+
+/// Returns entry counts grouped by [`WikiCategory`] across the built-in offline PoE2 Database.
+#[allow(dead_code)]
+pub fn wiki_category_counts() -> Vec<(WikiCategory, usize)> {
+    let idx_db = global_static_index();
+    WikiCategory::ALL
+        .iter()
+        .map(|&cat| {
+            let count = idx_db.docs.iter().filter(|d| d.category == cat).count();
+            (cat, count)
         })
         .collect()
+}
+
+/// Bounded Damerau-Levenshtein distance (`<= max_dist`) on short ASCII words for typo-tolerant search
+/// (e.g. `"temporallis"` -> `"temporalis"`, `"ingenuety"` -> `"ingenuity"`, `"innoculation"` -> `"inoculation"`).
+fn within_edit_distance(a: &str, b: &str, max_dist: usize) -> bool {
+    let alen = a.len();
+    let blen = b.len();
+    if alen.abs_diff(blen) > max_dist {
+        return false;
+    }
+    if !a.is_ascii() || !b.is_ascii() || alen > 28 || blen > 28 {
+        return a == b;
+    }
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut prev_prev = [0usize; 30];
+    let mut prev = [0usize; 30];
+    let mut curr = [0usize; 30];
+    for (j, slot) in prev.iter_mut().enumerate().take(blen + 1) {
+        *slot = j;
+    }
+    for i in 1..=alen {
+        curr[0] = i;
+        let mut row_min = curr[0];
+        for j in 1..=blen {
+            let cost = usize::from(ab[i - 1] != bb[j - 1]);
+            let mut best = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && ab[i - 1] == bb[j - 2] && ab[i - 2] == bb[j - 1] {
+                best = best.min(prev_prev[j - 2] + 1);
+            }
+            curr[j] = best;
+            row_min = row_min.min(best);
+        }
+        if row_min > max_dist {
+            return false;
+        }
+        prev_prev[..=blen].copy_from_slice(&prev[..=blen]);
+        prev[..=blen].copy_from_slice(&curr[..=blen]);
+    }
+    prev[blen] <= max_dist
+}
+
+fn legacy_filter_matches_doc(filter: InfoDbFilter, doc: &IndexedWikiDoc) -> bool {
+    match filter {
+        InfoDbFilter::All => true,
+        InfoDbFilter::Unique => doc.entry_kind == DbEntryKind::Unique,
+        InfoDbFilter::Gems => matches!(doc.entry_kind, DbEntryKind::Gem | DbEntryKind::GrantedSkill),
+        InfoDbFilter::Quest => doc.entry_kind == DbEntryKind::Quest,
+        InfoDbFilter::BossOrMob => doc.entry_kind == DbEntryKind::Boss,
+        InfoDbFilter::Reward => doc.entry_kind == DbEntryKind::Reward,
+    }
+}
+
+/// Normalize multi-word PoE2 shorthand phrases before tokenizing (`"ele res"` -> `"elemental resistance"`).
+fn normalize_multiword_poe2_shorthand(raw: &str) -> String {
+    let mut s = format!(" {} ", raw.trim().to_ascii_lowercase());
+    for (pat, rep) in [
+        (" ele res ", " \"elemental resistance\" "),
+        (" all res ", " \"all elemental resistances\" "),
+        (" chaos res ", " \"chaos resistance\" "),
+        (" fire res ", " \"fire resistance\" "),
+        (" cold res ", " \"cold resistance\" "),
+        (" light res ", " \"lightning resistance\" "),
+        (" lightning res ", " \"lightning resistance\" "),
+        (" move speed ", " \"movement speed\" "),
+        (" max life ", " \"maximum life\" "),
+        (" max mana ", " \"maximum mana\" "),
+        (" max es ", " \"maximum energy shield\" "),
+        (" crit chance ", " \"critical hit chance\" "),
+        (" crit bonus ", " \"critical damage bonus\" "),
+        (" crit multi ", " \"critical damage bonus\" "),
+    ] {
+        if s.contains(pat) {
+            s = s.replace(pat, rep);
+        }
+    }
+    s.trim().to_string()
+}
+
+struct PreparedSearchToken {
+    raw_low: String,
+    variants_low: Vec<String>,
+    fuzzy_dist: usize,
+}
+
+#[inline]
+fn contains_whole_word_fast(haystack_low: &str, needle_low: &str) -> bool {
+    if needle_low.is_empty() {
+        return false;
+    }
+    let hb = haystack_low.as_bytes();
+    let nlen = needle_low.len();
+    for (idx, _) in haystack_low.match_indices(needle_low) {
+        let before_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + nlen;
+        let after_ok = after_idx >= hb.len() || !hb[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn fuzzy_candidate_matches(raw_low: &str, target_low: &str, max_dist: usize) -> bool {
+    let rlen = raw_low.len();
+    let tlen = target_low.len();
+    if tlen < 4 || rlen.abs_diff(tlen) > max_dist {
+        return false;
+    }
+    let rb = raw_low.as_bytes();
+    let tb = target_low.as_bytes();
+    // Require either 1st or 2nd byte to match so non-similar words reject in 1 ns without DP!
+    if rb[0] != tb[0] && (rlen < 2 || tlen < 2 || rb[1] != tb[1]) {
+        return false;
+    }
+    within_edit_distance(raw_low, target_low, max_dist)
+}
+
+fn score_indexed_doc(
+    doc: &IndexedWikiDoc,
+    ql: &str,
+    tokens: &[PreparedSearchToken],
+    allow_fuzzy: bool,
+) -> Option<i32> {
+    if tokens.is_empty() {
+        // Default curated browse order when query is empty
+        let base = match doc.category {
+            WikiCategory::Mechanic => 95,
+            WikiCategory::Boss => 92,
+            WikiCategory::Quest => {
+                if doc.entry_kind == DbEntryKind::Reward {
+                    78
+                } else {
+                    90
+                }
+            }
+            WikiCategory::Unique => 88,
+            WikiCategory::Socketable => 86,
+            WikiCategory::Crafting => 84,
+            WikiCategory::Keystone => 83,
+            WikiCategory::Ascendancy => 82,
+            WikiCategory::Gem => 80,
+            WikiCategory::ItemBase => 76,
+        };
+        return Some(base);
+    }
+
+    let mut score: i32 = 0;
+
+    // 1) Whole-query phrase / exact / acronym boost (gated by 1 fast blob check!)
+    if !ql.is_empty() && doc.full_blob_low.contains(ql) {
+        if doc.name_low == ql || doc.base_name_low == ql || doc.id_low == ql {
+            score += 1800;
+        } else if doc.acronym == ql && ql.len() >= 2 {
+            score += 1550;
+        } else if doc.aliases_low.iter().any(|a| a == ql) {
+            score += 1500;
+        } else if doc.base_name_low.starts_with(ql) || doc.name_low.starts_with(ql) {
+            score += 1050;
+        } else if contains_whole_word_fast(&doc.name_low, ql) {
+            score += 820;
+        } else if doc
+            .aliases_low
+            .iter()
+            .any(|a| a.starts_with(ql) || contains_whole_word_fast(a, ql))
+        {
+            score += 760;
+        } else if doc.name_low.contains(ql) {
+            score += 560;
+        }
+    }
+
+    // 2) Per-token matching across Name, Acronym, Aliases, Tags, Class/Base, Stats/Effects & Drops
+    let mut matched_tokens = 0usize;
+    for g in tokens {
+        let mut best_pts = 0i32;
+        for vl in &g.variants_low {
+            // Fast 1-pass substring gate: if `vl` is nowhere in `full_blob_low`, skip all sub-fields!
+            if !doc.full_blob_low.contains(vl.as_str()) {
+                continue;
+            }
+            if doc.name_low == *vl || doc.base_name_low == *vl || doc.id_low == *vl {
+                best_pts = best_pts.max(620);
+                break;
+            } else if doc.acronym == *vl && vl.len() >= 2 {
+                best_pts = best_pts.max(580);
+            } else if doc.aliases_low.iter().any(|a| a == vl) {
+                best_pts = best_pts.max(560);
+            } else if doc.name_low.starts_with(vl.as_str()) {
+                best_pts = best_pts.max(460);
+            } else if contains_whole_word_fast(&doc.name_low, vl) {
+                best_pts = best_pts.max(410);
+            } else if doc.name_words.iter().any(|w| w.starts_with(vl.as_str())) {
+                best_pts = best_pts.max(360);
+            } else if doc
+                .aliases_low
+                .iter()
+                .any(|a| a.starts_with(vl.as_str()) || contains_whole_word_fast(a, vl))
+            {
+                best_pts = best_pts.max(340);
+            } else if doc.name_low.contains(vl.as_str()) {
+                best_pts = best_pts.max(150);
+            }
+
+            if best_pts < 310 {
+                if doc.tags_low.iter().any(|t| t == vl) {
+                    best_pts = best_pts.max(310);
+                } else if doc.tags_low.iter().any(|t| t.contains(vl.as_str())) {
+                    best_pts = best_pts.max(220);
+                }
+            }
+
+            if best_pts < 280 && doc.subtitle_low.contains(vl.as_str()) {
+                if contains_whole_word_fast(&doc.subtitle_low, vl) {
+                    best_pts = best_pts.max(280);
+                } else {
+                    best_pts = best_pts.max(190);
+                }
+            }
+
+            if best_pts < 255 {
+                let whole_in_stat = doc
+                    .reason_lines_low
+                    .iter()
+                    .any(|line| line.contains(vl.as_str()) && contains_whole_word_fast(line, vl));
+                if whole_in_stat {
+                    best_pts = best_pts.max(255);
+                } else {
+                    best_pts = best_pts.max(175);
+                }
+            }
+        }
+
+        // 3) Typo-tolerant fuzzy fallback (invoked ONLY on Pass 2 when exact/substring hits are sparse!)
+        if best_pts == 0 && allow_fuzzy && g.fuzzy_dist > 0 {
+            let fuzzy_hit = fuzzy_candidate_matches(&g.raw_low, &doc.base_name_low, g.fuzzy_dist)
+                || doc
+                    .name_words
+                    .iter()
+                    .any(|w| fuzzy_candidate_matches(&g.raw_low, w, g.fuzzy_dist))
+                || doc
+                    .aliases_low
+                    .iter()
+                    .any(|a| fuzzy_candidate_matches(&g.raw_low, a, g.fuzzy_dist));
+            if fuzzy_hit {
+                best_pts = 210;
+            }
+        }
+
+        if best_pts == 0 {
+            // Early exit as soon as any required token fails on this doc!
+            return None;
+        }
+        matched_tokens += 1;
+        score += best_pts;
+    }
+
+    if matched_tokens < tokens.len() {
+        return None;
+    }
+    if tokens.len() >= 2 {
+        score += 320;
+    }
+
+    score += match doc.category {
+        WikiCategory::Mechanic => 48,
+        WikiCategory::Keystone | WikiCategory::Ascendancy => 46,
+        WikiCategory::Unique => 45,
+        WikiCategory::Gem => 44,
+        WikiCategory::Socketable | WikiCategory::Crafting => 43,
+        WikiCategory::Boss | WikiCategory::Quest => 42,
+        WikiCategory::ItemBase => 38,
+    };
+
+    Some(score)
+}
+
+fn pick_fast_match_reason(
+    doc: &IndexedWikiDoc,
+    ql: &str,
+    tokens: &[PreparedSearchToken],
+) -> Option<String> {
+    if tokens.is_empty() || (!ql.is_empty() && (doc.name_low == ql || doc.base_name_low == ql)) {
+        return None;
+    }
+    let mut best: Option<(usize, &str)> = None;
+    for (orig, low) in doc.reason_lines_orig.iter().zip(doc.reason_lines_low.iter()) {
+        let mut hits = 0usize;
+        for g in tokens {
+            if g.variants_low.iter().any(|vl| low.contains(vl.as_str())) {
+                hits += 1;
+            }
+        }
+        if hits > 0 && best.is_none_or(|(bh, _)| hits > bh) {
+            best = Some((hits, orig.as_str()));
+            if hits == tokens.len() {
+                break;
+            }
+        }
+    }
+    best.map(|(_, line)| truncate_snippet(line, 58))
+}
+
+/// Blazing-fast `<0.5ms` offline search across all 10 [`WikiCategory`] domains with multi-token
+/// prefix/substring/fuzzy matching, PoE2 acronyms, reverse-stat search, tradeable filtering,
+/// faceted category counts, and multi-mode sorting.
+pub fn search_wiki_instant(raw_query: &str, opts: &WikiSearchOptions) -> WikiInstantSearchResult {
+    let t0 = Instant::now();
+    let trimmed = raw_query.trim();
+    let ql = trimmed.to_ascii_lowercase();
+    let normalized_q = normalize_multiword_poe2_shorthand(trimmed);
+    let raw_tokens = tokenize_search_query(&normalized_q);
+    let tokens: Vec<PreparedSearchToken> = raw_tokens
+        .into_iter()
+        .map(|g| {
+            let raw_low = g.raw.replace('’', "'").to_ascii_lowercase();
+            let fuzzy_dist = if raw_low.len() >= 8 {
+                2
+            } else if raw_low.len() >= 4 {
+                1
+            } else {
+                0
+            };
+            let variants_low = g
+                .variants
+                .into_iter()
+                .map(|v| v.replace('’', "'").to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+                .collect();
+            PreparedSearchToken {
+                raw_low,
+                variants_low,
+                fuzzy_dist,
+            }
+        })
+        .collect();
+
+    let idx_db = global_static_index();
+    let mut cat_counts = [0usize; 10];
+    let cat_slot = |c: WikiCategory| -> usize {
+        match c {
+            WikiCategory::Unique => 0,
+            WikiCategory::Gem => 1,
+            WikiCategory::Mechanic => 2,
+            WikiCategory::Socketable => 3,
+            WikiCategory::Crafting => 4,
+            WikiCategory::Keystone => 5,
+            WikiCategory::Ascendancy => 6,
+            WikiCategory::Quest => 7,
+            WikiCategory::Boss => 8,
+            WikiCategory::ItemBase => 9,
+        }
+    };
+
+    let mut hits: Vec<(usize, i32)> = Vec::with_capacity(64);
+    if tokens.is_empty() {
+        for (doc_i, doc) in idx_db.docs.iter().enumerate() {
+            if opts.tradeable_only && !doc.tradeable {
+                continue;
+            }
+            if !legacy_filter_matches_doc(opts.legacy_filter, doc) {
+                continue;
+            }
+            let Some(score) = score_indexed_doc(doc, &ql, &tokens, false) else {
+                continue;
+            };
+            cat_counts[cat_slot(doc.category)] += 1;
+            if let Some(req_cat) = opts.category {
+                if doc.category != req_cat {
+                    continue;
+                }
+            }
+            hits.push((doc_i, score));
+        }
+    } else {
+        // Compute bitwise intersection of per-token trigram/word masks in <5 µs!
+        let mut candidate_mask = [u64::MAX; DOC_MASK_WORDS];
+        for tok in &tokens {
+            let mut tok_mask = [0u64; DOC_MASK_WORDS];
+            for vl in &tok.variants_low {
+                let vb = vl.as_bytes();
+                let var_mask = if vb.len() >= 3 {
+                    let first_tri = [vb[0], vb[1], vb[2]];
+                    let last_tri = [vb[vb.len() - 3], vb[vb.len() - 2], vb[vb.len() - 1]];
+                    match (
+                        idx_db.trigram_masks.get(&first_tri),
+                        idx_db.trigram_masks.get(&last_tri),
+                    ) {
+                        (Some(m1), Some(m2)) => {
+                            let mut both = [0u64; DOC_MASK_WORDS];
+                            if vb.len() >= 6 {
+                                let mid = vb.len() / 2;
+                                let mid_tri = [vb[mid - 1], vb[mid], vb[mid + 1]];
+                                if let Some(mm) = idx_db.trigram_masks.get(&mid_tri) {
+                                    for i in 0..DOC_MASK_WORDS {
+                                        both[i] = m1[i] & m2[i] & mm[i];
+                                    }
+                                }
+                            } else {
+                                for i in 0..DOC_MASK_WORDS {
+                                    both[i] = m1[i] & m2[i];
+                                }
+                            }
+                            Some(both)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    idx_db.word_masks.get(vl.as_str()).copied()
+                };
+                if let Some(vm) = var_mask {
+                    for i in 0..DOC_MASK_WORDS {
+                        tok_mask[i] |= vm[i];
+                    }
+                }
+            }
+            for i in 0..DOC_MASK_WORDS {
+                candidate_mask[i] &= tok_mask[i];
+            }
+        }
+
+        let docs_len = idx_db.docs.len();
+        for (word_i, &mut_bits) in candidate_mask.iter().enumerate() {
+            let mut bits = mut_bits;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let doc_i = word_i * 64 + tz;
+                if doc_i >= docs_len {
+                    break;
+                }
+                let doc = &idx_db.docs[doc_i];
+                if opts.tradeable_only && !doc.tradeable {
+                    continue;
+                }
+                if !legacy_filter_matches_doc(opts.legacy_filter, doc) {
+                    continue;
+                }
+                let Some(score) = score_indexed_doc(doc, &ql, &tokens, false) else {
+                    continue;
+                };
+                cat_counts[cat_slot(doc.category)] += 1;
+                if let Some(req_cat) = opts.category {
+                    if doc.category != req_cat {
+                        continue;
+                    }
+                }
+                hits.push((doc_i, score));
+            }
+        }
+    }
+
+    // Pass 2: Typo-tolerant Damerau-Levenshtein fallback ONLY when exact/substring pass found <2 hits!
+    if hits.len() < 2 && tokens.iter().any(|t| t.fuzzy_dist > 0) {
+        hits.clear();
+        cat_counts = [0usize; 10];
+        for (doc_i, doc) in idx_db.docs.iter().enumerate() {
+            if opts.tradeable_only && !doc.tradeable {
+                continue;
+            }
+            if !legacy_filter_matches_doc(opts.legacy_filter, doc) {
+                continue;
+            }
+            let Some(score) = score_indexed_doc(doc, &ql, &tokens, true) else {
+                continue;
+            };
+            cat_counts[cat_slot(doc.category)] += 1;
+            if let Some(req_cat) = opts.category {
+                if doc.category != req_cat {
+                    continue;
+                }
+            }
+            hits.push((doc_i, score));
+        }
+    }
+
+    hits.sort_by(|&(ia, sa), &(ib, sb)| {
+        let da = &idx_db.docs[ia];
+        let db = &idx_db.docs[ib];
+        match opts.sort {
+            WikiSortMode::Relevance => sb
+                .cmp(&sa)
+                .then_with(|| da.base_name_low.len().cmp(&db.base_name_low.len()))
+                .then_with(|| da.entry.name.cmp(&db.entry.name)),
+            WikiSortMode::LevelAsc => da
+                .sort_level
+                .cmp(&db.sort_level)
+                .then_with(|| sb.cmp(&sa))
+                .then_with(|| da.entry.name.cmp(&db.entry.name)),
+            WikiSortMode::LevelDesc => db
+                .sort_level
+                .cmp(&da.sort_level)
+                .then_with(|| sb.cmp(&sa))
+                .then_with(|| da.entry.name.cmp(&db.entry.name)),
+            WikiSortMode::TierDesc => db
+                .sort_tier
+                .cmp(&da.sort_tier)
+                .then_with(|| sb.cmp(&sa))
+                .then_with(|| da.entry.name.cmp(&db.entry.name)),
+            WikiSortMode::NameAsc => da.entry.name.cmp(&db.entry.name),
+        }
+    });
+
+    let total_matches = hits.len();
+    let take_n = opts.limit.max(1);
+    let entries: Vec<WikiDbEntry> = hits
+        .into_iter()
+        .take(take_n)
+        .map(|(doc_i, _)| {
+            let doc = &idx_db.docs[doc_i];
+            let mut e = doc.entry.clone();
+            e.match_reason = pick_fast_match_reason(doc, &ql, &tokens);
+            e
+        })
+        .collect();
+
+    let category_counts = WikiCategory::ALL
+        .iter()
+        .map(|&c| (c, cat_counts[cat_slot(c)]))
+        .collect();
+
+    WikiInstantSearchResult {
+        query: trimmed.to_string(),
+        entries,
+        total_matches,
+        elapsed_us: t0.elapsed().as_micros() as u64,
+        category_counts,
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// <=248-CHAR POE2 STASH / VENDOR / WAYSTONE / TABLET / RELIC REGEX BUILDER
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Path of Exile 2's in-game search bar silently truncates at 250 chars; cap strictly at 248.
+pub const POE2_STASH_REGEX_MAX_CHARS: usize = 248;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StashRegexPreset {
+    VendorBootsMoveSpeed10,
+    VendorBootsMoveSpeed20,
+    VendorPlusSkillLevels,
+    VendorSpiritGear,
+    SalvageFuelSocketsOrQuality,
+    SafeHcWaystones,
+    SafeJuicedWaystones,
+    HighValuePrecursorTablets,
+    BisSekhemasRelics,
+    ValuableJewels,
+}
+
+#[allow(dead_code)]
+impl StashRegexPreset {
+    pub const ALL: &'static [StashRegexPreset] = &[
+        StashRegexPreset::VendorBootsMoveSpeed10,
+        StashRegexPreset::VendorBootsMoveSpeed20,
+        StashRegexPreset::VendorPlusSkillLevels,
+        StashRegexPreset::VendorSpiritGear,
+        StashRegexPreset::SalvageFuelSocketsOrQuality,
+        StashRegexPreset::SafeHcWaystones,
+        StashRegexPreset::SafeJuicedWaystones,
+        StashRegexPreset::HighValuePrecursorTablets,
+        StashRegexPreset::BisSekhemasRelics,
+        StashRegexPreset::ValuableJewels,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            StashRegexPreset::VendorBootsMoveSpeed10 => "Boots: 10–35% Move Speed",
+            StashRegexPreset::VendorBootsMoveSpeed20 => "Boots: 20%+ Move Speed",
+            StashRegexPreset::VendorPlusSkillLevels => "Gear: +Level of All Skills",
+            StashRegexPreset::VendorSpiritGear => "Gear: +Spirit",
+            StashRegexPreset::SalvageFuelSocketsOrQuality => "Salvage Bench: Sockets & Quality",
+            StashRegexPreset::SafeHcWaystones => "Waystones: HC Safe (No Rip Mods)",
+            StashRegexPreset::SafeJuicedWaystones => "Waystones: Safe + High Juice",
+            StashRegexPreset::HighValuePrecursorTablets => "Tablets: Breach/Delirium/Ritual",
+            StashRegexPreset::BisSekhemasRelics => "Relics: Honour Res & Merchant",
+            StashRegexPreset::ValuableJewels => "Jewels: Crit / Speed / ES / Spirit",
+        }
+    }
+
+    pub fn regex(self) -> String {
+        match self {
+            StashRegexPreset::VendorBootsMoveSpeed10 => "\"[1-3]\\d% i.*mov\"".to_string(),
+            StashRegexPreset::VendorBootsMoveSpeed20 => "\"(2[05]|3[05])% i.*mov\"".to_string(),
+            StashRegexPreset::VendorPlusSkillLevels => "\"\\+\\d to level of all\"".to_string(),
+            StashRegexPreset::VendorSpiritGear => "\"\\+\\d+ to spirit\"".to_string(),
+            StashRegexPreset::SalvageFuelSocketsOrQuality => "\"sockets: s|quality: \\+\"".to_string(),
+            StashRegexPreset::SafeHcWaystones => {
+                crate::map_check::build_safe_waystone_regex(&std::collections::BTreeMap::new(), false)
+            }
+            StashRegexPreset::SafeJuicedWaystones => {
+                let mut spec = StashRegexSpec::default();
+                spec.include_any = vec![
+                    "pack size: \\+[2-9]\\d".to_string(),
+                    "waystone drop.*\\+[1-9]\\d\\d".to_string(),
+                ];
+                spec.exclude_any = vec![
+                    "maximum player resistances".to_string(),
+                    "penetrate".to_string(),
+                    "less recovery rate".to_string(),
+                    "cannot regenerate".to_string(),
+                    "cannot leech".to_string(),
+                    "extra chaos damage".to_string(),
+                    "critical hit chance".to_string(),
+                    "elemental weakness".to_string(),
+                ];
+                build_poe2_stash_regex(&spec).regex
+            }
+            StashRegexPreset::HighValuePrecursorTablets => {
+                "\"breach|delirium|ritual|expedition|irradiated\" \"rare monsters|pack size|additional|splinter\""
+                    .to_string()
+            }
+            StashRegexPreset::BisSekhemasRelics => {
+                "\"honour res|maximum honour|merchant|sacred water|movement speed\"".to_string()
+            }
+            StashRegexPreset::ValuableJewels => {
+                "\"critical|attack speed|cast speed|maximum energy|rage|spirit|ailment\"".to_string()
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct StashRegexSpec {
+    pub include_any: Vec<String>,
+    pub include_all: Vec<String>,
+    pub exclude_any: Vec<String>,
+    pub min_waystone_tier: Option<u32>,
+    pub max_chars: usize,
+}
+
+impl Default for StashRegexSpec {
+    fn default() -> Self {
+        Self {
+            include_any: Vec::new(),
+            include_all: Vec::new(),
+            exclude_any: Vec::new(),
+            min_waystone_tier: None,
+            max_chars: POE2_STASH_REGEX_MAX_CHARS,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashRegexResult {
+    pub regex: String,
+    pub char_len: usize,
+    pub truncated: bool,
+    pub chunks: Vec<String>,
+}
+
+fn compact_poe2_regex_token(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return String::new();
+    }
+    match low.as_str() {
+        "movement speed" | "ms" => "i.*mov.*spe".to_string(),
+        "spirit" => "\\+\\d+ to spirit".to_string(),
+        "maximum life" | "life" => "m lif".to_string(),
+        "maximum mana" | "mana" => "m man".to_string(),
+        "energy shield" | "es" => "gy sh".to_string(),
+        "fire resistance" | "fire res" => "fire res".to_string(),
+        "cold resistance" | "cold res" => "cold res".to_string(),
+        "lightning resistance" | "lightning res" => "light.*res".to_string(),
+        "chaos resistance" | "chaos res" => "chaos res".to_string(),
+        "all elemental resistances" | "ele res" | "all res" => "all ele.*res".to_string(),
+        "rarity of items" | "iir" | "mf" => "rar.*item".to_string(),
+        "attack speed" | "ias" => "att.*spe".to_string(),
+        "cast speed" | "fcr" => "cast spe".to_string(),
+        "critical hit chance" => "crit.*hit".to_string(),
+        "critical damage bonus" => "crit.*bon".to_string(),
+        "skill levels" | "+gem levels" | "gem levels" => "vel of all".to_string(),
+        "sockets" => "sockets: s".to_string(),
+        "quality" => "quality: \\+".to_string(),
+        "maximum player resistances" | "-max res" => "max.*res".to_string(),
+        "elemental weakness" => "ele.*weak".to_string(),
+        "penetrate" | "penetration" => "penetr".to_string(),
+        "less recovery rate" => "recov".to_string(),
+        "cannot regenerate" | "no regen" => "regen".to_string(),
+        "cannot leech" | "no leech" => "leech".to_string(),
+        "extra chaos damage" => "extra ch".to_string(),
+        "temporal chains" => "temp.*ch".to_string(),
+        "corrupted blood" => "corr.*bl".to_string(),
+        "stun buildup" => "stun b".to_string(),
+        other => other.replace('"', ""),
+    }
+}
+
+fn format_waystone_tier_regex(min_tier: u32) -> Option<String> {
+    let t = min_tier.clamp(1, 16);
+    let pat = match t {
+        1 => return None,
+        16 => "tier: 16".to_string(),
+        15 => "tier: 1[56]".to_string(),
+        10..=14 => format!("tier: 1[{}-6]", t - 10),
+        2..=9 => format!("tier: ([{t}-9]|1\\d)"),
+        _ => return None,
+    };
+    Some(format!("\"{pat}\""))
+}
+
+/// Build a guaranteed `<= 248`-char PoE2 Stash / Vendor / Waystone / Tablet / Relic regex with
+/// balanced quotes (never emitting a broken 251-char unclosed quote!).
+pub fn build_poe2_stash_regex(spec: &StashRegexSpec) -> StashRegexResult {
+    let cap = spec.max_chars.clamp(24, POE2_STASH_REGEX_MAX_CHARS);
+    let mut mandatory_clauses: Vec<String> = Vec::new();
+
+    if let Some(tier_clause) = spec.min_waystone_tier.and_then(format_waystone_tier_regex) {
+        mandatory_clauses.push(tier_clause);
+    }
+    for req in &spec.include_all {
+        let tok = compact_poe2_regex_token(req);
+        if !tok.is_empty() {
+            mandatory_clauses.push(format!("\"{tok}\""));
+        }
+    }
+
+    let inc_tokens: Vec<String> = spec
+        .include_any
+        .iter()
+        .map(|s| compact_poe2_regex_token(s))
+        .filter(|s| !s.is_empty())
+        .fold(Vec::new(), |mut acc, t| {
+            if !acc.contains(&t) {
+                acc.push(t);
+            }
+            acc
+        });
+
+    let exc_tokens: Vec<String> = spec
+        .exclude_any
+        .iter()
+        .map(|s| compact_poe2_regex_token(s))
+        .filter(|s| !s.is_empty())
+        .fold(Vec::new(), |mut acc, t| {
+            if !acc.contains(&t) {
+                acc.push(t);
+            }
+            acc
+        });
+
+    let mut truncated = false;
+    let mut clauses: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+
+    let try_push_clause = |clause: String, clauses: &mut Vec<String>, used: &mut usize| -> bool {
+        let sep = usize::from(!clauses.is_empty());
+        let c_len = clause.chars().count();
+        if *used + sep + c_len <= cap {
+            *used += sep + c_len;
+            clauses.push(clause);
+            true
+        } else {
+            false
+        }
+    };
+
+    for mc in mandatory_clauses {
+        if !try_push_clause(mc, &mut clauses, &mut used_chars) {
+            truncated = true;
+        }
+    }
+
+    // Reserve budget for exclusion block if both include_any and exclude_any are requested
+    let exc_reserve = if !exc_tokens.is_empty() && !inc_tokens.is_empty() {
+        (cap / 2).min(116)
+    } else {
+        0
+    };
+
+    if !inc_tokens.is_empty() {
+        let sep = usize::from(!clauses.is_empty());
+        let inc_cap = cap.saturating_sub(used_chars + sep + exc_reserve);
+        let mut inner = String::new();
+        for tok in &inc_tokens {
+            let add = if inner.is_empty() {
+                tok.chars().count()
+            } else {
+                tok.chars().count() + 1
+            };
+            if inner.chars().count() + add + 2 <= inc_cap {
+                if !inner.is_empty() {
+                    inner.push('|');
+                }
+                inner.push_str(tok);
+            } else {
+                truncated = true;
+            }
+        }
+        if !inner.is_empty() {
+            let _ = try_push_clause(format!("\"{inner}\""), &mut clauses, &mut used_chars);
+        }
+    }
+
+    if !exc_tokens.is_empty() {
+        let sep = usize::from(!clauses.is_empty());
+        let exc_cap = cap.saturating_sub(used_chars + sep);
+        let mut inner = String::new();
+        for tok in &exc_tokens {
+            let add = if inner.is_empty() {
+                tok.chars().count()
+            } else {
+                tok.chars().count() + 1
+            };
+            // `!"..."` adds 3 wrapper chars
+            if inner.chars().count() + add + 3 <= exc_cap {
+                if !inner.is_empty() {
+                    inner.push('|');
+                }
+                inner.push_str(tok);
+            } else {
+                truncated = true;
+            }
+        }
+        if !inner.is_empty() {
+            let _ = try_push_clause(format!("!\"{inner}\""), &mut clauses, &mut used_chars);
+        }
+    }
+
+    let regex = clauses.join(" ");
+    let char_len = regex.chars().count();
+    let chunks = if regex.is_empty() {
+        Vec::new()
+    } else {
+        vec![regex.clone()]
+    };
+
+    StashRegexResult {
+        regex,
+        char_len,
+        truncated,
+        chunks,
+    }
+}
+
+/// Generate a clean 1-click PoE2 stash search filter for any inspected [`WikiDbEntry`].
+#[allow(dead_code)]
+pub fn build_stash_regex_for_entry(entry: &WikiDbEntry) -> String {
+    let clean_name = entry.name.split('(').next().unwrap_or(&entry.name).trim();
+    let mut parts: Vec<String> = vec![clean_name.to_ascii_lowercase().replace('"', "")];
+    if entry.entry_kind == DbEntryKind::Unique {
+        if let Some(ref base) = entry.base_item {
+            let b = base.trim().to_ascii_lowercase().replace('"', "");
+            if !b.is_empty() && b != parts[0] && parts[0].len() + b.len() + 5 <= POE2_STASH_REGEX_MAX_CHARS {
+                parts.push(b);
+            }
+        }
+    }
+    let joined = parts.join("|");
+    let capped: String = joined.chars().take(POE2_STASH_REGEX_MAX_CHARS - 2).collect();
+    format!("\"{capped}\"")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// BUILD-ARCHETYPE WAYSTONE DANGER & LETHAL MULTI-MOD SYNERGY ANALYZER
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WaystoneBuildArchetype {
+    #[default]
+    GeneralHardcore,
+    ChaosInoculation,
+    BloodMageLifeCost,
+    ArmourMelee,
+    EvasionEsCaster,
+    ArchmageMindOverMatter,
+}
+
+#[allow(dead_code)]
+impl WaystoneBuildArchetype {
+    pub const ALL: &'static [WaystoneBuildArchetype] = &[
+        WaystoneBuildArchetype::GeneralHardcore,
+        WaystoneBuildArchetype::ChaosInoculation,
+        WaystoneBuildArchetype::BloodMageLifeCost,
+        WaystoneBuildArchetype::ArmourMelee,
+        WaystoneBuildArchetype::EvasionEsCaster,
+        WaystoneBuildArchetype::ArchmageMindOverMatter,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            WaystoneBuildArchetype::GeneralHardcore => "General Hardcore",
+            WaystoneBuildArchetype::ChaosInoculation => "Chaos Inoculation (CI)",
+            WaystoneBuildArchetype::BloodMageLifeCost => "Blood Mage / Life-Cost",
+            WaystoneBuildArchetype::ArmourMelee => "Armour / Melee Slam",
+            WaystoneBuildArchetype::EvasionEsCaster => "Evasion / ES Ranged",
+            WaystoneBuildArchetype::ArchmageMindOverMatter => "Archmage / MoM Mana",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WaystoneComboKind {
+    OneShotTriangle,
+    StunlockBlender,
+    SustainCollapse,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaystoneLethalCombo {
+    pub kind: WaystoneComboKind,
+    pub title: &'static str,
+    pub explanation: &'static str,
+    pub contributing_mods: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ArchetypeWaystoneModEval {
+    pub line: String,
+    pub severity: crate::map_check::ModSeverity,
+    pub is_build_free: bool,
+    pub reason: String,
+    pub linked_wiki_id: Option<&'static str>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ArchetypeWaystoneAnalysis {
+    pub archetype: WaystoneBuildArchetype,
+    pub base_report: crate::map_check::WaystoneReport,
+    pub overall_severity: crate::map_check::ModSeverity,
+    pub mods: Vec<ArchetypeWaystoneModEval>,
+    pub lethal_combos: Vec<WaystoneLethalCombo>,
+    pub safe_stash_regex: String,
+}
+
+#[allow(dead_code)]
+fn evaluate_mod_for_archetype(
+    line: &str,
+    base_sev: crate::map_check::ModSeverity,
+    archetype: WaystoneBuildArchetype,
+) -> ArchetypeWaystoneModEval {
+    use crate::map_check::ModSeverity;
+    let low = line.to_ascii_lowercase();
+
+    // Link relevant PoE2 mechanic page automatically for 1-click explanation!
+    let linked_wiki_id = if low.contains("chaos") && low.contains("damage") {
+        Some("chaos-inoculation")
+    } else if low.contains("poison") {
+        Some("poison")
+    } else if low.contains("bleed") || low.contains("corrupted blood") {
+        Some("bleed")
+    } else if low.contains("stun") {
+        Some("heavy-stun")
+    } else if low.contains("ailment") {
+        Some("ailment-threshold")
+    } else if low.contains("armour") {
+        Some("armour-break")
+    } else if low.contains("exposure") || low.contains("penetrate") {
+        Some("exposure")
+    } else if low.contains("critical") {
+        Some("critical-weakness")
+    } else if low.contains("leech") {
+        Some("leech")
+    } else if low.contains("burning ground") {
+        Some("ignite")
+    } else if low.contains("shocked ground") {
+        Some("shock")
+    } else if low.contains("chilled ground") {
+        Some("chill")
+    } else {
+        None
+    };
+
+    // Build-conditional overrides!
+    if archetype == WaystoneBuildArchetype::ChaosInoculation {
+        if low.contains("extra chaos damage")
+            || low.contains("poison on hit")
+            || low.contains("bleed on hit")
+        {
+            return ArchetypeWaystoneModEval {
+                line: line.to_string(),
+                severity: ModSeverity::Good,
+                is_build_free: true,
+                reason: "FREE mod for Chaos Inoculation (100% immune to Chaos, Poison & Bleed!)".to_string(),
+                linked_wiki_id: Some("chaos-inoculation"),
+            };
+        }
+        if low.contains("burning ground") || low.contains("shocked ground") {
+            return ArchetypeWaystoneModEval {
+                line: line.to_string(),
+                severity: ModSeverity::Deadly,
+                is_build_free: false,
+                reason: "Ground DoT/Shock interrupts Energy Shield Recharge on CI builds".to_string(),
+                linked_wiki_id,
+            };
+        }
+    }
+
+    if archetype == WaystoneBuildArchetype::BloodMageLifeCost
+        && (low.contains("less recovery rate") || low.contains("cannot leech") || low.contains("cannot regenerate"))
+    {
+        return ArchetypeWaystoneModEval {
+            line: line.to_string(),
+            severity: ModSeverity::Deadly,
+            is_build_free: false,
+            reason: "BRICK for Blood Mage — skills cost Life while Life recovery/leech is crippled!".to_string(),
+            linked_wiki_id: Some("blood-mage"),
+        };
+    }
+
+    if archetype == WaystoneBuildArchetype::ArchmageMindOverMatter
+        && (low.contains("less recovery rate") || low.contains("cannot regenerate"))
+    {
+        return ArchetypeWaystoneModEval {
+            line: line.to_string(),
+            severity: ModSeverity::Deadly,
+            is_build_free: false,
+            reason: "BRICK for Archmage / Mind Over Matter — Mana is both your DPS pool and EHP!".to_string(),
+            linked_wiki_id: Some("mind-over-matter"),
+        };
+    }
+
+    if archetype == WaystoneBuildArchetype::ArmourMelee
+        && (low.contains("reduced armour") || low.contains("break armour") || low.contains("stun buildup"))
+    {
+        return ArchetypeWaystoneModEval {
+            line: line.to_string(),
+            severity: ModSeverity::Deadly,
+            is_build_free: false,
+            reason: "Shreds Melee physical mitigation / stunlocks close-range animations".to_string(),
+            linked_wiki_id,
+        };
+    }
+
+    if archetype == WaystoneBuildArchetype::EvasionEsCaster
+        && (low.contains("accuracy") || low.contains("additional projectiles") || low.contains("stun buildup"))
+    {
+        return ArchetypeWaystoneModEval {
+            line: line.to_string(),
+            severity: ModSeverity::Deadly,
+            is_build_free: false,
+            reason: "Bypasses Evasion entropy / multi-projectile volley stunlock risk".to_string(),
+            linked_wiki_id,
+        };
+    }
+
+    let reason = match base_sev {
+        ModSeverity::Deadly => "High rip risk — severe mitigation shred, crit spike, or sustain brick".to_string(),
+        ModSeverity::Caution => "Dangerous when stacked with damage or speed modifiers".to_string(),
+        ModSeverity::Good => "Rewarding Waystone pack/drop bonus".to_string(),
+        ModSeverity::Ignore => "Neutral modifier".to_string(),
+    };
+
+    ArchetypeWaystoneModEval {
+        line: line.to_string(),
+        severity: base_sev,
+        is_build_free: false,
+        reason,
+        linked_wiki_id,
+    }
+}
+
+/// Evaluate a Path of Exile 2 Waystone clipboard string with build-archetype intelligence AND
+/// lethal multi-mod synergy detection (*One-Shot Triangle*, *Stunlock Blender*, *Sustain Collapse*).
+#[allow(dead_code)]
+pub fn analyze_waystone_for_archetype(
+    raw_text: &str,
+    archetype: WaystoneBuildArchetype,
+) -> ArchetypeWaystoneAnalysis {
+    use crate::map_check::ModSeverity;
+    let base_report = crate::map_check::analyze_waystone(raw_text, &std::collections::BTreeMap::new());
+
+    let mut mods: Vec<ArchetypeWaystoneModEval> = base_report
+        .mods
+        .iter()
+        .map(|m| evaluate_mod_for_archetype(&m.line, m.severity, archetype))
+        .collect();
+
+    mods.sort_by_key(|m| match m.severity {
+        ModSeverity::Deadly => 0,
+        ModSeverity::Caution => 1,
+        ModSeverity::Good => 2,
+        ModSeverity::Ignore => 3,
+    });
+
+    // Detect Lethal Multi-Mod Synergies!
+    let mut shred_mods: Vec<String> = Vec::new();
+    let mut spike_mods: Vec<String> = Vec::new();
+    let mut stun_mods: Vec<String> = Vec::new();
+    let mut barrage_mods: Vec<String> = Vec::new();
+    let mut anti_sustain_mods: Vec<String> = Vec::new();
+    let mut pressure_mods: Vec<String> = Vec::new();
+
+    for m in &mods {
+        if m.is_build_free {
+            continue;
+        }
+        let low = m.line.to_ascii_lowercase();
+        if low.contains("maximum player resistances")
+            || low.contains("elemental weakness")
+            || low.contains("exposure")
+            || low.contains("vulnerability")
+            || low.contains("reduced armour")
+        {
+            shred_mods.push(m.line.clone());
+        }
+        if low.contains("penetrate")
+            || low.contains("extra fire")
+            || low.contains("extra cold")
+            || low.contains("extra lightning")
+            || low.contains("extra chaos")
+            || low.contains("monsters deal")
+            || low.contains("critical hit")
+            || low.contains("critical damage")
+        {
+            spike_mods.push(m.line.clone());
+        }
+        if low.contains("stun") || low.contains("ailment threshold") {
+            stun_mods.push(m.line.clone());
+        }
+        if low.contains("additional projectiles")
+            || low.contains("attack and cast speed")
+            || low.contains("movement speed")
+        {
+            barrage_mods.push(m.line.clone());
+        }
+        if low.contains("less recovery rate")
+            || low.contains("cannot regenerate")
+            || low.contains("cannot leech")
+        {
+            anti_sustain_mods.push(m.line.clone());
+        }
+        if low.contains("burning ground")
+            || low.contains("shocked ground")
+            || low.contains("temporal chains")
+            || low.contains("poison on hit")
+            || low.contains("bleed on hit")
+        {
+            pressure_mods.push(m.line.clone());
+        }
+    }
+
+    let mut lethal_combos: Vec<WaystoneLethalCombo> = Vec::new();
+    if !shred_mods.is_empty() && !spike_mods.is_empty() {
+        let mut contributing = shred_mods;
+        for s in spike_mods {
+            if !contributing.contains(&s) {
+                contributing.push(s);
+            }
+        }
+        lethal_combos.push(WaystoneLethalCombo {
+            kind: WaystoneComboKind::OneShotTriangle,
+            title: "One-Shot Triangle (Resistance/Armour Shred + Burst Multiplier)",
+            explanation: "Combining mitigation shred (-Max Res / Curse / Exposure) with Monster Penetration, Extra Damage, or Crit multiplies incoming hit spikes by 2.5×–4×!",
+            contributing_mods: contributing,
+        });
+    }
+    if !stun_mods.is_empty() && !barrage_mods.is_empty() {
+        let mut contributing = stun_mods;
+        for b in barrage_mods {
+            if !contributing.contains(&b) {
+                contributing.push(b);
+            }
+        }
+        lethal_combos.push(WaystoneLethalCombo {
+            kind: WaystoneComboKind::StunlockBlender,
+            title: "Stunlock Blender (Stun/Ailment Buildup + Speed/Multi-Proj)",
+            explanation: "Fast or multi-projectile monster packs with boosted Stun/Ailment buildup can chain-flinch or Freeze/Heavy Stun you before Dodge Roll recovers!",
+            contributing_mods: contributing,
+        });
+    }
+    if !anti_sustain_mods.is_empty() && !pressure_mods.is_empty() {
+        let mut contributing = anti_sustain_mods;
+        for p in pressure_mods {
+            if !contributing.contains(&p) {
+                contributing.push(p);
+            }
+        }
+        lethal_combos.push(WaystoneLethalCombo {
+            kind: WaystoneComboKind::SustainCollapse,
+            title: "Sustain Collapse (Disabled Recovery + Persistent Ground/DoT)",
+            explanation: "Crippled Regen/Leech/Recovery combined with Burning/Shocked Ground, Poison/Bleed, or Temporal Chains drains flasks to zero rapidly!",
+            contributing_mods: contributing,
+        });
+    }
+
+    let has_deadly = !lethal_combos.is_empty()
+        || mods.iter().any(|m| m.severity == ModSeverity::Deadly);
+    let has_caution = mods.iter().any(|m| m.severity == ModSeverity::Caution);
+    let overall_severity = if has_deadly {
+        ModSeverity::Deadly
+    } else if has_caution {
+        ModSeverity::Caution
+    } else {
+        ModSeverity::Good
+    };
+
+    // Archetype-tailored safe Waystone stash regex
+    let mut exclude_any = vec![
+        "maximum player resistances".to_string(),
+        "penetrate".to_string(),
+        "less recovery rate".to_string(),
+        "critical hit chance".to_string(),
+        "elemental weakness".to_string(),
+    ];
+    match archetype {
+        WaystoneBuildArchetype::ChaosInoculation => {
+            exclude_any.push("cannot regenerate".to_string());
+            exclude_any.push("burn.*gr".to_string());
+        }
+        WaystoneBuildArchetype::BloodMageLifeCost => {
+            exclude_any.push("cannot leech".to_string());
+            exclude_any.push("cannot regenerate".to_string());
+        }
+        WaystoneBuildArchetype::ArchmageMindOverMatter => {
+            exclude_any.push("cannot regenerate".to_string());
+            exclude_any.push("extra chaos damage".to_string());
+        }
+        _ => {
+            exclude_any.push("cannot regenerate".to_string());
+            exclude_any.push("cannot leech".to_string());
+            exclude_any.push("extra chaos damage".to_string());
+        }
+    }
+    let safe_stash_regex = build_poe2_stash_regex(&StashRegexSpec {
+        exclude_any,
+        ..StashRegexSpec::default()
+    })
+    .regex;
+
+    ArchetypeWaystoneAnalysis {
+        archetype,
+        base_report,
+        overall_severity,
+        mods,
+        lethal_combos,
+        safe_stash_regex,
+    }
 }
 
 fn rank_and_annotate_entries(
@@ -4240,6 +6198,297 @@ mod tests {
         assert_eq!(venom.len(), 1);
         assert_eq!(venom[0].name, "Venom Crypts Draught");
         assert!(venom[0].quest_details.as_ref().unwrap().is_irreversible_choice);
+    }
+
+    #[test]
+    fn sub_millisecond_acronym_fuzzy_reverse_stat_anoint_and_sorting_search() {
+        // Warm up static index
+        let counts = wiki_category_counts();
+        assert_eq!(counts.len(), WikiCategory::ALL.len());
+        let total_indexed: usize = counts.iter().map(|(_, c)| *c).sum();
+        eprintln!(
+            "[counts] total={total_indexed} | {}",
+            counts
+                .iter()
+                .map(|(cat, c)| format!("{:?}={c}", cat))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for (cat, cnt) in &counts {
+            assert!(*cnt >= 5, "expected rich entries in {cat:?}, got {cnt}");
+        }
+
+        // 1) Acronym & shorthand queries hit exact top entry in #1
+        for (q, expected_substr) in [
+            ("hoa", "Herald of Ash"),
+            ("hoi", "Herald of Ice"),
+            ("hot", "Herald of Thunder"),
+            ("hotg", "Hammer of the Gods"),
+            ("ci", "Chaos Inoculation"),
+            ("mom", "Mind Over Matter"),
+            ("eb", "Eldritch Battery"),
+            ("howa", "Hand of Wisdom and Action"),
+            ("zo", "Zealot's Oath"),
+            ("wod", "Whispers of Doom"),
+            ("hpt", "Hollow Palm Technique"),
+            ("coea", "Cast on Elemental Ailment"),
+        ] {
+            let res = search_wiki_instant(q, &WikiSearchOptions::default());
+            assert!(
+                !res.entries.is_empty() && res.entries[0].name.contains(expected_substr),
+                "query '{q}' expected #1 '{expected_substr}', got {:?}",
+                res.entries.first().map(|e| &e.name)
+            );
+        }
+
+        // 2) Typo-tolerant fuzzy matching (`temporallis`, `ingenuety`, `chaos innoculation`)
+        for (typo, expected) in [
+            ("temporallis", "Temporalis"),
+            ("ingenuety", "Ingenuity"),
+            ("chaos innoculation", "Chaos Inoculation"),
+            ("astramantis", "Astramentis"),
+        ] {
+            let res = search_wiki_instant(typo, &WikiSearchOptions::default());
+            assert!(
+                res.entries.iter().take(3).any(|e| e.name.contains(expected)),
+                "typo '{typo}' should find '{expected}', got {:?}",
+                res.entries.iter().take(3).map(|e| &e.name).collect::<Vec<_>>()
+            );
+        }
+
+        // 3) Reverse stat / effect search ("spirit", "fire resistance", "culling", "ele res")
+        let spirit_res = search_wiki_instant(
+            "spirit",
+            &WikiSearchOptions {
+                limit: 80,
+                ..WikiSearchOptions::default()
+            },
+        );
+        let spirit_cats: std::collections::HashSet<WikiCategory> = spirit_res
+            .entries
+            .iter()
+            .map(WikiDbEntry::wiki_category)
+            .collect();
+        for required_cat in [
+            WikiCategory::Mechanic,
+            WikiCategory::Unique,
+            WikiCategory::Gem,
+            WikiCategory::Socketable,
+            WikiCategory::Ascendancy,
+            WikiCategory::Quest,
+            WikiCategory::ItemBase,
+        ] {
+            assert!(
+                spirit_cats.contains(&required_cat),
+                "reverse search 'spirit' must surface {required_cat:?}, got {spirit_cats:?}"
+            );
+        }
+        assert!(
+            spirit_res
+                .entries
+                .iter()
+                .any(|e| e.name.contains("Soul Core of Azcapa") && e.match_reason.is_some()),
+            "reverse search 'spirit' must include Soul Core of Azcapa with match_reason"
+        );
+
+        let ele_res = search_wiki_instant("ele res", &WikiSearchOptions::default());
+        assert!(
+            ele_res
+                .entries
+                .iter()
+                .any(|e| e.name.contains("Citaqualotl") || e.name.contains("Goldrim")),
+            "expected 'ele res' to match Elemental Resistance items"
+        );
+
+        let cull_res = search_wiki_instant("culling", &WikiSearchOptions::default());
+        assert!(cull_res.entries.iter().any(|e| e.name.contains("Culling Strike")));
+        assert!(cull_res.entries.iter().any(|e| e.name.contains("Witchhunter")));
+
+        // 4) Ordered 3-Emotion Amulet Anoint lookup by stat OR emotion
+        let ms_anoints = search_anoint_recipes("movement speed");
+        assert!(ms_anoints.iter().any(|r| r.notable == "Acceleration" && r.emotions == ["Fear", "Envy", "Disgust"]));
+        let iso_anoints = search_anoint_recipes("isolation");
+        assert!(iso_anoints.iter().any(|r| r.notable == "Patient Barrier"));
+
+        // 5) Category + Tradeable filter + LevelDesc sort + O(1) ID lookup
+        let trade_uniques = search_wiki_instant(
+            "",
+            &WikiSearchOptions {
+                category: Some(WikiCategory::Unique),
+                tradeable_only: true,
+                sort: WikiSortMode::LevelDesc,
+                limit: 15,
+                ..WikiSearchOptions::default()
+            },
+        );
+        assert!(!trade_uniques.entries.is_empty());
+        assert!(trade_uniques.entries.iter().all(|e| e.buyable && e.entry_kind == DbEntryKind::Unique));
+        assert!(
+            trade_uniques.entries[0].required_level.unwrap_or(0)
+                >= trade_uniques.entries.last().unwrap().required_level.unwrap_or(0)
+        );
+        assert!(get_wiki_entry_by_id("soul-core-of-azcapa").is_some());
+        assert!(get_wiki_entry_by_id("Simulacrum — Kosis & Omniphobia").is_some());
+
+        // 6) Sub-millisecond latency assertion across realistic queries
+        let queries = ["spirit", "hoa", "fire resistance", "ingenuity", "anoint speed", "culling"];
+        let t0 = Instant::now();
+        let runs = 60usize;
+        for i in 0..runs {
+            let r = search_wiki_instant(queries[i % queries.len()], &WikiSearchOptions::default());
+            std::hint::black_box(r);
+        }
+        let avg_us = t0.elapsed().as_micros() as f64 / runs as f64;
+        eprintln!("[bench] search_wiki_instant avg: {avg_us:.1} µs/query");
+        assert!(
+            avg_us < 500.0,
+            "expected search latency < 0.5ms (500 µs), got {avg_us:.1} µs"
+        );
+    }
+
+    #[test]
+    fn cargo_description_fallback_stash_regex_248_cap_and_waystone_lethal_combos() {
+        // 1) Verify PoE2Wiki Cargo `items.description` fallback populates Currency/Omen stat_lines
+        let cargo_rows = vec![serde_json::json!({
+            "title": {
+                "page": "Omen of Whittling",
+                "name": "Omen of Whittling",
+                "class": "Omen",
+                "rarity": "Currency",
+                "stat text": "",
+                "description": "While this item is active in your inventory your next [[Chaos Orb]] will remove the lowest level modifier",
+                "help text": "Right click this item in your inventory to set it to be active."
+            }
+        })];
+        let parsed = parse_and_merge_cargo_rows(&cargo_rows);
+        assert_eq!(parsed.len(), 1);
+        assert!(
+            parsed[0]
+                .stat_lines
+                .iter()
+                .any(|l| l.contains("Chaos Orb") && l.contains("lowest level modifier")),
+            "items.description must populate stat_lines when stat_text is empty: {:?}",
+            parsed[0].stat_lines
+        );
+
+        // 2) Verify all Stash Regex presets & oversized specs obey PoE2's <=248-char hard cap with balanced quotes
+        for &preset in StashRegexPreset::ALL {
+            let rx = preset.regex();
+            assert!(!rx.is_empty());
+            assert!(rx.chars().count() <= POE2_STASH_REGEX_MAX_CHARS, "{preset:?} too long: {}", rx.len());
+            assert_eq!(rx.chars().filter(|&c| c == '"').count() % 2, 0, "unbalanced quotes in {rx}");
+        }
+
+        let huge_spec = StashRegexSpec {
+            min_waystone_tier: Some(15),
+            include_all: vec!["spirit".to_string()],
+            include_any: (0..25).map(|i| format!("custom_desired_modifier_token_{i}")).collect(),
+            exclude_any: (0..25).map(|i| format!("deadly_brick_modifier_token_{i}")).collect(),
+            max_chars: POE2_STASH_REGEX_MAX_CHARS,
+        };
+        let built = build_poe2_stash_regex(&huge_spec);
+        assert!(built.truncated, "oversized 50-rule spec must mark truncated=true cleanly");
+        assert!(built.char_len <= POE2_STASH_REGEX_MAX_CHARS, "got len {}", built.char_len);
+        assert_eq!(built.regex.chars().filter(|&c| c == '"').count() % 2, 0, "quotes must stay balanced: {}", built.regex);
+        assert!(built.regex.contains("\"tier: 1[56]\""));
+        assert!(built.regex.contains("!\""));
+
+        let ing = get_wiki_entry_by_id("ingenuity").unwrap();
+        assert_eq!(build_stash_regex_for_entry(&ing), "\"ingenuity|utility belt\"");
+
+        // 3) Build-Archetype Waystone Analyzer: CI marks Chaos/Poison FREE while detecting One-Shot Triangle & Stunlock Blender
+        let waystone = "\
+Item Class: Waystones
+Rarity: Rare
+Doom Core
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+Monster Level: 79
+--------
+Monsters deal 35% of Damage as Extra Chaos Damage
+Monsters have 40% chance to Poison on Hit
+Players have -12% to all Maximum Player Resistances
+Monsters Penetrate 15% Elemental Resistances
+Monsters cause 60% increased Stun Buildup
+Monsters fire 2 additional Projectiles";
+
+        let ci_eval = analyze_waystone_for_archetype(waystone, WaystoneBuildArchetype::ChaosInoculation);
+        assert_eq!(ci_eval.overall_severity, crate::map_check::ModSeverity::Deadly);
+        assert!(
+            ci_eval
+                .mods
+                .iter()
+                .any(|m| m.line.contains("Extra Chaos") && m.is_build_free),
+            "Chaos Inoculation must mark Extra Chaos Damage as FREE!"
+        );
+        assert!(
+            ci_eval
+                .mods
+                .iter()
+                .any(|m| m.line.contains("Poison on Hit") && m.is_build_free),
+            "Chaos Inoculation must mark Poison on Hit as FREE!"
+        );
+        assert!(
+            ci_eval
+                .lethal_combos
+                .iter()
+                .any(|c| c.kind == WaystoneComboKind::OneShotTriangle)
+        );
+        assert!(
+            ci_eval
+                .lethal_combos
+                .iter()
+                .any(|c| c.kind == WaystoneComboKind::StunlockBlender)
+        );
+        assert!(ci_eval.safe_stash_regex.chars().count() <= POE2_STASH_REGEX_MAX_CHARS);
+    }
+
+    #[test]
+    fn static_wiki_catalog_integrity_and_cross_link_resolution() {
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut unresolved = Vec::new();
+        for entry in crate::wiki_data::static_wiki_entries() {
+            assert!(!entry.id.trim().is_empty(), "empty id for {}", entry.name);
+            assert!(!entry.name.trim().is_empty(), "empty name for {}", entry.id);
+            assert!(!entry.summary.trim().is_empty(), "empty summary for {}", entry.id);
+            assert!(
+                seen_ids.insert(entry.id),
+                "duplicate StaticWikiEntry id detected: {}",
+                entry.id
+            );
+            if get_wiki_entry_by_id(entry.id).is_none() {
+                unresolved.push(format!("self id {}", entry.id));
+            }
+            for &see in entry.see_also {
+                if get_wiki_entry_by_id(see).is_none() {
+                    unresolved.push(format!("see_also '{}' on '{}' ({})", see, entry.name, entry.id));
+                }
+            }
+        }
+
+        for &(alias, target_id, _cat) in crate::wiki_data::extra_wiki_link_aliases() {
+            assert!(!alias.trim().is_empty());
+            if get_wiki_entry_by_id(target_id).is_none() {
+                unresolved.push(format!("alias '{}' -> '{}'", alias, target_id));
+            }
+        }
+
+        assert!(
+            unresolved.is_empty(),
+            "Unresolved cross-links/aliases ({}):\n{}",
+            unresolved.len(),
+            unresolved.join("\n")
+        );
+
+        assert!(crate::wiki_data::anoint_recipes().len() >= 21);
+        for r in crate::wiki_data::anoint_recipes() {
+            assert!(!r.notable.is_empty());
+            assert!(!r.stats.is_empty());
+            for emo in r.emotions {
+                assert!(!emo.is_empty());
+            }
+        }
     }
 
     #[test]

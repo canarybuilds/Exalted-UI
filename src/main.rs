@@ -20,7 +20,9 @@ mod theme;
 mod trade;
 mod trade_alerts;
 mod widgets;
+mod wiki_data;
 mod wiki_db;
+mod wiki_links;
 #[cfg(target_os = "windows")]
 mod win32_overlay;
 

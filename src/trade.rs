@@ -29,6 +29,8 @@ const META_OPEN_SUFFIXES: &str = "_meta.open_suffixes";
 const META_REQ_STR: &str = "_meta.req_str";
 const META_REQ_DEX: &str = "_meta.req_dex";
 const META_REQ_INT: &str = "_meta.req_int";
+const META_DIV_TO_EX: &str = "_meta.div_to_ex";
+const META_DIV_TO_CHAOS: &str = "_meta.div_to_chaos";
 
 /// Strict `https://` + Path of Exile / PoE2 economy / CDN domain allowlist validator.
 /// Rejects `http://`, userinfo (`@`), control bytes, backslashes, path traversal (`..`),
@@ -823,6 +825,42 @@ impl TradeListing {
         }
     }
 
+    /// Stamp live league `(divine_to_exalted, divine_to_chaos)` rates onto this listing and refresh
+    /// `price_div` so `sort_badge` and `sort_market_listings_locally` stay 100% consistent with live rank order.
+    pub fn stamp_league_rates(&mut self, div_to_ex: f64, div_to_chaos: f64) {
+        if div_to_ex.is_finite() && div_to_ex > 0.0 {
+            self.stat_values
+                .insert(META_DIV_TO_EX.to_string(), div_to_ex.max(1.0));
+        }
+        if div_to_chaos.is_finite() && div_to_chaos > 0.0 {
+            self.stat_values
+                .insert(META_DIV_TO_CHAOS.to_string(), div_to_chaos.max(1.0));
+        }
+        if self.price_amount > 0.0 && !self.price_currency.is_empty() && self.price_currency != "?" {
+            let (ex_rate, c_rate) = self.effective_league_rates();
+            self.price_div =
+                listing_to_divines(self.price_amount, &self.price_currency, ex_rate, c_rate);
+        }
+    }
+
+    /// Effective `(divine_to_exalted, divine_to_chaos)` league rates stamped on this listing,
+    /// falling back to `(300.0, 25.0)` only when constructed manually in offline tests.
+    pub fn effective_league_rates(&self) -> (f64, f64) {
+        let ex_rate = self
+            .stat_values
+            .get(META_DIV_TO_EX)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(300.0);
+        let c_rate = self
+            .stat_values
+            .get(META_DIV_TO_CHAOS)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(25.0);
+        (ex_rate, c_rate)
+    }
+
     /// True if `annotate_price_outliers` marked this listing as a suspected price-fixer / lowball bait outlier.
     pub fn is_price_outlier(&self) -> bool {
         self.stat_values
@@ -1235,6 +1273,20 @@ impl TradeListing {
         sort: &MarketSort,
         active_custom_stats: &[MarketStatEntry],
     ) -> Option<ListingSortBadge> {
+        let (ex_rate, c_rate) = self.effective_league_rates();
+        self.sort_badge_with_rates(sort, active_custom_stats, ex_rate, c_rate)
+    }
+
+    /// Rate-aware variant of `sort_badge` so `MarketSort::BestValue` `/ex` badges on `div`- and
+    /// `chaos`-priced listings always match live league currency rates and rank order.
+    #[allow(dead_code)]
+    pub fn sort_badge_with_rates(
+        &self,
+        sort: &MarketSort,
+        active_custom_stats: &[MarketStatEntry],
+        div_to_ex: f64,
+        div_to_chaos: f64,
+    ) -> Option<ListingSortBadge> {
         match sort {
             MarketSort::StatDesc {
                 stat_id,
@@ -1282,13 +1334,9 @@ impl TradeListing {
                 })
             }
             MarketSort::BestValue { entries } => {
-                let price_ex = self.normalized_exalt_price(300.0, 25.0).max(
-                    if self.price_div.is_finite() && self.price_div > 0.0 {
-                        self.price_div * 300.0
-                    } else {
-                        0.0
-                    },
-                );
+                let ex_rate = div_to_ex.max(1.0);
+                let c_rate = div_to_chaos.max(1.0);
+                let price_ex = self.normalized_exalt_price(ex_rate, c_rate);
                 if !price_ex.is_finite() || price_ex <= 0.0 {
                     return None;
                 }
@@ -1297,7 +1345,7 @@ impl TradeListing {
                 if score <= 0.0 {
                     return None;
                 }
-                let ratio_ex = score / price_ex.max(0.1);
+                let ratio_ex = score / price_ex.max(0.05);
                 Some(ListingSortBadge {
                     headline: format_value_per_ex(ratio_ex),
                     breakdown,
@@ -2540,9 +2588,7 @@ pub fn resort_listings_instant(
     let ex_rate = div_to_ex.max(1.0);
     let c_rate = div_to_chaos.max(1.0);
     for l in listings.iter_mut() {
-        if l.price_amount > 0.0 && !l.price_currency.is_empty() && l.price_currency != "?" {
-            l.price_div = listing_to_divines(l.price_amount, &l.price_currency, ex_rate, c_rate);
-        }
+        l.stamp_league_rates(ex_rate, c_rate);
     }
     sort_market_listings_with_rates(listings, sort, active_custom_stats, ex_rate, c_rate);
 }
@@ -2567,12 +2613,24 @@ pub fn resort_search_result_locally(
 
 /// Deterministically re-rank fetched Market listings locally (used on initial search completion,
 /// `Load +10` pagination merges, and zero-API-call local value/weight toggles).
+/// Automatically honors live league rates stamped onto fetched listings (falling back to `300 ex / 25 c`
+/// per Divine only when constructed manually in offline tests without stamped rates).
 pub fn sort_market_listings_locally(
     listings: &mut [TradeListing],
     sort: &MarketSort,
     active_custom_stats: &[MarketStatEntry],
 ) {
-    sort_market_listings_with_rates(listings, sort, active_custom_stats, 300.0, 25.0);
+    let (ex_rate, c_rate) = listings
+        .iter()
+        .find(|l| l.stat_values.contains_key(META_DIV_TO_EX))
+        .map(TradeListing::effective_league_rates)
+        .unwrap_or((300.0, 25.0));
+    for l in listings.iter_mut() {
+        if l.price_amount > 0.0 && !l.price_currency.is_empty() && l.price_currency != "?" {
+            l.price_div = listing_to_divines(l.price_amount, &l.price_currency, ex_rate, c_rate);
+        }
+    }
+    sort_market_listings_with_rates(listings, sort, active_custom_stats, ex_rate, c_rate);
 }
 
 fn sort_market_listings_with_rates(
@@ -2582,13 +2640,7 @@ fn sort_market_listings_with_rates(
     div_to_ex: f64,
     div_to_chaos: f64,
 ) {
-    let ex_price = |l: &TradeListing| -> f64 {
-        if l.price_div.is_finite() && l.price_div > 0.0 {
-            l.price_div * div_to_ex.max(1.0)
-        } else {
-            l.normalized_exalt_price(div_to_ex, div_to_chaos)
-        }
-    };
+    let ex_price = |l: &TradeListing| -> f64 { l.normalized_exalt_price(div_to_ex, div_to_chaos) };
     let cmp_price_asc = |a: &TradeListing, b: &TradeListing| {
         ex_price(a)
             .partial_cmp(&ex_price(b))
@@ -5782,6 +5834,9 @@ pub fn annotate_price_outliers(
     div_to_ex: f64,
     div_to_chaos: f64,
 ) -> Vec<ListingOutlier> {
+    for l in listings.iter_mut() {
+        l.stamp_league_rates(div_to_ex, div_to_chaos);
+    }
     let reports = analyze_price_outliers(listings, div_to_ex, div_to_chaos);
     for (listing, rep) in listings.iter_mut().zip(reports.iter()) {
         if rep.is_price_outlier {
@@ -7762,14 +7817,7 @@ impl TradeClient {
         if let Ok(mut cache) = global_search_cache().lock() {
             if let Some(mut cached_res) = cache.get(&cache_key) {
                 for l in &mut cached_res.listings {
-                    if l.price_amount > 0.0 && !l.price_currency.is_empty() && l.price_currency != "?" {
-                        l.price_div = listing_to_divines(
-                            l.price_amount,
-                            &l.price_currency,
-                            div_to_ex,
-                            div_to_chaos,
-                        );
-                    }
+                    l.stamp_league_rates(div_to_ex, div_to_chaos);
                 }
                 annotate_price_outliers(&mut cached_res.listings, div_to_ex, div_to_chaos);
                 cached_res.estimate = compute_price_estimate(
@@ -8148,14 +8196,7 @@ fn fetch_listings_batch_with_cache(
                 continue;
             }
             if let Some(mut hit) = lcache.get(&clean.to_string()) {
-                if hit.price_amount > 0.0 && !hit.price_currency.is_empty() && hit.price_currency != "?" {
-                    hit.price_div = listing_to_divines(
-                        hit.price_amount,
-                        &hit.price_currency,
-                        div_to_ex,
-                        div_to_chaos,
-                    );
-                }
+                hit.stamp_league_rates(div_to_ex, div_to_chaos);
                 resolved.insert(clean.to_string(), hit);
             } else {
                 missing_ids.push(clean.to_string());
@@ -8881,6 +8922,12 @@ pub fn parse_trade2_fetch_entry(
     }
     if let Some(ri) = req_int {
         stat_values.insert(META_REQ_INT.to_string(), ri as f64);
+    }
+    if div_to_ex.is_finite() && div_to_ex > 0.0 {
+        stat_values.insert(META_DIV_TO_EX.to_string(), div_to_ex.max(1.0));
+    }
+    if div_to_chaos.is_finite() && div_to_chaos > 0.0 {
+        stat_values.insert(META_DIV_TO_CHAOS.to_string(), div_to_chaos.max(1.0));
     }
     compute_pseudo_stat_totals(&mut stat_values);
 
@@ -13076,10 +13123,31 @@ Item Level: 81
         resort_listings_instant(&mut work, &bv_sort, &[], div_to_ex, div_to_chaos);
         assert_eq!(work[0].id, "real_chaos");
         assert_eq!(work[1].id, "real_ex");
+        assert_eq!(work[2].id, "real_div");
         assert_eq!(work.last().unwrap().id, "bait_1");
         assert!(work[0]
             .sort_badge(&bv_sort, &[])
             .is_some_and(|b| b.headline.ends_with("/ex") && b.is_value_metric));
+        // Verify `real_div` (1.0 div @ live 327.0 ex/div -> 130 / 327 = 0.40/ex) uses stamped live
+        // rates in both `sort_badge` and `sort_market_listings_locally` instead of hardcoded 300 ex/div (0.43/ex)!
+        let div_badge = work[2]
+            .sort_badge(&bv_sort, &[])
+            .expect("div listing BestValue badge");
+        assert_eq!(div_badge.headline, "0.40/ex");
+        assert_eq!(
+            work[2]
+                .sort_badge_with_rates(&bv_sort, &[], 500.0, div_to_chaos)
+                .expect("explicit rate BestValue badge")
+                .headline,
+            "0.26/ex"
+        );
+        let mut local_copy = work.clone();
+        local_copy.reverse();
+        sort_market_listings_locally(&mut local_copy, &bv_sort, &[]);
+        assert_eq!(
+            local_copy.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            vec!["real_chaos", "real_ex", "real_div", "real_high", "bait_1"]
+        );
 
         // `ScoreDesc`
         let sc_sort = MarketSort::score_desc(weights);

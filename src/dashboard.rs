@@ -11347,9 +11347,7 @@ fn render_interactive_dashboard_into(
         } else {
             pal.ink_3
         };
-        let txt_col = if active {
-            pal.ink
-        } else if is_hov {
+        let txt_col = if active || is_hov {
             pal.ink
         } else {
             pal.ink_2

@@ -865,6 +865,10 @@
   flex-shrink: 0;
 }
 
+.rd-body--dense {
+  gap: var(--rd-sp-4);
+}
+
 .rd-body--fill {
   gap: var(--rd-sp-3);
   overflow: hidden;
@@ -1319,10 +1323,8 @@
 
 .rd-masthead--rare {
   align-items: stretch;
-  background: linear-gradient(180deg, var(--rd-warn-soft) 0%, var(--rd-surface) 100%);
-  border: 1.25px solid var(--rd-warn-line);
+  background: var(--rd-surface);
   border-radius: var(--rd-r-card);
-  border-top: 2.5px solid var(--rd-warn);
   flex-direction: column;
   gap: var(--rd-sp-2);
   padding: var(--rd-sp-3);
@@ -1347,7 +1349,7 @@
 
 .rd-masthead__filters-lbl {
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
   margin-inline-end: 2px;
 }
 
@@ -1536,11 +1538,12 @@
   cursor: pointer;
   display: inline-flex;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   gap: var(--rd-sp-1);
   padding: 0;
   text-align: left;
+  white-space: nowrap;
 }
 
 /* Stat filter rows inside single --rd-surface list with inset dividers (AS-B05) */
@@ -1993,6 +1996,7 @@ button.rd-listing-row {
 }
 
 .rd-art-detail {
+  align-items: start;
   display: grid;
   gap: var(--rd-sp-3);
   grid-template-columns: 72px minmax(0, 1fr);
@@ -2834,7 +2838,348 @@ button.rd-listing-row {
   padding: var(--rd-sp-3) var(--rd-sp-4);
 }
 
-/* ---------- 16. Semantic Ink Utilities (Declared Last So Overrides Win) ---------- */
+/* ---------- 16. Inline Wiki Hyperlinks, Nav Strip, Market Progressive Filters & Regex ---------- */
+
+/* Restrained ui-anti-slop inline wiki link (AS-W01 native button, muted-accent dotted 1px underline, full accent hover, zero layout shift) */
+.rd-wiki-link {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-radius: 2px;
+  color: inherit;
+  cursor: pointer;
+  display: inline;
+  font: inherit;
+  line-height: inherit;
+  margin: 0;
+  padding: 0;
+  text-align: inherit;
+  text-decoration-color: color-mix(in srgb, var(--rd-accent-text) 52%, transparent);
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  transition: color 100ms var(--rd-ease-out), text-decoration-color 100ms var(--rd-ease-out), background-color 100ms var(--rd-ease-out);
+}
+
+@media (hover: hover) {
+  .rd-wiki-link:hover {
+    background: color-mix(in srgb, var(--rd-accent-soft) 72%, transparent);
+    color: var(--rd-accent-text);
+    text-decoration-color: var(--rd-accent-text);
+    text-decoration-style: solid;
+  }
+}
+
+.rd-wiki-link:focus-visible {
+  background: var(--rd-accent-soft);
+  color: var(--rd-accent-text);
+  outline: 2px solid var(--rd-accent-text);
+  outline-offset: 1px;
+  text-decoration-color: var(--rd-accent-text);
+  text-decoration-style: solid;
+}
+
+/* Sleek Top Wiki Navigation Strip (Back, Forward, Breadcrumb Trail, Back to Market / Price Check) */
+.rd-wiki-nav {
+  align-items: center;
+  background: var(--rd-surface);
+  border-radius: var(--rd-r-ctrl);
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-1) var(--rd-sp-2);
+  justify-content: space-between;
+  min-height: 30px;
+  padding: 3px var(--rd-sp-2);
+}
+
+.rd-wiki-nav__left {
+  align-items: center;
+  display: flex;
+  flex: 1 1 0;
+  flex-wrap: nowrap;
+  gap: var(--rd-sp-1);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.rd-wiki-nav__step {
+  align-items: center;
+  background: var(--rd-surface-2);
+  border: 1px solid transparent;
+  border-radius: var(--rd-r-xs);
+  color: var(--rd-ink-2);
+  cursor: pointer;
+  display: inline-flex;
+  flex: 0 0 22px;
+  height: 22px;
+  justify-content: center;
+  padding: 0;
+  transition: background-color 110ms var(--rd-ease-out), color 110ms var(--rd-ease-out);
+  width: 22px;
+}
+
+@media (hover: hover) {
+  .rd-wiki-nav__step:hover:not(:disabled) {
+    background: var(--rd-hover);
+    color: var(--rd-ink);
+  }
+}
+
+.rd-wiki-nav__step:disabled {
+  background: transparent;
+  border: 1px dashed var(--rd-line-strong);
+  color: var(--rd-ink-muted);
+  cursor: not-allowed;
+}
+
+.rd-wiki-crumbs {
+  align-items: center;
+  display: flex;
+  flex: 1 1 0;
+  gap: 3px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.rd-wiki-crumbs::-webkit-scrollbar {
+  display: none;
+}
+
+.rd-wiki-crumb {
+  background: transparent;
+  border: 0;
+  border-radius: var(--rd-r-xs);
+  color: var(--rd-ink-3);
+  cursor: pointer;
+  flex: 0 0 auto;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 5px;
+  transition: background-color 100ms var(--rd-ease-out), color 100ms var(--rd-ease-out);
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .rd-wiki-crumb:hover {
+    background: var(--rd-surface-2);
+    color: var(--rd-ink);
+  }
+}
+
+.rd-wiki-crumb.is-current {
+  background: var(--rd-surface-2);
+  color: var(--rd-ink);
+  cursor: default;
+  font-weight: 600;
+}
+
+.rd-wiki-crumb-sep {
+  color: var(--rd-ink-muted);
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+/* Compact 10-category filter strip & Related chips */
+.rd-cat-strip {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-1);
+}
+
+.rd-filter-chip--sm {
+  font-size: 11px;
+  height: 22px;
+  padding: 0 7px;
+}
+
+.rd-related-row {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-1);
+}
+
+/* Ordered 3-Emotion Amulet Anoint Recipe Band */
+.rd-anoint-steps {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-1);
+  margin-top: 2px;
+}
+
+.rd-anoint-pill {
+  align-items: center;
+  background: var(--rd-well);
+  border: 1px solid var(--rd-line-strong);
+  border-radius: var(--rd-r-xs);
+  color: var(--rd-ink);
+  display: inline-flex;
+  font-size: 11px;
+  font-weight: 500;
+  gap: 4px;
+  padding: 2px 6px;
+}
+
+.rd-anoint-idx {
+  color: var(--rd-accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* Shorthand syntax helper & parsed token strip */
+.rd-shorthand-hint {
+  align-items: center;
+  color: var(--rd-ink-3);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 11px;
+  gap: var(--rd-sp-1) var(--rd-sp-2);
+}
+
+.rd-code-btn {
+  align-items: center;
+  background: var(--rd-well);
+  border: 1px solid var(--rd-line-strong);
+  border-radius: var(--rd-r-xs);
+  color: var(--rd-accent-text);
+  cursor: pointer;
+  display: inline-flex;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  transition: border-color 110ms var(--rd-ease-out), background-color 110ms var(--rd-ease-out);
+  white-space: nowrap;
+}
+
+.rd-toolbar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+  min-width: 0;
+}
+
+.rd-waystone-mod {
+  color: var(--rd-ink);
+  flex: 1 1 0;
+  font-size: 12px;
+  line-height: 1.35;
+  min-width: 0;
+}
+
+.rd-listing-row--compact {
+  min-height: 28px;
+}
+
+@media (hover: hover) {
+  .rd-code-btn:hover {
+    background: var(--rd-accent-soft);
+    border-color: var(--rd-accent-line);
+  }
+}
+
+/* Progressive Equipment & Equippability Compact Filter Matrix */
+.rd-eq-grid {
+  display: grid;
+  gap: var(--rd-sp-2);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.rd-win[data-rd-size='compact'] .rd-eq-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.rd-mini-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.rd-mini-label {
+  color: var(--rd-ink-3);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.rd-mini-input {
+  background: var(--rd-well);
+  border: 1px solid var(--rd-line-input);
+  border-radius: var(--rd-r-xs);
+  color: var(--rd-ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  height: 26px;
+  padding: 0 6px;
+  width: 100%;
+}
+
+.rd-mini-input::placeholder {
+  color: var(--rd-ink-muted);
+}
+
+.rd-mini-input:focus {
+  border-color: var(--rd-accent-text);
+}
+
+/* Mod tier & open-affix tags */
+.rd-tier-tag {
+  background: var(--rd-surface-2);
+  border-radius: var(--rd-r-xs);
+  color: var(--rd-ink-2);
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  padding: 1px 5px;
+}
+
+.rd-tier-tag--top {
+  background: var(--rd-accent-soft);
+  color: var(--rd-accent-text);
+}
+
+.rd-tier-tag--anoint {
+  background: var(--rd-violet-soft);
+  color: var(--rd-violet);
+}
+
+/* <=248-Char Stash Regex Builder Box */
+.rd-regex-box {
+  align-items: center;
+  background: var(--rd-well);
+  border: 1px solid var(--rd-line-input);
+  border-radius: var(--rd-r-ctrl);
+  display: flex;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+  min-width: 0;
+  padding: var(--rd-sp-2) var(--rd-sp-3);
+}
+
+.rd-regex-code {
+  color: var(--rd-good);
+  flex: 1 1 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 17. Semantic Ink Utilities (Declared Last So Overrides Win) ---------- */
 
 .rd-txt-good { color: var(--rd-good); }
 .rd-txt-warn { color: var(--rd-warn); }
@@ -2900,6 +3245,7 @@ button.rd-listing-row {
   .rd-master-detail,
   .rd-appearance-grid,
   .rd-meta-grid,
+  .rd-eq-grid,
   .rd-kpi-strip,
   .rd-diff-grid,
   .rd-kbd-grid,

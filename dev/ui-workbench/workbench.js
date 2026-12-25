@@ -58,15 +58,11 @@
     layout: window.innerWidth <= 760 ? 'list' : 'canvas',
     showHitboxes: false,
     filterQuery: '',
-    // Redesign mock-up state (Aperture theme)
+    // Redesign workbench state (Aperture dark/light theme)
     redesignAccent: 'blue',
     redesignRail: false, // false = expanded tree, true = icon-only rail
-    protoSection: 'market',
-    protoSubtab: 'price',
-    protoDbEntry: 'coming_calamity',
-    protoDbQuery: '',
-    protoDbFilter: 'all',
-    proto: null,
+    specimenStates: new Map(), // specimenId -> live interactive per-window state
+    specimenHosts: new Map(), // specimenId -> Array<{ host, specimen, themeKey, sizeKey }>
     // Canvas state
     zoom: 1,
     boardSize: { w: 4800, h: 2400 },
@@ -83,6 +79,16 @@
       hitboxes: false,
     },
   };
+
+  function getSpecimenState(specimen) {
+    if (!state.specimenStates.has(specimen.id)) {
+      state.specimenStates.set(
+        specimen.id,
+        window.ExaltedRedesign.createSpecimenState(specimen),
+      );
+    }
+    return state.specimenStates.get(specimen.id);
+  }
 
   function clampZoom(z) {
     return Math.round(Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z)) * 100) / 100;
@@ -265,12 +271,12 @@
   function getActiveCatalog() {
     if (state.mode === 'redesign') {
       return {
-        version: state.manifest?.version || '0.0.14',
+        version: state.manifest?.version || '0.0.17',
         columns: window.ExaltedRedesign.COLUMNS,
         specimens: window.ExaltedRedesign.SPECIMENS,
       };
     }
-    return state.manifest || { version: '0.0.14', columns: [], specimens: [] };
+    return state.manifest || { version: '0.0.17', columns: [], specimens: [] };
   }
 
   function getVisibleSpecimens() {
@@ -345,9 +351,11 @@
     wrap.appendChild(img);
 
     if (showHitboxes) {
-      wrap.appendChild(buildHitboxLayer(variant, clickOpensLightbox ? null : (txt) => {
-        lbHitInfo.textContent = txt;
-      }));
+      wrap.appendChild(
+        buildHitboxLayer(variant, clickOpensLightbox ? null : (txt) => {
+          lbHitInfo.textContent = txt;
+        }),
+      );
     }
 
     annotations.attachSurface(
@@ -364,119 +372,235 @@
     return { wrap, variant };
   }
 
-  function buildRedesignFrameEl(specimen, themeKey, sizeKey) {
-    const wrap = document.createElement('div');
-    wrap.className = 'exw__annot-surface';
+  function handleSpecimenAction(specimen, act) {
+    const sp = getSpecimenState(specimen);
+    const p = sp.proto;
 
+    // Global workbench actions (affect theme / accent / sidebar rail across the board)
+    if (act.type === 'toggleRail') {
+      state.redesignRail = !state.redesignRail;
+      updateToolbarButtons();
+      renderBoard();
+      return;
+    }
+    if (act.type === 'theme') {
+      state.themeView = act.value;
+      syncDocumentState();
+      updateToolbarButtons();
+      renderBoard();
+      return;
+    }
+    if (act.type === 'accent') {
+      state.redesignAccent = act.value;
+      updateToolbarButtons();
+      renderBoard();
+      return;
+    }
+
+    // Per-window interactive actions (update in-place without jumping scroll/zoom)
+    if (act.type === 'wikiNavigate') {
+      const targetId = act.targetId;
+      if (!p.wikiNav) {
+        p.wikiNav = { stack: [], index: -1, origin: null };
+      }
+      if (act.fromSection !== 'database' || act.fromSubtab !== 'search') {
+        let originLabel = 'Back to Previous';
+        if (act.fromSection === 'market' && act.fromSubtab === 'price') {
+          originLabel = 'Back to Price Check';
+        } else if (act.fromSection === 'market') {
+          originLabel = 'Back to Market';
+        } else if (act.fromSection === 'database' && act.fromSubtab === 'inspect') {
+          originLabel = 'Back to Inspect';
+        } else if (act.fromSection === 'dungeons') {
+          originLabel = 'Back to Dungeons';
+        }
+        p.wikiNav.origin = {
+          section: act.fromSection,
+          subtab: act.fromSubtab,
+          label: originLabel,
+          marketResultId: p.marketResultId,
+        };
+        p.wikiNav.stack = [targetId];
+        p.wikiNav.index = 0;
+      } else {
+        if (!p.wikiNav.stack.length && act.currentDbEntry) {
+          p.wikiNav.stack = [act.currentDbEntry];
+          p.wikiNav.index = 0;
+        }
+        const curHead = p.wikiNav.stack[p.wikiNav.index];
+        if (curHead !== targetId) {
+          p.wikiNav.stack = p.wikiNav.stack.slice(0, p.wikiNav.index + 1);
+          p.wikiNav.stack.push(targetId);
+          p.wikiNav.index = p.wikiNav.stack.length - 1;
+        }
+      }
+      sp.section = 'database';
+      sp.subtab = 'search';
+      sp.activeDbEntry = targetId;
+      sp.dbFilter = 'all';
+      sp.dbQuery = '';
+      sp.overlay = null;
+      p.liveOverlay = null;
+    } else if (act.type === 'wikiRestoreOrigin') {
+      const orig = p.wikiNav?.origin;
+      if (orig) {
+        sp.section = orig.section;
+        sp.subtab = orig.subtab;
+        if (orig.marketResultId) p.marketResultId = orig.marketResultId;
+        p.wikiNav = { stack: [], index: -1, origin: null };
+      }
+    } else if (act.type === 'wikiStep') {
+      const nav = p.wikiNav;
+      if (nav && nav.stack.length) {
+        const nextIdx = nav.index + act.delta;
+        if (nextIdx >= 0 && nextIdx < nav.stack.length) {
+          nav.index = nextIdx;
+          sp.activeDbEntry = nav.stack[nextIdx];
+          sp.dbFilter = 'all';
+          sp.dbQuery = '';
+        }
+      }
+    } else if (act.type === 'wikiJumpCrumb') {
+      const nav = p.wikiNav;
+      if (nav && act.index >= 0 && act.index < nav.stack.length) {
+        nav.index = act.index;
+        sp.activeDbEntry = nav.stack[act.index];
+        sp.dbFilter = 'all';
+        sp.dbQuery = '';
+      }
+    } else if (act.type === 'shopEntry') {
+      sp.section = 'market';
+      sp.subtab = 'search';
+      p.marketQuery = act.query;
+      sp.overlay = null;
+      p.liveOverlay = null;
+    } else if (act.type === 'nav') {
+      sp.section = act.section;
+      sp.subtab = act.subtab;
+      sp.overlay = null;
+      p.liveOverlay = null;
+    } else if (act.type === 'openOverlay') {
+      p.liveOverlay = act.value;
+    } else if (act.type === 'closeOverlay') {
+      sp.overlay = null;
+      p.liveOverlay = null;
+    } else if (act.type === 'dbEntry') {
+      sp.activeDbEntry = act.value;
+      if (p.wikiNav && p.wikiNav.stack.length) {
+        const curHead = p.wikiNav.stack[p.wikiNav.index];
+        if (curHead !== act.value) {
+          p.wikiNav.stack = p.wikiNav.stack.slice(0, p.wikiNav.index + 1);
+          p.wikiNav.stack.push(act.value);
+          p.wikiNav.index = p.wikiNav.stack.length - 1;
+        }
+      }
+    } else if (act.type === 'dbFilter') {
+      sp.dbFilter = act.value;
+    } else if (act.type === 'dbClear') {
+      sp.dbQuery = '';
+      sp.dbFilter = 'all';
+      p.dbTradeable = false;
+    } else if (act.type === 'dbQuery') {
+      sp.dbQuery = act.value;
+      return; // handled incrementally inside input listener without losing cursor
+    } else if (act.type === 'marketQueryLive') {
+      p.marketQuery = act.value;
+      return; // handled incrementally inside input listener without losing cursor
+    } else if (act.type === 'eqSet') {
+      p.eqFilters = Object.assign({}, p.eqFilters, { [act.key]: act.value });
+      return;
+    } else if (act.type === 'protoPatch') {
+      Object.assign(p, act.patch);
+    } else if (act.type === 'pricePreset') {
+      p.pricePreset = act.value;
+      if (act.value === 'strict') {
+        p.stats = [
+          { id: 'life', label: '+# to maximum Life (94)', min: 85, step: 5, on: true },
+          { id: 'fire', label: '+#% to Fire Resistance (42%)', min: 38, step: 2, on: true },
+          { id: 'cold', label: '+#% to Cold Resistance (26%)', min: 22, step: 2, on: true },
+          { id: 'spirit', label: '+# to Spirit (34)', min: 30, step: 2, on: true },
+        ];
+      } else if (act.value === 'base') {
+        p.stats.forEach((s) => {
+          s.on = false;
+        });
+      } else {
+        p.stats = [
+          { id: 'life', label: '+# to maximum Life (94)', min: 80, step: 5, on: true },
+          { id: 'eleres', label: '+#% Total Elemental Resistance (Pseudo, 68%)', min: 55, step: 5, on: true },
+          { id: 'spirit', label: '+# to Spirit (34)', min: 28, step: 2, on: true },
+          { id: 'stun', label: '#% increased Stun Threshold against Heavy Stun (28%)', min: 22, step: 2, on: false },
+        ];
+      }
+    } else if (act.type === 'statToggle') {
+      const st = p.stats.find((s) => s.id === act.id);
+      if (st) st.on = !st.on;
+    } else if (act.type === 'statStep') {
+      const st = p.stats.find((s) => s.id === act.id);
+      if (st) st.min = Math.max(1, st.min + act.dir * st.step);
+    } else if (act.type === 'statSet') {
+      const st = p.stats.find((s) => s.id === act.id);
+      if (st) {
+        st.min = act.value;
+        st.on = true;
+      }
+    } else if (act.type === 'addDrop') {
+      const existing = p.runDrops.find((d) => d.name === act.name);
+      if (existing) {
+        existing.qty += 1;
+      } else {
+        p.runDrops.unshift({ kind: act.kind, tone: act.tone, name: act.name, qty: 1, each: act.each });
+      }
+    } else if (act.type === 'toggleRunPause') {
+      p.runPaused = !p.runPaused;
+    } else if (act.type === 'toggleSwitch') {
+      p[act.key] = !p[act.key];
+    }
+
+    rerenderSpecimenHosts(specimen.id);
+  }
+
+  function mountSpecimenWindow(host, specimen, themeKey, sizeKey) {
+    const sp = getSpecimenState(specimen);
+    host.innerHTML = '';
     const win = window.ExaltedRedesign.renderWindow({
-      section: specimen.interactive ? state.protoSection : specimen.section,
-      subtab: specimen.interactive ? state.protoSubtab : specimen.subtab,
+      section: sp.section,
+      subtab: sp.subtab,
       theme: themeKey,
       accent: specimen.forceAccent || state.redesignAccent,
       size: sizeKey,
       rail: specimen.forceRail !== undefined ? specimen.forceRail : state.redesignRail,
-      overlay: specimen.overlay || null,
-      interactive: Boolean(specimen.interactive),
-      activeDbEntry: specimen.interactive ? state.protoDbEntry : (specimen.dbEntry || 'coming_calamity'),
-      dbQuery: specimen.interactive ? state.protoDbQuery : (specimen.dbQuery || ''),
-      dbFilter: specimen.interactive ? state.protoDbFilter : 'all',
-      proto: specimen.interactive ? state.proto : null,
-      onAction: (act) => {
-        const ensureProto = () => {
-          if (!state.proto) {
-            state.proto = JSON.parse(JSON.stringify(window.ExaltedRedesign.DEFAULT_PROTO));
-          }
-          return state.proto;
-        };
-        if (act.type === 'toggleRail') {
-          state.redesignRail = !state.redesignRail;
-          updateToolbarButtons();
-          renderBoard();
-        } else if (act.type === 'nav') {
-          state.protoSection = act.section;
-          state.protoSubtab = act.subtab;
-          if (state.proto) state.proto.liveOverlay = null;
-          renderBoard();
-        } else if (act.type === 'theme') {
-          state.themeView = act.value;
-          syncDocumentState();
-          updateToolbarButtons();
-          renderBoard();
-        } else if (act.type === 'accent') {
-          state.redesignAccent = act.value;
-          updateToolbarButtons();
-          renderBoard();
-        } else if (act.type === 'dbEntry') {
-          state.protoDbEntry = act.value;
-          if (act.openSearch) {
-            state.protoSection = 'database';
-            state.protoSubtab = 'search';
-          }
-          renderBoard();
-        } else if (act.type === 'dbFilter') {
-          state.protoDbFilter = act.value;
-          renderBoard();
-        } else if (act.type === 'dbClear') {
-          state.protoDbQuery = '';
-          state.protoDbFilter = 'all';
-          renderBoard();
-        } else if (act.type === 'dbQuery') {
-          state.protoDbQuery = act.value;
-        } else if (act.type === 'protoPatch') {
-          const p = ensureProto();
-          Object.assign(p, act.patch);
-          renderBoard();
-        } else if (act.type === 'pricePreset') {
-          const p = ensureProto();
-          p.pricePreset = act.value;
-          if (act.value === 'strict') {
-            p.stats.forEach((s) => { s.on = true; });
-          } else if (act.value === 'base') {
-            p.stats.forEach((s) => { s.on = false; });
-          } else {
-            p.stats.forEach((s, i) => { s.on = i < 2; });
-          }
-          renderBoard();
-        } else if (act.type === 'statToggle') {
-          const p = ensureProto();
-          const st = p.stats.find((s) => s.id === act.id);
-          if (st) st.on = !st.on;
-          renderBoard();
-        } else if (act.type === 'statStep') {
-          const p = ensureProto();
-          const st = p.stats.find((s) => s.id === act.id);
-          if (st) st.min = Math.max(1, st.min + act.dir * st.step);
-          renderBoard();
-        } else if (act.type === 'statSet') {
-          const p = ensureProto();
-          const st = p.stats.find((s) => s.id === act.id);
-          if (st) {
-            st.min = act.value;
-            st.on = true;
-          }
-          renderBoard();
-        } else if (act.type === 'addDrop') {
-          const p = ensureProto();
-          const existing = p.runDrops.find((d) => d.name === act.name);
-          if (existing) {
-            existing.qty += 1;
-          } else {
-            p.runDrops.unshift({ kind: act.kind, tone: act.tone, name: act.name, qty: 1, each: act.each });
-          }
-          renderBoard();
-        } else if (act.type === 'toggleRunPause') {
-          const p = ensureProto();
-          p.runPaused = !p.runPaused;
-          renderBoard();
-        } else if (act.type === 'toggleSwitch') {
-          const p = ensureProto();
-          p[act.key] = !p[act.key];
-          renderBoard();
-        }
-      },
+      overlay: sp.overlay,
+      interactive: true,
+      activeDbEntry: sp.activeDbEntry,
+      dbQuery: sp.dbQuery,
+      dbFilter: sp.dbFilter,
+      proto: sp.proto,
+      onAction: (act) => handleSpecimenAction(specimen, act),
     });
+    host.appendChild(win);
+  }
 
-    wrap.appendChild(win);
+  function rerenderSpecimenHosts(specimenId) {
+    const hosts = state.specimenHosts.get(specimenId) || [];
+    for (const entry of hosts) {
+      mountSpecimenWindow(entry.host, entry.specimen, entry.themeKey, entry.sizeKey);
+    }
+  }
+
+  function buildRedesignFrameEl(specimen, themeKey, sizeKey) {
+    const wrap = document.createElement('div');
+    wrap.className = 'exw__annot-surface';
+
+    const host = document.createElement('div');
+    host.className = 'exw__win-host';
+    mountSpecimenWindow(host, specimen, themeKey, sizeKey);
+    wrap.appendChild(host);
+
+    if (!state.specimenHosts.has(specimen.id)) {
+      state.specimenHosts.set(specimen.id, []);
+    }
+    state.specimenHosts.get(specimen.id).push({ host, specimen, themeKey, sizeKey });
 
     annotations.attachSurface(wrap, {
       mode: 'redesign',
@@ -492,12 +616,13 @@
     const catalog = getActiveCatalog();
     const { columns, specimens, version } = catalog;
     annotations.clearSurfaces();
+    state.specimenHosts.clear();
 
     versionPill.textContent = `v${version}`;
     const visibleSpecimens = getVisibleSpecimens();
     const totalCount = specimens.length;
     const shownCount = visibleSpecimens.length;
-    const unit = state.mode === 'redesign' ? 'mock-up views' : 'windows & modals';
+    const unit = state.mode === 'redesign' ? 'interactive views' : 'windows & modals';
     countPill.textContent =
       shownCount === totalCount
         ? `${totalCount} ${unit} · ${columns.length} artboards`
@@ -595,6 +720,17 @@
           inspectBtn.textContent = 'Inspect';
           inspectBtn.addEventListener('click', () => openLightbox(spec.id, primaryTheme, state.sizeMode));
           right.appendChild(inspectBtn);
+        } else {
+          const resetBtn = document.createElement('button');
+          resetBtn.type = 'button';
+          resetBtn.className = 'exw__mini-btn';
+          resetBtn.textContent = 'Reset view';
+          resetBtn.title = 'Restore this specimen to its initial state';
+          resetBtn.addEventListener('click', () => {
+            state.specimenStates.set(spec.id, window.ExaltedRedesign.createSpecimenState(spec));
+            rerenderSpecimenHosts(spec.id);
+          });
+          right.appendChild(resetBtn);
         }
 
         const copyBtn = document.createElement('button');
@@ -711,7 +847,7 @@
     });
   }
 
-  /* ---------- Lightbox 1:1 Inspector (Current v0.0.14 PNGs) ---------- */
+  /* ---------- Lightbox 1:1 Inspector (Current Cairo PNGs) ---------- */
 
   function openLightbox(specimenId, themeKey, sizeKey) {
     state.lightbox.open = true;
@@ -773,32 +909,36 @@
 
   /* ---------- Canvas Pan & Zoom ---------- */
 
-  canvasViewport.addEventListener('wheel', (ev) => {
-    if (state.layout !== 'canvas') return;
-    if (ev.ctrlKey || ev.metaKey) {
-      ev.preventDefault();
-      const oldZ = state.zoom;
-      const factor = ev.deltaY < 0 ? 1.09 : 0.91;
-      const nextZ = clampZoom(oldZ * factor);
-      if (nextZ === oldZ) return;
-      const rect = canvasViewport.getBoundingClientRect();
-      const px = ev.clientX - rect.left;
-      const py = ev.clientY - rect.top;
-      const worldX = (canvasViewport.scrollLeft + px - CANVAS_PAD) / oldZ;
-      const worldY = (canvasViewport.scrollTop + py - CANVAS_PAD) / oldZ;
-      state.zoom = nextZ;
-      applyCanvasTransform();
-      requestAnimationFrame(() => {
-        canvasViewport.scrollLeft = Math.max(0, worldX * nextZ + CANVAS_PAD - px);
-        canvasViewport.scrollTop = Math.max(0, worldY * nextZ + CANVAS_PAD - py);
-      });
-      return;
-    }
-    if (ev.shiftKey && Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
-      ev.preventDefault();
-      canvasViewport.scrollLeft += ev.deltaY;
-    }
-  }, { passive: false });
+  canvasViewport.addEventListener(
+    'wheel',
+    (ev) => {
+      if (state.layout !== 'canvas') return;
+      if (ev.ctrlKey || ev.metaKey) {
+        ev.preventDefault();
+        const oldZ = state.zoom;
+        const factor = ev.deltaY < 0 ? 1.09 : 0.91;
+        const nextZ = clampZoom(oldZ * factor);
+        if (nextZ === oldZ) return;
+        const rect = canvasViewport.getBoundingClientRect();
+        const px = ev.clientX - rect.left;
+        const py = ev.clientY - rect.top;
+        const worldX = (canvasViewport.scrollLeft + px - CANVAS_PAD) / oldZ;
+        const worldY = (canvasViewport.scrollTop + py - CANVAS_PAD) / oldZ;
+        state.zoom = nextZ;
+        applyCanvasTransform();
+        requestAnimationFrame(() => {
+          canvasViewport.scrollLeft = Math.max(0, worldX * nextZ + CANVAS_PAD - px);
+          canvasViewport.scrollTop = Math.max(0, worldY * nextZ + CANVAS_PAD - py);
+        });
+        return;
+      }
+      if (ev.shiftKey && Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+        ev.preventDefault();
+        canvasViewport.scrollLeft += ev.deltaY;
+      }
+    },
+    { passive: false },
+  );
 
   canvasViewport.addEventListener('pointerdown', (ev) => {
     if (state.layout !== 'canvas') return;
@@ -851,10 +991,16 @@
       return;
     }
 
-    if (ev.key === 'Escape' && !typing && state.proto?.liveOverlay) {
-      state.proto.liveOverlay = null;
-      renderBoard();
-      return;
+    if (ev.key === 'Escape' && !typing) {
+      let closedAny = false;
+      state.specimenStates.forEach((sp, id) => {
+        if (sp.proto?.liveOverlay) {
+          sp.proto.liveOverlay = null;
+          rerenderSpecimenHosts(id);
+          closedAny = true;
+        }
+      });
+      if (closedAny) return;
     }
 
     if (ev.key === 'Escape' && !typing && annotations.ctrl.enabled) {
@@ -1076,7 +1222,7 @@
       const res = await fetch('/api/manifest', { cache: 'no-store' });
       if (res.ok) state.manifest = await res.json();
     } catch {
-      /* Redesign mock-up works even without current renders */
+      /* Interactive Workbench works standalone even without Cairo PNG renders */
     }
 
     renderBoard();

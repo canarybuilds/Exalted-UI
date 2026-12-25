@@ -26,6 +26,7 @@ pub use crate::wiki_links::{
     WikiTextSegment,
 };
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InfoDbFilter {
     All,
@@ -36,7 +37,9 @@ pub enum InfoDbFilter {
     Reward,
 }
 
+#[allow(dead_code)]
 impl InfoDbFilter {
+    #[allow(dead_code)]
     pub const ALL: &'static [InfoDbFilter] = &[
         InfoDbFilter::All,
         InfoDbFilter::Unique,

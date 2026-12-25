@@ -203,7 +203,7 @@ impl ThemePalette {
             // Semantic Status & PoE2 Domain Colors
             good: (0.306, 0.784, 0.565),        // #4ec890
             good_soft: (0.075, 0.157, 0.122),   // #13281f
-            good_line: (0.165, 0.455, 0.318),   // #2a7451
+            good_line: (0.165, 0.455, 81.0 / 255.0), // #2a7451
             warn: (0.886, 0.678, 0.259),        // #e2ad42
             warn_icon: (0.937, 0.839, 0.451),   // #efd673
             warn_soft: (0.153, 0.125, 0.067),   // #272011
@@ -278,6 +278,7 @@ impl ThemePalette {
         }
     }
 
+    #[allow(dead_code)]
     pub const fn for_dark(dark_mode: bool) -> Self {
         Self::for_theme(dark_mode, ThemeAccent::Blue)
     }

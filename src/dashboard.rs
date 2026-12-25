@@ -11026,7 +11026,7 @@ fn render_interactive_dashboard_into(
     if rail {
         let brand_hov = state
             .hover_pos
-            .is_some_and(|(mx, my)| mx >= 6.0 && mx <= side_w - 6.0 && my >= 6.0 && my <= 36.0);
+            .is_some_and(|(mx, my)| mx >= 6.0 && mx <= side_w - 6.0 && (6.0..=36.0).contains(&my));
         if brand_hov {
             rounded_rect(&cr, 8.0, 6.0, side_w - 16.0, 28.0, 6.0);
             cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.85);
@@ -13297,10 +13297,11 @@ fn render_tab_price_check(
                 let dot_col = if l.online { pal.good } else { pal.ink_3 };
                 draw_text_exact(cr, right_x + 123.0, row_y + 2.0, dot, "Cantarell Bold 8.4", dot_col, 12);
                 // Compact player name column cleanly truncated so prices, age metadata, and Hideout/Whisper button NEVER collide!
-                let whisper_str = (!l.instant_buyout)
-                    .then(|| l.whisper.as_deref())
-                    .flatten()
-                    .filter(|w| !w.is_empty());
+                let whisper_str = if l.instant_buyout {
+                    None
+                } else {
+                    l.whisper.as_deref().filter(|w| !w.is_empty())
+                };
                 let act_w = if l.instant_buyout || whisper_str.is_some() { 54.0 } else { 0.0 };
                 let act_gap = if act_w > 0.0 { 4.0 } else { 0.0 };
                 let act_x = right_x + right_w - row_right_pad - act_w;

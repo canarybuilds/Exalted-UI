@@ -1331,129 +1331,6 @@ pub fn compute_card_xy(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn places_card_beside_item_right_or_flips_left() {
-        let win = (2454, 257, 2380, 1400);
-        // Tooltip on the left/center -> card goes right beside it on the RIGHT.
-        let left_tip = Rect { x: 400, y: 300, w: 420, h: 500 };
-        let (x1, y1) = compute_card_xy("beside-item", win, 470, 320, Some(left_tip));
-        assert_eq!(x1, 2454 + 400 + 420 + 14);
-        assert_eq!(y1, 257 + 300);
-
-        // Tooltip near the right edge (inventory) -> card flips cleanly to the LEFT.
-        let right_tip = Rect { x: 1850, y: 1150, w: 420, h: 240 };
-        let (x2, y2) = compute_card_xy("beside-item", win, 470, 320, Some(right_tip));
-        assert_eq!(x2, 2454 + 1850 - 470 - 14);
-        // Vertically clamped inside bottom of PoE2 window!
-        assert_eq!(y2, 257 + 1400 - 18 - 320);
-    }
-
-    #[test]
-    fn renders_verdict_card_without_x11() {
-        let v = ItemVerdict {
-            item_category: "EQUIPMENT".to_string(),
-            verdict: "UPGRADE".to_string(),
-            score: 9,
-            slot: "Two-Handed Sword".to_string(),
-            headline: "Great Lv 23 Cyclone pivot Sword (+28% DPS)".to_string(),
-            reasons: vec![
-                "+14 STR (= +28 Max Life) plus +35 flat Life = +63 eff. Life".to_string(),
-                "+24% Fire Res = +48% total elemental res with Coal Stoker".to_string(),
-                "Strong local phys + attack speed ready for Cyclone".to_string(),
-            ],
-            tip: "Socket 2x Iron Rune before equipping at Lv 23.".to_string(),
-            comparison: Some(ItemComparison {
-                equipped_name: "Magic Corroded Longsword".to_string(),
-                equipped_stats: vec!["~42 Phys DPS".to_string(), "+8 Strength (+16 Life)".to_string()],
-                candidate_name: "Ember Edge Broadsword".to_string(),
-                candidate_stats: vec![
-                    "~68 Phys+Fire DPS".to_string(),
-                    "+14 STR (+28 Life) + 35 Life".to_string(),
-                ],
-                gaining: vec!["+62% Weapon DPS".to_string(), "+47 Effective Life".to_string()],
-                losing: vec!["Missing: Fire Resistance".to_string()],
-                diffs: vec![
-                    crate::llm::ComparisonStatDiff {
-                        stat: "Eff. Life (Life+2×STR)".to_string(),
-                        equipped: "+11".to_string(),
-                        candidate: "+18".to_string(),
-                        delta: "+7 Life".to_string(),
-                        direction: "better".to_string(),
-                    },
-                    crate::llm::ComparisonStatDiff {
-                        stat: "Lightning Resist".to_string(),
-                        equipped: "8%".to_string(),
-                        candidate: "0".to_string(),
-                        delta: "−8% (LOST)".to_string(),
-                        direction: "worse".to_string(),
-                    },
-                    crate::llm::ComparisonStatDiff {
-                        stat: "Charm Slots".to_string(),
-                        equipped: "1".to_string(),
-                        candidate: "1".to_string(),
-                        delta: "Same".to_string(),
-                        direction: "neutral".to_string(),
-                    },
-                    crate::llm::ComparisonStatDiff {
-                        stat: "Mana Flask Recov.".to_string(),
-                        equipped: "38%".to_string(),
-                        candidate: "39%".to_string(),
-                        delta: "+1%".to_string(),
-                        direction: "better".to_string(),
-                    },
-                ],
-            }),
-            latency_ms: 420,
-        };
-        let footer = "Lv 7 Warrior · G1_town · Smith of Kitava · Client.txt/ee2-clipboard · 980ms · [Change item / B hide]";
-        let surf_dark = render_verdict_card(470, 0.93, &v, footer, true).unwrap();
-        let surf_light = render_verdict_card(470, 0.93, &v, footer, false).unwrap();
-        assert_eq!(surf_dark.width(), 650);
-        assert_eq!(surf_light.width(), 650);
-        assert!(surf_dark.height() >= 240 && surf_dark.height() <= 920);
-        if let Ok(dir) = std::env::var("EXALTED_UI_PREVIEW_DIR") {
-            let _ = std::fs::create_dir_all(&dir);
-            let mut f1 = std::fs::File::create(format!("{dir}/dark_verdict_cmp.png")).unwrap();
-            surf_dark.write_to_png(&mut f1).unwrap();
-            let mut f2 = std::fs::File::create(format!("{dir}/light_verdict_cmp.png")).unwrap();
-            surf_light.write_to_png(&mut f2).unwrap();
-        }
-
-        let nfb = ItemVerdict {
-            item_category: "EQUIPMENT".to_string(),
-            verdict: "NOT_FOR_BUILD".to_string(),
-            score: 0,
-            slot: "Weapon".to_string(),
-            headline: "Not for your build — Shortbow (use 2H Sword)".to_string(),
-            reasons: vec![
-                "Weapon type is Bow, but your active build uses Two-Handed Swords".to_string(),
-                "No upgrade value — disenchant or salvage if socketed".to_string(),
-            ],
-            tip: "Disenchant or salvage for crafting materials".to_string(),
-            comparison: None,
-            latency_ms: 900,
-        };
-        let surf2 = render_verdict_card(
-            470,
-            0.93,
-            &nfb,
-            "Lv 6 Warrior · Smith of Kitava · 900ms",
-            false,
-        )
-        .unwrap();
-        assert_eq!(surf2.width(), 470);
-        assert!(surf2.height() >= 180 && surf2.height() <= 680);
-        if let Ok(dir) = std::env::var("EXALTED_UI_PREVIEW_DIR") {
-            let mut f3 = std::fs::File::create(format!("{dir}/light_verdict_nfb.png")).unwrap();
-            surf2.write_to_png(&mut f3).unwrap();
-        }
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn export_workbench_overlay_specimens(
     out_dir: &std::path::Path,
 ) -> Vec<serde_json::Value> {
@@ -1648,4 +1525,127 @@ pub(crate) fn export_workbench_overlay_specimens(
     ));
 
     specs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_card_beside_item_right_or_flips_left() {
+        let win = (2454, 257, 2380, 1400);
+        // Tooltip on the left/center -> card goes right beside it on the RIGHT.
+        let left_tip = Rect { x: 400, y: 300, w: 420, h: 500 };
+        let (x1, y1) = compute_card_xy("beside-item", win, 470, 320, Some(left_tip));
+        assert_eq!(x1, 2454 + 400 + 420 + 14);
+        assert_eq!(y1, 257 + 300);
+
+        // Tooltip near the right edge (inventory) -> card flips cleanly to the LEFT.
+        let right_tip = Rect { x: 1850, y: 1150, w: 420, h: 240 };
+        let (x2, y2) = compute_card_xy("beside-item", win, 470, 320, Some(right_tip));
+        assert_eq!(x2, 2454 + 1850 - 470 - 14);
+        // Vertically clamped inside bottom of PoE2 window!
+        assert_eq!(y2, 257 + 1400 - 18 - 320);
+    }
+
+    #[test]
+    fn renders_verdict_card_without_x11() {
+        let v = ItemVerdict {
+            item_category: "EQUIPMENT".to_string(),
+            verdict: "UPGRADE".to_string(),
+            score: 9,
+            slot: "Two-Handed Sword".to_string(),
+            headline: "Great Lv 23 Cyclone pivot Sword (+28% DPS)".to_string(),
+            reasons: vec![
+                "+14 STR (= +28 Max Life) plus +35 flat Life = +63 eff. Life".to_string(),
+                "+24% Fire Res = +48% total elemental res with Coal Stoker".to_string(),
+                "Strong local phys + attack speed ready for Cyclone".to_string(),
+            ],
+            tip: "Socket 2x Iron Rune before equipping at Lv 23.".to_string(),
+            comparison: Some(ItemComparison {
+                equipped_name: "Magic Corroded Longsword".to_string(),
+                equipped_stats: vec!["~42 Phys DPS".to_string(), "+8 Strength (+16 Life)".to_string()],
+                candidate_name: "Ember Edge Broadsword".to_string(),
+                candidate_stats: vec![
+                    "~68 Phys+Fire DPS".to_string(),
+                    "+14 STR (+28 Life) + 35 Life".to_string(),
+                ],
+                gaining: vec!["+62% Weapon DPS".to_string(), "+47 Effective Life".to_string()],
+                losing: vec!["Missing: Fire Resistance".to_string()],
+                diffs: vec![
+                    crate::llm::ComparisonStatDiff {
+                        stat: "Eff. Life (Life+2×STR)".to_string(),
+                        equipped: "+11".to_string(),
+                        candidate: "+18".to_string(),
+                        delta: "+7 Life".to_string(),
+                        direction: "better".to_string(),
+                    },
+                    crate::llm::ComparisonStatDiff {
+                        stat: "Lightning Resist".to_string(),
+                        equipped: "8%".to_string(),
+                        candidate: "0".to_string(),
+                        delta: "−8% (LOST)".to_string(),
+                        direction: "worse".to_string(),
+                    },
+                    crate::llm::ComparisonStatDiff {
+                        stat: "Charm Slots".to_string(),
+                        equipped: "1".to_string(),
+                        candidate: "1".to_string(),
+                        delta: "Same".to_string(),
+                        direction: "neutral".to_string(),
+                    },
+                    crate::llm::ComparisonStatDiff {
+                        stat: "Mana Flask Recov.".to_string(),
+                        equipped: "38%".to_string(),
+                        candidate: "39%".to_string(),
+                        delta: "+1%".to_string(),
+                        direction: "better".to_string(),
+                    },
+                ],
+            }),
+            latency_ms: 420,
+        };
+        let footer = "Lv 7 Warrior · G1_town · Smith of Kitava · Client.txt/ee2-clipboard · 980ms · [Change item / B hide]";
+        let surf_dark = render_verdict_card(470, 0.93, &v, footer, true).unwrap();
+        let surf_light = render_verdict_card(470, 0.93, &v, footer, false).unwrap();
+        assert_eq!(surf_dark.width(), 650);
+        assert_eq!(surf_light.width(), 650);
+        assert!(surf_dark.height() >= 240 && surf_dark.height() <= 920);
+        if let Ok(dir) = std::env::var("EXALTED_UI_PREVIEW_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let mut f1 = std::fs::File::create(format!("{dir}/dark_verdict_cmp.png")).unwrap();
+            surf_dark.write_to_png(&mut f1).unwrap();
+            let mut f2 = std::fs::File::create(format!("{dir}/light_verdict_cmp.png")).unwrap();
+            surf_light.write_to_png(&mut f2).unwrap();
+        }
+
+        let nfb = ItemVerdict {
+            item_category: "EQUIPMENT".to_string(),
+            verdict: "NOT_FOR_BUILD".to_string(),
+            score: 0,
+            slot: "Weapon".to_string(),
+            headline: "Not for your build — Shortbow (use 2H Sword)".to_string(),
+            reasons: vec![
+                "Weapon type is Bow, but your active build uses Two-Handed Swords".to_string(),
+                "No upgrade value — disenchant or salvage if socketed".to_string(),
+            ],
+            tip: "Disenchant or salvage for crafting materials".to_string(),
+            comparison: None,
+            latency_ms: 900,
+        };
+        let surf2 = render_verdict_card(
+            470,
+            0.93,
+            &nfb,
+            "Lv 6 Warrior · Smith of Kitava · 900ms",
+            false,
+        )
+        .unwrap();
+        assert_eq!(surf2.width(), 470);
+        assert!(surf2.height() >= 180 && surf2.height() <= 680);
+        if let Ok(dir) = std::env::var("EXALTED_UI_PREVIEW_DIR") {
+            let mut f3 = std::fs::File::create(format!("{dir}/light_verdict_nfb.png")).unwrap();
+            surf2.write_to_png(&mut f3).unwrap();
+        }
+    }
 }

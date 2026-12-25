@@ -588,6 +588,7 @@ impl ThemePalette {
     }
 
     /// Adapt any semantic/legacy RGB panel fill + border pair into the active theme.
+    #[allow(dead_code)]
     pub fn adapt_panel(&self, bg: Rgb, border: Rgb) -> (Rgb, Rgb) {
         let (r, g, b) = bg;
         let (br, bgc, bb) = border;
@@ -720,7 +721,7 @@ impl ThemePalette {
     }
 }
 
-/// Crisp PoE2 Trade outer window frame: pure-black canvas, sharp 3px corners, crisp 1px border.
+/// Aperture outer window frame: obsidian/alabaster canvas, smooth 10px corners, quiet hairline border.
 pub fn draw_window_frame(
     cr: &CairoCtx,
     width: i32,
@@ -732,15 +733,22 @@ pub fn draw_window_frame(
 ) -> Result<()> {
     let w = width as f64;
     let h = height as f64;
-    let radius = 3.5;
+    let radius = 10.0;
 
-    rounded_rect(cr, 1.0, 1.0, w - 2.0, h - 2.0, radius);
+    rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, radius);
     cr.set_source_rgba(pal.bg.0, pal.bg.1, pal.bg.2, alpha);
     cr.fill_preserve()?;
 
     let bd = accent_border.unwrap_or(pal.line_2);
-    cr.set_source_rgba(bd.0, bd.1, bd.2, if thick_border { 0.98 } else { 0.95 });
-    cr.set_line_width(if thick_border { 1.6 } else { 1.1 });
+    let bd_alpha = if accent_border.is_some() {
+        if thick_border { 0.96 } else { 0.86 }
+    } else if pal.is_dark() {
+        0.58
+    } else {
+        0.85
+    };
+    cr.set_source_rgba(bd.0, bd.1, bd.2, bd_alpha);
+    cr.set_line_width(if thick_border { 1.5 } else { 1.0 });
     cr.stroke()?;
     Ok(())
 }
@@ -807,8 +815,8 @@ pub fn draw_brand_mark(cr: &CairoCtx, x: f64, y: f64, size: f64, _pal: &ThemePal
     Ok(())
 }
 
-/// Authentic sharp PoE2 Trade item rarity header bar (flat tinted band + crisp 1px rarity border
-/// + left rarity accent stripe). Returns the high-contrast `title_ink` RGB.
+/// Clean Aperture rarity header banner (soft full-surface tint + subtle border, zero one-sided stripe).
+/// Returns the high-contrast `title_ink` RGB.
 pub fn draw_item_banner(
     cr: &CairoCtx,
     x: f64,
@@ -818,25 +826,21 @@ pub fn draw_item_banner(
     rarity: &str,
     pal: &ThemePalette,
 ) -> Result<Rgb> {
-    let (bg, border, bar, title_ink) = pal.rarity_palette(rarity);
-    rounded_rect(cr, x, y, w, h, 2.5);
-    cr.set_source_rgba(bg.0, bg.1, bg.2, 0.99);
+    let (bg, border, _bar, title_ink) = pal.rarity_palette(rarity);
+    rounded_rect(cr, x, y, w, h, 8.0);
+    cr.set_source_rgba(bg.0, bg.1, bg.2, 0.96);
     cr.fill_preserve()?;
-    cr.set_source_rgba(border.0, border.1, border.2, 0.96);
+    cr.set_source_rgba(border.0, border.1, border.2, 0.65);
     cr.set_line_width(1.0);
     cr.stroke()?;
-
-    // Clean sharp left rarity bar
-    cr.rectangle(x + 1.0, y + 1.0, 3.0, (h - 2.0).max(6.0));
-    cr.set_source_rgba(bar.0, bar.1, bar.2, 0.98);
-    cr.fill()?;
 
     Ok(title_ink)
 }
 
-/// Crisp 1px horizontal divider hairline.
+/// Quiet 1px horizontal divider hairline capped at 6%–8% foreground ink opacity (`AS-B04`).
 pub fn draw_divider(cr: &CairoCtx, x0: f64, x1: f64, y: f64, pal: &ThemePalette) -> Result<()> {
-    cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.95);
+    let a = if pal.is_dark() { 0.08 } else { 0.09 };
+    cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, a);
     cr.set_line_width(1.0);
     cr.move_to(x0, y);
     cr.line_to(x1, y);
@@ -844,7 +848,7 @@ pub fn draw_divider(cr: &CairoCtx, x0: f64, x1: f64, y: f64, pal: &ThemePalette)
     Ok(())
 }
 
-/// Official Path of Exile 2 Trade `.filter-group-header` bar across the top of a container panel.
+/// Quiet top header band inside a tonal surface panel.
 pub fn draw_section_header(
     cr: &CairoCtx,
     x: f64,
@@ -853,18 +857,21 @@ pub fn draw_section_header(
     h: f64,
     pal: &ThemePalette,
 ) -> Result<()> {
-    cr.rectangle(x + 1.0, y + 1.0, (w - 2.0).max(2.0), (h - 1.0).max(2.0));
-    cr.set_source_rgba(pal.surface_2.0, pal.surface_2.1, pal.surface_2.2, 0.99);
+    let r = 8.0;
+    let deg = std::f64::consts::PI / 180.0;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -90.0 * deg, 0.0);
+    cr.line_to(x + w, y + h);
+    cr.line_to(x, y + h);
+    cr.arc(x + r, y + r, r, 180.0 * deg, 270.0 * deg);
+    cr.close_path();
+    cr.set_source_rgba(pal.surface_2.0, pal.surface_2.1, pal.surface_2.2, 0.65);
     cr.fill()?;
-    cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.98);
-    cr.set_line_width(1.0);
-    cr.move_to(x + 1.0, y + h);
-    cr.line_to(x + w - 1.0, y + h);
-    cr.stroke()?;
+    draw_divider(cr, x + 1.0, x + w - 1.0, y + h, pal)?;
     Ok(())
 }
 
-/// Official Path of Exile 2 Trade `.filter-property` joined dark-slate label cell (flush left of an input well).
+/// Recessed label cell beside numeric inputs.
 pub fn draw_filter_label_cell(
     cr: &CairoCtx,
     x: f64,
@@ -873,16 +880,16 @@ pub fn draw_filter_label_cell(
     h: f64,
     pal: &ThemePalette,
 ) -> Result<()> {
-    rounded_rect(cr, x, y, w, h, 2.0);
-    cr.set_source_rgba(pal.surface_2.0, pal.surface_2.1, pal.surface_2.2, 0.98);
+    rounded_rect(cr, x, y, w, h, 5.0);
+    cr.set_source_rgba(pal.surface_2.0, pal.surface_2.1, pal.surface_2.2, 0.96);
     cr.fill_preserve()?;
-    cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.96);
+    cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.72);
     cr.set_line_width(1.0);
     cr.stroke()?;
     Ok(())
 }
 
-/// Flat sharp PoE2 Trade container box (2.5px corners, crisp 1px border).
+/// Aperture container surface respecting concentric radius (up to 12px) with quiet subtle border.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_card_surface(
     cr: &CairoCtx,
@@ -894,17 +901,18 @@ pub fn draw_card_surface(
     border: Rgb,
     radius: f64,
 ) -> Result<()> {
-    let sharp_r = radius.min(3.0);
-    rounded_rect(cr, x, y, w, h, sharp_r);
-    cr.set_source_rgba(fill.0, fill.1, fill.2, 0.99);
+    let r = radius.clamp(0.0, 12.0);
+    let r_eff = if r <= 3.0 { (r * 2.4).min(8.0) } else { r };
+    rounded_rect(cr, x, y, w, h, r_eff);
+    cr.set_source_rgba(fill.0, fill.1, fill.2, 0.98);
     cr.fill_preserve()?;
-    cr.set_source_rgba(border.0, border.1, border.2, 0.96);
+    cr.set_source_rgba(border.0, border.1, border.2, 0.55);
     cr.set_line_width(1.0);
     cr.stroke()?;
     Ok(())
 }
 
-/// Crisp dark PoE2 Trade tab / switcher track (`radius <= 3px`).
+/// Concentric Aperture segmented switcher track (`AS-R05`, uniform 3px inset).
 pub fn draw_segmented_track(
     cr: &CairoCtx,
     x: f64,
@@ -914,16 +922,14 @@ pub fn draw_segmented_track(
     radius: f64,
     pal: &ThemePalette,
 ) -> Result<()> {
-    rounded_rect(cr, x, y, w, h, radius.min(3.0));
-    cr.set_source_rgba(pal.seg_bg.0, pal.seg_bg.1, pal.seg_bg.2, 0.99);
-    cr.fill_preserve()?;
-    cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.96);
-    cr.set_line_width(1.0);
-    cr.stroke()?;
+    let r = radius.clamp(8.0, 10.0);
+    rounded_rect(cr, x, y, w, h, r);
+    cr.set_source_rgba(pal.seg_bg.0, pal.seg_bg.1, pal.seg_bg.2, 0.98);
+    cr.fill()?;
     Ok(())
 }
 
-/// Active tab inside the PoE2 Trade tab strip (clean raised box + crisp top gold/accent rule).
+/// Concentric active thumb inside an Aperture segmented track (zero legacy gold top bar).
 pub fn draw_segmented_active(
     cr: &CairoCtx,
     x: f64,
@@ -933,19 +939,17 @@ pub fn draw_segmented_active(
     radius: f64,
     pal: &ThemePalette,
 ) -> Result<()> {
-    rounded_rect(cr, x, y, w, h, radius.min(2.5));
+    let r = radius.clamp(5.0, 7.0);
+    rounded_rect(cr, x, y, w, h, r);
     cr.set_source_rgba(pal.seg_on.0, pal.seg_on.1, pal.seg_on.2, 1.0);
     cr.fill_preserve()?;
-    cr.set_source_rgba(pal.line_2.0, pal.line_2.1, pal.line_2.2, 0.96);
-    cr.set_line_width(1.0);
-    cr.stroke()?;
-
-    // Subtle PoE2 Trade top accent rule on active tab
-    let bar = if pal.is_dark() { pal.warn } else { pal.accent };
-    cr.set_source_rgba(bar.0, bar.1, bar.2, 0.95);
-    cr.set_line_width(1.8);
-    cr.move_to(x + 2.0, y + 1.0);
-    cr.line_to(x + w - 2.0, y + 1.0);
+    cr.set_source_rgba(
+        pal.ink.0,
+        pal.ink.1,
+        pal.ink.2,
+        if pal.is_dark() { 0.10 } else { 0.12 },
+    );
+    cr.set_line_width(0.9);
     cr.stroke()?;
     Ok(())
 }
@@ -959,6 +963,7 @@ pub fn draw_status_dot(
     color: Rgb,
     halo: Option<Rgb>,
 ) -> Result<()> {
+    cr.new_path();
     if let Some(h) = halo {
         cr.arc(cx, cy, radius + 2.2, 0.0, std::f64::consts::TAU);
         cr.set_source_rgba(h.0, h.1, h.2, 0.85);

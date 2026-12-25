@@ -1,5 +1,17 @@
 # What's New in Exalted-UI
 
+## [0.0.15] - 2026-12-25
+
+### New
+- **Complete Aperture Interface Redesign:** Exalted-UI now features a modern left sidebar navigation tree (Market, Database, Dungeons, Notebook, and Settings) with crisp icons that collapse cleanly into an icon-only rail when you want a smaller window, freeing up vertical space by removing the old top tab bars.
+- **Visual Dark & Light Themes + 7 Accent Colors:** Open Settings -> Customisations to switch between Dark and Light modes using visual preview cards and personalize the app with 7 accent colors (Blue, Champagne, Violet, Rose, Amber, Emerald, and Graphite).
+- **Complete PoE2 Database (Items, Gems, Quests, Bosses & Campaign Rewards):** Database now opens immediately ready to browse and search across Uniques, Gems & Skills, Quests, Bosses, and permanent Campaign Rewards with color-coded badges, a side detail panel, full quest walkthroughs, and one-click Shop Market -> buttons on tradeable items.
+- **Spacious 1-Column Price Check & Live Dungeon Monitor:** Price Check now merges cleanly under Market with an uncluttered full-width estimate card, 7-day price trend sparkline, inline Q20% and Rune Slot simulators, and readable full-word filters with zero cut-off labels. Live Dungeons features a clean focal timer, reversible Undo Discard banner, and streamlined 1-row loot logging.
+
+### Improved
+- **Clean Window Defaults & Unpinned Floating Top Bar:** Existing installations automatically upgrade to the spacious 960x620 layout with the expanded sidebar visible and the floating top bar hidden by default until you choose to pin or preview it in Settings -> Customisations.
+- **Streamlined Trade Actions:** Removed the unused Copy PM button from Market and Price Check in favor of direct Travel and Whisper actions.
+
 ## [0.0.14] - 2026-12-24
 
 ### New

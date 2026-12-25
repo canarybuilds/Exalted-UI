@@ -422,6 +422,9 @@ pub struct WidgetsConfig {
     /// When true, left navigation sidebar collapses into a slim icon-only rail
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// Tracks UI layout migrations (2 = v0.0.15 Aperture 960x620 sidebar redesign)
+    #[serde(default)]
+    pub ui_layout_version: u32,
     /// Automatically check and install verified updates on startup (toggleable in Settings -> About)
     pub auto_update_enabled: bool,
     /// When true, hiding Exalted-UI minimizes it into the system tray instead of keeping a taskbar entry
@@ -498,6 +501,7 @@ impl Default for WidgetsConfig {
             dark_mode: true,
             accent: crate::theme::ThemeAccent::Blue,
             sidebar_collapsed: false,
+            ui_layout_version: 2,
             auto_update_enabled: true,
             minimize_to_tray: false,
             show_in_taskbar_always: false,
@@ -601,8 +605,16 @@ pub fn load_widgets_config() -> WidgetsConfig {
         WidgetsConfig::default()
     };
     cfg.core_currency = "exalted".to_string();
-    cfg.window_width = cfg.window_width.clamp(680, 1280);
-    cfg.window_height = cfg.window_height.clamp(480, 940);
+    // Upgrade legacy pre-v0.0.15 saved window sizes (760x560) cleanly into the spacious Aperture shell.
+    if cfg.ui_layout_version < 2 {
+        cfg.window_width = cfg.window_width.max(960);
+        cfg.window_height = cfg.window_height.max(620);
+        cfg.sidebar_collapsed = false;
+        cfg.floating_tab_enabled = false;
+        cfg.ui_layout_version = 2;
+    }
+    cfg.window_width = cfg.window_width.clamp(680, 1440);
+    cfg.window_height = cfg.window_height.clamp(520, 980);
     cfg.hud_opacity = cfg.hud_opacity.clamp(0.20, 1.0);
     cfg.notepad_text = load_notes_from_drive(&cfg.notepad_text);
     let _ = save_widgets_config(&cfg);

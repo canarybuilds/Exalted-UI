@@ -4,6 +4,17 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.15] - 2026-12-25
+
+### Added
+- **Full Aperture UI Redesign (`src/theme.rs`, `src/dashboard.rs`, `src/widgets.rs`):**
+  - Rebuilt the entire desktop shell around a clean collapsible left sidebar tree (`188px` expanded with crisp vector sub-item icons, collapsing to a `52px` icon rail with direct sub-item icons and zero horizontal top sub-tab bars), a flush `38px` top bar displaying the active league and Divine ratio, and a quiet `28px` shortcut footer.
+  - Added 7 live Aperture accent colors (`Blue`, `Champagne`, `Violet`, `Rose`, `Amber`, `Emerald`, `Graphite`), visual Dark / Light preview tiles, pill toggle switches, and clean progressive disclosure for the Floating Top Bar (unpinned by default; expands Size, Presets, and 14 Widget toggles when pinned or previewed).
+  - Rebuilt Price Check (`Market → Price Check`) into a spacious 1-column Appraisal Bench with an open masthead, full-width elevated Estimate + 7-day sparkline + horizontal-only Trade2 listing sheet, and full-word Stat Filters with inline `Q20%` and `+ Add Slots` rune simulators (removing the legacy Copy PM action).
+  - Unified the PoE2 Database (`Database → Search`) around instant color-coded results across Uniques, Gems & Skills, Quests, Bosses, and Campaign Rewards (`src/wiki_db.rs`), pre-populated locally on startup with a side inspector showing walkthrough steps, permanent rewards, signature drops, and contextual `Shop Market →` / `Pin Quest HUD` / `Pin Rewards HUD` actions.
+  - Rebuilt Dungeons (`Dungeons → Live Run`) into a clean 1-column live monitor with focal monospace timer, reversible `Undo discard`, 3-metric KPI strip, 1-row quick-drop toolbar, and horizontal-only loot table.
+  - Added automatic `ui_layout_version` migration (`v2`) in `load_widgets_config()` so upgrading users smoothly transition from legacy `760×560` saved configs to the spacious `960×620` Aperture layout with expanded sidebar and unpinned top bar by default.
+
 ## [0.0.14] - 2026-12-24
 
 ### Added

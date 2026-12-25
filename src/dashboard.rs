@@ -51,7 +51,7 @@ use crate::map_check::{analyze_waystone, build_safe_waystone_regex, WaystoneRepo
 use crate::parser::{build_deterministic_comparison, ItemCategory, ParsedPoe2Item, StatId};
 use crate::runs::{
     format_duration_live, format_duration_mmss, format_ex_value, load_run_store,
-    lookup_preset_ex_value, parse_estimate_label_to_ex, ActiveDungeonRun, CompletedDungeonRun,
+    parse_estimate_label_to_ex, ActiveDungeonRun, CompletedDungeonRun,
     DropKind, DungeonCategory, DungeonRunTracker, RankingSort, RunStatus, QUICK_DROP_PRESETS,
 };
 use crate::theme::{
@@ -695,6 +695,7 @@ impl DashboardTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuideSubTab {
+    #[allow(dead_code)]
     CampaignRewards,
     MyNotes,
 }
@@ -1943,11 +1944,14 @@ fn notes_layout_rect_from_card(x: f64, y: f64, w: f64, h: f64) -> NotesLayoutRec
     }
 }
 
-fn notes_layout_rect_for_window(win_w: f64, win_h: f64) -> NotesLayoutRect {
-    let body_y = 90.0;
-    let body_h = win_h - body_y - 30.0;
-    let body_w = win_w - 28.0;
-    notes_layout_rect_from_card(14.0, body_y + 32.0, body_w, (body_h - 32.0).max(160.0))
+fn notes_layout_rect_for_window(win_w: f64, win_h: f64, sidebar_collapsed: bool) -> NotesLayoutRect {
+    let rail = sidebar_collapsed || (win_w as i32) < 820;
+    let side_w = if rail { 52.0 } else { 188.0 };
+    let body_x = side_w + 18.0;
+    let body_y = 38.0 + 12.0;
+    let body_h = win_h - body_y - 32.0;
+    let body_w = win_w - side_w - 36.0;
+    notes_layout_rect_from_card(body_x, body_y, body_w, body_h.max(160.0))
 }
 
 fn notes_font_desc_str(size: u8) -> &'static str {
@@ -2094,6 +2098,15 @@ impl DashboardState {
             market_query.divine_to_chaos = db.divine_to_chaos;
         }
         let note_editor = NoteEditorState::new_at_end(&widgets.notepad_text);
+        let initial_local_db = crate::wiki_db::search_local_catalog("", InfoDbFilter::All);
+        let initial_db_sel = if initial_local_db.is_empty() { None } else { Some(0) };
+        let initial_db_result = Some(WikiDbSearchResult {
+            query: String::new(),
+            filter: InfoDbFilter::All,
+            elapsed_ms: 0,
+            from_cache: true,
+            entries: initial_local_db,
+        });
         Self {
             interactive: false,
             tab: DashboardTab::PriceCheck,
@@ -2124,8 +2137,8 @@ impl DashboardState {
             info_subtab: InfoSubTab::Search,
             info_db_query: String::new(),
             info_db_filter: InfoDbFilter::All,
-            info_db_result: None,
-            info_db_selected_idx: None,
+            info_db_result: initial_db_result,
+            info_db_selected_idx: initial_db_sel,
             info_db_is_searching: false,
             info_db_request_id: 0,
             info_db_error: None,
@@ -5209,7 +5222,11 @@ impl DashboardRuntime {
             &self.state.widgets.notepad_text,
             self.state.note_editor.cursor,
         );
-        let rect = notes_layout_rect_for_window(self.width as f64, self.height as f64);
+        let rect = notes_layout_rect_for_window(
+            self.width as f64,
+            self.height as f64,
+            self.state.widgets.sidebar_collapsed,
+        );
         let approx_lh = match self.state.widgets.notepad_font_size {
             0 => 18.0,
             2 => 24.0,
@@ -5233,7 +5250,11 @@ impl DashboardRuntime {
         if text.is_empty() {
             return 0;
         }
-        let rect = notes_layout_rect_for_window(self.width as f64, self.height as f64);
+        let rect = notes_layout_rect_for_window(
+            self.width as f64,
+            self.height as f64,
+            self.state.widgets.sidebar_collapsed,
+        );
         let slice_start = notes_slice_start_byte(text, self.state.notes_scroll);
         let visible = &text[slice_start..];
         let Ok(surf) = ImageSurface::create(Format::ARgb32, 1, 1) else {
@@ -6066,7 +6087,7 @@ impl DashboardRuntime {
             && self.state.tab == DashboardTab::CampaignNotes
             && self.state.guide_subtab == GuideSubTab::MyNotes
             && {
-                let nr = notes_layout_rect_for_window(wf, hf);
+                let nr = notes_layout_rect_for_window(wf, hf, self.state.widgets.sidebar_collapsed);
                 mx >= nr.body_x
                     && mx <= nr.body_x + nr.body_w
                     && my >= nr.body_y
@@ -7123,8 +7144,15 @@ impl DashboardRuntime {
             UiAction::ClearInfoDbSearch => {
                 self.state.info_db_query.clear();
                 self.state.info_db_filter = InfoDbFilter::All;
-                self.state.info_db_result = None;
-                self.state.info_db_selected_idx = None;
+                let local_entries = crate::wiki_db::search_local_catalog("", InfoDbFilter::All);
+                self.state.info_db_selected_idx = if local_entries.is_empty() { None } else { Some(0) };
+                self.state.info_db_result = Some(WikiDbSearchResult {
+                    query: String::new(),
+                    filter: InfoDbFilter::All,
+                    elapsed_ms: 0,
+                    from_cache: true,
+                    entries: local_entries,
+                });
                 self.state.info_db_error = None;
                 self.state.info_db_scroll = 0;
                 self.state.info_subtab = InfoSubTab::Search;
@@ -7133,13 +7161,31 @@ impl DashboardRuntime {
             }
             UiAction::SetInfoDbFilter(f) => {
                 self.state.info_db_filter = f;
-                if self.state.info_subtab == InfoSubTab::Results
+                if matches!(self.state.info_subtab, InfoSubTab::Search | InfoSubTab::Results)
                     || matches!(
                         f,
                         InfoDbFilter::Quest | InfoDbFilter::BossOrMob | InfoDbFilter::Reward
                     )
                 {
-                    self.dispatch_info_db_search();
+                    if self.state.info_db_query.trim().is_empty()
+                        && matches!(
+                            f,
+                            InfoDbFilter::All | InfoDbFilter::Quest | InfoDbFilter::BossOrMob | InfoDbFilter::Reward
+                        )
+                    {
+                        let local_entries = crate::wiki_db::search_local_catalog("", f);
+                        self.state.info_db_selected_idx = if local_entries.is_empty() { None } else { Some(0) };
+                        self.state.info_db_result = Some(WikiDbSearchResult {
+                            query: String::new(),
+                            filter: f,
+                            elapsed_ms: 0,
+                            from_cache: true,
+                            entries: local_entries,
+                        });
+                        self.state.info_db_scroll = 0;
+                    } else {
+                        self.dispatch_info_db_search();
+                    }
                 }
             }
             UiAction::ExecuteInfoDbSearch => {
@@ -10852,7 +10898,7 @@ fn render_interactive_dashboard(
     state: &DashboardState,
     opacity: f64,
 ) -> Result<(ImageSurface, Vec<HitBox>)> {
-    let mut surface = ImageSurface::create(Format::ARgb32, 760, 560)?;
+    let mut surface = ImageSurface::create(Format::ARgb32, 960, 620)?;
     let hbs = render_interactive_dashboard_into(&mut surface, state, opacity)?;
     Ok((surface, hbs))
 }
@@ -10867,15 +10913,24 @@ enum SidebarIcon {
     ChevLeft,
     ChevRight,
     ChevDown,
+    Tag,
+    Search,
+    ListFilter,
+    History,
+    BarChart,
+    ScanSearch,
+    Timer,
+    Trophy,
 }
 
 fn draw_sidebar_icon(cr: &CairoCtx, icon: SidebarIcon, x: f64, y: f64, size: f64, col: Rgb) -> Result<()> {
     cr.save()?;
+    cr.new_path();
     cr.translate(x, y);
     let s = size / 24.0;
     cr.scale(s, s);
     cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-    cr.set_line_width(1.9);
+    cr.set_line_width(1.85);
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
     match icon {
@@ -10973,7 +11028,105 @@ fn draw_sidebar_icon(cr: &CairoCtx, icon: SidebarIcon, x: f64, y: f64, size: f64
             cr.line_to(18.0, 9.0);
             cr.stroke()?;
         }
+        SidebarIcon::Tag => {
+            cr.move_to(3.0, 3.0);
+            cr.line_to(11.5, 3.0);
+            cr.line_to(21.0, 12.5);
+            cr.line_to(12.5, 21.0);
+            cr.line_to(3.0, 11.5);
+            cr.close_path();
+            cr.stroke()?;
+            cr.arc(7.8, 7.8, 1.3, 0.0, std::f64::consts::TAU);
+            cr.fill()?;
+        }
+        SidebarIcon::Search => {
+            cr.arc(10.5, 10.5, 7.0, 0.0, std::f64::consts::TAU);
+            cr.stroke()?;
+            cr.move_to(15.8, 15.8);
+            cr.line_to(21.0, 21.0);
+            cr.stroke()?;
+        }
+        SidebarIcon::ListFilter => {
+            cr.move_to(3.5, 6.0);
+            cr.line_to(20.5, 6.0);
+            cr.move_to(6.5, 12.0);
+            cr.line_to(17.5, 12.0);
+            cr.move_to(9.5, 18.0);
+            cr.line_to(14.5, 18.0);
+            cr.stroke()?;
+        }
+        SidebarIcon::History => {
+            cr.arc(12.0, 12.0, 8.2, -std::f64::consts::FRAC_PI_2, std::f64::consts::PI * 0.95);
+            cr.stroke()?;
+            cr.move_to(3.5, 4.5);
+            cr.line_to(3.5, 9.5);
+            cr.line_to(8.5, 9.5);
+            cr.move_to(12.0, 7.5);
+            cr.line_to(12.0, 12.2);
+            cr.line_to(15.5, 14.5);
+            cr.stroke()?;
+        }
+        SidebarIcon::BarChart => {
+            cr.move_to(6.0, 20.0);
+            cr.line_to(6.0, 13.5);
+            cr.move_to(12.0, 20.0);
+            cr.line_to(12.0, 5.0);
+            cr.move_to(18.0, 20.0);
+            cr.line_to(18.0, 10.0);
+            cr.stroke()?;
+        }
+        SidebarIcon::ScanSearch => {
+            cr.move_to(3.5, 7.5);
+            cr.line_to(3.5, 4.5);
+            cr.line_to(7.5, 4.5);
+            cr.move_to(16.5, 4.5);
+            cr.line_to(20.5, 4.5);
+            cr.line_to(20.5, 7.5);
+            cr.move_to(20.5, 16.5);
+            cr.line_to(20.5, 19.5);
+            cr.line_to(16.5, 19.5);
+            cr.move_to(7.5, 19.5);
+            cr.line_to(3.5, 19.5);
+            cr.line_to(3.5, 16.5);
+            cr.stroke()?;
+            cr.arc(11.5, 11.5, 3.3, 0.0, std::f64::consts::TAU);
+            cr.stroke()?;
+            cr.move_to(14.0, 14.0);
+            cr.line_to(16.5, 16.5);
+            cr.stroke()?;
+        }
+        SidebarIcon::Timer => {
+            cr.move_to(9.5, 2.5);
+            cr.line_to(14.5, 2.5);
+            cr.stroke()?;
+            cr.arc(12.0, 13.5, 7.5, 0.0, std::f64::consts::TAU);
+            cr.stroke()?;
+            cr.move_to(12.0, 13.5);
+            cr.line_to(15.5, 10.0);
+            cr.stroke()?;
+        }
+        SidebarIcon::Trophy => {
+            cr.move_to(7.0, 3.5);
+            cr.line_to(17.0, 3.5);
+            cr.line_to(17.0, 10.0);
+            cr.arc(12.0, 10.0, 5.0, 0.0, std::f64::consts::PI);
+            cr.close_path();
+            cr.move_to(12.0, 15.0);
+            cr.line_to(12.0, 20.5);
+            cr.move_to(7.5, 20.5);
+            cr.line_to(16.5, 20.5);
+            cr.move_to(7.0, 5.5);
+            cr.line_to(4.0, 5.5);
+            cr.line_to(4.0, 8.5);
+            cr.line_to(7.0, 10.0);
+            cr.move_to(17.0, 5.5);
+            cr.line_to(20.0, 5.5);
+            cr.line_to(20.0, 8.5);
+            cr.line_to(17.0, 10.0);
+            cr.stroke()?;
+        }
     }
+    cr.new_path();
     cr.restore()?;
     Ok(())
 }
@@ -11002,10 +11155,10 @@ fn render_interactive_dashboard_into(
     // Flush single-canvas Aperture window frame
     draw_window_frame(&cr, width, height, alpha, &pal, None, false)?;
 
-    // Left Sidebar Tree (176px expanded, 50px icon-only rail when collapsed or compact width)
+    // Left Sidebar Tree (188px expanded at >= 820px, 52px icon-only rail with sub-icons when collapsed or narrow)
     let rail = state.widgets.sidebar_collapsed || width < 820;
-    let side_w = if rail { 50.0 } else { 176.0 };
-    let side_bg = if pal.is_dark() { pal.bg } else { pal.surface_subtle };
+    let side_w = if rail { 52.0 } else { 188.0 };
+    let side_bg = if pal.is_dark() { pal.bg } else { pal.surface };
     cr.save()?;
     rounded_rect(&cr, 0.5, 0.5, wf - 1.0, hf - 1.0, 10.0);
     cr.clip();
@@ -11014,26 +11167,31 @@ fn render_interactive_dashboard_into(
     cr.fill()?;
     cr.restore()?;
 
-    // Single hairline divider separating sidebar from content canvas
-    cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.92);
+    // Single quiet 6%–8% hairline separating sidebar from content canvas (AS-B04)
+    cr.set_source_rgba(
+        pal.ink.0,
+        pal.ink.1,
+        pal.ink.2,
+        if pal.is_dark() { 0.08 } else { 0.09 },
+    );
     cr.set_line_width(1.0);
     cr.move_to(side_w + 0.5, 1.0);
     cr.line_to(side_w + 0.5, hf - 1.0);
     cr.stroke()?;
 
     // ── Sidebar Brand Header & Collapse Toggle ──
-    let hdr_h = 40.0;
+    let hdr_h = 38.0;
     if rail {
         let brand_hov = state
             .hover_pos
             .is_some_and(|(mx, my)| mx >= 6.0 && mx <= side_w - 6.0 && (6.0..=36.0).contains(&my));
         if brand_hov {
             rounded_rect(&cr, 8.0, 6.0, side_w - 16.0, 28.0, 6.0);
-            cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.85);
+            cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.90);
             cr.fill()?;
-            draw_sidebar_icon(&cr, SidebarIcon::ChevRight, 17.5, 12.5, 15.0, pal.ink)?;
+            draw_sidebar_icon(&cr, SidebarIcon::ChevRight, 18.5, 12.5, 15.0, pal.ink)?;
         } else {
-            draw_brand_mark(&cr, 13.0, 8.0, 24.0, &pal)?;
+            draw_brand_mark(&cr, 14.0, 8.0, 24.0, &pal)?;
         }
         hitboxes.push(HitBox {
             x: 6.0,
@@ -11043,15 +11201,15 @@ fn render_interactive_dashboard_into(
             action: UiAction::ToggleSidebarCollapsed,
         });
     } else {
-        draw_brand_mark(&cr, 12.0, 9.0, 22.0, &pal)?;
-        draw_text_exact(&cr, 40.0, 12.0, "Exalted-UI", "Cantarell Bold 10.6", pal.ink, 104);
-        let col_x = side_w - 28.0;
-        let col_y = 9.0;
+        draw_brand_mark(&cr, 14.0, 8.0, 22.0, &pal)?;
+        draw_text_exact(&cr, 42.0, 11.0, "Exalted-UI", "Cantarell Bold 10.6", pal.ink, 110);
+        let col_x = side_w - 30.0;
+        let col_y = 8.0;
         let col_hov = state
             .hover_pos
             .is_some_and(|(mx, my)| mx >= col_x && mx <= col_x + 22.0 && my >= col_y && my <= col_y + 22.0);
         if col_hov {
-            rounded_rect(&cr, col_x, col_y, 22.0, 22.0, 5.0);
+            rounded_rect(&cr, col_x, col_y, 22.0, 22.0, 6.0);
             cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.90);
             cr.fill()?;
         }
@@ -11072,7 +11230,7 @@ fn render_interactive_dashboard_into(
         });
     }
 
-    // ── Sidebar Navigation Groups & Expandable Tree Leaves ──
+    // ── Sidebar Navigation Groups & Expandable Tree Leaves (BOTH Expanded & Collapsed Icon Rail!) ──
     let mut rail_hover_tip: Option<&'static str> = None;
     let is_market = matches!(state.tab, DashboardTab::PriceCheck | DashboardTab::ItemSearch);
     let is_db = state.tab == DashboardTab::ItemInfo;
@@ -11080,33 +11238,31 @@ fn render_interactive_dashboard_into(
     let is_notes = state.tab == DashboardTab::CampaignNotes;
     let is_settings = state.tab == DashboardTab::Settings;
 
-    let mut draw_nav_row = |hitboxes: &mut Vec<HitBox>,
-                            ny: f64,
-                            icon: SidebarIcon,
-                            label: &'static str,
-                            tip: &'static str,
-                            active: bool,
-                            has_tree: bool,
-                            action: UiAction|
+    let draw_nav_row = |hitboxes: &mut Vec<HitBox>,
+                        rail_hover_tip: &mut Option<&'static str>,
+                        ny: f64,
+                        icon: SidebarIcon,
+                        label: &'static str,
+                        tip: &'static str,
+                        active: bool,
+                        has_tree: bool,
+                        action: UiAction|
      -> Result<()> {
-        let rx = if rail { 7.0 } else { 8.0 };
+        let rx = if rail { 7.0 } else { 10.0 };
         let rw = side_w - rx * 2.0;
-        let rh = 30.0;
+        let rh = 34.0;
         let is_hov = state
             .hover_pos
             .is_some_and(|(mx, my)| mx >= rx && mx <= rx + rw && my >= ny && my <= ny + rh);
         if is_hov && rail {
-            rail_hover_tip = Some(tip);
+            *rail_hover_tip = Some(tip);
         }
         if active {
-            rounded_rect(&cr, rx, ny, rw, rh, 6.0);
-            cr.set_source_rgba(pal.accent_soft.0, pal.accent_soft.1, pal.accent_soft.2, 0.96);
-            cr.fill()?;
-            cr.rectangle(rx, ny + 6.0, 2.8, rh - 12.0);
-            cr.set_source_rgba(pal.accent_strong.0, pal.accent_strong.1, pal.accent_strong.2, 1.0);
+            rounded_rect(&cr, rx, ny, rw, rh, 7.0);
+            cr.set_source_rgba(pal.accent_soft.0, pal.accent_soft.1, pal.accent_soft.2, 0.98);
             cr.fill()?;
         } else if is_hov {
-            rounded_rect(&cr, rx, ny, rw, rh, 6.0);
+            rounded_rect(&cr, rx, ny, rw, rh, 7.0);
             cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.85);
             cr.fill()?;
         }
@@ -11118,26 +11274,32 @@ fn render_interactive_dashboard_into(
             pal.ink_2
         };
         if rail {
-            draw_sidebar_icon(&cr, icon, rx + (rw - 16.0) / 2.0, ny + 7.0, 16.0, ico_col)?;
+            draw_sidebar_icon(&cr, icon, rx + (rw - 16.0) / 2.0, ny + 9.0, 16.0, ico_col)?;
         } else {
-            draw_sidebar_icon(&cr, icon, rx + 9.0, ny + 7.5, 15.0, ico_col)?;
+            draw_sidebar_icon(&cr, icon, rx + 10.0, ny + 9.0, 16.0, ico_col)?;
             draw_text_single_line(
                 &cr,
-                rx + 31.0,
-                ny + 7.0,
-                rw - 50.0,
+                rx + 34.0,
+                ny + 8.5,
+                rw - 54.0,
                 label,
-                if active { "Cantarell Bold 8.8" } else { "Cantarell 8.7" },
-                if active || is_hov { pal.ink } else { pal.ink_2 },
+                if active { "Cantarell Bold 9.0" } else { "Cantarell 8.9" },
+                if active {
+                    pal.accent_strong
+                } else if is_hov {
+                    pal.ink
+                } else {
+                    pal.ink_2
+                },
             );
             if has_tree {
                 draw_sidebar_icon(
                     &cr,
                     if active { SidebarIcon::ChevDown } else { SidebarIcon::ChevRight },
-                    rx + rw - 17.0,
-                    ny + 9.0,
+                    rx + rw - 19.0,
+                    ny + 11.0,
                     12.0,
-                    pal.ink_3,
+                    if active { pal.accent_strong } else { pal.ink_3 },
                 )?;
             }
         }
@@ -11151,38 +11313,61 @@ fn render_interactive_dashboard_into(
         Ok(())
     };
 
-    let draw_tree_leaf = |hitboxes: &mut Vec<HitBox>, ly: f64, label: &str, active: bool, action: UiAction| -> Result<()> {
-        let rx = 22.0;
-        let rw = side_w - 30.0;
-        let rh = 24.0;
+    let draw_tree_leaf = |hitboxes: &mut Vec<HitBox>,
+                          rail_hover_tip: &mut Option<&'static str>,
+                          ly: f64,
+                          icon: SidebarIcon,
+                          label: &str,
+                          tip: &'static str,
+                          active: bool,
+                          action: UiAction|
+     -> Result<()> {
+        let rx = if rail { 11.0 } else { 24.0 };
+        let rw = if rail { side_w - 22.0 } else { side_w - 34.0 };
+        let rh = if rail { 26.0 } else { 28.0 };
         let is_hov = state
             .hover_pos
             .is_some_and(|(mx, my)| mx >= rx && mx <= rx + rw && my >= ly && my <= ly + rh);
+        if is_hov && rail {
+            *rail_hover_tip = Some(tip);
+        }
         if active {
-            rounded_rect(&cr, rx, ly, rw, rh, 5.0);
-            cr.set_source_rgba(pal.surface_2.0, pal.surface_2.1, pal.surface_2.2, 0.96);
+            rounded_rect(&cr, rx, ly, rw, rh, 6.0);
+            cr.set_source_rgba(pal.surface_2.0, pal.surface_2.1, pal.surface_2.2, 0.98);
             cr.fill()?;
         } else if is_hov {
-            rounded_rect(&cr, rx, ly, rw, rh, 5.0);
+            rounded_rect(&cr, rx, ly, rw, rh, 6.0);
             cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.72);
             cr.fill()?;
         }
-        let col = if active {
+        let ico_col = if active {
             pal.accent_strong
+        } else if is_hov {
+            pal.ink
+        } else {
+            pal.ink_3
+        };
+        let txt_col = if active {
+            pal.ink
         } else if is_hov {
             pal.ink
         } else {
             pal.ink_2
         };
-        draw_text_single_line(
-            &cr,
-            rx + 9.0,
-            ly + 4.5,
-            rw - 14.0,
-            label,
-            if active { "Cantarell Bold 8.3" } else { "Cantarell 8.2" },
-            col,
-        );
+        if rail {
+            draw_sidebar_icon(&cr, icon, rx + (rw - 13.0) / 2.0, ly + 6.5, 13.0, ico_col)?;
+        } else {
+            draw_sidebar_icon(&cr, icon, rx + 8.0, ly + 7.5, 13.0, ico_col)?;
+            draw_text_single_line(
+                &cr,
+                rx + 27.0,
+                ly + 6.0,
+                rw - 33.0,
+                label,
+                if active { "Cantarell Bold 8.5" } else { "Cantarell 8.4" },
+                txt_col,
+            );
+        }
         hitboxes.push(HitBox {
             x: rx,
             y: ly,
@@ -11193,10 +11378,13 @@ fn render_interactive_dashboard_into(
         Ok(())
     };
 
-    let mut ny = hdr_h + 8.0;
-    // 1) Market (Price Check merged as sub-item!)
+    let mut ny = hdr_h + 10.0;
+    let leaf_step = if rail { 28.0 } else { 30.0 };
+
+    // 1) Market (Price Check merged cleanly as first sub-item!)
     draw_nav_row(
         &mut hitboxes,
+        &mut rail_hover_tip,
         ny,
         SidebarIcon::Scale,
         "Market",
@@ -11205,21 +11393,25 @@ fn render_interactive_dashboard_into(
         true,
         UiAction::SelectTab(DashboardTab::PriceCheck),
     )?;
-    ny += 33.0;
-    if is_market && !rail {
+    ny += 38.0;
+    if is_market {
         let branch_top = ny;
         let res_leaf = match &state.market_result {
             Some(r) => format!("Results ({})", r.listings.len()),
             None => "Results".to_string(),
         };
-        let market_leaves: [(&str, bool, UiAction); 5] = [
+        let market_leaves: [(SidebarIcon, &str, &'static str, bool, UiAction); 5] = [
             (
+                SidebarIcon::Tag,
                 "Price Check",
+                "Market › Price Check (Ctrl+D)",
                 state.tab == DashboardTab::PriceCheck,
                 UiAction::SelectTab(DashboardTab::PriceCheck),
             ),
             (
+                SidebarIcon::Search,
                 "Search",
+                "Market › Search (Ctrl+S)",
                 state.tab == DashboardTab::ItemSearch && state.search_subtab == SearchSubTab::Filters,
                 if state.tab == DashboardTab::ItemSearch {
                     UiAction::SetSearchSubTab(SearchSubTab::Filters)
@@ -11228,7 +11420,9 @@ fn render_interactive_dashboard_into(
                 },
             ),
             (
+                SidebarIcon::ListFilter,
                 &res_leaf,
+                "Market › Results",
                 state.tab == DashboardTab::ItemSearch && state.search_subtab == SearchSubTab::Results,
                 if state.tab == DashboardTab::ItemSearch {
                     UiAction::SetSearchSubTab(SearchSubTab::Results)
@@ -11237,7 +11431,9 @@ fn render_interactive_dashboard_into(
                 },
             ),
             (
+                SidebarIcon::History,
                 "History",
+                "Market › History & Saved Searches",
                 state.tab == DashboardTab::ItemSearch && state.search_subtab == SearchSubTab::History,
                 if state.tab == DashboardTab::ItemSearch {
                     UiAction::SetSearchSubTab(SearchSubTab::History)
@@ -11246,7 +11442,9 @@ fn render_interactive_dashboard_into(
                 },
             ),
             (
+                SidebarIcon::BarChart,
                 "Catalog",
+                "Market › League Economy Catalog",
                 state.tab == DashboardTab::ItemSearch && state.search_subtab == SearchSubTab::Catalog,
                 if state.tab == DashboardTab::ItemSearch {
                     UiAction::SetSearchSubTab(SearchSubTab::Catalog)
@@ -11255,21 +11453,24 @@ fn render_interactive_dashboard_into(
                 },
             ),
         ];
-        for (lbl, on, act) in market_leaves {
-            draw_tree_leaf(&mut hitboxes, ny, lbl, on, act)?;
-            ny += 25.5;
+        for (ico, lbl, tip, on, act) in market_leaves {
+            draw_tree_leaf(&mut hitboxes, &mut rail_hover_tip, ny, ico, lbl, tip, on, act)?;
+            ny += leaf_step;
         }
-        cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.85);
-        cr.set_line_width(1.0);
-        cr.move_to(16.5, branch_top);
-        cr.line_to(16.5, ny - 4.0);
-        cr.stroke()?;
-        ny += 4.0;
+        if !rail {
+            cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, if pal.is_dark() { 0.09 } else { 0.11 });
+            cr.set_line_width(1.0);
+            cr.move_to(17.5, branch_top + 2.0);
+            cr.line_to(17.5, ny - 6.0);
+            cr.stroke()?;
+        }
+        ny += 6.0;
     }
 
-    // 2) Database (Uniques, Gems, Skills, Quests, Bosses, Rewards + Waystone Inspect + History)
+    // 2) Database (Search [Unified Automatic Catalog + Inspector], Inspect, History)
     draw_nav_row(
         &mut hitboxes,
+        &mut rail_hover_tip,
         ny,
         SidebarIcon::Database,
         "Database",
@@ -11278,56 +11479,57 @@ fn render_interactive_dashboard_into(
         true,
         UiAction::SelectTab(DashboardTab::ItemInfo),
     )?;
-    ny += 33.0;
-    if is_db && !rail {
+    ny += 38.0;
+    if is_db {
         let branch_top = ny;
-        let res_leaf = match &state.info_db_result {
-            Some(r) => format!("Results ({})", r.entries.len()),
-            None => "Results".to_string(),
-        };
         let hist_total = state.widgets.info_db_history.len() + state.widgets.info_history.len();
         let hist_leaf = if hist_total > 0 {
             format!("History ({hist_total})")
         } else {
             "History".to_string()
         };
-        let db_leaves: [(&str, bool, UiAction); 4] = [
+        let search_active = matches!(state.info_subtab, InfoSubTab::Search | InfoSubTab::Results);
+        let db_leaves: [(SidebarIcon, &str, &'static str, bool, UiAction); 3] = [
             (
+                SidebarIcon::Search,
                 "Search",
-                state.info_subtab == InfoSubTab::Search,
+                "Database › Search Items, Gems, Quests, Bosses & Rewards",
+                search_active,
                 UiAction::SetInfoSubTab(InfoSubTab::Search),
             ),
             (
-                &res_leaf,
-                state.info_subtab == InfoSubTab::Results,
-                UiAction::SetInfoSubTab(InfoSubTab::Results),
-            ),
-            (
+                SidebarIcon::ScanSearch,
                 "Inspect",
+                "Database › Waystone & Hovered Item Inspector (Ctrl+W)",
                 state.info_subtab == InfoSubTab::Inspect,
                 UiAction::SetInfoSubTab(InfoSubTab::Inspect),
             ),
             (
+                SidebarIcon::History,
                 &hist_leaf,
+                "Database › Lookup History",
                 state.info_subtab == InfoSubTab::History,
                 UiAction::SetInfoSubTab(InfoSubTab::History),
             ),
         ];
-        for (lbl, on, act) in db_leaves {
-            draw_tree_leaf(&mut hitboxes, ny, lbl, on, act)?;
-            ny += 25.5;
+        for (ico, lbl, tip, on, act) in db_leaves {
+            draw_tree_leaf(&mut hitboxes, &mut rail_hover_tip, ny, ico, lbl, tip, on, act)?;
+            ny += leaf_step;
         }
-        cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.85);
-        cr.set_line_width(1.0);
-        cr.move_to(16.5, branch_top);
-        cr.line_to(16.5, ny - 4.0);
-        cr.stroke()?;
-        ny += 4.0;
+        if !rail {
+            cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, if pal.is_dark() { 0.09 } else { 0.11 });
+            cr.set_line_width(1.0);
+            cr.move_to(17.5, branch_top + 2.0);
+            cr.line_to(17.5, ny - 6.0);
+            cr.stroke()?;
+        }
+        ny += 6.0;
     }
 
     // 3) Dungeons
     draw_nav_row(
         &mut hitboxes,
+        &mut rail_hover_tip,
         ny,
         SidebarIcon::Swords,
         "Dungeons",
@@ -11336,46 +11538,55 @@ fn render_interactive_dashboard_into(
         true,
         UiAction::SelectTab(DashboardTab::XpAndTimer),
     )?;
-    ny += 33.0;
-    if is_runs && !rail {
+    ny += 38.0;
+    if is_runs {
         let branch_top = ny;
         let hist_leaf = if state.runs.store.completed.is_empty() {
             "History".to_string()
         } else {
             format!("History ({})", state.runs.store.completed.len())
         };
-        let run_leaves: [(&str, bool, UiAction); 3] = [
+        let run_leaves: [(SidebarIcon, &str, &'static str, bool, UiAction); 3] = [
             (
+                SidebarIcon::Timer,
                 "Live Run",
+                "Dungeons › Live Run Monitor (F7 / F8)",
                 state.runs_subtab == RunsSubTab::Live,
                 UiAction::SetRunsSubTab(RunsSubTab::Live),
             ),
             (
+                SidebarIcon::Trophy,
                 "Rankings",
+                "Dungeons › Farming Rankings",
                 state.runs_subtab == RunsSubTab::Rankings,
                 UiAction::SetRunsSubTab(RunsSubTab::Rankings),
             ),
             (
+                SidebarIcon::History,
                 &hist_leaf,
+                "Dungeons › Completed Runs History",
                 state.runs_subtab == RunsSubTab::History,
                 UiAction::SetRunsSubTab(RunsSubTab::History),
             ),
         ];
-        for (lbl, on, act) in run_leaves {
-            draw_tree_leaf(&mut hitboxes, ny, lbl, on, act)?;
-            ny += 25.5;
+        for (ico, lbl, tip, on, act) in run_leaves {
+            draw_tree_leaf(&mut hitboxes, &mut rail_hover_tip, ny, ico, lbl, tip, on, act)?;
+            ny += leaf_step;
         }
-        cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.85);
-        cr.set_line_width(1.0);
-        cr.move_to(16.5, branch_top);
-        cr.line_to(16.5, ny - 4.0);
-        cr.stroke()?;
-        ny += 4.0;
+        if !rail {
+            cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, if pal.is_dark() { 0.09 } else { 0.11 });
+            cr.set_line_width(1.0);
+            cr.move_to(17.5, branch_top + 2.0);
+            cr.line_to(17.5, ny - 6.0);
+            cr.stroke()?;
+        }
+        ny += 6.0;
     }
 
     // 4) Notebook (single leaf -> My Notes directly!)
     draw_nav_row(
         &mut hitboxes,
+        &mut rail_hover_tip,
         ny,
         SidebarIcon::Notebook,
         "Notebook",
@@ -11386,10 +11597,11 @@ fn render_interactive_dashboard_into(
     )?;
 
     // 5) Bottom-Anchored Settings (no tree — uses clean General | Customisations tabs!)
-    let set_y = hf - 42.0;
-    draw_divider(&cr, 8.0, side_w - 8.0, set_y - 7.0, &pal)?;
+    let set_y = hf - 44.0;
+    draw_divider(&cr, 10.0, side_w - 10.0, set_y - 8.0, &pal)?;
     draw_nav_row(
         &mut hitboxes,
+        &mut rail_hover_tip,
         set_y,
         SidebarIcon::Settings,
         "Settings",
@@ -11399,50 +11611,39 @@ fn render_interactive_dashboard_into(
         UiAction::SelectTab(DashboardTab::Settings),
     )?;
 
-    // ── Right Content Pane Top Header (Clean View Title + Window Controls, ZERO top tab bar!) ──
-    let view_title = match state.tab {
-        DashboardTab::PriceCheck => "Price Check",
-        DashboardTab::ItemSearch => match state.search_subtab {
-            SearchSubTab::Filters => "Market Search",
-            SearchSubTab::Results => "Market Results",
-            SearchSubTab::History => "Market History",
-            SearchSubTab::Catalog => "League Economy Catalog",
-        },
-        DashboardTab::ItemInfo => match state.info_subtab {
-            InfoSubTab::Search => "Database",
-            InfoSubTab::Results => "Database Results",
-            InfoSubTab::Inspect => "Waystone & Item Inspector",
-            InfoSubTab::History => "Database History",
-        },
-        DashboardTab::XpAndTimer => match state.runs_subtab {
-            RunsSubTab::Live => "Dungeons — Live Run",
-            RunsSubTab::Rankings => "Dungeons — Rankings",
-            RunsSubTab::History => "Dungeons — History",
-        },
-        DashboardTab::CampaignNotes => match state.guide_subtab {
-            GuideSubTab::MyNotes => "Notebook",
-            GuideSubTab::CampaignRewards => "Campaign Rewards",
-        },
-        DashboardTab::Settings => "Settings",
-        DashboardTab::StashHelper => "Stash Helper",
+    // ── Flush Right-Pane Top Bar (Quiet Live League Status + Borderless Window Controls) ──
+    let div_ratio_txt = state.economy.as_ref().map(|eco| {
+        if eco.divine_to_chaos > 0.5 {
+            format!(
+                "1 Div = {:.0} ex / {:.0} c",
+                eco.divine_to_exalted, eco.divine_to_chaos
+            )
+        } else {
+            format!("1 Div = {:.0} ex", eco.divine_to_exalted)
+        }
+    });
+    let top_status = match div_ratio_txt {
+        Some(ratio) => format!("{}  ·  {ratio}", state.widgets.trade_league),
+        None => state.widgets.trade_league.clone(),
     };
-    draw_text_exact(
+    draw_status_dot(&cr, side_w + 22.0, hdr_h / 2.0, 3.2, pal.good, None)?;
+    draw_text_single_line(
         &cr,
-        side_w + 16.0,
-        12.0,
-        view_title,
-        "Cantarell Bold 10.6",
-        pal.ink,
-        (wf - side_w - 160.0).max(120.0) as i32,
+        side_w + 32.0,
+        11.5,
+        (wf - side_w - 172.0).max(120.0),
+        &top_status,
+        "JetBrains Mono 8.1",
+        pal.ink_2,
     );
 
     let staged_update_ver = match &state.update_status {
         UpdateCheckStatus::ReadyToRestart(s) => Some(s.tag_name.as_str()),
         _ => None,
     };
-    let win_btn_w = 26.0;
-    let win_btn_gap = 4.0;
-    let close_x = wf - win_btn_w - 12.0;
+    let win_btn_w = 28.0;
+    let win_btn_gap = 2.0;
+    let close_x = wf - win_btn_w - 10.0;
     let max_x = close_x - win_btn_w - win_btn_gap;
     let min_x = max_x - win_btn_w - win_btn_gap;
     let refresh_w = 26.0;
@@ -11455,55 +11656,58 @@ fn render_interactive_dashboard_into(
             &mut hitboxes,
             state.hover_pos,
             refresh_x,
-            7.0,
+            6.5,
             refresh_w,
             25.0,
             &pal,
         )?;
     }
 
-    draw_toned_button(
-        &cr,
+    // Quiet borderless Aperture window control buttons (hover fill only; red hover on Close)
+    let draw_win_ctrl = |hitboxes: &mut Vec<HitBox>, bx: f64, sym: &str, is_close: bool, action: UiAction| -> Result<()> {
+        let by = 6.0;
+        let bh = 26.0;
+        let hov = state
+            .hover_pos
+            .is_some_and(|(mx, my)| mx >= bx && mx <= bx + win_btn_w && my >= by && my <= by + bh);
+        if hov {
+            rounded_rect(&cr, bx, by, win_btn_w, bh, 6.0);
+            let hbg = if is_close { pal.bad_soft } else { pal.hover };
+            cr.set_source_rgba(hbg.0, hbg.1, hbg.2, 0.96);
+            cr.fill()?;
+        }
+        let lay = pangocairo::functions::create_layout(&cr);
+        lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 9.2")));
+        lay.set_text(sym);
+        let (tw, th) = lay.pixel_size();
+        let col = if hov && is_close {
+            pal.bad
+        } else if hov {
+            pal.ink
+        } else {
+            pal.ink_3
+        };
+        cr.move_to(bx + (win_btn_w - tw as f64) / 2.0, by + (bh - th as f64) / 2.0);
+        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
+        pangocairo::functions::show_layout(&cr, &lay);
+        hitboxes.push(HitBox { x: bx, y: by, w: win_btn_w, h: bh, action });
+        Ok(())
+    };
+    draw_win_ctrl(&mut hitboxes, min_x, "−", false, UiAction::MinimizeWindow)?;
+    draw_win_ctrl(
         &mut hitboxes,
-        state.hover_pos,
-        min_x,
-        7.0,
-        win_btn_w,
-        25.0,
-        "−",
-        ButtonTone::Neutral,
-        UiAction::MinimizeWindow,
-    );
-    draw_toned_button(
-        &cr,
-        &mut hitboxes,
-        state.hover_pos,
         max_x,
-        7.0,
-        win_btn_w,
-        25.0,
         if state.window_maximized { "❐" } else { "□" },
-        ButtonTone::Neutral,
+        false,
         UiAction::ToggleMaximizeWindow,
-    );
-    draw_toned_button(
-        &cr,
-        &mut hitboxes,
-        state.hover_pos,
-        close_x,
-        7.0,
-        win_btn_w,
-        25.0,
-        "×",
-        ButtonTone::Neutral,
-        UiAction::MinimizeToTray,
-    );
+    )?;
+    draw_win_ctrl(&mut hitboxes, close_x, "×", true, UiAction::MinimizeToTray)?;
     draw_divider(&cr, side_w + 1.0, wf - 1.0, hdr_h, &pal)?;
 
-    let body_x = side_w + 14.0;
-    let body_y = hdr_h + 8.0;
-    let body_h = hf - body_y - 28.0;
-    let body_w = wf - side_w - 28.0;
+    let body_x = side_w + 18.0;
+    let body_y = hdr_h + 12.0;
+    let body_h = hf - body_y - 32.0;
+    let body_w = wf - side_w - 36.0;
     let mut status_anchor: Option<(f64, f64, f64, f64)> = None;
 
     match state.tab {
@@ -11567,11 +11771,12 @@ fn render_interactive_dashboard_into(
                 && matches!(h.action, UiAction::MinimizeToTray)
         })
     });
+    draw_divider(&cr, side_w + 1.0, wf - 1.0, hf - 28.0, &pal)?;
     let default_foot = format!(
-        "{} Price · {} Info · {} Market · T Theme · Drag corner to resize",
+        "{} Price   {} Market   {} Database   F7/F8 Dungeons",
         state.widgets.hotkeys.price_check.display_label(),
-        state.widgets.hotkeys.item_info.display_label(),
         state.widgets.hotkeys.market_search.display_label(),
+        state.widgets.hotkeys.item_info.display_label(),
     );
     let icons_slow_secs = if !state.icon_pending.is_empty() {
         state
@@ -11803,18 +12008,6 @@ fn draw_refresh_icon_button(
     Ok(hov)
 }
 
-fn rarity_accent_color(item: &ParsedPoe2Item) -> (f64, f64, f64) {
-    match item.rarity.to_lowercase().as_str() {
-        "unique" => (0.94, 0.52, 0.24),
-        "rare" => (0.98, 0.88, 0.46),
-        "magic" => (0.48, 0.74, 1.0),
-        _ => match item.category {
-            ItemCategory::Currency | ItemCategory::SkillGem => (0.36, 0.90, 0.72),
-            _ => (0.92, 0.90, 0.85),
-        },
-    }
-}
-
 /// Full-width calm shortcut guide row shown above Price Check and Info history views.
 #[allow(clippy::too_many_arguments)]
 fn draw_shortcut_banner_row(
@@ -11974,8 +12167,9 @@ fn render_item_history_card(
         let row_bd = if is_hov { pal.line_hover } else { pal.line };
         draw_card_surface(cr, x + pad, ry, click_w, row_h - 4.0, row_bg, row_bd, 2.5)?;
 
-        // Left rarity / danger accent bar
-        cr.rectangle(x + pad + 1.0, ry + 1.5, 3.0, row_h - 7.0);
+        // Subtle rarity / status dot (zero 3px left stripe per AS-B10)
+        cr.new_path();
+        cr.arc(x + pad + 11.0, ry + 13.0, 3.4, 0.0, std::f64::consts::TAU);
         cr.set_source_rgba(accent.0, accent.1, accent.2, 0.96);
         cr.fill()?;
 
@@ -12006,20 +12200,20 @@ fn render_item_history_card(
         cr.set_source_rgba(sum_col.0, sum_col.1, sum_col.2, 1.0);
         pangocairo::functions::show_layout(cr, &slay);
 
-        let title_w = (ts_x - (x + pad + 12.0) - 10.0).max(120.0);
+        let title_w = (ts_x - (x + pad + 22.0) - 10.0).max(120.0);
         draw_text_single_line(
             cr,
-            x + pad + 12.0,
+            x + pad + 22.0,
             ry + 4.5,
             title_w,
             &entry.title,
             "Cantarell Bold 8.9",
             rar_title,
         );
-        let sub_w = ((x + pad + click_w - 16.0 - stw as f64) - (x + pad + 12.0)).max(90.0);
+        let sub_w = ((x + pad + click_w - 16.0 - stw as f64) - (x + pad + 22.0)).max(90.0);
         draw_text_single_line(
             cr,
-            x + pad + 12.0,
+            x + pad + 22.0,
             ry + 21.5,
             sub_w,
             &format!("{} · {}", entry.rarity, entry.slot),
@@ -12099,76 +12293,48 @@ fn render_tab_price_check(
         );
     };
 
-    let rarity_col = rarity_accent_color(&pc.item);
-
-    // Responsive Left column (filters + Rune/Q20 editor) & Right column (Sparkline + Estimate + Live Trade2)
-    let left_w = (w * 0.47).clamp(335.0, 440.0);
-    let right_x = x + left_w + 12.0;
-    let right_w = w - left_w - 12.0;
-
     let pal = active_palette();
-    // Clean modern Item Header Banner across top
-    let banner_title_col = draw_item_banner(cr, x, y, w, 46.0, &pc.item.rarity, &pal)?;
-    let _ = rarity_col;
+    let (_, _, _, rar_title) = pal.rarity_palette(&pc.item.rarity);
+    let (rar_bg, _, _, _) = pal.rarity_palette(&pc.item.rarity);
 
-    let t_lay = pangocairo::functions::create_layout(cr);
-    t_lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 11.2")));
-    t_lay.set_width(((w - 286.0) as i32) * pango::SCALE);
-    t_lay.set_ellipsize(pango::EllipsizeMode::End);
-    t_lay.set_text(&pc.item.display_title());
-    cr.move_to(x + 14.0, y + 5.0);
-    cr.set_source_rgba(banner_title_col.0, banner_title_col.1, banner_title_col.2, 1.0);
-    pangocairo::functions::show_layout(cr, &t_lay);
-
-    let mut sub_parts = vec![format!(
-        "{} · iLvl {} · Q{}%",
-        pc.item.slot,
-        pc.item.item_level.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
-        pc.item.quality.unwrap_or(0)
-    )];
-    let eff_life = pc.item.effective_life();
-    if eff_life > 0.0 {
-        sub_parts.push(format!("Eff.Life {:.0}", eff_life));
-    }
-    let ele_res = pc.item.total_ele_res();
-    if ele_res > 0.0 {
-        sub_parts.push(format!("EleRes {:.0}%", ele_res));
-    }
-    if let Some(craft) = pc.item.craftable_badge() {
-        sub_parts.push(craft);
-    }
-    let sub = sub_parts.join(" · ");
-    draw_text(
+    // ── 1) OPEN APPRAISAL MASTHEAD (Flush on canvas, zero gradient box, zero left stripe) ──
+    let mast_h = 54.0;
+    let icon_sz = 44.0;
+    let icon_key = icon_cache_key(&pc.item);
+    draw_simulator_item_image_box(
         cr,
-        x + 14.0,
-        y + 26.0,
-        &sub,
-        "Cantarell 8.8",
-        (0.72, 0.78, 0.86),
-        (w - 284.0) as i32,
-    );
+        x,
+        y + 4.0,
+        icon_sz,
+        icon_sz,
+        &pc.item,
+        state.icon_surfaces.get(&icon_key),
+        &pal,
+    )?;
 
-    // Quick external links + always-available `+ Drop` run logger + History return button on top right of header
+    // Right-side clean full-word quick links (zero truncation, zero overlap with title!)
     let has_hist = !state.widgets.price_history.is_empty();
-    let link_w = 50.0;
-    let link_gap = 4.0;
-    let hist_w = if has_hist { 54.0 } else { 0.0 };
-    let drop_w = 58.0;
-    let total_links_w = 4.0 * link_w
-        + 3.0 * link_gap
+    let link_gap = 6.0;
+    let drop_w = 90.0;
+    let hist_w = if has_hist { 64.0 } else { 0.0 };
+    let wiki_w = 48.0;
+    let db_w = 64.0;
+    let total_links_w = drop_w
+        + link_gap
         + if has_hist { hist_w + link_gap } else { 0.0 }
-        + drop_w
-        + link_gap;
-    let mut lx = x + w - total_links_w - 10.0;
+        + wiki_w
+        + link_gap
+        + db_w;
+    let mut lx = x + w - total_links_w;
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
         lx,
-        y + 11.0,
+        y + 8.0,
         drop_w,
-        24.0,
-        "+ Drop",
+        26.0,
+        "+ Log drop",
         ButtonTone::GoodSoft,
         UiAction::LogActivePriceCheckToRun,
     );
@@ -12179,790 +12345,130 @@ fn render_tab_price_check(
             hitboxes,
             state.hover_pos,
             lx,
-            y + 11.0,
+            y + 8.0,
             hist_w,
-            24.0,
+            26.0,
             "History",
             ButtonTone::AccentSoft,
             UiAction::ClearActivePriceCheck,
         );
         lx += hist_w + link_gap;
     }
-    for (lbl, url) in [
-        ("Wiki", poe2_wiki_url(&pc.item.name)),
-        ("PoE2DB", poe2db_url(&pc.item)),
-        ("CoE", craft_of_exile_url(&pc.raw_text)),
-        ("Filter", filterblade_url(&pc.raw_text)),
-    ] {
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            lx,
-            y + 11.0,
-            link_w,
-            24.0,
-            lbl,
-            ButtonTone::Neutral,
-            UiAction::OpenUrl(url),
-        );
-        lx += link_w + link_gap;
-    }
-
-    let cy = y + 56.0;
-    let ch = h - 56.0;
-
-    // ---- LEFT COLUMN: RUNE / Q20% SIMULATOR (WITH ITEM IMAGE + ON-DEMAND SLOTS) + STAT FILTERS ----
-    let sim = pc.editor.simulate();
-    let has_bonus_line = !sim.bonus_notes.is_empty();
-    let editor_h = if pc.editor.is_weapon || pc.editor.is_armour {
-        if pc.editor.slots_visible && pc.editor.sockets.len() > 2 {
-            if has_bonus_line { 156.0 } else { 142.0 }
-        } else if pc.editor.slots_visible {
-            if has_bonus_line { 130.0 } else { 118.0 }
-        } else {
-            116.0
-        }
-    } else {
-        0.0
-    };
-    let mut ly = cy;
-    let mut sim_dropdown_anchor_y: Option<f64> = None;
-    if editor_h > 0.0 {
-        draw_panel(cr, x, ly, left_w, editor_h, (0.085, 0.11, 0.15), (0.34, 0.68, 0.88));
-        draw_section_header(cr, x, ly, left_w, 26.0, &pal)?;
-        draw_text_exact(
-            cr,
-            x + 10.0,
-            ly + 6.5,
-            "▾ AUGMENT & QUALITY SIMULATOR",
-            "Cantarell Bold 8.2",
-            if pal.is_dark() { pal.warn } else { pal.ink_2 },
-            245,
-        );
-        draw_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            x + left_w - 76.0,
-            ly + 3.0,
-            66.0,
-            20.0,
-            if pc.editor.simulate_q20 { "✓ Q20%" } else { "Q20%" },
-            if pc.editor.simulate_q20 { (0.14, 0.30, 0.20) } else { (0.13, 0.16, 0.22) },
-            if pc.editor.simulate_q20 { (0.32, 0.94, 0.58) } else { (0.45, 0.52, 0.64) },
-            UiAction::ToggleQ20,
-        );
-
-        // Right-side Item Image Showcase Box (aspect-ratio preserved, centered, NEVER cropped!)
-        let img_w = 76.0;
-        let img_h = (editor_h - 38.0).clamp(74.0, 114.0);
-        let img_x = x + left_w - img_w - 10.0;
-        let img_y = ly + 26.0 + ((editor_h - 26.0 - img_h) / 2.0).max(5.0);
-        let icon_key = icon_cache_key(&pc.item);
-        draw_simulator_item_image_box(
-            cr,
-            img_x,
-            img_y,
-            img_w,
-            img_h,
-            &pc.item,
-            state.icon_surfaces.get(&icon_key),
-            &pal,
-        )?;
-
-        // Left content area beside the item image box
-        let sim_left_w = (img_x - (x + 10.0) - 8.0).max(160.0);
-        let proj_str = if pc.editor.is_weapon {
-            format!(
-                "Q{}%: {:.1} DPS (P {:.0} · E {:.0})",
-                sim.quality, sim.total_dps, sim.phys_dps, sim.ele_dps
-            )
-        } else {
-            format!(
-                "Q{}%: AR {:.0} · EV {:.0} · ES {:.0}",
-                sim.quality, sim.armour, sim.evasion, sim.energy_shield
-            )
-        };
-        draw_text_exact(
-            cr,
-            x + 10.0,
-            ly + 32.0,
-            &proj_str,
-            "Cantarell Bold 9.2",
-            pal.ink,
-            sim_left_w as i32,
-        );
-
-        let mut slot_y = ly + 52.0;
-        if has_bonus_line {
-            let bonus_txt = sim.bonus_notes.join(" · ");
-            draw_text_exact(
-                cr,
-                x + 10.0,
-                ly + 49.0,
-                &bonus_txt,
-                "Cantarell 7.8",
-                pal.warn,
-                sim_left_w as i32,
-            );
-            slot_y = ly + 66.0;
-        }
-
-        if pc.editor.picking_slot_count {
-            // Player clicked `+ Add Slots` -> choose 1, 2, or 3 slots cleanly!
-            draw_text_exact(
-                cr,
-                x + 10.0,
-                slot_y,
-                "Choose rune slots:",
-                "Cantarell Bold 8.0",
-                pal.ink_2,
-                sim_left_w as i32,
-            );
-            let py = slot_y + 18.0;
-            let mut px = x + 10.0;
-            for count in [1usize, 2, 3] {
-                let lbl = if count == 1 {
-                    "1 Slot".to_string()
-                } else {
-                    format!("{count} Slots")
-                };
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    px,
-                    py,
-                    62.0,
-                    24.0,
-                    &lbl,
-                    ButtonTone::AccentSoft,
-                    UiAction::SetSlotCount(count),
-                );
-                px += 66.0;
-            }
-            draw_toned_button(
-                cr,
-                hitboxes,
-                state.hover_pos,
-                px,
-                py,
-                26.0,
-                24.0,
-                "×",
-                ButtonTone::Neutral,
-                UiAction::CancelSlotPicker,
-            );
-        } else if pc.editor.slots_visible {
-            // Compact slot-count bar (`Slots: [1] [2] [3] [Hide]`) + clickable Rune/Core slots
-            draw_text_exact(
-                cr,
-                x + 10.0,
-                slot_y + 2.0,
-                "Slots:",
-                "Cantarell Bold 7.8",
-                pal.ink_3,
-                40,
-            );
-            let mut cx = x + 48.0;
-            for count in [1usize, 2, 3] {
-                let is_cur = pc.editor.sockets.len() == count;
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    cx,
-                    slot_y,
-                    24.0,
-                    19.0,
-                    &count.to_string(),
-                    if is_cur { ButtonTone::Primary } else { ButtonTone::Neutral },
-                    UiAction::SetSlotCount(count),
-                );
-                cx += 28.0;
-            }
-            draw_toned_button(
-                cr,
-                hitboxes,
-                state.hover_pos,
-                (x + 10.0 + sim_left_w - 44.0).max(cx + 4.0),
-                slot_y,
-                44.0,
-                19.0,
-                "Hide",
-                ButtonTone::Neutral,
-                UiAction::SetSlotCount(0),
-            );
-
-            let slot_bw = ((sim_left_w - 6.0) / 2.0).floor().max(96.0);
-            let mut row_sy = slot_y + 24.0;
-            for (i, aug) in pc.editor.sockets.iter().enumerate() {
-                let col_idx = i % 2;
-                if i > 0 && col_idx == 0 {
-                    row_sy += 27.0;
-                }
-                let sx = x + 10.0 + col_idx as f64 * (slot_bw + 6.0);
-                let is_open = state.slot_picker_idx == Some(i);
-                let lbl = format!(
-                    "S{}: {} {}",
-                    i + 1,
-                    aug.short_label(),
-                    if is_open { "▴" } else { "▾" }
-                );
-                let tone = if is_open {
-                    ButtonTone::Primary
-                } else if *aug != AugmentKind::Empty {
-                    ButtonTone::AccentSoft
-                } else {
-                    ButtonTone::Neutral
-                };
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    sx,
-                    row_sy,
-                    slot_bw,
-                    23.0,
-                    &lbl,
-                    tone,
-                    UiAction::OpenSlotAugmentPicker(i),
-                );
-            }
-        } else {
-            // Default: slots hidden cleanly until the player opts to add them!
-            draw_text_exact(
-                cr,
-                x + 10.0,
-                slot_y + 1.0,
-                "Rune slots hidden (optional)",
-                "Cantarell 7.8",
-                pal.ink_3,
-                sim_left_w as i32,
-            );
-            draw_toned_button(
-                cr,
-                hitboxes,
-                state.hover_pos,
-                x + 10.0,
-                slot_y + 19.0,
-                118.0,
-                24.0,
-                "+ Add Slots",
-                ButtonTone::AccentSoft,
-                UiAction::OpenSlotPicker,
-            );
-        }
-
-        sim_dropdown_anchor_y = Some(ly + editor_h + 4.0);
-        ly += editor_h + 8.0;
-    }
-
-    // Stat Filters Box + `+ Add` Custom Stat Option + 1-Click Filter Presets (Smart / Strict / Base / Clear)
-    let filt_h = (cy + ch - ly).max(160.0);
-    draw_panel(cr, x, ly, left_w, filt_h, (0.08, 0.098, 0.135), (0.42, 0.48, 0.60));
-    draw_section_header(cr, x, ly, left_w, 26.0, &pal)?;
-    draw_text_exact(
-        cr,
-        x + 10.0,
-        ly + 6.5,
-        "▾ STAT FILTERS",
-        "Cantarell Bold 8.0",
-        if pal.is_dark() { pal.warn } else { pal.ink_2 },
-        104,
-    );
-
-    // `+ Add` Custom Option button + 1-Click Preset pills on top-right of filter box!
-    let mut px = x + left_w - 232.0;
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        px,
-        ly + 4.0,
-        48.0,
-        19.0,
-        if state.price_stat_picker_open { "× Add" } else { "+ Add" },
-        if state.price_stat_picker_open {
-            ButtonTone::Primary
-        } else {
-            ButtonTone::AccentSoft
-        },
-        UiAction::TogglePriceStatPicker,
-    );
-    px += 51.0;
-    for (lbl, pw, preset) in [
-        ("Smart", 44.0, FilterPreset::Smart),
-        ("Strict", 42.0, FilterPreset::Strict),
-        ("Base", 40.0, FilterPreset::BaseOnly),
-        ("Clear", 40.0, FilterPreset::Clear),
-    ] {
-        let is_active_preset = pc.active_preset == Some(preset) && preset != FilterPreset::Clear;
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            px,
-            ly + 4.0,
-            pw,
-            19.0,
-            lbl,
-            if is_active_preset {
-                ButtonTone::Primary
-            } else {
-                ButtonTone::Neutral
-            },
-            UiAction::ApplyFilterPreset(preset),
-        );
-        px += pw + 3.0;
-    }
-
-    // Compact chip toggles row (iLvl, DPS/Sock, Corrupted, Currency)
-    let mut bx = x + 10.0;
-    let by = ly + 28.0;
-    let has_mid = pc.min_dps.is_some() || pc.min_sockets.is_some();
-    if let Some(ilvl) = pc.min_ilvl {
-        let iw = if has_mid { 48.0 } else { 54.0 };
-        draw_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            bx,
-            by,
-            iw,
-            21.0,
-            &format!("{}i{ilvl}+", if pc.filter_ilvl { "✓" } else { "" }),
-            if pc.filter_ilvl { (0.12, 0.26, 0.18) } else { (0.12, 0.14, 0.20) },
-            if pc.filter_ilvl { (0.30, 0.90, 0.56) } else { (0.42, 0.48, 0.58) },
-            UiAction::ToggleFilterIlvl,
-        );
-        bx += iw + 4.0;
-    }
-    if let Some(dps) = pc.min_dps {
-        let dw = 66.0;
-        draw_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            bx,
-            by,
-            dw,
-            21.0,
-            &format!("{}DPS{dps:.0}+", if pc.filter_dps { "✓" } else { "" }),
-            if pc.filter_dps { (0.12, 0.26, 0.18) } else { (0.12, 0.14, 0.20) },
-            if pc.filter_dps { (0.30, 0.90, 0.56) } else { (0.42, 0.48, 0.58) },
-            UiAction::ToggleFilterDps,
-        );
-        bx += dw + 4.0;
-    } else if let Some(sk) = pc.min_sockets {
-        let sw = 62.0;
-        draw_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            bx,
-            by,
-            sw,
-            21.0,
-            &format!("{}Sock {sk}+", if pc.filter_sockets { "✓" } else { "" }),
-            if pc.filter_sockets { (0.12, 0.26, 0.18) } else { (0.12, 0.14, 0.20) },
-            if pc.filter_sockets { (0.30, 0.90, 0.56) } else { (0.42, 0.48, 0.58) },
-            UiAction::ToggleFilterSockets,
-        );
-        bx += sw + 4.0;
-    }
-    let corr_w = if has_mid { 62.0 } else { 68.0 };
-    draw_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        bx,
-        by,
-        corr_w,
-        21.0,
-        pc.corrupted_filter.label(),
-        if pc.corrupted_filter != crate::trade::CorruptedFilter::Any {
-            (0.24, 0.10, 0.10)
-        } else {
-            (0.12, 0.14, 0.20)
-        },
-        if pc.corrupted_filter != crate::trade::CorruptedFilter::Any {
-            (0.86, 0.34, 0.30)
-        } else {
-            (0.42, 0.48, 0.58)
-        },
-        UiAction::CycleCorruptedFilter,
-    );
-    bx += corr_w + 4.0;
-    let cur_active = !pc.price_currency.is_empty() && pc.price_currency != "any";
-    let cur_w = if has_mid { 54.0 } else { 64.0 };
-    let cur_lbl = if cur_active {
-        format!("{} ▾", pc.short_price_currency())
-    } else {
-        "Any ▾".to_string()
-    };
-    draw_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        bx,
-        by,
-        cur_w,
-        21.0,
-        &cur_lbl,
-        if cur_active { (0.21, 0.16, 0.08) } else { (0.12, 0.14, 0.20) },
-        if cur_active { (0.86, 0.71, 0.39) } else { (0.42, 0.48, 0.58) },
-        UiAction::CyclePriceCurrency,
-    );
-
-    let btn_y = ly + filt_h - 33.0;
-    let mut fy = ly + 55.0;
-
-    // Inline Custom Stat Option Search Picker (when player clicks `+ Add` in Price Check Stat Filters!)
-    if state.price_stat_picker_open {
-        let search_focused = state.text_focus == TextFocus::PriceStatSearch;
-        let inp_w = (left_w - 46.0).max(140.0);
-        draw_input_box(cr, x + 10.0, fy, inp_w, 23.0, search_focused, &pal)?;
-        draw_reactive_input_text(
-            cr,
-            x + 17.0,
-            fy,
-            inp_w - 14.0,
-            23.0,
-            &state.price_stat_query,
-            "Search 4,053 PoE2 stats to add...",
-            "Cantarell 8.2",
-            search_focused,
-            state.text_selected_all,
-            state.cursor_visible,
-            pal.ink,
-            &pal,
-        )?;
-        hitboxes.push(HitBox {
-            x: x + 10.0,
-            y: fy,
-            w: inp_w,
-            h: 23.0,
-            action: UiAction::FocusPriceStatSearch,
-        });
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            x + left_w - 32.0,
-            fy,
-            22.0,
-            23.0,
-            "×",
-            ButtonTone::BadSoft,
-            UiAction::TogglePriceStatPicker,
-        );
-        fy += 27.0;
-
-        if !state.price_stat_query.trim().is_empty() {
-            let matches = search_stat_index(&state.stat_index, &state.price_stat_query, 4);
-            if matches.is_empty() {
-                draw_text_single_line(
-                    cr,
-                    x + 12.0,
-                    fy + 2.0,
-                    left_w - 24.0,
-                    "No matching PoE2 stats — try shorter keywords (e.g. fire, life, stun)",
-                    "Cantarell 7.8",
-                    pal.ink_3,
-                );
-                fy += 20.0;
-            } else {
-                for (id, grp, lbl) in matches {
-                    if fy + 22.0 > btn_y - 24.0 {
-                        break;
-                    }
-                    let btn_lbl = format!("+ [{grp}] {lbl}");
-                    let tone = if grp == "PSEUDO" {
-                        ButtonTone::AccentSoft
-                    } else {
-                        ButtonTone::Neutral
-                    };
-                    draw_toned_button(
-                        cr,
-                        hitboxes,
-                        state.hover_pos,
-                        x + 10.0,
-                        fy,
-                        left_w - 20.0,
-                        21.0,
-                        &btn_lbl,
-                        tone,
-                        UiAction::AddCustomPriceStat {
-                            id,
-                            group: grp,
-                            label: lbl,
-                        },
-                    );
-                    fy += 23.0;
-                }
-                fy += 3.0;
-            }
-        } else {
-            // Quick-add popular options when search box is empty (1-click convenience!)
-            let q_gap = 4.0;
-            let q_w = (left_w - 20.0 - q_gap * 3.0) / 4.0;
-            for (i, &(qlbl, needle)) in [
-                ("+Life", "total maximum life"),
-                ("+Fire", "total to fire resistance"),
-                ("+Speed", "increased movement speed"),
-                ("+Spirit", "to spirit"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    x + 10.0 + i as f64 * (q_w + q_gap),
-                    fy,
-                    q_w,
-                    20.0,
-                    qlbl,
-                    ButtonTone::Neutral,
-                    UiAction::QuickAddPriceStat(needle),
-                );
-            }
-            fy += 25.0;
-        }
-    }
-
-    let max_rows = (((btn_y - fy) / 26.0).floor().max(1.0)) as usize;
-    let skip_n = state.price_scroll.min(pc.stat_filters.len().saturating_sub(1));
-    for (idx, f) in pc.stat_filters.iter().enumerate().skip(skip_n).take(max_rows) {
-        let min_badge = match f.min_value {
-            Some(m) => format!("≥{m:.0}"),
-            None if f.is_custom => "any".to_string(),
-            None => String::new(),
-        };
-
-        // Left-side dedicated square checkbox stuck flush to the left (mirroring − / + on the right!)
-        let cb_x = x + 10.0;
-        let cb_w = 23.0;
-        let cb_h = 23.0;
-        let cb_hov = state
-            .hover_pos
-            .map(|(mx, my)| mx >= cb_x && mx <= cb_x + cb_w && my >= fy && my <= fy + cb_h)
-            .unwrap_or(false);
-        let (cb_fill, cb_bd, cb_txt) = if f.enabled {
-            (
-                if cb_hov { pal.good_line } else { pal.good_soft },
-                pal.good,
-                pal.good,
-            )
-        } else {
-            (
-                if cb_hov { pal.hover } else { pal.bg },
-                if cb_hov { pal.line_hover } else { pal.line_2 },
-                pal.ink_3,
-            )
-        };
-        rounded_rect(cr, cb_x, fy, cb_w, cb_h, 2.5);
-        cr.set_source_rgba(cb_fill.0, cb_fill.1, cb_fill.2, 0.99);
-        cr.fill_preserve()?;
-        cr.set_source_rgba(cb_bd.0, cb_bd.1, cb_bd.2, 0.98);
-        cr.set_line_width(if f.enabled || cb_hov { 1.2 } else { 0.95 });
-        cr.stroke()?;
-        if f.enabled {
-            let ck_lay = pangocairo::functions::create_layout(cr);
-            ck_lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 9.6")));
-            ck_lay.set_text("✓");
-            let (ctw, cth) = ck_lay.pixel_size();
-            cr.move_to(
-                cb_x + (cb_w - ctw as f64) / 2.0,
-                fy + (cb_h - cth as f64) / 2.0 - 0.5,
-            );
-            cr.set_source_rgba(cb_txt.0, cb_txt.1, cb_txt.2, 1.0);
-            pangocairo::functions::show_layout(cr, &ck_lay);
-        }
-        hitboxes.push(HitBox {
-            x: cb_x,
-            y: fy,
-            w: cb_w,
-            h: cb_h,
-            action: UiAction::ToggleStatFilter(idx),
-        });
-
-        // Middle stat label bar (left-aligned text, clicking also toggles cleanly; custom rows leave room for `×`)
-        let right_ctrl_w = if f.is_custom { 82.0 } else { 58.0 };
-        let row_x = cb_x + cb_w + 4.0;
-        let row_w = (x + left_w - right_ctrl_w - 4.0 - row_x).max(70.0);
-        let row_hov = state
-            .hover_pos
-            .map(|(mx, my)| mx >= row_x && mx <= row_x + row_w && my >= fy && my <= fy + cb_h)
-            .unwrap_or(false);
-        let (rf, rbd, rtxt) = if f.enabled {
-            (
-                if row_hov { pal.good_line } else { pal.good_soft },
-                pal.good_line,
-                pal.good,
-            )
-        } else {
-            (
-                if row_hov { pal.hover } else { pal.surface },
-                if row_hov { pal.line_hover } else { pal.line },
-                pal.ink_2,
-            )
-        };
-        rounded_rect(cr, row_x, fy, row_w, cb_h, 2.5);
-        cr.set_source_rgba(rf.0, rf.1, rf.2, 0.99);
-        cr.fill_preserve()?;
-        cr.set_source_rgba(rbd.0, rbd.1, rbd.2, 0.96);
-        cr.set_line_width(if row_hov { 1.15 } else { 0.95 });
-        cr.stroke()?;
-
-        // Pin the minimum value badge (e.g. `≥30`) on the right so long mod names NEVER hide it!
-        let badge_reserve = if !min_badge.is_empty() {
-            let blay = pangocairo::functions::create_layout(cr);
-            blay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.0")));
-            blay.set_text(&min_badge);
-            let (btw, bth) = blay.pixel_size();
-            let bx_badge = row_x + row_w - btw as f64 - 7.0;
-            cr.move_to(bx_badge, fy + ((cb_h - bth as f64) / 2.0).max(1.0));
-            let bcol = if f.enabled { pal.ink } else { pal.ink_3 };
-            cr.set_source_rgba(bcol.0, bcol.1, bcol.2, 0.98);
-            pangocairo::functions::show_layout(cr, &blay);
-            btw as f64 + 14.0
-        } else {
-            6.0
-        };
-
-        let rlay = pangocairo::functions::create_layout(cr);
-        rlay.set_font_description(Some(&cached_font_desc(if f.enabled {
-            "Cantarell Bold 8.3"
-        } else {
-            "Cantarell 8.3"
-        })));
-        rlay.set_width(((row_w - 8.0 - badge_reserve).max(20.0) * pango::SCALE as f64) as i32);
-        rlay.set_ellipsize(pango::EllipsizeMode::End);
-        rlay.set_height(-1);
-        rlay.set_text(&f.label);
-        let (_, rth) = rlay.pixel_size();
-        cr.move_to(row_x + 8.0, fy + ((cb_h - rth as f64) / 2.0).max(1.0));
-        cr.set_source_rgba(rtxt.0, rtxt.1, rtxt.2, 1.0);
-        pangocairo::functions::show_layout(cr, &rlay);
-        hitboxes.push(HitBox {
-            x: row_x,
-            y: fy,
-            w: row_w,
-            h: cb_h,
-            action: UiAction::ToggleStatFilter(idx),
-        });
-
-        // Right-side − and + min-value controls (step by 1 on small-range rolls like 20-30% or Charm Slots!)
-        let step = if f.rolled_value.abs() <= 40.0 && f.min_value.unwrap_or(0.0).abs() <= 40.0 {
-            1.0
-        } else {
-            5.0
-        };
-        let minus_x = x + left_w - right_ctrl_w;
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            minus_x,
-            fy,
-            22.0,
-            23.0,
-            "−",
-            ButtonTone::Neutral,
-            UiAction::AdjustStatMin(idx, -step),
-        );
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            minus_x + 25.0,
-            fy,
-            22.0,
-            23.0,
-            "+",
-            ButtonTone::Neutral,
-            UiAction::AdjustStatMin(idx, step),
-        );
-        if f.is_custom {
-            draw_toned_button(
-                cr,
-                hitboxes,
-                state.hover_pos,
-                minus_x + 50.0,
-                fy,
-                22.0,
-                23.0,
-                "×",
-                ButtonTone::BadSoft,
-                UiAction::RemovePriceStatFilter(idx),
-            );
-        }
-        fy += 26.0;
-    }
-
-    // Bottom Search, Shop Market & Stash buttons (stretch cleanly with resizable left column!)
-    let avail_w = left_w - 20.0;
-    let btn_gap = 6.0;
-    let search_bw = ((avail_w - btn_gap * 2.0) * 0.39).floor().max(110.0);
-    let market_bw = ((avail_w - btn_gap * 2.0) * 0.39).floor().max(110.0);
-    let stash_bw = (avail_w - btn_gap * 2.0 - search_bw - market_bw).max(62.0);
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + 10.0,
-        btn_y,
-        search_bw,
+        lx,
+        y + 8.0,
+        wiki_w,
         26.0,
-        if pc.is_searching { "Searching..." } else { "Search Trade2" },
-        ButtonTone::Primary,
-        UiAction::ExecuteTradeSearch,
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + 10.0 + search_bw + btn_gap,
-        btn_y,
-        market_bw,
-        26.0,
-        "Shop Market →",
-        ButtonTone::AccentSoft,
-        UiAction::ShopPriceCheckInMarket,
-    );
-    let base_name = pc
-        .item
-        .base_type
-        .as_deref()
-        .unwrap_or(&pc.item.name)
-        .to_string();
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + 10.0 + search_bw + btn_gap + market_bw + btn_gap,
-        btn_y,
-        stash_bw,
-        26.0,
-        "Stash",
+        "Wiki",
         ButtonTone::Neutral,
-        UiAction::StashSearch(format!("\"{base_name}\"")),
+        UiAction::OpenUrl(poe2_wiki_url(&pc.item.name)),
+    );
+    lx += wiki_w + link_gap;
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        lx,
+        y + 8.0,
+        db_w,
+        26.0,
+        "PoE2DB",
+        ButtonTone::Neutral,
+        UiAction::OpenUrl(poe2db_url(&pc.item)),
     );
 
-    // ---- RIGHT COLUMN: INSPECTOR VIEW (when a listing is clicked!) OR SPARKLINE + LISTINGS ----
-    let inspected_listing = state
-        .price_selected_listing
-        .and_then(|sel_idx| {
-            pc.trade_result
-                .as_ref()
-                .and_then(|res| res.listings.get(sel_idx).map(|l| (sel_idx, res, l)))
-        });
+    // Title + Rarity chip cleanly bounded left of links
+    let title_x = x + icon_sz + 12.0;
+    let title_avail = (x + w - total_links_w - title_x - 10.0).max(140.0);
+    let rarity_lbl = if pc.item.rarity.trim().is_empty() {
+        "Item"
+    } else {
+        pc.item.rarity.as_str()
+    };
+    let chip_est_w = (measure_single_line_width(cr, rarity_lbl, "Cantarell Bold 7.6") + 16.0).max(44.0);
+    let title_txt = pc.item.display_title();
+    let title_max_w = (title_avail - chip_est_w - 8.0).max(100.0);
+    let actual_tw = measure_single_line_width(cr, &title_txt, "Cantarell Bold 12.4").min(title_max_w);
+    draw_text_single_line(
+        cr,
+        title_x,
+        y + 4.0,
+        title_max_w,
+        &title_txt,
+        "Cantarell Bold 12.4",
+        rar_title,
+    );
+    let _ = draw_soft_chip(
+        cr,
+        title_x + actual_tw + 8.0,
+        y + 6.0,
+        rarity_lbl,
+        rar_bg,
+        rar_title,
+    )?;
+
+    // Spec strip cleanly on row 2 (full width below buttons!)
+    let mut sub_parts = vec![
+        pc.item.slot.clone(),
+        format!(
+            "iLvl {}",
+            pc.item.item_level.map(|v| v.to_string()).unwrap_or_else(|| "?".into())
+        ),
+        format!("Q{}%", pc.item.quality.unwrap_or(0)),
+    ];
+    let eff_life = pc.item.effective_life();
+    if eff_life > 0.0 {
+        sub_parts.push(format!("Eff. Life {:.0}", eff_life));
+    }
+    let ele_res = pc.item.total_ele_res();
+    if ele_res > 0.0 {
+        sub_parts.push(format!("EleRes {:.0}%", ele_res));
+    }
+    if let Some(craft) = pc.item.craftable_badge() {
+        sub_parts.push(craft);
+    }
+    let sim = pc.editor.simulate();
+    if pc.editor.is_weapon && (pc.editor.simulate_q20 || pc.editor.slots_visible) {
+        sub_parts.push(format!(
+            "Sim Q{}%: {:.0} DPS (P {:.0} · E {:.0})",
+            sim.quality, sim.total_dps, sim.phys_dps, sim.ele_dps
+        ));
+        if !sim.bonus_notes.is_empty() {
+            sub_parts.push(sim.bonus_notes.join(", "));
+        }
+    } else if pc.editor.is_armour && (pc.editor.simulate_q20 || pc.editor.slots_visible) {
+        sub_parts.push(format!(
+            "Sim Q{}%: AR {:.0} EV {:.0} ES {:.0}",
+            sim.quality, sim.armour, sim.evasion, sim.energy_shield
+        ));
+        if !sim.bonus_notes.is_empty() {
+            sub_parts.push(sim.bonus_notes.join(", "));
+        }
+    }
+    draw_text_single_line(
+        cr,
+        title_x,
+        y + 30.0,
+        (x + w - title_x).max(180.0),
+        &sub_parts.join("   "),
+        "Cantarell 8.5",
+        pal.ink_2,
+    );
+
+    let cy = y + mast_h + 8.0;
+    let ch = (h - mast_h - 8.0).max(200.0);
+
+    // If the user clicked a listing row to inspect full PoE2 item mods, give the inspector the full width cleanly!
+    let inspected_listing = state.price_selected_listing.and_then(|sel_idx| {
+        pc.trade_result
+            .as_ref()
+            .and_then(|res| res.listings.get(sel_idx).map(|l| (sel_idx, res, l)))
+    });
     if let Some((sel_idx, res, listing)) = inspected_listing {
-        render_listing_inspector(
+        return render_listing_inspector(
             cr,
             hitboxes,
             state,
@@ -12970,158 +12476,35 @@ fn render_tab_price_check(
             &res.query_id,
             &res.league,
             &res.trade_url,
-            right_x,
+            x,
             cy,
-            right_w,
+            w,
             ch,
             Some((sel_idx, res.listings.len())),
             None,
-        )?;
-    } else {
-
-    let mut ry = cy;
-    if let Some(ref eco) = pc.economy_match {
-        let eco_h = 104.0;
-        draw_panel(cr, right_x, ry, right_w, eco_h, (0.09, 0.12, 0.16), (0.86, 0.70, 0.36));
-        let price_str = state
-            .economy
-            .as_ref()
-            .map(|db| db.format_price(eco.primary_value_div, &pc.core_currency))
-            .unwrap_or_else(|| format!("{:.2} div", eco.primary_value_div));
-        let live_higher = pc
-            .trade_result
-            .as_ref()
-            .and_then(|r| r.estimate.as_ref())
-            .filter(|est| est.median_div > eco.primary_value_div * 1.8 && est.median_div > 0.0);
-        let headline = if live_higher.is_some() {
-            format!("BASE FLOOR (ALL ROLLS): {price_str}")
-        } else {
-            format!("BASE VALUE ({}): {price_str}", pc.league)
-        };
-        draw_text_single_line(
-            cr,
-            right_x + 12.0,
-            ry + 7.0,
-            right_w - 24.0,
-            &headline,
-            "Cantarell Bold 10.6",
-            (0.98, 0.86, 0.46),
         );
-        let ch_col = if eco.sparkline_change >= 0.0 {
-            (0.36, 0.96, 0.62)
-        } else {
-            (1.0, 0.46, 0.42)
-        };
-        let sub_line = if let Some(est) = live_higher {
-            format!(
-                "Your roll/filters value higher (~{})  ·  7d {:+.1}%",
-                est.median_label, eco.sparkline_change
-            )
-        } else {
-            format!(
-                "7d Trend: {:+.1}%  ·  Vol: {:.0} div",
-                eco.sparkline_change, eco.volume_div
-            )
-        };
-        draw_text_single_line(
-            cr,
-            right_x + 12.0,
-            ry + 28.0,
-            right_w - 24.0,
-            &sub_line,
-            "Cantarell Bold 8.8",
-            ch_col,
-        );
-        draw_sparkline(
-            cr,
-            right_x + 12.0,
-            ry + 48.0,
-            right_w - 24.0,
-            46.0,
-            &eco.sparkline,
-            ch_col,
-        )?;
-        ry += eco_h + 8.0;
     }
 
-    let list_h = (cy + ch - ry).max(160.0);
-    draw_panel(cr, right_x, ry, right_w, list_h, (0.08, 0.098, 0.135), (0.45, 0.52, 0.64));
-    draw_section_header(cr, right_x, ry, right_w, 27.0, &pal)?;
+    // ── 2) SINGLE ELEVATED ESTIMATE & LIVE TRADE2 LISTINGS SHEET (Full Width — AS-L07) ──
+    let sheet_h = (ch * 0.46).clamp(186.0, 238.0);
+    draw_aperture_sheet(cr, x, cy, w, sheet_h, &pal)?;
 
-    let compact_hdr = right_w < 330.0;
-    let status_lbl = if compact_hdr {
-        pc.status.compact_button_label()
-    } else {
-        pc.status.button_label()
-    };
-    let status_w = (measure_single_line_width(cr, status_lbl, "Cantarell Bold 8.5") + 18.0)
+    let pad = 14.0;
+    let inner_w = w - pad * 2.0;
+
+    // Valuation Header: Estimate Hero Figure + 7-Day Trend Sparkline + Trade Status Trigger + Open Trade
+    let status_lbl = pc.status.button_label();
+    let status_w = (measure_single_line_width(cr, status_lbl, "Cantarell Bold 8.4") + 20.0)
         .ceil()
-        .clamp(
-            if compact_hdr { 82.0 } else { 96.0 },
-            if compact_hdr { 154.0 } else { 172.0 },
-        );
-    let open_trade_w = if pc.trade_result.is_some() {
-        if compact_hdr { 76.0 } else { 84.0 }
-    } else {
-        0.0
-    };
-    let hdr_right_pad = 8.0;
-    let hdr_btn_gap = 4.0;
-    let open_x = right_x + right_w - hdr_right_pad - open_trade_w;
+        .clamp(112.0, 178.0);
+    let open_trade_w = if pc.trade_result.is_some() { 94.0 } else { 0.0 };
+    let open_x = x + w - pad - open_trade_w;
     let status_x = if pc.trade_result.is_some() {
-        open_x - hdr_btn_gap - status_w
+        open_x - 6.0 - status_w
     } else {
-        right_x + right_w - hdr_right_pad - status_w
+        x + w - pad - status_w
     };
-    let hdr_btn_y = ry + 3.0;
-
-    let hdr_max_w = (status_x - (right_x + 10.0) - 6.0).max(62.0);
-    let hdr_status = if pc.is_searching {
-        let full = "▾ LIVE TRADE2  ·  ● Searching...".to_string();
-        if measure_single_line_width(cr, &full, "Cantarell Bold 8.2") <= hdr_max_w {
-            full
-        } else {
-            "▾ TRADE2 · Searching...".to_string()
-        }
-    } else if let Some(ref res) = pc.trade_result {
-        let speed = if res.cached {
-            "⚡ cached".to_string()
-        } else {
-            format!("{}ms", res.elapsed_ms)
-        };
-        let full = format!("▾ LIVE TRADE2 ({} hits · {speed})", res.total_matches);
-        let mid = format!("▾ LIVE TRADE2 ({})", res.total_matches);
-        if measure_single_line_width(cr, &full, "Cantarell Bold 8.2") <= hdr_max_w {
-            full
-        } else if measure_single_line_width(cr, &mid, "Cantarell Bold 8.2") <= hdr_max_w {
-            mid
-        } else {
-            format!("▾ TRADE2 ({})", res.total_matches)
-        }
-    } else {
-        let full = format!("▾ LIVE TRADE2 LISTINGS ({})", pc.league);
-        if measure_single_line_width(cr, &full, "Cantarell Bold 8.2") <= hdr_max_w {
-            full
-        } else {
-            "▾ LIVE TRADE2".to_string()
-        }
-    };
-    draw_text_single_line(
-        cr,
-        right_x + 10.0,
-        ry + 6.5,
-        hdr_max_w,
-        &hdr_status,
-        "Cantarell Bold 8.2",
-        if pc.is_searching {
-            pal.accent_strong
-        } else if pal.is_dark() {
-            pal.warn
-        } else {
-            pal.ink_2
-        },
-    );
-
+    let hdr_btn_y = cy + 12.0;
     let status_open = state.status_popover == Some(StatusPopoverTarget::PriceCheck);
     draw_toned_button(
         cr,
@@ -13130,44 +12513,160 @@ fn render_tab_price_check(
         status_x,
         hdr_btn_y,
         status_w,
-        21.0,
+        26.0,
         status_lbl,
         trade_status_button_tone(pc.status, status_open),
         UiAction::ToggleStatusPopover(StatusPopoverTarget::PriceCheck),
     );
-    *status_anchor = Some((status_x, hdr_btn_y, status_w, 21.0));
-
+    *status_anchor = Some((status_x, hdr_btn_y, status_w, 26.0));
     if let Some(ref res) = pc.trade_result {
-        draw_button(
+        draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
             open_x,
             hdr_btn_y,
             open_trade_w,
-            21.0,
+            26.0,
             "Open Trade",
-            (0.22, 0.18, 0.10),
-            (0.94, 0.76, 0.36),
+            ButtonTone::Neutral,
             UiAction::OpenTradeUrl(res.trade_url.clone()),
         );
     }
+
+    // Left hero estimate readout
+    let (est_hero, est_delta_opt, est_delta_good) = if let Some(ref res) = pc.trade_result {
+        if let Some(ref est) = res.estimate {
+            let hero = if est.range_label.is_empty() {
+                est.median_label.clone()
+            } else {
+                est.range_label.clone()
+            };
+            let delta = pc
+                .economy_match
+                .as_ref()
+                .map(|e| (format!("{:+.1}% vs 7d", e.sparkline_change), e.sparkline_change >= 0.0))
+                .or_else(|| {
+                    est.trend_pct
+                        .map(|p| (format!("{:+.0}% vs 7d", p), p >= 0.0))
+                })
+                .unwrap_or_else(|| {
+                    (
+                        if est.price_fixer_suspected {
+                            "Outlier trimmed".to_string()
+                        } else {
+                            format!("{} listings", est.sample_count)
+                        },
+                        !est.price_fixer_suspected,
+                    )
+                });
+            (hero, Some(delta.0), delta.1)
+        } else if let Some(ref eco) = pc.economy_match {
+            let price_str = state
+                .economy
+                .as_ref()
+                .map(|db| db.format_price(eco.primary_value_div, &pc.core_currency))
+                .unwrap_or_else(|| format!("{:.1} div", eco.primary_value_div));
+            (
+                price_str,
+                Some(format!("{:+.1}% vs 7d", eco.sparkline_change)),
+                eco.sparkline_change >= 0.0,
+            )
+        } else {
+            ("Live Trade2".to_string(), None, true)
+        }
+    } else if let Some(ref eco) = pc.economy_match {
+        let price_str = state
+            .economy
+            .as_ref()
+            .map(|db| db.format_price(eco.primary_value_div, &pc.core_currency))
+            .unwrap_or_else(|| format!("{:.1} div", eco.primary_value_div));
+        (
+            price_str,
+            Some(format!("{:+.1}% vs 7d", eco.sparkline_change)),
+            eco.sparkline_change >= 0.0,
+        )
+    } else if pc.is_searching {
+        ("Searching…".to_string(), None, true)
+    } else {
+        ("Ready to price check".to_string(), None, true)
+    };
+
+    draw_text_single_line(
+        cr,
+        x + pad,
+        cy + 9.0,
+        80.0,
+        "Estimate",
+        "Cantarell 8.0",
+        pal.ink_3,
+    );
+    if let Some(ref delta) = est_delta_opt {
+        draw_text_single_line(
+            cr,
+            x + pad + 56.0,
+            cy + 9.0,
+            136.0,
+            delta,
+            "JetBrains Mono Bold 7.8",
+            if est_delta_good { pal.good } else { pal.bad },
+        );
+    }
+    let hero_max_w = (status_x - (x + pad) - 16.0).clamp(110.0, 210.0);
+    draw_text_single_line(
+        cr,
+        x + pad,
+        cy + 24.0,
+        hero_max_w,
+        &est_hero,
+        "JetBrains Mono Bold 14.5",
+        pal.ink,
+    );
+
+    // Direct-labeled 7-day trend curve in center-left if space allows
+    let spark_points: &[f64] = pc
+        .economy_match
+        .as_ref()
+        .filter(|e| e.sparkline.len() >= 2)
+        .map(|e| e.sparkline.as_slice())
+        .or_else(|| {
+            pc.trade_result
+                .as_ref()
+                .and_then(|r| r.estimate.as_ref())
+                .filter(|e| e.trend_points.len() >= 2)
+                .map(|e| e.trend_points.as_slice())
+        })
+        .unwrap_or(&[]);
+    let spark_x = x + pad + hero_max_w + 10.0;
+    let spark_avail = status_x - spark_x - 14.0;
+    if spark_points.len() >= 2 && spark_avail >= 90.0 {
+        let sw = spark_avail.min(156.0);
+        let scol = if est_delta_good { pal.good } else { pal.bad };
+        draw_sparkline(cr, spark_x, cy + 13.0, sw, 28.0, spark_points, scol)?;
+    }
+
+    draw_divider(cr, x + pad, x + w - pad, cy + 54.0, &pal)?;
+
+    // Full-Width Horizontal-Only Trade2 Listings Table (Zero Vertical Lines, Zero Truncation!)
+    let list_top = cy + 60.0;
+    let sheet_foot_y = cy + sheet_h - 28.0;
+    let list_bottom = sheet_foot_y - 4.0;
 
     if let Some(ref err) = pc.error_message {
         draw_error_retry_card(
             cr,
             hitboxes,
             state.hover_pos,
-            right_x + 10.0,
-            ry + 32.0,
-            right_w - 20.0,
+            x + pad,
+            list_top + 4.0,
+            inner_w,
             "Could not load PoE2 Trade2 listings",
             err,
             UiAction::ExecuteTradeSearch,
             &pal,
         )?;
     } else if let Some(ref res) = pc.trade_result {
-        let mut row_y = ry + 30.0;
+        let mut row_y = list_top;
         if pc.is_searching || state.price_loading_more {
             if let Some(secs) = state
                 .price_search_started_at
@@ -13176,9 +12675,9 @@ fn render_tab_price_check(
             {
                 let bh = draw_slow_loading_notice(
                     cr,
-                    right_x + 10.0,
+                    x + pad,
                     row_y,
-                    right_w - 20.0,
+                    inner_w,
                     secs,
                     "PoE2 Trade servers",
                     &pal,
@@ -13187,43 +12686,25 @@ fn render_tab_price_check(
             }
         }
 
-        // Anti-Price-Fixer Trimmed Median Estimate + Last 7 Days Price Trend Line Graph!
-        if let Some(ref est) = res.estimate {
-            draw_price_estimate_box(
-                cr,
-                right_x + 10.0,
-                row_y,
-                right_w - 20.0,
-                50.0,
-                est,
-                pc.economy_match.as_ref(),
-            )?;
-            row_y += 57.0;
-        }
-
         if res.listings.is_empty() {
-            draw_text(
+            draw_text_single_line(
                 cr,
-                right_x + 12.0,
-                row_y + 4.0,
+                x + pad,
+                row_y + 10.0,
+                inner_w,
                 res.status_note
                     .as_deref()
-                    .unwrap_or("No active listings found"),
-                "Cantarell 9.5",
-                (0.74, 0.80, 0.88),
-                (right_w - 24.0) as i32,
+                    .unwrap_or("No active listings found — try relaxing stat filters below."),
+                "Cantarell 9.0",
+                pal.ink_2,
             );
         } else {
-            let show_load_more = res.has_more() || state.price_loading_more;
-            let footer_h = if show_load_more { 30.0 } else { 4.0 };
-            let list_top = row_y;
-            let list_bottom = ry + list_h - footer_h - 4.0;
-            let row_step = 26.0;
-            let vis_cap = (((list_bottom - list_top) / row_step).floor().max(1.0)) as usize;
+            let row_step = 28.0;
+            let vis_cap = (((list_bottom - row_y) / row_step).floor().max(1.0)) as usize;
             let max_skip = res.listings.len().saturating_sub(vis_cap);
             let skip_l = state.price_listing_scroll.min(max_skip);
             let needs_sb = res.listings.len() > vis_cap;
-            let row_right_pad = if needs_sb { 13.0 } else { 6.0 };
+            let row_w = inner_w - if needs_sb { 10.0 } else { 0.0 };
 
             for (row_idx, (orig_i, l)) in res
                 .listings
@@ -13233,116 +12714,99 @@ fn render_tab_price_check(
                 .take(vis_cap)
                 .enumerate()
             {
-                if row_y + 24.0 > list_bottom {
+                if row_y + 26.0 > list_bottom + 2.0 {
                     break;
                 }
-                if row_idx % 2 == 1 {
-                    rounded_rect(
-                        cr,
-                        right_x + 6.0,
-                        row_y - 2.0,
-                        right_w - 6.0 - row_right_pad,
-                        24.0,
-                        2.5,
-                    );
-                    cr.set_source_rgba(pal.surface_2.0, pal.surface_2.1, pal.surface_2.2, 0.72);
-                    cr.fill()?;
+                if row_idx > 0 {
+                    draw_divider(cr, x + pad + 26.0, x + pad + row_w, row_y - 1.0, &pal)?;
                 }
-                let price = l.price_label();
-                let is_row_hover = state
-                    .hover_pos
-                    .map(|(mx, my)| {
-                        mx >= right_x + 6.0
-                            && mx <= right_x + right_w - row_right_pad
-                            && my >= row_y - 2.0
-                            && my <= row_y + 22.0
-                    })
-                    .unwrap_or(false);
+                let is_row_hover = state.hover_pos.is_some_and(|(mx, my)| {
+                    mx >= x + pad && mx <= x + pad + row_w && my >= row_y && my <= row_y + 26.0
+                });
                 if is_row_hover {
-                    rounded_rect(
-                        cr,
-                        right_x + 6.0,
-                        row_y - 2.0,
-                        right_w - 6.0 - row_right_pad,
-                        24.0,
-                        2.5,
-                    );
-                    cr.set_source_rgba(pal.accent_soft.0, pal.accent_soft.1, pal.accent_soft.2, 0.92);
+                    rounded_rect(cr, x + pad - 4.0, row_y, row_w + 8.0, 26.0, 6.0);
+                    cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.90);
                     cr.fill()?;
                 }
-                // Crisp mini item thumbnail right on each Price Check listing row (strictly its OWN icon!)
+
+                // Leading presence dot + mini icon thumb
+                let dot_col = if l.online { pal.good } else { pal.ink_3 };
+                draw_status_dot(cr, x + pad + 5.0, row_y + 13.0, 3.2, dot_col, None)?;
                 let thumb_key = listing_icon_cache_key(l);
-                let thumb_surf = state.icon_surfaces.get(&thumb_key);
                 draw_listing_item_thumb(
                     cr,
-                    right_x + 9.0,
-                    row_y,
+                    x + pad + 15.0,
+                    row_y + 3.0,
                     20.0,
                     20.0,
                     l,
-                    thumb_surf,
+                    state.icon_surfaces.get(&thumb_key),
                     &pal,
                 )?;
-                // Generous single-line price column (never wraps or overflows even on `12.5 div` / `250 ex`!)
+
+                // Generous full-width tabular columns (ZERO truncation on price, seller, or Travel/Whisper!)
+                let price = l.price_label();
                 draw_text_single_line(
                     cr,
-                    right_x + 34.0,
-                    row_y + 2.5,
-                    86.0,
+                    x + pad + 42.0,
+                    row_y + 5.5,
+                    88.0,
                     &price,
-                    "JetBrains Mono Bold 8.4",
+                    "JetBrains Mono Bold 8.8",
                     pal.warn,
                 );
-                let dot = "●";
-                let dot_col = if l.online { pal.good } else { pal.ink_3 };
-                draw_text_exact(cr, right_x + 123.0, row_y + 2.0, dot, "Cantarell Bold 8.4", dot_col, 12);
-                // Compact player name column cleanly truncated so prices, age metadata, and Hideout/Whisper button NEVER collide!
+
                 let whisper_str = if l.instant_buyout {
                     None
                 } else {
                     l.whisper.as_deref().filter(|w| !w.is_empty())
                 };
-                let act_w = if l.instant_buyout || whisper_str.is_some() { 54.0 } else { 0.0 };
-                let act_gap = if act_w > 0.0 { 4.0 } else { 0.0 };
-                let act_x = right_x + right_w - row_right_pad - act_w;
-                let meta_w = if act_w > 0.0 { 64.0 } else { 78.0 };
-                let meta_right = act_x - act_gap;
-                let meta_x = meta_right - meta_w;
-                let name_x = right_x + 135.0;
-                let name_w = (meta_x - name_x - 6.0).max(40.0);
+                let act_w = if l.instant_buyout || whisper_str.is_some() { 70.0 } else { 0.0 };
+                let act_x = x + pad + row_w - act_w;
+                let age_w = 40.0;
+                let age_x = act_x - if act_w > 0.0 { 10.0 } else { 0.0 } - age_w;
+                let ilvl_w = 56.0;
+                let ilvl_x = age_x - 8.0 - ilvl_w;
+                let seller_x = x + pad + 136.0;
+                let seller_w = (ilvl_x - seller_x - 10.0).max(80.0);
+
                 draw_text_single_line(
                     cr,
-                    name_x,
-                    row_y + 2.0,
-                    name_w,
+                    seller_x,
+                    row_y + 5.5,
+                    seller_w,
                     &l.seller_ign,
-                    "Cantarell 8.5",
+                    "Cantarell Bold 8.6",
                     pal.ink,
                 );
-                let meta_txt = if act_w > 0.0 {
-                    format!("i{} · {}", l.item_level, l.indexed_ago)
-                } else {
-                    format!("i{} · {} ▸", l.item_level, l.indexed_ago)
-                };
-                let mlay = pangocairo::functions::create_layout(cr);
-                mlay.set_font_description(Some(&cached_font_desc("JetBrains Mono 7.6")));
-                mlay.set_text(&meta_txt);
-                let (mtw, _) = mlay.pixel_size();
-                let mcol = if is_row_hover { pal.accent_strong } else { pal.ink_3 };
-                cr.move_to(
-                    (meta_right - mtw as f64 - 4.0).max(meta_x),
-                    row_y + 3.0,
+                draw_text_single_line(
+                    cr,
+                    ilvl_x,
+                    row_y + 6.0,
+                    ilvl_w,
+                    &format!("iLvl {}", l.item_level),
+                    "JetBrains Mono 7.8",
+                    pal.ink_3,
                 );
-                cr.set_source_rgba(mcol.0, mcol.1, mcol.2, 1.0);
-                pangocairo::functions::show_layout(cr, &mlay);
-                // Clicking any listing row opens the full PoE2 Item & Seller Inspector right inside the overlay!
+                draw_text_single_line(
+                    cr,
+                    age_x,
+                    row_y + 6.0,
+                    age_w,
+                    &l.indexed_ago,
+                    "JetBrains Mono 7.8",
+                    pal.ink_3,
+                );
+
+                // Row click opens full PoE2 Item Inspector
                 hitboxes.push(HitBox {
-                    x: right_x + 6.0,
-                    y: row_y - 2.0,
-                    w: right_w - 6.0 - row_right_pad,
-                    h: 24.0,
+                    x: x + pad,
+                    y: row_y,
+                    w: row_w,
+                    h: 26.0,
                     action: UiAction::InspectPriceListing(Some(orig_i)),
                 });
+
                 if l.instant_buyout {
                     let is_in_demand =
                         state.poe_in_demand_listing_id.as_deref() == Some(l.id.as_str());
@@ -13351,16 +12815,14 @@ fn render_tab_price_check(
                         hitboxes,
                         state.hover_pos,
                         act_x,
-                        row_y,
+                        row_y + 2.0,
                         act_w,
-                        20.0,
-                        if is_in_demand { "Anyway" } else { "Hideout" },
+                        22.0,
+                        if is_in_demand { "Anyway" } else { "Travel" },
                         if is_in_demand {
                             ButtonTone::WarnSoft
-                        } else if state.poe_connected {
-                            ButtonTone::AccentSoft
                         } else {
-                            ButtonTone::Neutral
+                            ButtonTone::AccentSoft
                         },
                         UiAction::TravelToHideout(Box::new(
                             crate::trade::HideoutTravelTarget::from_listing(
@@ -13376,9 +12838,9 @@ fn render_tab_price_check(
                         hitboxes,
                         state.hover_pos,
                         act_x,
-                        row_y,
+                        row_y + 2.0,
                         act_w,
-                        20.0,
+                        22.0,
                         "Whisper",
                         ButtonTone::Neutral,
                         UiAction::WhisperSeller {
@@ -13394,106 +12856,678 @@ fn render_tab_price_check(
                 row_y += row_step;
             }
 
-            // Sleek vertical scrollbar when more sellers are loaded than fit on screen
+            // Quiet vertical scrollbar when more listings exist
             if needs_sb && max_skip > 0 {
-                let sb_x = right_x + right_w - 8.5;
-                let sb_y = list_top;
-                let sb_h = (list_bottom - list_top).max(24.0);
-                rounded_rect(cr, sb_x, sb_y, 3.5, sb_h, 1.8);
-                cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.55);
+                let sb_x = x + w - pad - 3.0;
+                let sb_h = (list_bottom - list_top).max(20.0);
+                rounded_rect(cr, sb_x, list_top, 3.5, sb_h, 1.8);
+                cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 0.08);
                 cr.fill()?;
-                let ratio = (vis_cap as f64 / res.listings.len() as f64).clamp(0.16, 0.90);
+                let ratio = (vis_cap as f64 / res.listings.len() as f64).clamp(0.18, 0.90);
                 let th = (sb_h * ratio).max(16.0);
                 let frac = skip_l as f64 / max_skip as f64;
-                let ty = sb_y + (sb_h - th) * frac;
-                rounded_rect(cr, sb_x, ty, 3.5, th, 1.8);
-                let tc = if pal.is_dark() { pal.line_hover } else { pal.ink_3 };
-                cr.set_source_rgba(tc.0, tc.1, tc.2, 0.92);
+                rounded_rect(cr, sb_x, list_top + (sb_h - th) * frac, 3.5, th, 1.8);
+                cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 0.72);
                 cr.fill()?;
             }
+        }
 
-            // Lazy-loading `Load More` button at the bottom of the seller names list!
-            if show_load_more {
-                let lm_y = (row_y + 4.0).min(ry + list_h - 29.0);
-                let remaining = res.all_result_ids.len().saturating_sub(res.fetched_count);
-                let next_batch = remaining.min(10);
-                let lm_lbl = if state.price_loading_more {
-                    "Loading more sellers...".to_string()
-                } else {
-                    format!(
-                        "Load More (+{next_batch})  ·  Showing {} of {}",
-                        res.listings.len(),
-                        res.total_matches.max(res.all_result_ids.len() as u64)
-                    )
-                };
+        // Sheet footer: match summary left + Load 10 more right (Shop Market lives cleanly in the bottom toolbar)
+        let total_hits = res.total_matches.max(res.all_result_ids.len() as u64);
+        let speed = if res.cached {
+            "cached".to_string()
+        } else {
+            format!("{}ms", res.elapsed_ms)
+        };
+        let lm_w = 112.0;
+        let show_lm = res.has_more() || state.price_loading_more;
+        draw_text_single_line(
+            cr,
+            x + pad,
+            sheet_foot_y + 4.0,
+            (inner_w - if show_lm { lm_w + 14.0 } else { 8.0 }).max(120.0),
+            &format!("Showing {} of {total_hits} live matches · {speed}", res.listings.len()),
+            "Cantarell 8.0",
+            pal.ink_3,
+        );
+        if show_lm {
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                x + w - pad - lm_w,
+                sheet_foot_y,
+                lm_w,
+                22.0,
+                if state.price_loading_more { "Loading…" } else { "Load 10 more" },
+                ButtonTone::Neutral,
+                UiAction::LoadMorePrice,
+            );
+        }
+    } else if pc.is_searching {
+        draw_skeleton_list_rows(
+            cr,
+            x + pad,
+            list_top + 4.0,
+            inner_w,
+            list_bottom,
+            28.0,
+            &pal,
+        )?;
+    } else {
+        draw_text_single_line(
+            cr,
+            x + pad,
+            list_top + 10.0,
+            inner_w,
+            "Click Search Trade2 below (or press R) to query live Path of Exile 2 listings.",
+            "Cantarell 8.8",
+            pal.ink_2,
+        );
+    }
+
+    // ── 3) OPEN STAT FILTERS SECTION (20px Whitespace Separation — AS-B01, Zero Outer Box!) ──
+    let filt_y = cy + sheet_h + 16.0;
+    let filt_h = (cy + ch - filt_y).max(140.0);
+
+    draw_text_exact(cr, x, filt_y + 3.0, "Stat filters", "Cantarell Bold 10.2", pal.ink, 120);
+
+    // Full-word preset controls + `+ Add stat` aligned cleanly on the right (ZERO `Sm...` truncation!)
+    let add_w = 78.0;
+    let clr_w = 50.0;
+    let seg_w = 168.0;
+    let add_x = x + w - add_w;
+    let clr_x = add_x - 6.0 - clr_w;
+    let seg_x = clr_x - 8.0 - seg_w;
+
+    draw_segmented_track(cr, seg_x, filt_y, seg_w, 25.0, 7.0, &pal)?;
+    let p_sw = (seg_w - 6.0) / 3.0;
+    for (i, (lbl, preset)) in [
+        ("Smart", FilterPreset::Smart),
+        ("Strict", FilterPreset::Strict),
+        ("Base", FilterPreset::BaseOnly),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let px = seg_x + 3.0 + i as f64 * p_sw;
+        let active = pc.active_preset == Some(preset);
+        if active {
+            draw_segmented_active(cr, px, filt_y + 2.5, p_sw, 20.0, 5.0, &pal)?;
+        }
+        let lay = pangocairo::functions::create_layout(cr);
+        lay.set_font_description(Some(&cached_font_desc(if active {
+            "Cantarell Bold 8.1"
+        } else {
+            "Cantarell 8.1"
+        })));
+        lay.set_text(lbl);
+        let (tw, th) = lay.pixel_size();
+        let col = if active { pal.ink } else { pal.ink_2 };
+        cr.move_to(px + (p_sw - tw as f64) / 2.0, filt_y + (25.0 - th as f64) / 2.0);
+        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
+        pangocairo::functions::show_layout(cr, &lay);
+        hitboxes.push(HitBox {
+            x: px,
+            y: filt_y,
+            w: p_sw,
+            h: 25.0,
+            action: UiAction::ApplyFilterPreset(preset),
+        });
+    }
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        clr_x,
+        filt_y,
+        clr_w,
+        25.0,
+        "Clear",
+        ButtonTone::Neutral,
+        UiAction::ApplyFilterPreset(FilterPreset::Clear),
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        add_x,
+        filt_y,
+        add_w,
+        25.0,
+        if state.price_stat_picker_open { "× Close" } else { "+ Add stat" },
+        if state.price_stat_picker_open {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::AccentSoft
+        },
+        UiAction::TogglePriceStatPicker,
+    );
+
+    // Clean full-word Constraint & Simulator Strip (iLvl, DPS/Sock, Corrupted, Currency, Q20%, + Add Slots)
+    let mut bx = x;
+    let by = filt_y + 32.0;
+    let chip_h = 24.0;
+    let mut sim_dropdown_anchor_y: Option<f64> = None;
+
+    if let Some(ilvl) = pc.min_ilvl {
+        let lbl = format!("iLvl {ilvl}+");
+        let iw = (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.2") + 20.0).max(66.0);
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            bx,
+            by,
+            iw,
+            chip_h,
+            &lbl,
+            if pc.filter_ilvl { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+            UiAction::ToggleFilterIlvl,
+        );
+        bx += iw + 6.0;
+    }
+    if let Some(dps) = pc.min_dps {
+        let lbl = format!("DPS {dps:.0}+");
+        let dw = (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.2") + 20.0).max(74.0);
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            bx,
+            by,
+            dw,
+            chip_h,
+            &lbl,
+            if pc.filter_dps { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+            UiAction::ToggleFilterDps,
+        );
+        bx += dw + 6.0;
+    } else if let Some(sk) = pc.min_sockets {
+        let lbl = format!("Sockets {sk}+");
+        let sw = (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.2") + 20.0).max(80.0);
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            bx,
+            by,
+            sw,
+            chip_h,
+            &lbl,
+            if pc.filter_sockets { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+            UiAction::ToggleFilterSockets,
+        );
+        bx += sw + 6.0;
+    }
+    let corr_lbl = pc.corrupted_filter.label();
+    let corr_w = (measure_single_line_width(cr, corr_lbl, "Cantarell Bold 8.2") + 20.0).max(72.0);
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        bx,
+        by,
+        corr_w,
+        chip_h,
+        corr_lbl,
+        if pc.corrupted_filter != crate::trade::CorruptedFilter::Any {
+            ButtonTone::BadSoft
+        } else {
+            ButtonTone::Neutral
+        },
+        UiAction::CycleCorruptedFilter,
+    );
+    bx += corr_w + 6.0;
+
+    let cur_active = !pc.price_currency.is_empty() && pc.price_currency != "any";
+    let cur_lbl = if cur_active {
+        format!("Currency: {} ▾", pc.short_price_currency())
+    } else {
+        "Currency: Any ▾".to_string()
+    };
+    let cur_w = (measure_single_line_width(cr, &cur_lbl, "Cantarell Bold 8.2") + 20.0).max(96.0);
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        bx,
+        by,
+        cur_w,
+        chip_h,
+        &cur_lbl,
+        if cur_active { ButtonTone::WarnSoft } else { ButtonTone::Neutral },
+        UiAction::CyclePriceCurrency,
+    );
+    bx += cur_w + 6.0;
+
+    // Inline Q20% & Rune Slot Simulator Controls for Weapons & Armour (zero dedicated column wasted!)
+    let mut fy = by + chip_h + 8.0;
+    if pc.editor.is_weapon || pc.editor.is_armour {
+        let q_w = 68.0;
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            bx,
+            by,
+            q_w,
+            chip_h,
+            if pc.editor.simulate_q20 { "✓ Q20%" } else { "Q20%" },
+            if pc.editor.simulate_q20 { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+            UiAction::ToggleQ20,
+        );
+        bx += q_w + 6.0;
+
+        if pc.editor.picking_slot_count {
+            for count in [1usize, 2, 3] {
+                let slbl = if count == 1 { "1 Slot".to_string() } else { format!("{count} Slots") };
                 draw_toned_button(
                     cr,
                     hitboxes,
                     state.hover_pos,
-                    right_x + 10.0,
-                    lm_y,
-                    right_w - 20.0,
-                    23.0,
-                    &lm_lbl,
-                    if state.price_loading_more {
-                        ButtonTone::Neutral
-                    } else {
-                        ButtonTone::AccentSoft
-                    },
-                    UiAction::LoadMorePrice,
+                    bx,
+                    by,
+                    56.0,
+                    chip_h,
+                    &slbl,
+                    ButtonTone::AccentSoft,
+                    UiAction::SetSlotCount(count),
                 );
+                bx += 60.0;
             }
-        }
-    } else if pc.is_searching {
-        let mut sy = ry + 32.0;
-        let slow_secs = state
-            .price_search_started_at
-            .map(|t| t.elapsed().as_secs())
-            .filter(|&s| s >= 4);
-        if let Some(secs) = slow_secs {
-            let bh = draw_slow_loading_notice(
+            draw_toned_button(
                 cr,
-                right_x + 10.0,
-                sy,
-                right_w - 20.0,
-                secs,
-                "PoE2 Trade servers",
-                &pal,
-            )?;
-            sy += bh + 8.0;
-        } else {
-            draw_text_single_line(
-                cr,
-                right_x + 12.0,
-                sy,
-                right_w - 24.0,
-                "Fetching live Path of Exile 2 Trade2 listings in background...",
-                "Cantarell 8.6",
-                pal.ink_2,
+                hitboxes,
+                state.hover_pos,
+                bx,
+                by,
+                26.0,
+                chip_h,
+                "×",
+                ButtonTone::Neutral,
+                UiAction::CancelSlotPicker,
             );
-            sy += 22.0;
+        } else if pc.editor.slots_visible {
+            for count in [1usize, 2, 3] {
+                let is_cur = pc.editor.sockets.len() == count;
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    bx,
+                    by,
+                    24.0,
+                    chip_h,
+                    &count.to_string(),
+                    if is_cur { ButtonTone::Primary } else { ButtonTone::Neutral },
+                    UiAction::SetSlotCount(count),
+                );
+                bx += 28.0;
+            }
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                bx,
+                by,
+                46.0,
+                chip_h,
+                "Hide",
+                ButtonTone::Neutral,
+                UiAction::SetSlotCount(0),
+            );
+            // Render clickable Rune/Soul Core slot buttons cleanly on the next compact strip!
+            let mut sx = x;
+            let slot_bw = ((w - 12.0) / 3.0).clamp(110.0, 210.0);
+            for (i, aug) in pc.editor.sockets.iter().enumerate() {
+                let is_open = state.slot_picker_idx == Some(i);
+                let slbl = format!(
+                    "Slot {}: {} {}",
+                    i + 1,
+                    aug.short_label(),
+                    if is_open { "▴" } else { "▾" }
+                );
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    sx,
+                    fy,
+                    slot_bw,
+                    23.0,
+                    &slbl,
+                    if is_open {
+                        ButtonTone::Primary
+                    } else if *aug != AugmentKind::Empty {
+                        ButtonTone::AccentSoft
+                    } else {
+                        ButtonTone::Neutral
+                    },
+                    UiAction::OpenSlotAugmentPicker(i),
+                );
+                sx += slot_bw + 6.0;
+            }
+            sim_dropdown_anchor_y = Some(fy + 26.0);
+            fy += 29.0;
+        } else {
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                bx,
+                by,
+                92.0,
+                chip_h,
+                "+ Add Slots",
+                ButtonTone::AccentSoft,
+                UiAction::OpenSlotPicker,
+            );
         }
-        draw_skeleton_list_rows(
+    }
+
+    let btn_y = filt_y + filt_h - 30.0;
+
+    // Inline Custom Stat Picker when `+ Add stat` is active
+    if state.price_stat_picker_open {
+        let search_focused = state.text_focus == TextFocus::PriceStatSearch;
+        let inp_w = (w - 36.0).max(160.0);
+        draw_input_box(cr, x, fy, inp_w, 26.0, search_focused, &pal)?;
+        draw_reactive_input_text(
             cr,
-            right_x + 10.0,
-            sy,
-            right_w - 20.0,
-            ry + list_h - 8.0,
+            x + 10.0,
+            fy,
+            inp_w - 20.0,
             26.0,
+            &state.price_stat_query,
+            "Search 4,053 PoE2 stats to add...",
+            "Cantarell 8.4",
+            search_focused,
+            state.text_selected_all,
+            state.cursor_visible,
+            pal.ink,
             &pal,
         )?;
-    } else {
-        draw_text(
+        hitboxes.push(HitBox {
+            x,
+            y: fy,
+            w: inp_w,
+            h: 26.0,
+            action: UiAction::FocusPriceStatSearch,
+        });
+        draw_toned_button(
             cr,
-            right_x + 12.0,
-            ry + 36.0,
-            "Click 'Search PoE2 Trade2' (or press R) to query live listings.",
-            "Cantarell 9.5",
-            (0.74, 0.80, 0.88),
-            (right_w - 24.0) as i32,
+            hitboxes,
+            state.hover_pos,
+            x + w - 28.0,
+            fy,
+            28.0,
+            26.0,
+            "×",
+            ButtonTone::BadSoft,
+            UiAction::TogglePriceStatPicker,
         );
+        fy += 30.0;
+
+        if !state.price_stat_query.trim().is_empty() {
+            let matches = search_stat_index(&state.stat_index, &state.price_stat_query, 3);
+            if matches.is_empty() {
+                draw_text_single_line(
+                    cr,
+                    x + 2.0,
+                    fy + 2.0,
+                    w - 4.0,
+                    "No matching PoE2 stats — try shorter keywords (e.g. fire, life, stun)",
+                    "Cantarell 8.0",
+                    pal.ink_3,
+                );
+                fy += 22.0;
+            } else {
+                for (id, grp, lbl) in matches {
+                    if fy + 24.0 > btn_y - 20.0 {
+                        break;
+                    }
+                    let btn_lbl = format!("+ [{grp}] {lbl}");
+                    draw_toned_button(
+                        cr,
+                        hitboxes,
+                        state.hover_pos,
+                        x,
+                        fy,
+                        w,
+                        22.0,
+                        &btn_lbl,
+                        if grp == "PSEUDO" { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                        UiAction::AddCustomPriceStat {
+                            id,
+                            group: grp,
+                            label: lbl,
+                        },
+                    );
+                    fy += 25.0;
+                }
+            }
+        } else {
+            let q_gap = 6.0;
+            let q_w = (w - q_gap * 3.0) / 4.0;
+            for (i, &(qlbl, needle)) in [
+                ("+ Maximum Life", "total maximum life"),
+                ("+ Fire Resist", "total to fire resistance"),
+                ("+ Move Speed", "increased movement speed"),
+                ("+ Spirit", "to spirit"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    x + i as f64 * (q_w + q_gap),
+                    fy,
+                    q_w,
+                    22.0,
+                    qlbl,
+                    ButtonTone::Neutral,
+                    UiAction::QuickAddPriceStat(needle),
+                );
+            }
+            fy += 28.0;
+        }
     }
-    } // end right-column listings branch
+
+    // Full-Width Clean Stat Filter Rows (Vector Checkbox + Full Uncut Stat Text + Clean `− | ≥75 | +` Stepper)
+    let row_step = 30.0;
+    let max_rows = (((btn_y - fy) / row_step).floor().max(1.0)) as usize;
+    let skip_n = state.price_scroll.min(pc.stat_filters.len().saturating_sub(1));
+    for (vis_i, (idx, f)) in pc
+        .stat_filters
+        .iter()
+        .enumerate()
+        .skip(skip_n)
+        .take(max_rows)
+        .enumerate()
+    {
+        if fy + 26.0 > btn_y - 4.0 {
+            break;
+        }
+        let rh = 26.0;
+        let right_ctrl_w = if f.is_custom { 128.0 } else { 100.0 };
+        let toggle_w = (w - right_ctrl_w - 8.0).max(160.0);
+        let row_hov = state
+            .hover_pos
+            .is_some_and(|(mx, my)| mx >= x && mx <= x + toggle_w && my >= fy && my <= fy + rh);
+
+        if f.enabled {
+            rounded_rect(cr, x, fy, w, rh, 6.0);
+            cr.set_source_rgba(pal.good_soft.0, pal.good_soft.1, pal.good_soft.2, 0.92);
+            cr.fill_preserve()?;
+            cr.set_source_rgba(pal.good_line.0, pal.good_line.1, pal.good_line.2, 0.72);
+            cr.set_line_width(1.0);
+            cr.stroke()?;
+        } else {
+            if vis_i > 0 {
+                draw_divider(cr, x + 28.0, x + w, fy - 2.0, &pal)?;
+            }
+            if row_hov {
+                rounded_rect(cr, x, fy, w, rh, 6.0);
+                cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.72);
+                cr.fill()?;
+            }
+        }
+
+        // Vector checkbox
+        let cbs = 15.0;
+        let cbx = x + 8.0;
+        let cby = fy + (rh - cbs) / 2.0;
+        rounded_rect(cr, cbx, cby, cbs, cbs, 3.5);
+        if f.enabled {
+            cr.set_source_rgba(pal.good.0, pal.good.1, pal.good.2, 1.0);
+            cr.fill()?;
+            cr.save()?;
+            cr.set_source_rgba(pal.bg.0, pal.bg.1, pal.bg.2, 1.0);
+            cr.set_line_width(1.85);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_line_join(cairo::LineJoin::Round);
+            cr.move_to(cbx + 3.4, cby + 7.6);
+            cr.line_to(cbx + 6.4, cby + 10.6);
+            cr.line_to(cbx + 11.4, cby + 4.4);
+            cr.stroke()?;
+            cr.restore()?;
+        } else {
+            cr.set_source_rgba(pal.bg.0, pal.bg.1, pal.bg.2, 0.95);
+            cr.fill_preserve()?;
+            cr.set_source_rgba(pal.line_hover.0, pal.line_hover.1, pal.line_hover.2, 0.92);
+            cr.set_line_width(1.2);
+            cr.stroke()?;
+        }
+
+        draw_text_single_line(
+            cr,
+            cbx + cbs + 10.0,
+            fy + 5.5,
+            (toggle_w - cbs - 22.0).max(80.0),
+            &f.label,
+            if f.enabled { "Cantarell Bold 8.6" } else { "Cantarell 8.5" },
+            if f.enabled { pal.ink } else { pal.ink_2 },
+        );
+        hitboxes.push(HitBox {
+            x,
+            y: fy,
+            w: toggle_w,
+            h: rh,
+            action: UiAction::ToggleStatFilter(idx),
+        });
+
+        // Clean right-aligned stepper: `−`  `≥75`  `+` (and `×` for custom)
+        let step = if f.rolled_value.abs() <= 40.0 && f.min_value.unwrap_or(0.0).abs() <= 40.0 {
+            1.0
+        } else {
+            5.0
+        };
+        let sx = x + w - right_ctrl_w;
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            sx,
+            fy + 2.0,
+            22.0,
+            22.0,
+            "−",
+            ButtonTone::Neutral,
+            UiAction::AdjustStatMin(idx, -step),
+        );
+        let min_badge = match f.min_value {
+            Some(m) => format!("≥{m:.0}"),
+            None if f.is_custom => "any".to_string(),
+            None => "—".to_string(),
+        };
+        let mlay = pangocairo::functions::create_layout(cr);
+        mlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.2")));
+        mlay.set_text(&min_badge);
+        let (mtw, mth) = mlay.pixel_size();
+        let val_col = if f.enabled { pal.ink } else { pal.ink_3 };
+        cr.move_to(
+            sx + 24.0 + (48.0 - mtw as f64) / 2.0,
+            fy + (rh - mth as f64) / 2.0,
+        );
+        cr.set_source_rgba(val_col.0, val_col.1, val_col.2, 1.0);
+        pangocairo::functions::show_layout(cr, &mlay);
+
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            sx + 74.0,
+            fy + 2.0,
+            22.0,
+            22.0,
+            "+",
+            ButtonTone::Neutral,
+            UiAction::AdjustStatMin(idx, step),
+        );
+        if f.is_custom {
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                sx + 100.0,
+                fy + 2.0,
+                22.0,
+                22.0,
+                "×",
+                ButtonTone::BadSoft,
+                UiAction::RemovePriceStatFilter(idx),
+            );
+        }
+        fy += row_step;
+    }
+
+    // Bottom Primary Action Row (Single filled Primary CTA on right + quiet Stash & Shop Market on left)
+    let base_name = pc
+        .item
+        .base_type
+        .as_deref()
+        .unwrap_or(&pc.item.name)
+        .to_string();
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x,
+        btn_y,
+        74.0,
+        28.0,
+        "Stash",
+        ButtonTone::Neutral,
+        UiAction::StashSearch(format!("\"{base_name}\"")),
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + 82.0,
+        btn_y,
+        118.0,
+        28.0,
+        "Shop Market →",
+        ButtonTone::AccentSoft,
+        UiAction::ShopPriceCheckInMarket,
+    );
+    let search_bw = 132.0;
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - search_bw,
+        btn_y,
+        search_bw,
+        28.0,
+        if pc.is_searching { "Searching…" } else { "Search Trade2" },
+        ButtonTone::Primary,
+        UiAction::ExecuteTradeSearch,
+    );
 
     // Floating searchable Rune / Soul Core Dropdown Overlay (rendered LAST so it sits cleanly on top!)
     if let (Some(slot_idx), Some(anchor_y)) = (state.slot_picker_idx, sim_dropdown_anchor_y) {
@@ -13506,7 +13540,7 @@ fn render_tab_price_check(
                 slot_idx,
                 x,
                 anchor_y,
-                left_w,
+                w.min(420.0),
                 cy + ch - 4.0,
             )?;
         }
@@ -14460,6 +14494,7 @@ fn draw_simulator_item_image_box(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn draw_price_estimate_box(
     cr: &CairoCtx,
     x: f64,
@@ -14643,82 +14678,28 @@ fn render_tab_item_info(
     h: f64,
 ) -> Result<()> {
     let pal = active_palette();
-    let sidebar_expanded = x >= 180.0;
 
-    // In collapsed icon-only rail mode show inline segmented sub-tab switcher; in expanded sidebar mode
-    // the left sidebar tree already handles sub-tabs, giving the Search bar full width!
-    let seg_track_w = if sidebar_expanded { 0.0 } else { 268.0 };
-    if !sidebar_expanded {
-        let res_lbl = match &state.info_db_result {
-            Some(r) => format!("Results ({})", r.entries.len()),
-            None => "Results".to_string(),
-        };
-        let hist_total = state.widgets.info_db_history.len() + state.widgets.info_history.len();
-        let hist_lbl = if hist_total > 0 {
-            format!("History ({hist_total})")
-        } else {
-            "History".to_string()
-        };
-        draw_segmented_track(cr, x, y, seg_track_w, 28.0, 8.0, &pal)?;
-        let sub_tabs: Vec<(&str, f64, InfoSubTab)> = vec![
-            ("Search", 52.0, InfoSubTab::Search),
-            (&res_lbl, 76.0, InfoSubTab::Results),
-            (&hist_lbl, 76.0, InfoSubTab::History),
-            ("Inspect", 56.0, InfoSubTab::Inspect),
-        ];
-        let mut sx = x + 3.0;
-        for (lbl, sw, sub) in sub_tabs {
-            let on = state.info_subtab == sub;
-            if on {
-                draw_segmented_active(cr, sx, y + 2.5, sw, 23.0, 6.0, &pal)?;
-            }
-            let lay = pangocairo::functions::create_layout(cr);
-            lay.set_font_description(Some(&cached_font_desc(if on {
-                "Cantarell Bold 8.2"
-            } else {
-                "Cantarell 8.2"
-            })));
-            lay.set_text(lbl);
-            let (tw, th) = lay.pixel_size();
-            let col = if on {
-                if pal.is_dark() { pal.warn } else { pal.ink }
-            } else {
-                pal.ink_2
-            };
-            cr.move_to(sx + (sw - tw as f64) / 2.0, y + (28.0 - th as f64) / 2.0);
-            cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-            pangocairo::functions::show_layout(cr, &lay);
-            hitboxes.push(HitBox {
-                x: sx,
-                y,
-                w: sw,
-                h: 28.0,
-                action: UiAction::SetInfoSubTab(sub),
-            });
-            sx += sw + 1.0;
-        }
-    }
-
-    let inp_x = if sidebar_expanded { x } else { x + seg_track_w + 8.0 };
-    let right_w = 136.0;
-    let inp_w = (w - (inp_x - x) - right_w - 6.0).max(160.0);
+    // Left sidebar tree & collapsed icon rail own Database sub-views (Search / Inspect / History) —
+    // ZERO horizontal top sub-tab bar! Full width dedicated to the unified Database search bar.
+    let right_w = 148.0;
+    let inp_w = (w - right_w - 8.0).max(180.0);
     let focused = state.text_focus == TextFocus::InfoDbSearch;
-    draw_input_box(cr, inp_x, y, inp_w, 28.0, focused, &pal)?;
+    draw_input_box(cr, x, y, inp_w, 32.0, focused, &pal)?;
     hitboxes.push(HitBox {
-        x: inp_x,
+        x,
         y,
         w: inp_w,
-        h: 28.0,
+        h: 32.0,
         action: UiAction::FocusInfoDbSearch,
     });
     draw_reactive_input_text(
         cr,
-        inp_x + 9.0,
+        x + 11.0,
         y,
-        inp_w - 18.0,
-        28.0,
+        inp_w - 22.0,
+        32.0,
         &state.info_db_query,
-        "Search anything: fire, spirit, ms, stun, rings, skills, bosses...",
+        "Search items, gems, skills, quests, bosses, or campaign rewards...",
         "Cantarell 9.0",
         focused,
         state.text_selected_all,
@@ -14727,16 +14708,16 @@ fn render_tab_item_info(
         &pal,
     )?;
 
-    let bx = inp_x + inp_w + 6.0;
+    let bx = x + inp_w + 8.0;
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
         bx,
         y,
-        78.0,
-        28.0,
-        if state.info_db_is_searching { "Searching..." } else { "Search" },
+        82.0,
+        32.0,
+        if state.info_db_is_searching { "Searching…" } else { "Search" },
         ButtonTone::Primary,
         UiAction::ExecuteInfoDbSearch,
     );
@@ -14744,21 +14725,25 @@ fn render_tab_item_info(
         cr,
         hitboxes,
         state.hover_pos,
-        bx + 82.0,
+        bx + 88.0,
         y,
-        54.0,
-        28.0,
+        60.0,
+        32.0,
         "Clear",
         ButtonTone::Neutral,
         UiAction::ClearInfoDbSearch,
     );
 
-    let body_y = y + 35.0;
-    let body_h = (h - 35.0).max(160.0);
+    let body_y = y + 40.0;
+    let body_h = (h - 40.0).max(160.0);
 
     match state.info_subtab {
         InfoSubTab::Search => {
-            render_info_db_search_home(cr, hitboxes, state, x, body_y, w, body_h)
+            if state.info_db_result.is_some() || state.info_db_is_searching {
+                render_info_db_results_view(cr, hitboxes, state, x, body_y, w, body_h)
+            } else {
+                render_info_db_search_home(cr, hitboxes, state, x, body_y, w, body_h)
+            }
         }
         InfoSubTab::Results => {
             render_info_db_results_view(cr, hitboxes, state, x, body_y, w, body_h)
@@ -15183,7 +15168,8 @@ fn render_info_history_card(
                         InfoDbFilter::All => ("DB Search", pal.accent_strong),
                     },
                 };
-                cr.rectangle(x + pad + 1.0, ry + 1.5, 3.0, row_h - 7.0);
+                cr.new_path();
+                cr.arc(x + pad + 11.0, ry + 13.0, 3.4, 0.0, std::f64::consts::TAU);
                 cr.set_source_rgba(accent.0, accent.1, accent.2, 0.96);
                 cr.fill()?;
 
@@ -15198,18 +15184,18 @@ fn render_info_history_card(
 
                 draw_text_single_line(
                     cr,
-                    x + pad + 12.0,
+                    x + pad + 22.0,
                     ry + 4.0,
-                    (ts_x - (x + pad + 20.0)).max(120.0),
+                    (ts_x - (x + pad + 30.0)).max(120.0),
                     &e.label,
                     "Cantarell Bold 8.9",
                     pal.ink,
                 );
                 draw_text_single_line(
                     cr,
-                    x + pad + 12.0,
+                    x + pad + 22.0,
                     ry + 21.0,
-                    click_w - 24.0,
+                    click_w - 34.0,
                     &format!("{kind_lbl} · {}", e.summary),
                     "Cantarell 8.0",
                     pal.ink_2,
@@ -15246,7 +15232,8 @@ fn render_info_history_card(
                 } else {
                     rar_accent
                 };
-                cr.rectangle(x + pad + 1.0, ry + 1.5, 3.0, row_h - 7.0);
+                cr.new_path();
+                cr.arc(x + pad + 11.0, ry + 13.0, 3.4, 0.0, std::f64::consts::TAU);
                 cr.set_source_rgba(accent.0, accent.1, accent.2, 0.96);
                 cr.fill()?;
 
@@ -15261,18 +15248,18 @@ fn render_info_history_card(
 
                 draw_text_single_line(
                     cr,
-                    x + pad + 12.0,
+                    x + pad + 22.0,
                     ry + 4.0,
-                    (ts_x - (x + pad + 20.0)).max(120.0),
+                    (ts_x - (x + pad + 30.0)).max(120.0),
                     &e.title,
                     "Cantarell Bold 8.9",
                     rar_title,
                 );
                 draw_text_single_line(
                     cr,
-                    x + pad + 12.0,
+                    x + pad + 22.0,
                     ry + 21.0,
-                    click_w - 24.0,
+                    click_w - 34.0,
                     &format!("In-Game Inspect · {} · {}", e.slot, e.summary),
                     "Cantarell 8.0",
                     pal.ink_3,
@@ -15305,7 +15292,7 @@ fn render_info_history_card(
     Ok(())
 }
 
-/// 2-Column PoE2 Database Results + Exact Acquisition / Drop Source Inspector (mirrors Market Results!).
+/// Open-canvas Automatic Database Match List (42%) beside Single Elevated Detail Inspector (58%).
 fn render_info_db_results_view(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -15317,32 +15304,15 @@ fn render_info_db_results_view(
 ) -> Result<()> {
     let pal = active_palette();
 
-    // Slim top strip: `◀ History` + compact quick filter toggles
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x,
-        y,
-        82.0,
-        22.0,
-        "◀ History",
-        ButtonTone::Neutral,
-        UiAction::SetInfoSubTab(InfoSubTab::History),
-    );
-    let mut fx = x + 88.0;
+    // Clean full-word automatic filter chips measured by text width (ZERO `Uniqu...` / `Ques...` truncation!)
+    let mut fx = x;
     for &f in InfoDbFilter::ALL {
-        let fw = match f {
-            InfoDbFilter::All => 36.0,
-            InfoDbFilter::Unique => 58.0,
-            InfoDbFilter::Gems => 86.0,
-            InfoDbFilter::Quest => 54.0,
-            InfoDbFilter::BossOrMob => 54.0,
-            InfoDbFilter::Reward => 62.0,
-        };
-        if fx + fw > x + w - 2.0 {
+        let lbl = f.label();
+        let fw = (measure_single_line_width(cr, lbl, "Cantarell Bold 8.1") + 20.0).ceil();
+        if fx + fw > x + w - 4.0 {
             break;
         }
+        let on = state.info_db_filter == f;
         draw_toned_button(
             cr,
             hitboxes,
@@ -15350,108 +15320,82 @@ fn render_info_db_results_view(
             fx,
             y,
             fw,
-            22.0,
-            f.label(),
-            if state.info_db_filter == f {
-                ButtonTone::Primary
-            } else {
-                ButtonTone::Neutral
-            },
+            24.0,
+            lbl,
+            if on { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
             UiAction::SetInfoDbFilter(f),
         );
-        fx += fw + 4.0;
+        fx += fw + 6.0;
     }
 
-    let split_y = y + 28.0;
-    let split_h = (h - 28.0).max(160.0);
-    let left_w = (w * 0.43).clamp(290.0, 410.0);
-    let right_x = x + left_w + 10.0;
-    let right_w = w - left_w - 10.0;
+    let split_y = y + 32.0;
+    let split_h = (h - 32.0).max(160.0);
+    let left_w = (w * 0.42).clamp(260.0, 340.0);
+    let right_x = x + left_w + 14.0;
+    let right_w = w - left_w - 14.0;
 
-    // ── LEFT PANEL: DATABASE MATCHES ──
-    draw_card_surface(cr, x, split_y, left_w, split_h, pal.surface, pal.line, 2.5)?;
-    draw_section_header(cr, x, split_y, left_w, 23.0, &pal)?;
-    let list_hdr = if state.info_db_is_searching {
-        "▾ POE2 DATABASE  ·  ● Searching...".to_string()
+    // ── LEFT PANE: OPEN CANVAS AUTOMATIC RESULTS (Zero outer card border — AS-B02) ──
+    let (count_txt, speed_txt) = if state.info_db_is_searching {
+        ("Searching catalog…".to_string(), String::new())
     } else if let Some(ref res) = state.info_db_result {
-        let spd = if res.from_cache {
-            "⚡ cached".to_string()
+        let n = res.entries.len();
+        let cnt = format!("{n} {}", if n == 1 { "match" } else { "matches" });
+        let spd = if res.elapsed_ms == 0 {
+            "local".to_string()
+        } else if res.from_cache {
+            "cached".to_string()
         } else {
             format!("{}ms", res.elapsed_ms)
         };
-        format!("▾ MATCHES ({} · {spd})", res.entries.len())
+        (cnt, spd)
     } else {
-        "▾ NO SEARCH YET".to_string()
+        ("Automatic results".to_string(), String::new())
     };
-    draw_text_exact(
+    draw_text_single_line(
         cr,
-        x + 10.0,
-        split_y + 5.0,
-        &list_hdr,
-        "Cantarell Bold 8.0",
-        if state.info_db_is_searching {
-            pal.accent_strong
-        } else if pal.is_dark() {
-            pal.warn
-        } else {
-            pal.ink_2
-        },
-        (left_w - 20.0) as i32,
+        x + 2.0,
+        split_y + 2.0,
+        left_w - 72.0,
+        &count_txt,
+        "Cantarell Bold 8.3",
+        pal.ink_2,
     );
+    if !speed_txt.is_empty() {
+        let slay = pangocairo::functions::create_layout(cr);
+        slay.set_font_description(Some(&cached_font_desc("JetBrains Mono 7.6")));
+        slay.set_text(&speed_txt);
+        let (stw, _) = slay.pixel_size();
+        cr.move_to(x + left_w - stw as f64 - 2.0, split_y + 3.0);
+        cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 1.0);
+        pangocairo::functions::show_layout(cr, &slay);
+    }
 
+    let list_start_y = split_y + 24.0;
     if let Some(ref err) = state.info_db_error {
         draw_error_retry_card(
             cr,
             hitboxes,
             state.hover_pos,
-            x + 8.0,
-            split_y + 32.0,
-            left_w - 16.0,
+            x,
+            list_start_y,
+            left_w,
             "Could not reach PoE2 Wiki database",
             err,
             UiAction::ExecuteInfoDbSearch,
             &pal,
         )?;
     } else if state.info_db_is_searching && state.info_db_result.is_none() {
-        let mut sy = split_y + 30.0;
-        if let Some(secs) = state
-            .info_db_search_started_at
-            .map(|t| t.elapsed().as_secs())
-            .filter(|&s| s >= 4)
-        {
-            let bh = draw_slow_loading_notice(
-                cr,
-                x + 8.0,
-                sy,
-                left_w - 16.0,
-                secs,
-                "PoE2 Wiki servers",
-                &pal,
-            )?;
-            sy += bh + 8.0;
-        } else {
-            draw_text_single_line(
-                cr,
-                x + 10.0,
-                sy,
-                left_w - 20.0,
-                "Searching live PoE2 database for drops, skills & quests...",
-                "Cantarell 8.3",
-                pal.ink_2,
-            );
-            sy += 20.0;
-        }
         draw_skeleton_list_rows(
             cr,
-            x + 6.0,
-            sy,
-            left_w - 12.0,
-            split_y + split_h - 6.0,
-            46.0,
+            x,
+            list_start_y,
+            left_w,
+            split_y + split_h - 4.0,
+            50.0,
             &pal,
         )?;
     } else if let Some(ref res) = state.info_db_result {
-        let mut list_top_override = split_y + 28.0;
+        let mut list_top = list_start_y;
         if state.info_db_is_searching {
             if let Some(secs) = state
                 .info_db_search_started_at
@@ -15460,14 +15404,14 @@ fn render_info_db_results_view(
             {
                 let bh = draw_slow_loading_notice(
                     cr,
-                    x + 6.0,
-                    list_top_override,
-                    left_w - 12.0,
+                    x,
+                    list_top,
+                    left_w,
                     secs,
                     "PoE2 Wiki servers",
                     &pal,
                 )?;
-                list_top_override += bh + 6.0;
+                list_top += bh + 6.0;
             }
         }
         if res.entries.is_empty() {
@@ -15476,186 +15420,181 @@ fn render_info_db_results_view(
             } else {
                 format!("No matches for \"{}\"", res.query.trim())
             };
-            let card_y = list_top_override + 8.0;
-            let card_w = (left_w - 16.0).max(160.0);
-            draw_card_surface(cr, x + 8.0, card_y, card_w, 114.0, pal.surface_2, pal.line, 3.0)?;
+            draw_aperture_sheet(cr, x, list_top + 4.0, left_w, 126.0, &pal)?;
             draw_text_exact(
                 cr,
-                x + 18.0,
-                card_y + 12.0,
+                x + 14.0,
+                list_top + 18.0,
                 &empty_title,
-                "Cantarell Bold 9.2",
+                "Cantarell Bold 9.4",
                 pal.ink,
-                (card_w - 20.0) as i32,
+                (left_w - 28.0) as i32,
             );
             draw_text_exact(
                 cr,
-                x + 18.0,
-                card_y + 34.0,
+                x + 14.0,
+                list_top + 40.0,
                 "Try a shorter keyword or reset active category filters to browse the full Path of Exile 2 catalog.",
                 "Cantarell 8.2",
                 pal.ink_2,
-                (card_w - 20.0) as i32,
+                (left_w - 28.0) as i32,
             );
             draw_toned_button(
                 cr,
                 hitboxes,
                 state.hover_pos,
-                x + 18.0,
-                card_y + 78.0,
+                x + 14.0,
+                list_top + 90.0,
                 104.0,
-                24.0,
+                26.0,
                 "Clear filters",
                 ButtonTone::AccentSoft,
                 UiAction::ClearInfoDbSearch,
             );
         } else {
-            let list_top = list_top_override;
-            let list_bottom = split_y + split_h - 6.0;
-            let row_h = 46.0;
+            let list_bottom = split_y + split_h - 4.0;
+            let row_h = 52.0;
             let vis_cap = (((list_bottom - list_top) / row_h).floor().max(1.0)) as usize;
             let max_skip = res.entries.len().saturating_sub(vis_cap);
             let skip_n = state.info_db_scroll.min(max_skip);
             let needs_sb = res.entries.len() > vis_cap;
-            let row_w = left_w - 12.0 - if needs_sb { 6.0 } else { 0.0 };
+            let row_w = left_w - if needs_sb { 8.0 } else { 0.0 };
 
             let mut ry = list_top;
-            for (idx, e) in res.entries.iter().enumerate().skip(skip_n).take(vis_cap) {
-                if ry + row_h > list_bottom + 2.0 {
+            for (vis_i, (idx, e)) in res
+                .entries
+                .iter()
+                .enumerate()
+                .skip(skip_n)
+                .take(vis_cap)
+                .enumerate()
+            {
+                if ry + row_h > list_bottom + 4.0 {
                     break;
                 }
                 let is_sel = state.info_db_selected_idx == Some(idx);
                 let is_hov = state.hover_pos.is_some_and(|(mx, my)| {
-                    mx >= x + 6.0 && mx <= x + 6.0 + row_w && my >= ry && my <= ry + row_h - 3.0
+                    mx >= x && mx <= x + row_w && my >= ry && my <= ry + row_h - 4.0
                 });
-                let (rar_accent, rar_title) = db_entry_accent_colors(e, &pal);
-                let (badge_bg, badge_bd, badge_fg, _) =
-                    source_category_style(e.source_category, &pal);
-
-                let (row_bg, row_bd) = if is_sel {
-                    (pal.accent_soft, pal.accent_line)
-                } else if is_hov {
-                    (pal.hover, pal.line_hover)
-                } else {
-                    (pal.bg, pal.line)
+                let (_rar_accent, rar_title) = db_entry_accent_colors(e, &pal);
+                let (kind_lbl, kind_bg, kind_fg) = match e.entry_kind {
+                    DbEntryKind::Quest => ("Quest", pal.accent_soft, pal.accent_strong),
+                    DbEntryKind::Boss => ("Boss", pal.bad_soft, pal.bad),
+                    DbEntryKind::Reward => ("Reward", pal.warn_soft, pal.warn),
+                    DbEntryKind::Gem => {
+                        if e.item_class.to_ascii_lowercase().contains("spirit") {
+                            ("Spirit", pal.accent_soft, pal.violet)
+                        } else {
+                            ("Skill", pal.good_soft, pal.good)
+                        }
+                    }
+                    _ => {
+                        if e.rarity.eq_ignore_ascii_case("Unique") {
+                            let (bg, _, _, fg) = pal.rarity_palette("Unique");
+                            ("Unique", bg, fg)
+                        } else {
+                            let (bg, _, fg, _) = source_category_style(e.source_category, &pal);
+                            (e.entry_kind.label(), bg, fg)
+                        }
+                    }
                 };
-                rounded_rect(cr, x + 6.0, ry, row_w, row_h - 3.0, 2.5);
-                cr.set_source_rgba(row_bg.0, row_bg.1, row_bg.2, 0.99);
-                cr.fill_preserve()?;
-                cr.set_source_rgba(
-                    row_bd.0,
-                    row_bd.1,
-                    row_bd.2,
-                    if is_sel { 0.98 } else { 0.90 },
-                );
-                cr.set_line_width(if is_sel { 1.25 } else { 0.95 });
-                cr.stroke()?;
 
-                cr.rectangle(x + 7.0, ry + 1.0, 3.0, row_h - 5.0);
-                cr.set_source_rgba(rar_accent.0, rar_accent.1, rar_accent.2, 0.98);
+                if vis_i > 0 && !is_sel {
+                    // Inset row divider starting at the text column (AS-B05)
+                    draw_divider(cr, x + 66.0, x + row_w - 6.0, ry - 2.0, &pal)?;
+                }
+
+                if is_sel {
+                    rounded_rect(cr, x, ry, row_w, row_h - 4.0, 8.0);
+                    cr.set_source_rgba(pal.accent_soft.0, pal.accent_soft.1, pal.accent_soft.2, 0.96);
+                    cr.fill_preserve()?;
+                    cr.set_source_rgba(pal.accent_line.0, pal.accent_line.1, pal.accent_line.2, 0.90);
+                    cr.set_line_width(1.1);
+                    cr.stroke()?;
+                } else if is_hov {
+                    rounded_rect(cr, x, ry, row_w, row_h - 4.0, 8.0);
+                    cr.set_source_rgba(pal.hover.0, pal.hover.1, pal.hover.2, 0.80);
+                    cr.fill()?;
+                }
+
+                // Leading uniform-width colored category badge pill (clean column alignment!)
+                let badge_w = 54.0;
+                rounded_rect(cr, x + 6.0, ry + 13.0, badge_w, 21.0, 5.0);
+                cr.set_source_rgba(kind_bg.0, kind_bg.1, kind_bg.2, 0.98);
                 cr.fill()?;
-
-                let icon_surf = e
-                    .icon_cache_key
-                    .as_deref()
-                    .and_then(|k| state.icon_surfaces.get(k));
-                draw_wiki_entry_icon(cr, x + 13.0, ry + 5.0, 33.0, 33.0, e, icon_surf, &pal)?;
-
-                // Source badge pill on top-right
-                let b_txt = e.source_category.badge();
                 let blay = pangocairo::functions::create_layout(cr);
-                blay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 6.8")));
-                blay.set_text(b_txt);
+                blay.set_font_description(Some(&cached_font_desc("Cantarell Bold 7.4")));
+                blay.set_text(kind_lbl);
                 let (btw, bth) = blay.pixel_size();
-                let bw = btw as f64 + 8.0;
-                let bx = x + 6.0 + row_w - 6.0 - bw;
-                rounded_rect(cr, bx, ry + 4.5, bw, 14.5, 2.5);
-                cr.set_source_rgba(badge_bg.0, badge_bg.1, badge_bg.2, 0.98);
-                cr.fill_preserve()?;
-                cr.set_source_rgba(badge_bd.0, badge_bd.1, badge_bd.2, 0.90);
-                cr.set_line_width(0.8);
-                cr.stroke()?;
-                cr.move_to(bx + 4.0, ry + 4.5 + (14.5 - bth as f64) / 2.0);
-                cr.set_source_rgba(badge_fg.0, badge_fg.1, badge_fg.2, 1.0);
+                cr.move_to(
+                    x + 6.0 + (badge_w - btw as f64) / 2.0,
+                    ry + 13.0 + (21.0 - bth as f64) / 2.0,
+                );
+                cr.set_source_rgba(kind_fg.0, kind_fg.1, kind_fg.2, 1.0);
                 pangocairo::functions::show_layout(cr, &blay);
 
-                let text_x = x + 52.0;
-                let title_w = (bx - text_x - 6.0).max(60.0);
+                let text_x = x + 68.0;
+                let text_w = (row_w - 76.0).max(80.0);
                 draw_text_single_line(
                     cr,
                     text_x,
-                    ry + 4.0,
-                    title_w,
+                    ry + 6.0,
+                    text_w,
                     &e.name,
-                    "Cantarell Bold 8.7",
+                    "Cantarell Bold 8.9",
                     rar_title,
                 );
-                let (sub_txt, sub_col) = if let Some(ref reason) = e.match_reason {
-                    (
-                        format!("✦ {reason}"),
-                        if pal.is_dark() { pal.accent_strong } else { pal.accent },
-                    )
-                } else {
-                    (e.source_short.clone(), pal.ink_2)
-                };
+                let sub_txt = e
+                    .match_reason
+                    .as_deref()
+                    .unwrap_or(&e.source_short);
                 draw_text_single_line(
                     cr,
                     text_x,
-                    ry + 22.0,
-                    (x + 6.0 + row_w - 8.0 - text_x).max(80.0),
-                    &sub_txt,
-                    "Cantarell 7.8",
-                    sub_col,
+                    ry + 25.0,
+                    text_w,
+                    sub_txt,
+                    "Cantarell 8.0",
+                    pal.ink_3,
                 );
 
                 hitboxes.push(HitBox {
-                    x: x + 6.0,
+                    x,
                     y: ry,
                     w: row_w,
-                    h: row_h - 3.0,
+                    h: row_h - 4.0,
                     action: UiAction::SelectInfoDbEntry(idx),
                 });
                 ry += row_h;
             }
 
             if needs_sb && max_skip > 0 {
-                let sb_x = x + left_w - 7.5;
+                let sb_x = x + left_w - 4.0;
                 let sb_h = (list_bottom - list_top).max(24.0);
                 rounded_rect(cr, sb_x, list_top, 3.5, sb_h, 1.8);
-                cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.55);
+                cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 0.08);
                 cr.fill()?;
                 let ratio = (vis_cap as f64 / res.entries.len() as f64).clamp(0.16, 0.90);
                 let th = (sb_h * ratio).max(16.0);
                 let frac = skip_n as f64 / max_skip as f64;
                 rounded_rect(cr, sb_x, list_top + (sb_h - th) * frac, 3.5, th, 1.8);
-                let tc = if pal.is_dark() { pal.line_hover } else { pal.ink_3 };
-                cr.set_source_rgba(tc.0, tc.1, tc.2, 0.92);
+                cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 0.72);
                 cr.fill()?;
             }
         }
-    } else if state.info_db_is_searching {
-        draw_text_exact(
-            cr,
-            x + 10.0,
-            split_y + 36.0,
-            "Searching live PoE2 database for exact quests, bosses, mobs & drops...",
-            "Cantarell 8.8",
-            pal.ink_2,
-            (left_w - 20.0) as i32,
-        );
     } else {
         draw_text_exact(
             cr,
-            x + 10.0,
-            split_y + 36.0,
-            "Type an item, quest, boss, or monster above and click Search.",
+            x + 4.0,
+            list_start_y + 10.0,
+            "Type an item, gem, quest, boss, or reward above and click Search.",
             "Cantarell 8.8",
             pal.ink_3,
-            (left_w - 20.0) as i32,
+            left_w as i32,
         );
     }
 
-    // ── RIGHT PANEL: ITEM & EXACT DROP / QUEST / MOB INSPECTOR ──
+    // ── RIGHT PANE: SINGLE ELEVATED APERTURE INSPECTOR SHEET (Zero card-in-card borders!) ──
     let selected_entry = state.info_db_selected_idx.and_then(|idx| {
         state
             .info_db_result
@@ -15665,16 +15604,15 @@ fn render_info_db_results_view(
     if let Some(entry) = selected_entry {
         render_info_db_entry_inspector(cr, hitboxes, state, entry, right_x, split_y, right_w, split_h)?;
     } else {
-        let box_fill = if pal.is_dark() { pal.bg } else { pal.surface };
-        draw_card_surface(cr, right_x, split_y, right_w, split_h, box_fill, pal.line, 2.5)?;
+        draw_aperture_sheet(cr, right_x, split_y, right_w, split_h, &pal)?;
         draw_text_exact(
             cr,
-            right_x + 16.0,
-            split_y + 18.0,
-            "Select any item on the left to see exactly where to find it — quests, NPCs, bosses, monsters, zones, and drop area levels.",
+            right_x + 18.0,
+            split_y + 22.0,
+            "Select any result on the left to inspect stats, walkthrough steps, boss drops, and live market availability.",
             "Cantarell 9.0",
             pal.ink_3,
-            (right_w - 32.0) as i32,
+            (right_w - 36.0) as i32,
         );
     }
 
@@ -15693,48 +15631,34 @@ fn render_info_db_entry_inspector(
     h: f64,
 ) -> Result<()> {
     let pal = active_palette();
-    let box_fill = if pal.is_dark() { pal.bg } else { pal.surface };
-    draw_card_surface(cr, x, y, w, h, box_fill, pal.line_2, 2.5)?;
+    draw_aperture_sheet(cr, x, y, w, h, &pal)?;
 
-    let pad = 12.0;
+    let pad = 16.0;
     let cw = w - pad * 2.0;
-    let mut cur_y = y + 10.0;
-    let footer_y = y + h - 36.0;
-    let max_content_y = footer_y - 8.0;
+    let mut cur_y = y + 14.0;
+    let footer_y = y + h - 40.0;
+    let max_content_y = footer_y - 10.0;
 
     // ── FIRST-CLASS QUEST & CAMPAIGN REWARD INSPECTOR ──
     if let Some(ref qd) = entry.quest_details {
         let is_reward = entry.entry_kind == DbEntryKind::Reward;
-        let (hdr_bg, hdr_bd, hdr_accent, hdr_title) = if is_reward {
-            (pal.warn_soft, pal.warn_line, pal.warn, pal.warn)
+        let (hdr_bg, hdr_accent, hdr_title) = if is_reward {
+            (pal.warn_soft, pal.warn, pal.warn)
         } else {
-            (pal.accent_soft, pal.accent_line, pal.accent_strong, pal.accent_strong)
+            (pal.accent_soft, pal.accent_strong, pal.accent_strong)
         };
-        let banner_h = 42.0;
-        draw_card_surface(cr, x + pad, cur_y, cw, banner_h, hdr_bg, hdr_bd, 2.5)?;
-        cr.rectangle(x + pad + 1.0, cur_y + 1.0, 3.0, banner_h - 2.0);
-        cr.set_source_rgba(hdr_accent.0, hdr_accent.1, hdr_accent.2, 0.98);
-        cr.fill()?;
+        let bw = draw_soft_chip(cr, x + pad, cur_y + 1.0, entry.entry_kind.label(), hdr_bg, hdr_accent)?;
         draw_text_single_line(
             cr,
-            x + pad + 10.0,
-            cur_y + 4.0,
-            cw - 92.0,
+            x + pad + bw + 8.0,
+            cur_y,
+            (cw - bw - 10.0).max(120.0),
             &entry.name,
-            "Cantarell Bold 11.0",
+            "Cantarell Bold 11.8",
             hdr_title,
         );
-        let _ = draw_badge_pill(
-            cr,
-            x + pad + cw - 78.0,
-            cur_y + 5.0,
-            entry.entry_kind.label(),
-            hdr_bg,
-            hdr_bd,
-            hdr_accent,
-        );
         let meta = format!(
-            "{}  ·  {}  ·  {}",
+            "{}   {}   {}",
             qd.act_label,
             if is_reward {
                 "Campaign Reward"
@@ -15747,129 +15671,135 @@ fn render_info_db_entry_inspector(
         );
         draw_text_single_line(
             cr,
-            x + pad + 10.0,
-            cur_y + 23.0,
-            cw - 20.0,
+            x + pad,
+            cur_y + 25.0,
+            cw,
             &meta,
-            "Cantarell 8.1",
+            "Cantarell 8.3",
             pal.ink_2,
         );
-        cur_y += banner_h + 8.0;
+        cur_y += 46.0;
+        draw_divider(cr, x + pad, x + w - pad, cur_y, &pal)?;
+        cur_y += 10.0;
 
-        // Spec rows: Quest Giver, Location, Quest Item
+        // Open key-value spec rows (zero card-in-card box!)
         let mut q_specs: Vec<(&str, String)> = vec![
-            (if is_reward { "Turn-in / Area" } else { "Quest giver" }, qd.quest_giver.clone()),
+            (if is_reward { "Turn-in NPC" } else { "Quest giver" }, qd.quest_giver.clone()),
             ("Location", qd.zone.clone()),
         ];
         if let Some(ref qi) = qd.quest_item {
             q_specs.push(("Quest item", qi.clone()));
         }
-        let spec_h = 10.0 + q_specs.len() as f64 * 17.0;
-        let spec_bg = if pal.is_dark() { pal.surface } else { pal.surface_subtle };
-        draw_card_surface(cr, x + pad, cur_y, cw, spec_h, spec_bg, pal.line, 2.5)?;
-        let mut sy = cur_y + 6.0;
         for (k, v) in &q_specs {
-            draw_text_single_line(cr, x + pad + 8.0, sy, 82.0, k, "Cantarell Bold 7.8", pal.ink_3);
+            draw_text_single_line(cr, x + pad, cur_y, 84.0, k, "Cantarell 8.1", pal.ink_3);
             draw_text_single_line(
                 cr,
-                x + pad + 94.0,
-                sy,
-                (cw - 104.0).max(100.0),
+                x + pad + 90.0,
+                cur_y,
+                (cw - 92.0).max(100.0),
                 v,
-                "Cantarell Bold 8.1",
+                "Cantarell Bold 8.3",
                 pal.ink,
             );
-            sy += 17.0;
+            cur_y += 20.0;
         }
-        cur_y += spec_h + 8.0;
+        cur_y += 6.0;
 
-        // Permanent Reward Band (Green for guaranteed bonus, Amber for irreversible choice)
-        let (r_bg, r_bd, r_fg) = if qd.is_irreversible_choice {
-            (pal.warn_soft, pal.warn_line, pal.warn)
+        // Borderless Tonal Permanent Reward Band
+        let (r_bg, r_fg) = if qd.is_irreversible_choice {
+            (pal.warn_soft, pal.warn)
         } else {
-            (pal.good_soft, pal.good_line, pal.good)
+            (pal.good_soft, pal.good)
         };
-        let rew_inner_w = (cw - 20.0).max(120.0) as i32;
-        let mut rew_h = 24.0;
+        let rew_inner_w = (cw - 24.0).max(120.0) as i32;
+        let mut rew_h = 26.0;
         for rl in &qd.reward_lines {
-            let (_, lh) = measure_text(cr, rl, "Cantarell 8.2", rew_inner_w);
+            let (_, lh) = measure_text(cr, rl, "Cantarell 8.3", rew_inner_w);
             rew_h += lh as f64 + 4.0;
         }
-        rew_h = (rew_h + 6.0).min((max_content_y - cur_y).max(46.0));
-        draw_card_surface(cr, x + pad, cur_y, cw, rew_h, r_bg, r_bd, 3.0)?;
+        rew_h = (rew_h + 8.0).min((max_content_y - cur_y).max(48.0));
+        draw_tonal_surface(cr, x + pad, cur_y, cw, rew_h, r_bg, 8.0)?;
         let rew_hdr = if qd.is_irreversible_choice {
-            format!("{}  (IRREVERSIBLE CHOICE)", qd.reward_title)
+            format!("{} (irreversible choice)", qd.reward_title)
         } else {
             qd.reward_title.clone()
         };
         draw_text_single_line(
             cr,
-            x + pad + 10.0,
-            cur_y + 6.0,
-            cw - 20.0,
+            x + pad + 12.0,
+            cur_y + 8.0,
+            cw - 24.0,
             &rew_hdr,
-            "Cantarell Bold 8.3",
+            "Cantarell Bold 8.6",
             r_fg,
         );
-        let mut ry = cur_y + 23.0;
+        let mut ry = cur_y + 26.0;
         for rl in &qd.reward_lines {
             if ry + 12.0 > cur_y + rew_h - 4.0 {
                 break;
             }
             let (_, lh) = draw_text_exact(
                 cr,
-                x + pad + 10.0,
+                x + pad + 12.0,
                 ry,
                 rl,
-                "Cantarell 8.2",
+                "Cantarell 8.3",
                 pal.ink,
                 rew_inner_w,
             );
             ry += lh as f64 + 3.0;
         }
-        cur_y += rew_h + 10.0;
+        cur_y += rew_h + 12.0;
 
-        // Numbered Walkthrough Steps
-        if !qd.walkthrough_steps.is_empty() && cur_y + 24.0 <= max_content_y {
+        // Numbered Walkthrough Steps (sentence-case heading — AS-T04!)
+        if !qd.walkthrough_steps.is_empty() && cur_y + 26.0 <= max_content_y {
             draw_text_exact(
                 cr,
-                x + pad + 2.0,
+                x + pad,
                 cur_y,
-                "WALKTHROUGH STEPS",
-                "Cantarell Bold 7.4",
-                pal.ink_3,
+                "Walkthrough steps",
+                "Cantarell Bold 8.2",
+                pal.ink_2,
                 rew_inner_w,
             );
-            cur_y += 16.0;
+            cur_y += 18.0;
             for (i, step) in qd.walkthrough_steps.iter().enumerate() {
-                if cur_y + 15.0 > max_content_y {
+                if cur_y + 16.0 > max_content_y {
                     break;
                 }
+                draw_text_exact(
+                    cr,
+                    x + pad + 2.0,
+                    cur_y,
+                    &format!("{}.", i + 1),
+                    "JetBrains Mono Bold 8.3",
+                    pal.accent_strong,
+                    22,
+                );
                 let (_, lh) = draw_text_exact(
                     cr,
-                    x + pad + 6.0,
+                    x + pad + 24.0,
                     cur_y,
-                    &format!("{}.  {step}", i + 1),
-                    "Cantarell 8.3",
+                    step,
+                    "Cantarell 8.4",
                     pal.ink,
-                    (cw - 14.0).max(120.0) as i32,
+                    (cw - 26.0).max(120.0) as i32,
                 );
-                cur_y += lh as f64 + 4.0;
+                cur_y += lh as f64 + 5.0;
             }
         }
 
         // Bottom Action Bar: Pin Quest/Rewards HUD + PoE2 Wiki + PoE2DB (NO Shop Market!)
-        draw_divider(cr, x + pad, x + w - pad, footer_y - 4.0, &pal)?;
-        let gap = 6.0;
-        let bw = ((cw - gap * 2.0) / 3.0).floor();
+        draw_divider(cr, x + pad, x + w - pad, footer_y - 6.0, &pal)?;
+        let pin_w = 128.0;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
             x + pad,
             footer_y + 2.0,
-            bw,
-            26.0,
+            pin_w,
+            28.0,
             if is_reward { "Pin Rewards HUD" } else { "Pin Quest HUD" },
             ButtonTone::Primary,
             UiAction::PinQuestHud {
@@ -15877,14 +15807,16 @@ fn render_info_db_entry_inspector(
                 title: entry.name.clone(),
             },
         );
+        let db_w = 72.0;
+        let wiki_w = 80.0;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            x + pad + bw + gap,
+            x + w - pad - db_w - 6.0 - wiki_w,
             footer_y + 2.0,
-            bw,
-            26.0,
+            wiki_w,
+            28.0,
             "PoE2 Wiki",
             ButtonTone::Neutral,
             UiAction::OpenUrl(entry.wiki_url.clone()),
@@ -15893,10 +15825,10 @@ fn render_info_db_entry_inspector(
             cr,
             hitboxes,
             state.hover_pos,
-            x + pad + (bw + gap) * 2.0,
+            x + w - pad - db_w,
             footer_y + 2.0,
-            bw,
-            26.0,
+            db_w,
+            28.0,
             "PoE2DB",
             ButtonTone::Neutral,
             UiAction::OpenUrl(entry.poe2db_url.clone()),
@@ -15906,79 +15838,64 @@ fn render_info_db_entry_inspector(
 
     // ── FIRST-CLASS BOSS INSPECTOR (Arena, Access Key, Mechanics & Clickable Signature Drops) ──
     if let Some(ref bd) = entry.boss_details {
-        let banner_h = 42.0;
-        draw_card_surface(cr, x + pad, cur_y, cw, banner_h, pal.bad_soft, pal.bad_line, 2.5)?;
-        cr.rectangle(x + pad + 1.0, cur_y + 1.0, 3.0, banner_h - 2.0);
-        cr.set_source_rgba(pal.bad.0, pal.bad.1, pal.bad.2, 0.98);
-        cr.fill()?;
+        let bw = draw_soft_chip(cr, x + pad, cur_y + 1.0, entry.entry_kind.label(), pal.bad_soft, pal.bad)?;
         draw_text_single_line(
             cr,
-            x + pad + 10.0,
-            cur_y + 4.0,
-            cw - 92.0,
+            x + pad + bw + 8.0,
+            cur_y,
+            (cw - bw - 10.0).max(120.0),
             &entry.name,
-            "Cantarell Bold 11.0",
-            pal.bad,
-        );
-        let _ = draw_badge_pill(
-            cr,
-            x + pad + cw - 68.0,
-            cur_y + 5.0,
-            entry.entry_kind.label(),
-            pal.bad_soft,
-            pal.bad_line,
+            "Cantarell Bold 11.8",
             pal.bad,
         );
         draw_text_single_line(
             cr,
-            x + pad + 10.0,
-            cur_y + 23.0,
-            cw - 20.0,
-            &format!("{}  ·  {}", bd.arena, bd.category),
-            "Cantarell 8.1",
+            x + pad,
+            cur_y + 25.0,
+            cw,
+            &format!("{}   {}", bd.arena, bd.category),
+            "Cantarell 8.3",
             pal.ink_2,
         );
-        cur_y += banner_h + 8.0;
+        cur_y += 46.0;
+        draw_divider(cr, x + pad, x + w - pad, cur_y, &pal)?;
+        cur_y += 10.0;
 
-        let spec_bg = if pal.is_dark() { pal.surface } else { pal.surface_subtle };
         let b_specs = [
             ("Arena", bd.arena.as_str()),
             ("Access key", bd.access_key.as_str()),
             ("Damage", bd.damage_types.as_str()),
             ("Mechanic", bd.mechanics.as_str()),
         ];
-        let spec_h = 10.0 + b_specs.len() as f64 * 17.5;
-        draw_card_surface(cr, x + pad, cur_y, cw, spec_h, spec_bg, pal.line, 2.5)?;
-        let mut sy = cur_y + 6.0;
         for (k, v) in b_specs {
-            draw_text_single_line(cr, x + pad + 8.0, sy, 74.0, k, "Cantarell Bold 7.8", pal.ink_3);
+            draw_text_single_line(cr, x + pad, cur_y, 78.0, k, "Cantarell 8.1", pal.ink_3);
             draw_text_single_line(
                 cr,
-                x + pad + 86.0,
-                sy,
-                (cw - 96.0).max(100.0),
+                x + pad + 84.0,
+                cur_y,
+                (cw - 86.0).max(100.0),
                 v,
-                "Cantarell 8.1",
+                "Cantarell Bold 8.2",
                 pal.ink,
             );
-            sy += 17.5;
+            cur_y += 20.0;
         }
-        cur_y += spec_h + 8.0;
+        cur_y += 8.0;
 
-        // Clickable Signature Drops with live Economy market price lookup!
+        // Clickable Signature Drops with live Economy market price lookup
         if !bd.signature_drops.is_empty() && cur_y + 28.0 <= max_content_y {
             draw_text_exact(
                 cr,
-                x + pad + 2.0,
+                x + pad,
                 cur_y,
-                "SIGNATURE DROPS (CLICK TO INSPECT & SHOP)",
-                "Cantarell Bold 7.4",
-                pal.ink_3,
-                (cw - 4.0) as i32,
+                "Signature drops (click to inspect and shop)",
+                "Cantarell Bold 8.2",
+                pal.ink_2,
+                cw as i32,
             );
-            cur_y += 16.0;
+            cur_y += 20.0;
             for drop in &bd.signature_drops {
-                if cur_y + 26.0 > max_content_y {
+                if cur_y + 28.0 > max_content_y {
                     break;
                 }
                 let price_txt = state
@@ -16000,7 +15917,7 @@ fn render_info_db_entry_inspector(
                             })
                     })
                     .unwrap_or_else(|| "Inspect →".to_string());
-                let lbl = format!("{} ({})   ·   {}", drop.name, drop.base_type, price_txt);
+                let lbl = format!("{} ({})  —  {}", drop.name, drop.base_type, price_txt);
                 draw_toned_button(
                     cr,
                     hitboxes,
@@ -16008,7 +15925,7 @@ fn render_info_db_entry_inspector(
                     x + pad,
                     cur_y,
                     cw,
-                    24.0,
+                    26.0,
                     &lbl,
                     ButtonTone::AccentSoft,
                     UiAction::QuickInfoDbSearch {
@@ -16016,61 +15933,60 @@ fn render_info_db_entry_inspector(
                         filter: InfoDbFilter::Unique,
                     },
                 );
-                cur_y += 28.0;
+                cur_y += 31.0;
             }
         }
 
         if let Some(note) = bd
             .campaign_encounter_note
             .as_deref()
-            .filter(|_| cur_y + 38.0 <= max_content_y)
+            .filter(|_| cur_y + 42.0 <= max_content_y)
         {
-            let nh = (max_content_y - cur_y).clamp(38.0, 56.0);
-            draw_card_surface(cr, x + pad, cur_y, cw, nh, pal.good_soft, pal.good_line, 3.0)?;
+            let nh = (max_content_y - cur_y).clamp(42.0, 62.0);
+            draw_tonal_surface(cr, x + pad, cur_y, cw, nh, pal.good_soft, 8.0)?;
             draw_text_exact(
                 cr,
-                x + pad + 10.0,
-                cur_y + 6.0,
-                "CAMPAIGN ENCOUNTER",
-                "Cantarell Bold 7.4",
+                x + pad + 12.0,
+                cur_y + 7.0,
+                "Campaign encounter",
+                "Cantarell Bold 8.1",
                 pal.good,
-                (cw - 20.0) as i32,
+                (cw - 24.0) as i32,
             );
             draw_text_exact(
                 cr,
-                x + pad + 10.0,
-                cur_y + 21.0,
+                x + pad + 12.0,
+                cur_y + 23.0,
                 note,
-                "Cantarell 8.1",
+                "Cantarell 8.2",
                 pal.ink,
-                (cw - 20.0) as i32,
+                (cw - 24.0) as i32,
             );
         }
 
-        // Bottom Action Bar: PoE2 Wiki + PoE2DB (NO Shop Market for bosses!)
-        draw_divider(cr, x + pad, x + w - pad, footer_y - 4.0, &pal)?;
-        let gap = 6.0;
-        let bw = ((cw - gap) / 2.0).floor();
+        draw_divider(cr, x + pad, x + w - pad, footer_y - 6.0, &pal)?;
+        let wiki_w = 88.0;
+        let db_w = 78.0;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
             x + pad,
             footer_y + 2.0,
-            bw,
-            26.0,
+            wiki_w,
+            28.0,
             "PoE2 Wiki",
-            ButtonTone::Primary,
+            ButtonTone::Neutral,
             UiAction::OpenUrl(entry.wiki_url.clone()),
         );
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            x + pad + bw + gap,
+            x + pad + wiki_w + 8.0,
             footer_y + 2.0,
-            bw,
-            26.0,
+            db_w,
+            28.0,
             "PoE2DB",
             ButtonTone::Neutral,
             UiAction::OpenUrl(entry.poe2db_url.clone()),
@@ -16078,42 +15994,21 @@ fn render_info_db_entry_inspector(
         return Ok(());
     }
 
-    // ── Official PoE2 Trade-Style Header Banner (Rarity-Tinted Full Width) ──
-    let (rar_bg, rar_bd, rar_accent, rar_title) = pal.rarity_palette(&entry.rarity);
-    let (badge_bg, badge_bd, badge_fg, source_heading) =
+    // ── ITEM & GEM APERTURE INSPECTOR (Zero Left Stripe, Zero Box-in-Box, Zero Truncation!) ──
+    let (_rar_bg, _rar_bd, _rar_accent, rar_title) = pal.rarity_palette(&entry.rarity);
+    let (badge_bg, _badge_bd, badge_fg, source_heading) =
         source_category_style(entry.source_category, &pal);
-    let banner_h = 42.0;
-    draw_card_surface(cr, x + pad, cur_y, cw, banner_h, rar_bg, rar_bd, 2.5)?;
-    cr.rectangle(x + pad + 1.0, cur_y + 1.0, 3.0, banner_h - 2.0);
-    cr.set_source_rgba(rar_accent.0, rar_accent.1, rar_accent.2, 0.98);
-    cr.fill()?;
 
     let b_txt = entry.source_category.badge();
-    let blay = pangocairo::functions::create_layout(cr);
-    blay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.2")));
-    blay.set_text(b_txt);
-    let (btw, bth) = blay.pixel_size();
-    let bw = btw as f64 + 12.0;
-    let bx = x + pad + cw - 8.0 - bw;
-    rounded_rect(cr, bx, cur_y + 5.0, bw, 17.0, 3.0);
-    cr.set_source_rgba(badge_bg.0, badge_bg.1, badge_bg.2, 0.98);
-    cr.fill_preserve()?;
-    cr.set_source_rgba(badge_bd.0, badge_bd.1, badge_bd.2, 0.95);
-    cr.set_line_width(0.95);
-    cr.stroke()?;
-    cr.move_to(bx + 6.0, cur_y + 5.0 + (17.0 - bth as f64) / 2.0);
-    cr.set_source_rgba(badge_fg.0, badge_fg.1, badge_fg.2, 1.0);
-    pangocairo::functions::show_layout(cr, &blay);
-
-    let title_x = x + pad + 10.0;
-    let title_w = (bx - title_x - 8.0).max(90.0);
+    let chip_est = (measure_single_line_width(cr, b_txt, "Cantarell Bold 7.6") + 16.0).max(52.0);
+    let _ = draw_soft_chip(cr, x + w - pad - chip_est, cur_y + 1.0, b_txt, badge_bg, badge_fg)?;
     draw_text_single_line(
         cr,
-        title_x,
-        cur_y + 4.0,
-        title_w,
+        x + pad,
+        cur_y,
+        (cw - chip_est - 10.0).max(120.0),
         &entry.name,
-        "Cantarell Bold 11.0",
+        "Cantarell Bold 11.8",
         rar_title,
     );
     let mut meta_parts = if let Some(ref sd) = entry.skill_details {
@@ -16148,14 +16043,16 @@ fn render_info_db_entry_inspector(
     }
     draw_text_single_line(
         cr,
-        title_x,
-        cur_y + 23.0,
-        cw - 18.0,
-        &meta_parts.join("  ·  "),
-        "Cantarell 8.1",
+        x + pad,
+        cur_y + 24.0,
+        cw,
+        &meta_parts.join("   "),
+        "Cantarell 8.3",
         pal.ink_2,
     );
-    cur_y += banner_h + 8.0;
+    cur_y += 44.0;
+    draw_divider(cr, x + pad, x + w - pad, cur_y, &pal)?;
+    cur_y += 10.0;
 
     // Bottom pinned action buttons reserve (footer_y / max_content_y already computed above)
     // Pre-measure `WHERE TO FIND` card so it ALWAYS fits cleanly at the bottom below the big art + stats!
@@ -16182,11 +16079,11 @@ fn render_info_db_entry_inspector(
     let reserved_where_h = (measured_where_h + 8.0).clamp(52.0, (avail_total * 0.36).max(62.0));
     let upper_max_y = (max_content_y - reserved_where_h - 8.0).max(cur_y + 88.0);
 
-    // ── Official PoE2 Trade Two-Column Body: BIG Tall Item Artwork (Left) + Skills & Stats (Right)! ──
+    // ── Compact Portrait + Wide Spec Grid, then Full-Width Aligned Stats Below ──
     let body_y = cur_y;
-    let avail_upper_h = (upper_max_y - body_y).max(84.0);
-    let art_w = (cw * 0.24).clamp(76.0, 96.0);
-    let art_h = avail_upper_h.clamp(84.0, 148.0).min(avail_upper_h);
+    let avail_upper_h = (upper_max_y - body_y).max(72.0);
+    let art_w = (cw * 0.16).clamp(56.0, 72.0);
+    let art_h = avail_upper_h.clamp(68.0, 94.0).min(avail_upper_h);
     let art_x = x + pad;
     let icon_surf = entry
         .icon_cache_key
@@ -16294,35 +16191,33 @@ fn render_info_db_entry_inspector(
         }
 
         if !spec_rows.is_empty() {
-            let row_h = 15.5;
+            let row_h = 16.5;
             let spec_h = 8.0 + spec_rows.len() as f64 * row_h;
             if stats_y + spec_h <= upper_max_y + 12.0 {
-                let spec_bg = if pal.is_dark() { pal.surface } else { pal.surface_subtle };
-                draw_card_surface(cr, stats_x, stats_y, stats_w, spec_h, spec_bg, pal.line, 2.5)?;
-                let lbl_w = 62.0;
-                let mut sy = stats_y + 4.5;
+                let lbl_w = 72.0;
+                let mut sy = stats_y + 2.0;
                 for (k, v, val_col) in &spec_rows {
                     draw_text_single_line(
                         cr,
-                        stats_x + 7.0,
+                        stats_x + 2.0,
                         sy,
                         lbl_w - 4.0,
                         k,
-                        "Cantarell Bold 7.5",
+                        "Cantarell 7.8",
                         pal.ink_3,
                     );
                     draw_text_single_line(
                         cr,
-                        stats_x + 7.0 + lbl_w,
+                        stats_x + 2.0 + lbl_w,
                         sy,
-                        (stats_w - lbl_w - 14.0).max(80.0),
+                        (stats_w - lbl_w - 6.0).max(80.0),
                         v,
-                        "JetBrains Mono Bold 7.5",
+                        "Cantarell Bold 8.0",
                         *val_col,
                     );
                     sy += row_h;
                 }
-                stats_y += spec_h + 6.0;
+                stats_y += spec_h + 4.0;
             }
         }
     }
@@ -16348,13 +16243,13 @@ fn render_info_db_entry_inspector(
             }
         }
         gs_box_h = (gs_box_h + 5.0).min((upper_max_y - stats_y).max(28.0));
-        draw_card_surface(cr, stats_x, stats_y, stats_w, gs_box_h, pal.warn_soft, pal.warn_line, 2.5)?;
+        draw_tonal_surface(cr, stats_x, stats_y, stats_w, gs_box_h, pal.warn_soft, 7.0)?;
         draw_text_exact(
             cr,
-            stats_x + 8.0,
-            stats_y + 4.5,
-            "GRANTS SKILL",
-            "Cantarell Bold 7.2",
+            stats_x + 10.0,
+            stats_y + 5.0,
+            "Grants skill",
+            "Cantarell Bold 7.8",
             pal.warn,
             gs_inner_w,
         );
@@ -16431,6 +16326,9 @@ fn render_info_db_entry_inspector(
         }
     }
     if !entry.stat_lines.is_empty() && stats_y + 20.0 <= upper_max_y {
+        if stats_y < art_bottom + 4.0 && art_bottom + 44.0 <= upper_max_y {
+            stats_y = art_bottom + 8.0;
+        }
         let use_full_hdr = stats_y >= art_bottom + 4.0;
         let (hx, hw) = if use_full_hdr {
             (x + pad + 2.0, cw - 4.0)
@@ -16504,20 +16402,20 @@ fn render_info_db_entry_inspector(
     // Advance below BOTH the big left-side artwork AND the right-side stats before `WHERE TO FIND`!
     cur_y = stats_y.max(art_bottom + 6.0);
 
-    // ── Bottom Section: `WHERE TO FIND` Card cleanly below Big Art + Stats / Effects ──
+    // ── Bottom Section: Borderless Tonal `Where to find` Band cleanly below Big Art + Stats ──
     let where_card_h = (measured_where_h + 8.0).min((max_content_y - cur_y).max(50.0));
     if cur_y + 42.0 <= max_content_y {
-        draw_card_surface(cr, x + pad, cur_y, cw, where_card_h, badge_bg, badge_bd, 3.0)?;
+        draw_tonal_surface(cr, x + pad, cur_y, cw, where_card_h, badge_bg, 8.0)?;
         draw_text_exact(
             cr,
-            x + pad + 10.0,
-            cur_y + 6.5,
-            &format!("WHERE TO FIND  ·  {source_heading}"),
-            "Cantarell Bold 7.6",
+            x + pad + 12.0,
+            cur_y + 7.0,
+            &format!("Where to find — {}", source_heading.to_lowercase()),
+            "Cantarell Bold 8.0",
             badge_fg,
             inner_w,
         );
-        let mut wy = cur_y + 21.5;
+        let mut wy = cur_y + 23.0;
         let where_limit = cur_y + where_card_h - 5.0;
         for line in &entry.where_to_find {
             if wy + 12.5 > where_limit {
@@ -16525,10 +16423,10 @@ fn render_info_db_entry_inspector(
             }
             let (_, lh) = draw_text_exact(
                 cr,
-                x + pad + 10.0,
+                x + pad + 12.0,
                 wy,
-                &format!("• {line}"),
-                "Cantarell Bold 8.3",
+                line,
+                "Cantarell 8.2",
                 pal.ink,
                 inner_w,
             );
@@ -16543,7 +16441,7 @@ fn render_info_db_entry_inspector(
                     }
                     let (_, lh) = draw_text_exact(
                         cr,
-                        x + pad + 10.0,
+                        x + pad + 12.0,
                         wy,
                         nl,
                         "Cantarell 7.9",
@@ -16556,8 +16454,8 @@ fn render_info_db_entry_inspector(
         }
     }
 
-    // ── Bottom Action Bar (`Shop Market →` + `PoE2 Wiki` + `PoE2DB` + `Stash`) ──
-    draw_divider(cr, x + pad, x + w - pad, footer_y - 4.0, &pal)?;
+    // ── Bottom Action Bar (`Shop Market →` full width + quiet `Wiki`, `PoE2DB`, `Stash` on right) ──
+    draw_divider(cr, x + pad, x + w - pad, footer_y - 6.0, &pal)?;
     let granted_shop_item: Option<String> = if entry.item_class.eq_ignore_ascii_case("Granted Skill") {
         entry.skill_details.as_ref().and_then(|sd| {
             sd.granted_by
@@ -16576,81 +16474,88 @@ fn render_info_db_entry_inspector(
         || (entry.item_class.eq_ignore_ascii_case("Granted Skill") && granted_shop_item.is_none());
     let gap = 6.0;
     if is_non_tradeable {
-        let bw = ((cw - gap) / 2.0).floor();
+        let wiki_w = 88.0;
+        let db_w = 78.0;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
             x + pad,
             footer_y + 2.0,
-            bw,
-            26.0,
+            wiki_w,
+            28.0,
             "PoE2 Wiki",
-            ButtonTone::Primary,
+            ButtonTone::Neutral,
             UiAction::OpenUrl(entry.wiki_url.clone()),
         );
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            x + pad + bw + gap,
+            x + pad + wiki_w + gap,
             footer_y + 2.0,
-            bw,
-            26.0,
+            db_w,
+            28.0,
             "PoE2DB",
             ButtonTone::Neutral,
             UiAction::OpenUrl(entry.poe2db_url.clone()),
         );
     } else {
         let shop_target = granted_shop_item.unwrap_or_else(|| entry.name.clone());
-        let bw = ((cw - gap * 3.0) / 4.0).floor();
+        let shop_w = 122.0;
+        let stash_w = 56.0;
+        let db_w = 66.0;
+        let wiki_w = 50.0;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
             x + pad,
             footer_y + 2.0,
-            bw,
-            26.0,
+            shop_w,
+            28.0,
             "Shop Market →",
             ButtonTone::Primary,
             UiAction::ShopCatalogItemLive(shop_target.clone()),
         );
+        let mut rx = x + w - pad - stash_w;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            x + pad + (bw + gap),
+            rx,
             footer_y + 2.0,
-            bw,
-            26.0,
-            "PoE2 Wiki",
+            stash_w,
+            28.0,
+            "Stash",
             ButtonTone::Neutral,
-            UiAction::OpenUrl(entry.wiki_url.clone()),
+            UiAction::StashSearch(format!("\"{shop_target}\"")),
         );
+        rx -= gap + db_w;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            x + pad + (bw + gap) * 2.0,
+            rx,
             footer_y + 2.0,
-            bw,
-            26.0,
+            db_w,
+            28.0,
             "PoE2DB",
             ButtonTone::Neutral,
             UiAction::OpenUrl(entry.poe2db_url.clone()),
         );
+        rx -= gap + wiki_w;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            x + pad + (bw + gap) * 3.0,
+            rx,
             footer_y + 2.0,
-            bw,
-            26.0,
-            "Stash",
-            ButtonTone::AccentSoft,
-            UiAction::StashSearch(format!("\"{shop_target}\"")),
+            wiki_w,
+            28.0,
+            "Wiki",
+            ButtonTone::Neutral,
+            UiAction::OpenUrl(entry.wiki_url.clone()),
         );
     }
 
@@ -16876,14 +16781,14 @@ fn render_waystone_checker(
         (w - 28.0) as i32,
     );
 
-    draw_text(
+    draw_text_single_line(
         cr,
         x + 4.0,
-        y + 64.0,
-        "Click any mod to cycle danger tag (auto-saved):",
-        "Cantarell 9",
+        y + 65.0,
+        (w - 360.0).max(160.0),
+        "Click any mod to cycle danger tag (auto-saved)",
+        "Cantarell 8.4",
         pal.ink_2,
-        290,
     );
     if !state.widgets.info_history.is_empty() {
         draw_toned_button(
@@ -17618,71 +17523,23 @@ fn render_tab_item_search(
     status_anchor: &mut Option<(f64, f64, f64, f64)>,
 ) -> Result<()> {
     let pal = active_palette();
-    let sidebar_expanded = x >= 180.0;
 
-    // Show inline segmented switcher only when sidebar is collapsed to icon-only rail;
-    // when sidebar is expanded, the left Market tree owns sub-tab switching cleanly!
-    let seg_track_w = if sidebar_expanded { 0.0 } else { 266.0 };
-    if !sidebar_expanded {
-        draw_segmented_track(cr, x, y, seg_track_w, 28.0, 8.0, &pal)?;
-        let res_lbl = match &state.market_result {
-            Some(r) => format!("Results ({})", r.listings.len()),
-            None => "Results".to_string(),
-        };
-        let sub_tabs: [(&str, f64, SearchSubTab); 4] = [
-            ("Search", 56.0, SearchSubTab::Filters),
-            (&res_lbl, 82.0, SearchSubTab::Results),
-            ("History", 60.0, SearchSubTab::History),
-            ("Catalog", 59.0, SearchSubTab::Catalog),
-        ];
-        let mut sx = x + 3.0;
-        for (lbl, sw, sub) in sub_tabs {
-            let on = state.search_subtab == sub;
-            if on {
-                draw_segmented_active(cr, sx, y + 2.5, sw, 23.0, 6.0, &pal)?;
-            }
-            let lay = pangocairo::functions::create_layout(cr);
-            lay.set_font_description(Some(&cached_font_desc(if on {
-                "Cantarell Bold 8.2"
-            } else {
-                "Cantarell 8.2"
-            })));
-            lay.set_text(lbl);
-            let (tw, th) = lay.pixel_size();
-            let col = if on {
-                if pal.is_dark() { pal.warn } else { pal.ink }
-            } else {
-                pal.ink_2
-            };
-            cr.move_to(sx + (sw - tw as f64) / 2.0, y + (28.0 - th as f64) / 2.0);
-            cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-            pangocairo::functions::show_layout(cr, &lay);
-            hitboxes.push(HitBox {
-                x: sx,
-                y,
-                w: sw,
-                h: 28.0,
-                action: UiAction::SetSearchSubTab(sub),
-            });
-            sx += sw + 1.0;
-        }
-    }
-
+    // Left sidebar tree & collapsed icon rail handle all Market sub-views — ZERO top horizontal sub-tab bar!
     let show_top_search = matches!(state.search_subtab, SearchSubTab::Results | SearchSubTab::Catalog)
         || (state.search_subtab == SearchSubTab::Filters && state.market_advanced_open);
     let focused = state.text_focus == TextFocus::ItemSearch;
     let mut ac_anchor: Option<(f64, f64, f64)> = None;
 
     if show_top_search {
-        let inp_x = if sidebar_expanded { x } else { x + seg_track_w + 8.0 };
-        let right_w = if state.search_subtab == SearchSubTab::Catalog { 62.0 } else { 134.0 };
-        let inp_w = (w - (inp_x - x) - right_w - 6.0).max(160.0);
-        draw_input_box(cr, inp_x, y, inp_w, 28.0, focused, &pal)?;
+        let inp_x = x;
+        let right_w = if state.search_subtab == SearchSubTab::Catalog { 66.0 } else { 148.0 };
+        let inp_w = (w - right_w - 8.0).max(180.0);
+        draw_input_box(cr, inp_x, y, inp_w, 30.0, focused, &pal)?;
         hitboxes.push(HitBox {
             x: inp_x,
             y,
             w: inp_w,
-            h: 28.0,
+            h: 30.0,
             action: UiAction::FocusSearchInput,
         });
         let placeholder = if state.search_subtab == SearchSubTab::Catalog {
@@ -17692,10 +17549,10 @@ fn render_tab_item_search(
         };
         draw_reactive_input_text(
             cr,
-            inp_x + 9.0,
+            inp_x + 10.0,
             y,
-            inp_w - 18.0,
-            28.0,
+            inp_w - 20.0,
+            30.0,
             &state.search_query,
             placeholder,
             "Cantarell 9.0",
@@ -17705,34 +17562,34 @@ fn render_tab_item_search(
             pal.ink,
             &pal,
         )?;
-        ac_anchor = Some((inp_x, y + 31.0, inp_w + 60.0));
+        ac_anchor = Some((inp_x, y + 34.0, inp_w + 60.0));
 
         if state.search_subtab == SearchSubTab::Catalog {
             draw_toned_button(
                 cr,
                 hitboxes,
                 state.hover_pos,
-                inp_x + inp_w + 6.0,
+                inp_x + inp_w + 8.0,
                 y,
-                62.0,
-                28.0,
+                66.0,
+                30.0,
                 "Clear",
                 ButtonTone::Neutral,
                 UiAction::ClearSearchInput,
             );
-            return render_market_catalog_view(cr, hitboxes, state, x, y + 36.0, w, h - 36.0);
+            return render_market_catalog_view(cr, hitboxes, state, x, y + 38.0, w, h - 38.0);
         }
 
-        let bx = inp_x + inp_w + 6.0;
+        let bx = inp_x + inp_w + 8.0;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
             bx,
             y,
-            78.0,
-            28.0,
-            if state.market_is_searching { "Searching..." } else { "Search" },
+            84.0,
+            30.0,
+            if state.market_is_searching { "Searching…" } else { "Search" },
             ButtonTone::Primary,
             UiAction::ExecuteMarketSearch,
         );
@@ -17740,17 +17597,17 @@ fn render_tab_item_search(
             cr,
             hitboxes,
             state.hover_pos,
-            bx + 82.0,
+            bx + 90.0,
             y,
-            52.0,
-            28.0,
+            58.0,
+            30.0,
             "Reset",
             ButtonTone::Neutral,
             UiAction::ResetMarketFilters,
         );
     }
 
-    let top_off = if !sidebar_expanded || show_top_search { 35.0 } else { 0.0 };
+    let top_off = if show_top_search { 38.0 } else { 0.0 };
     match state.search_subtab {
         SearchSubTab::Filters => {
             if let Some(hero_ac) = render_market_filters_builder(
@@ -18833,7 +18690,7 @@ fn render_market_results_view(
             if compact_bar { 82.0 } else { 96.0 },
             if compact_bar { 138.0 } else { 168.0 },
         );
-    let load_w = if has_more { 68.0 } else { 0.0 };
+    let load_w = if has_more { 78.0 } else { 0.0 };
     let sort_w = if has_more {
         if compact_bar { 128.0 } else { 136.0 }
     } else {
@@ -19051,7 +18908,7 @@ fn render_market_results_view(
                         mx >= x + 6.0 && mx <= x + left_w - 6.0 && my >= ry && my <= ry + row_h - 2.0
                     })
                     .unwrap_or(false);
-                let (_, _, rar_accent, rar_title) = pal.rarity_palette(&l.rarity);
+                let (_, _, _, rar_title) = pal.rarity_palette(&l.rarity);
 
                 let (row_bg, row_bd) = if is_sel {
                     (pal.accent_soft, pal.accent_line)
@@ -19060,22 +18917,24 @@ fn render_market_results_view(
                 } else {
                     (pal.bg, pal.line)
                 };
-                rounded_rect(cr, x + 6.0, ry, left_w - 12.0, row_h - 3.0, 2.5);
+                rounded_rect(cr, x + 6.0, ry, left_w - 12.0, row_h - 3.0, 7.0);
                 cr.set_source_rgba(row_bg.0, row_bg.1, row_bg.2, 0.99);
                 cr.fill_preserve()?;
-                cr.set_source_rgba(row_bd.0, row_bd.1, row_bd.2, if is_sel { 0.98 } else { 0.92 });
-                cr.set_line_width(if is_sel { 1.25 } else { 0.95 });
-                cr.stroke()?;
-
-                cr.rectangle(x + 7.0, ry + 1.0, 3.0, row_h - 5.0);
-                cr.set_source_rgba(rar_accent.0, rar_accent.1, rar_accent.2, 0.98);
-                cr.fill()?;
+                if is_sel {
+                    cr.set_source_rgba(row_bd.0, row_bd.1, row_bd.2, 0.92);
+                    cr.set_line_width(1.2);
+                    cr.stroke()?;
+                } else {
+                    cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, if is_hov { 0.14 } else { 0.06 });
+                    cr.set_line_width(1.0);
+                    cr.stroke()?;
+                }
 
                 // Crisp 33x33 item art thumbnail right on every Market Results listing row!
                 let thumb_key = listing_icon_cache_key(l);
                 draw_listing_item_thumb(
                     cr,
-                    x + 13.0,
+                    x + 12.0,
                     ry + 4.0,
                     33.0,
                     33.0,
@@ -19083,7 +18942,7 @@ fn render_market_results_view(
                     state.icon_surfaces.get(&thumb_key),
                     &pal,
                 )?;
-                let text_x = x + 52.0;
+                let text_x = x + 51.0;
 
                 let pl = l.price_label();
                 let play = pangocairo::functions::create_layout(cr);
@@ -19104,7 +18963,7 @@ fn render_market_results_view(
                 cr.set_source_rgba(rar_title.0, rar_title.1, rar_title.2, 1.0);
                 pangocairo::functions::show_layout(cr, &title_lay);
 
-                let mkt_hideout_w = if l.instant_buyout { 56.0 } else { 0.0 };
+                let mkt_hideout_w = if l.instant_buyout { 60.0 } else { 0.0 };
                 let mkt_hideout_x = x + left_w - 10.0 - mkt_hideout_w;
                 let seller_right = if l.instant_buyout {
                     mkt_hideout_x - 6.0
@@ -19181,7 +19040,7 @@ fn render_market_results_view(
                         ry + 19.0,
                         mkt_hideout_w,
                         20.0,
-                        if is_in_demand { "Anyway" } else { "Hideout" },
+                        if is_in_demand { "Anyway" } else { "Travel" },
                         if is_in_demand {
                             ButtonTone::WarnSoft
                         } else if state.poe_connected {
@@ -20985,117 +20844,12 @@ fn render_tab_xp_timer(
     w: f64,
     h: f64,
 ) -> Result<()> {
-    let pal = active_palette();
-    let sidebar_expanded = x >= 180.0;
-
-    if !sidebar_expanded {
-        let hist_lbl = if state.runs.store.completed.is_empty() {
-            "History".to_string()
-        } else {
-            format!("History ({})", state.runs.store.completed.len())
-        };
-        let seg_w = 248.0;
-        draw_segmented_track(cr, x, y, seg_w, 28.0, 8.0, &pal)?;
-        let sub_tabs: [(&str, f64, RunsSubTab); 3] = [
-            ("Live Run", 74.0, RunsSubTab::Live),
-            ("Rankings", 76.0, RunsSubTab::Rankings),
-            (&hist_lbl, 90.0, RunsSubTab::History),
-        ];
-        let mut sx = x + 3.0;
-        for (lbl, sw, sub) in sub_tabs {
-            let on = state.runs_subtab == sub;
-            if on {
-                draw_segmented_active(cr, sx, y + 2.5, sw, 23.0, 6.0, &pal)?;
-            }
-            let lay = pangocairo::functions::create_layout(cr);
-            lay.set_font_description(Some(&cached_font_desc(if on {
-                "Cantarell Bold 8.2"
-            } else {
-                "Cantarell 8.2"
-            })));
-            lay.set_text(lbl);
-            let (tw, th) = lay.pixel_size();
-            let col = if on {
-                if pal.is_dark() { pal.warn } else { pal.ink }
-            } else {
-                pal.ink_2
-            };
-            cr.move_to(sx + (sw - tw as f64) / 2.0, y + (28.0 - th as f64) / 2.0);
-            cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-            pangocairo::functions::show_layout(cr, &lay);
-            hitboxes.push(HitBox {
-                x: sx,
-                y,
-                w: sw,
-                h: 28.0,
-                action: UiAction::SetRunsSubTab(sub),
-            });
-            sx += sw + 1.0;
-        }
-    } else {
-        draw_text_single_line(
-            cr,
-            x + 2.0,
-            y + 6.0,
-            (w - 290.0).max(120.0),
-            "Auto-tracks PoE2 dungeon & map runs from Client.txt",
-            "Cantarell 8.3",
-            pal.ink_3,
-        );
-    }
-
-    // Right-side clean toggles: Auto-Detect · Pin XP · Pin Run
-    let pin_run_w = 82.0;
-    let pin_xp_w = 74.0;
-    let auto_w = 114.0;
-    let rx_pin_run = x + w - pin_run_w;
-    let rx_pin_xp = rx_pin_run - 6.0 - pin_xp_w;
-    let rx_auto = rx_pin_xp - 6.0 - auto_w;
-
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        rx_auto,
-        y + 1.0,
-        auto_w,
-        26.0,
-        if state.runs.store.auto_detect { "● Auto-Detect" } else { "Auto-Detect: Off" },
-        if state.runs.store.auto_detect { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
-        UiAction::ToggleRunsAutoDetect,
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        rx_pin_xp,
-        y + 1.0,
-        pin_xp_w,
-        26.0,
-        if state.widgets.xp_pinned { "✓ Pin XP" } else { "Pin XP" },
-        if state.widgets.xp_pinned { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-        UiAction::TogglePinXp,
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        rx_pin_run,
-        y + 1.0,
-        pin_run_w,
-        26.0,
-        if state.widgets.stopwatch_pinned { "✓ Pin Run" } else { "Pin Run" },
-        if state.widgets.stopwatch_pinned { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-        UiAction::TogglePinStopwatch,
-    );
-
-    let body_y = y + 35.0;
-    let body_h = (h - 35.0).max(180.0);
-
+    // Left sidebar tree & collapsed icon rail handle Live Run / Rankings / History —
+    // ZERO horizontal top sub-tab strip!
     match state.runs_subtab {
-        RunsSubTab::Live => render_runs_live_view(cr, hitboxes, state, x, body_y, w, body_h),
-        RunsSubTab::Rankings => render_runs_rankings_view(cr, hitboxes, state, x, body_y, w, body_h),
-        RunsSubTab::History => render_runs_history_view(cr, hitboxes, state, x, body_y, w, body_h),
+        RunsSubTab::Live => render_runs_live_view(cr, hitboxes, state, x, y, w, h),
+        RunsSubTab::Rankings => render_runs_rankings_view(cr, hitboxes, state, x, y, w, h),
+        RunsSubTab::History => render_runs_history_view(cr, hitboxes, state, x, y, w, h),
     }
 }
 
@@ -21151,7 +20905,7 @@ fn draw_badge_pill(
     Ok(pw)
 }
 
-/// Live Dungeon Monitor: Auto-Start/Pause Timer + XP Efficiency + 1-Click Loot Logger + Live Drop List!
+/// Live Dungeon Monitor (Full 1-Column v1.2.0 Aperture Layout — AS-L07, Zero Truncation, Zero Overlap!)
 fn render_runs_live_view(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -21174,32 +20928,68 @@ fn render_runs_live_view(
     let xp = calc_xp_penalty(state.effective_level(), area_lv);
     let xp_ok = (xp.exp_multiplier_pct - 100.0).abs() < 0.05 && xp.over_ideal >= 0;
 
-    // ══════════ TOP BANNER: ACTIVE DUNGEON TIMER, STATUS, CONTROLS & XP EFFICIENCY ══════════
-    let banner_h = 104.0;
-    let banner_bd = match active.map(|r| r.status) {
-        Some(RunStatus::Running) => pal.good_line,
-        Some(RunStatus::PausedTown | RunStatus::PausedAfk) => pal.warn_line,
-        _ => pal.line_2,
-    };
-    draw_card_surface(cr, x, y, w, banner_h, pal.surface, banner_bd, 3.0)?;
+    let mut cur_y = y;
 
-    // Top-left status pill + Dungeon Name + Category pill
-    let mut hx = x + 12.0;
-    let hy = y + 10.0;
-    let (st_lbl, st_bg, st_bd, st_fg) = match active.map(|r| r.status) {
-        Some(RunStatus::Running) => ("● RUNNING", pal.good_soft, pal.good_line, pal.good),
-        Some(RunStatus::PausedTown) => ("⏸ PAUSED · TOWN", pal.warn_soft, pal.warn_line, pal.warn),
-        Some(RunStatus::PausedAfk) => ("⏸ PAUSED · AFK", pal.warn_soft, pal.warn_line, pal.warn),
-        Some(RunStatus::PausedManual) => ("⏸ PAUSED", pal.surface_2, pal.line_2, pal.ink_2),
-        None => ("○ READY", pal.surface_2, pal.line_2, pal.ink_3),
+    // Reversible Undo Discard banner right at top when a run was just discarded (AS-W04)
+    if active.is_none() {
+        if let Some(ref disc) = state.runs.last_discarded {
+            draw_tonal_surface(cr, x, cur_y, w, 34.0, pal.accent_soft, 8.0)?;
+            draw_text_single_line(
+                cr,
+                x + 12.0,
+                cur_y + 9.0,
+                w - 130.0,
+                &format!("Run \"{}\" discarded.", disc.zone_name),
+                "Cantarell 8.6",
+                pal.ink,
+            );
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                x + w - 110.0,
+                cur_y + 5.0,
+                100.0,
+                24.0,
+                "Undo discard",
+                ButtonTone::Primary,
+                UiAction::RunUndoDiscard,
+            );
+            cur_y += 42.0;
+        }
+    }
+
+    // ── 1) OPEN ACTIVE DUNGEON MASTHEAD (Flush on canvas, focal 22pt timer right, zero text collisions!) ──
+    let timer_str = active
+        .map(|r| format_duration_live(r.active_duration()))
+        .unwrap_or_else(|| "00:00.0".to_string());
+    let tlay = pangocairo::functions::create_layout(cr);
+    tlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 21.0")));
+    tlay.set_text(&timer_str);
+    let (ttw, _) = tlay.pixel_size();
+    let timer_col = match active.map(|r| r.status) {
+        Some(RunStatus::Running) => pal.ink,
+        Some(RunStatus::PausedTown | RunStatus::PausedAfk | RunStatus::PausedManual) => pal.warn,
+        None => pal.ink_3,
     };
-    let st_w = draw_badge_pill(cr, hx, hy + 2.0, st_lbl, st_bg, st_bd, st_fg)?;
+    cr.move_to(x + w - ttw as f64, cur_y + 2.0);
+    cr.set_source_rgba(timer_col.0, timer_col.1, timer_col.2, 1.0);
+    pangocairo::functions::show_layout(cr, &tlay);
+
+    let mut hx = x;
+    let (st_lbl, st_bg, st_fg) = match active.map(|r| r.status) {
+        Some(RunStatus::Running) => ("Running", pal.good_soft, pal.good),
+        Some(RunStatus::PausedTown) => ("Paused · Town", pal.warn_soft, pal.warn),
+        Some(RunStatus::PausedAfk) => ("Paused · AFK", pal.warn_soft, pal.warn),
+        Some(RunStatus::PausedManual) => ("Paused", pal.warn_soft, pal.warn),
+        None => ("Ready", pal.surface_2, pal.ink_3),
+    };
+    let st_w = draw_soft_chip(cr, hx, cur_y + 3.0, st_lbl, st_bg, st_fg)?;
     hx += st_w + 6.0;
-
     if let Some(run) = active {
-        let (cbg, cbd, cfg) = dungeon_category_style(run.category, &pal);
-        let cw = draw_badge_pill(cr, hx, hy + 2.0, run.category.label(), cbg, cbd, cfg)?;
-        hx += cw + 8.0;
+        let (cbg, _, cfg) = dungeon_category_style(run.category, &pal);
+        let cw = draw_soft_chip(cr, hx, cur_y + 3.0, run.category.label(), cbg, cfg)?;
+        hx += cw + 10.0;
     }
 
     let zone_title = active
@@ -21207,88 +20997,105 @@ fn render_runs_live_view(
         .unwrap_or(if state.live_zone != "Unknown" {
             state.live_zone.as_str()
         } else {
-            "Enter any Dungeon or Map (or click Start)"
+            "Enter any dungeon or map"
         });
-    let timer_col_w = 188.0;
-    let title_max_w = (x + w - timer_col_w - hx - 8.0).max(120.0);
+    let title_max_w = (x + w - ttw as f64 - hx - 16.0).max(140.0);
     draw_text_single_line(
         cr,
         hx,
-        hy - 1.0,
+        cur_y + 1.0,
         title_max_w,
         zone_title,
-        "Cantarell Bold 11.4",
-        if active.is_some() {
-            if pal.is_dark() { pal.warn } else { pal.ink }
-        } else {
-            pal.ink_2
-        },
+        "Cantarell Bold 13.0",
+        pal.ink,
     );
 
-    // Second row left: Area Lv + XP Gain % + Linked Waystone info
-    let xp_col = if xp_ok { pal.good } else { pal.bad };
-    let mut sub_bits = vec![format!("Area Lv {area_lv}")];
-    sub_bits.push(format!(
-        "XP {:.1}%{} (Safe ±{}, Over {:+})",
-        xp.exp_multiplier_pct,
-        if xp.has_high_level_caveat { "*" } else { "" },
-        xp.safe_zone,
-        xp.over_ideal
-    ));
+    // Clean full-width spec strip on row 2 (NEVER overlaps timer or metadata!)
+    let mut specs = vec![
+        format!("Area Lv {area_lv}"),
+        format!(
+            "XP {:.0}% {}",
+            xp.exp_multiplier_pct,
+            if xp_ok { "safe" } else { "penalty" }
+        ),
+    ];
     if let Some(ws) = active.and_then(|r| r.waystone.as_ref()) {
-        sub_bits.push(format!("Waystone: {}", ws.short_label()));
+        specs.push(ws.short_label());
+    }
+    if let Some(run) = active {
+        specs.push(format!("{} portal{}", run.portals_used, if run.portals_used == 1 { "" } else { "s" }));
+        specs.push(format!("{} deaths", run.deaths));
+        if run.town_secs() > 0.5 {
+            specs.push(format!("Town {}", format_duration_mmss(run.town_secs())));
+        }
+    } else {
+        specs.push("Auto-starts on zone entry".to_string());
     }
     draw_text_single_line(
         cr,
-        x + 12.0,
-        y + 34.0,
-        w - timer_col_w - 22.0,
-        &sub_bits.join("  ·  "),
-        "Cantarell Bold 8.3",
-        xp_col,
+        x,
+        cur_y + 32.0,
+        (w - 172.0).max(180.0),
+        &specs.join(" · "),
+        "Cantarell 8.3",
+        if xp_ok { pal.ink_2 } else { pal.bad },
     );
 
-    // Top-right: Big Monospace Run Timer + compact pit-stop / death / level-up stats
-    let timer_str = active
-        .map(|r| format_duration_live(r.active_duration()))
-        .unwrap_or_else(|| "00:00.0".to_string());
-    let tlay = pangocairo::functions::create_layout(cr);
-    tlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 19.0")));
-    tlay.set_text(&timer_str);
-    let (ttw, _) = tlay.pixel_size();
-    let timer_col = match active.map(|r| r.status) {
-        Some(RunStatus::Running) => {
-            if pal.is_dark() { pal.warn } else { pal.accent_strong }
-        }
-        Some(RunStatus::PausedTown | RunStatus::PausedAfk) => pal.warn,
-        _ => pal.ink_2,
-    };
-    cr.move_to(x + w - 14.0 - ttw as f64, y + 6.0);
-    cr.set_source_rgba(timer_col.0, timer_col.1, timer_col.2, 1.0);
-    pangocairo::functions::show_layout(cr, &tlay);
+    // Compact character level control tucked neatly bottom-right of masthead
+    let lv_ctrl_y = cur_y + 32.0;
+    let auto_lv_w = 56.0;
+    let plus_w = 22.0;
+    let lv_lbl_w = 44.0;
+    let minus_w = 22.0;
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - auto_lv_w,
+        lv_ctrl_y - 2.0,
+        auto_lv_w,
+        21.0,
+        if state.widgets.xp_manual_level.is_some() { "Auto" } else { "Auto ✓" },
+        if state.widgets.xp_manual_level.is_some() { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+        UiAction::XpLevelAuto,
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - auto_lv_w - 4.0 - plus_w,
+        lv_ctrl_y - 2.0,
+        plus_w,
+        21.0,
+        "+",
+        ButtonTone::Neutral,
+        UiAction::XpLevelDelta(1),
+    );
+    let lv_x = x + w - auto_lv_w - 4.0 - plus_w - 4.0 - lv_lbl_w;
+    draw_text_single_line(
+        cr,
+        lv_x,
+        lv_ctrl_y + 1.0,
+        lv_lbl_w,
+        &format!("Lv {}", xp.player_level),
+        "JetBrains Mono Bold 8.1",
+        pal.ink_2,
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        lv_x - 4.0 - minus_w,
+        lv_ctrl_y - 2.0,
+        minus_w,
+        21.0,
+        "−",
+        ButtonTone::Neutral,
+        UiAction::XpLevelDelta(-1),
+    );
 
-    let sub_meta = if let Some(run) = active {
-        format!(
-            "Town {} · Portals {} · Lv+ {} · Deaths {}",
-            format_duration_mmss(run.town_secs()),
-            run.portals_used,
-            run.level_ups,
-            run.deaths
-        )
-    } else {
-        "Auto-starts on dungeon entry · Pauses in town".to_string()
-    };
-    let mlay = pangocairo::functions::create_layout(cr);
-    mlay.set_font_description(Some(&cached_font_desc("Cantarell 7.8")));
-    mlay.set_text(&sub_meta);
-    let (mtw, _) = mlay.pixel_size();
-    cr.move_to(x + w - 14.0 - mtw as f64, y + 40.0);
-    cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 1.0);
-    pangocairo::functions::show_layout(cr, &mlay);
-
-    // Bottom Control Strip inside Banner: Run Controls (Left) + Compact XP Level Controls (Right)
-    draw_divider(cr, x + 10.0, x + w - 10.0, y + 62.0, &pal)?;
-    let ctrl_y = y + 70.0;
+    // ── 2) ACTION ROW: Primary Run Controls (Left) + Quiet Telemetry Pins (Right) ──
+    let ctrl_y = cur_y + 62.0;
     let is_running = active.is_some_and(|r| r.status == RunStatus::Running);
     let primary_lbl = if is_running {
         "Pause (F7)"
@@ -21301,12 +21108,12 @@ fn render_runs_live_view(
         cr,
         hitboxes,
         state.hover_pos,
-        x + 12.0,
+        x,
         ctrl_y,
         106.0,
-        24.0,
+        28.0,
         primary_lbl,
-        if is_running { ButtonTone::WarnSoft } else { ButtonTone::GoodSoft },
+        ButtonTone::Primary,
         UiAction::RunStartOrPause,
     );
     if active.is_some() {
@@ -21314,217 +21121,119 @@ fn render_runs_live_view(
             cr,
             hitboxes,
             state.hover_pos,
-            x + 124.0,
+            x + 114.0,
             ctrl_y,
-            106.0,
-            24.0,
-            "End & Save (F8)",
-            ButtonTone::Primary,
+            122.0,
+            28.0,
+            "End & save (F8)",
+            ButtonTone::Neutral,
             UiAction::RunEndAndSave,
         );
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            x + 236.0,
+            x + 244.0,
             ctrl_y,
-            66.0,
-            24.0,
+            72.0,
+            28.0,
             "Discard",
             ButtonTone::BadSoft,
             UiAction::RunDiscard,
         );
-    } else if let Some(ref disc) = state.runs.last_discarded {
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            x + 124.0,
-            ctrl_y,
-            96.0,
-            24.0,
-            "Undo discard",
-            ButtonTone::AccentSoft,
-            UiAction::RunUndoDiscard,
-        );
-        draw_text_single_line(
-            cr,
-            x + 228.0,
-            ctrl_y + 5.0,
-            (w - 420.0).max(90.0),
-            &format!("Discarded \"{}\"", disc.zone_name),
-            "Cantarell 8.0",
-            pal.ink_2,
-        );
     }
 
-    // Compact Character Level XP Controls on Right of Banner
-    let auto_lv_w = 62.0;
-    let plus_w = 26.0;
-    let lv_lbl_w = 56.0;
-    let minus_w = 26.0;
-    let right_end = x + w - 12.0;
+    let pin_run_w = 78.0;
+    let pin_xp_w = 68.0;
+    let auto_w = 96.0;
+    let rx_pin_run = x + w - pin_run_w;
+    let rx_pin_xp = rx_pin_run - 6.0 - pin_xp_w;
+    let rx_auto = rx_pin_xp - 6.0 - auto_w;
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        right_end - auto_lv_w,
-        ctrl_y,
-        auto_lv_w,
-        24.0,
-        if state.widgets.xp_manual_level.is_some() { "Auto Lv" } else { "✓ Auto" },
-        if state.widgets.xp_manual_level.is_some() { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-        UiAction::XpLevelAuto,
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        right_end - auto_lv_w - 4.0 - plus_w,
-        ctrl_y,
-        plus_w,
-        24.0,
-        "+",
-        ButtonTone::Neutral,
-        UiAction::XpLevelDelta(1),
-    );
-    let lv_x = right_end - auto_lv_w - 4.0 - plus_w - 4.0 - lv_lbl_w;
-    draw_text_single_line(
-        cr,
-        lv_x,
-        ctrl_y + 4.5,
-        lv_lbl_w,
-        &format!("Lv {}", xp.player_level),
-        "JetBrains Mono Bold 8.5",
-        pal.ink,
+        rx_auto,
+        ctrl_y + 1.0,
+        auto_w,
+        26.0,
+        if state.runs.store.auto_detect { "Auto-detect" } else { "Manual" },
+        if state.runs.store.auto_detect { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+        UiAction::ToggleRunsAutoDetect,
     );
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        lv_x - 4.0 - minus_w,
-        ctrl_y,
-        minus_w,
-        24.0,
-        "−",
-        ButtonTone::Neutral,
-        UiAction::XpLevelDelta(-1),
+        rx_pin_xp,
+        ctrl_y + 1.0,
+        pin_xp_w,
+        26.0,
+        if state.widgets.xp_pinned { "✓ Pin XP" } else { "Pin XP" },
+        if state.widgets.xp_pinned { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+        UiAction::TogglePinXp,
     );
-
-    // ══════════ LOWER 2-COLUMN BODY: QUICK CURRENCY & LOOT LOGGER | LIVE RUN DROPS ══════════
-    let split_y = y + banner_h + 8.0;
-    let split_h = (h - banner_h - 8.0).max(160.0);
-    let left_w = (w * 0.46).clamp(310.0, 440.0);
-    let right_x = x + left_w + 10.0;
-    let right_w = w - left_w - 10.0;
-
-    // ── LEFT PANEL: RUN VALUE KPIs + 1-CLICK CURRENCY / DROP LOGGER ──
-    draw_card_surface(cr, x, split_y, left_w, split_h, pal.surface, pal.line, 2.5)?;
-    draw_section_header(cr, x, split_y, left_w, 24.0, &pal)?;
-    draw_text_exact(
+    draw_toned_button(
         cr,
-        x + 10.0,
-        split_y + 5.0,
-        "▾ QUICK LOOT & CURRENCY LOG",
-        "Cantarell Bold 8.0",
-        if pal.is_dark() { pal.warn } else { pal.ink_2 },
-        (left_w - 20.0) as i32,
+        hitboxes,
+        state.hover_pos,
+        rx_pin_run,
+        ctrl_y + 1.0,
+        pin_run_w,
+        26.0,
+        if state.widgets.stopwatch_pinned { "✓ Pin HUD" } else { "Pin HUD" },
+        if state.widgets.stopwatch_pinned { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+        UiAction::TogglePinStopwatch,
     );
 
-    // 3 Crisp KPI Mini-Cards: Run Loot | Value / hr | Drops
-    let kpi_y = split_y + 31.0;
-    let kpi_gap = 6.0;
-    let kpi_w = ((left_w - 20.0 - kpi_gap * 2.0) / 3.0).floor();
-    let kpi_h = 44.0;
+    // ── 3) SINGLE ELEVATED SESSION LOOT SHEET (Open 3-KPI Strip + 1-Row Quick Drops + Loot Table) ──
+    let sheet_y = ctrl_y + 42.0;
+    let sheet_h = (y + h - sheet_y).max(180.0);
+    draw_aperture_sheet(cr, x, sheet_y, w, sheet_h, &pal)?;
+
+    let pad = 16.0;
+    let inner_w = w - pad * 2.0;
+
+    // Open 3-metric KPI strip (NO mini boxes inside card — AS-B09!)
     let total_ex = active.map(ActiveDungeonRun::total_value_ex).unwrap_or(0.0);
     let ex_hr = active.map(ActiveDungeonRun::ex_per_hour).unwrap_or(0.0);
     let drop_cnt = active.map(ActiveDungeonRun::total_drop_count).unwrap_or(0);
+    let kpi_col_w = inner_w / 3.0;
     let kpis = [
-        ("RUN VALUE", format_ex_value(total_ex, div_ex), pal.warn),
-        ("RATE / HR", format_ex_value(ex_hr, div_ex), pal.good),
-        ("DROPS", drop_cnt.to_string(), pal.accent_strong),
+        ("Run value", format_ex_value(total_ex, div_ex), pal.warn),
+        ("Rate per hour", format!("{}/hr", format_ex_value(ex_hr, div_ex)), pal.good),
+        ("Drops logged", format!("{drop_cnt} items"), pal.ink),
     ];
     for (i, (lbl, val, col)) in kpis.iter().enumerate() {
-        let kx = x + 10.0 + i as f64 * (kpi_w + kpi_gap);
-        draw_card_surface(
+        let kx = x + pad + i as f64 * kpi_col_w;
+        draw_text_single_line(cr, kx, sheet_y + 12.0, kpi_col_w - 12.0, lbl, "Cantarell 8.1", pal.ink_3);
+        draw_text_single_line(
             cr,
             kx,
-            kpi_y,
-            kpi_w,
-            kpi_h,
-            if pal.is_dark() { pal.bg } else { pal.surface_subtle },
-            pal.line,
-            2.5,
-        )?;
-        draw_text_single_line(
-            cr,
-            kx + 8.0,
-            kpi_y + 5.0,
-            kpi_w - 16.0,
-            lbl,
-            "Cantarell Bold 7.0",
-            pal.ink_3,
-        );
-        draw_text_single_line(
-            cr,
-            kx + 8.0,
-            kpi_y + 20.0,
-            kpi_w - 16.0,
+            sheet_y + 30.0,
+            kpi_col_w - 12.0,
             val,
-            "JetBrains Mono Bold 9.4",
+            "JetBrains Mono Bold 13.0",
             *col,
         );
     }
+    draw_divider(cr, x + pad, x + w - pad, sheet_y + 62.0, &pal)?;
 
-    // 2×5 1-Click Currency & Drop Grid (live market Exalted prices automatically attached!)
-    let grid_y = kpi_y + kpi_h + 10.0;
-    let cols = 2usize;
-    let g_gap = 6.0;
-    let bw = ((left_w - 20.0 - g_gap) / cols as f64).floor();
-    let bh = 25.0;
-    for (i, preset) in QUICK_DROP_PRESETS.iter().enumerate() {
-        let col = i % cols;
-        let row = i / cols;
-        let bx = x + 10.0 + col as f64 * (bw + g_gap);
-        let by = grid_y + row as f64 * (bh + 5.0);
-        if by + bh > split_y + split_h - 32.0 {
-            break;
-        }
-        let unit_ex = lookup_preset_ex_value(preset, state.economy.as_ref());
-        let lbl = format!("+ {}  ({:.1} ex)", preset.short_label, unit_ex);
-        let tone = match preset.kind {
-            DropKind::Currency if i == 0 => ButtonTone::WarnSoft,
-            DropKind::Unique => ButtonTone::AccentSoft,
-            _ => ButtonTone::Neutral,
-        };
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            bx,
-            by,
-            bw,
-            bh,
-            &lbl,
-            tone,
-            UiAction::RunLogQuickDrop(i),
-        );
-    }
-
-    // Bottom Auto-Log Price Checks toggle
-    let foot_y = split_y + split_h - 28.0;
+    // Single clean row of 6 Quick-Drop pills + Auto-log Ctrl+D toggle on right (ZERO 10-box dark grid!)
+    let q_y = sheet_y + 72.0;
+    let auto_log_w = 136.0;
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        x + 10.0,
-        foot_y,
-        left_w - 20.0,
-        22.0,
+        x + w - pad - auto_log_w,
+        q_y,
+        auto_log_w,
+        24.0,
         if state.runs.store.auto_log_price_checks {
-            "✓ Auto-log price-checked drops (Ctrl+D)"
+            "✓ Auto-log Ctrl+D"
         } else {
-            "Auto-log price-checked drops (Ctrl+D): Off"
+            "Auto-log Ctrl+D: Off"
         },
         if state.runs.store.auto_log_price_checks {
             ButtonTone::GoodSoft
@@ -21534,77 +21243,107 @@ fn render_runs_live_view(
         UiAction::ToggleRunsAutoLogDrops,
     );
 
-    // ── RIGHT PANEL: LIVE LOGGED LOOT LIST FOR THIS DUNGEON RUN ──
-    draw_card_surface(cr, right_x, split_y, right_w, split_h, pal.surface, pal.line, 2.5)?;
-    draw_section_header(cr, right_x, split_y, right_w, 24.0, &pal)?;
-    let loot_hdr = match active {
-        Some(r) => format!("▾ LOOT IN THIS RUN ({} items)", r.total_drop_count()),
-        None => "▾ LOOT IN THIS RUN".to_string(),
-    };
-    draw_text_exact(
-        cr,
-        right_x + 10.0,
-        split_y + 5.0,
-        &loot_hdr,
-        "Cantarell Bold 8.0",
-        if pal.is_dark() { pal.warn } else { pal.ink_2 },
-        (right_w - 20.0) as i32,
-    );
+    let mut qx = x + pad;
+    let q_max_x = x + w - pad - auto_log_w - 10.0;
+    // Pick top high-value currency + unique presets (indices: 0=Divine, 1=Exalted, 2=Chaos, 6=Annul, 3=Regal, 9=Unique)
+    let quick_indices = [0usize, 1, 2, 6, 3, 9];
+    for &pi in &quick_indices {
+        if let Some(preset) = QUICK_DROP_PRESETS.get(pi) {
+            let lbl = format!("+ {}", preset.short_label);
+            let bw = (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.1") + 18.0).ceil();
+            if qx + bw > q_max_x {
+                break;
+            }
+            let tone = match preset.kind {
+                DropKind::Unique => ButtonTone::AccentSoft,
+                _ => ButtonTone::Neutral,
+            };
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                qx,
+                q_y,
+                bw,
+                24.0,
+                &lbl,
+                tone,
+                UiAction::RunLogQuickDrop(pi),
+            );
+            qx += bw + 6.0;
+        }
+    }
 
+    draw_divider(cr, x + pad, x + w - pad, q_y + 34.0, &pal)?;
+
+    // Full-Width Horizontal-Only Logged Loot List (Inset Dividers, Right-Aligned Values)
     let loot_slice: &[crate::runs::RunLootEntry] = active.map(|r| r.loot.as_slice()).unwrap_or(&[]);
+    let list_top = q_y + 42.0;
+    let list_bottom = sheet_y + sheet_h - 10.0;
+
     if loot_slice.is_empty() {
         draw_text_exact(
             cr,
-            right_x + 14.0,
-            split_y + 38.0,
-            "No drops logged in this run yet.\n\n• Click any currency or drop button on the left to log it in 1 click.\n• Price-check any Unique, Currency, Waystone, or Rare drop with Ctrl + D — it logs & values automatically!",
+            x + pad,
+            list_top + 8.0,
+            "No drops logged in this run yet. Click any currency or drop button above, or price-check drops with Ctrl+D to log automatically.",
             "Cantarell 8.6",
             pal.ink_3,
-            (right_w - 28.0) as i32,
+            inner_w as i32,
         );
         return Ok(());
     }
 
-    let list_top = split_y + 30.0;
-    let list_bottom = split_y + split_h - 6.0;
-    let row_h = 31.0;
+    let row_h = 34.0;
     let vis_cap = (((list_bottom - list_top) / row_h).floor().max(1.0)) as usize;
     let max_skip = loot_slice.len().saturating_sub(vis_cap);
     let skip_n = state.runs_loot_scroll.min(max_skip);
     let needs_sb = loot_slice.len() > vis_cap;
-    let row_w = right_w - 14.0 - if needs_sb { 6.0 } else { 0.0 };
+    let row_w = inner_w - if needs_sb { 10.0 } else { 0.0 };
 
     let mut ry = list_top;
-    for (idx, item) in loot_slice.iter().enumerate().skip(skip_n).take(vis_cap) {
-        if ry + row_h > list_bottom + 2.0 {
+    for (vis_i, (idx, item)) in loot_slice
+        .iter()
+        .enumerate()
+        .skip(skip_n)
+        .take(vis_cap)
+        .enumerate()
+    {
+        if ry + row_h > list_bottom + 4.0 {
             break;
         }
-        draw_card_surface(
-            cr,
-            right_x + 7.0,
-            ry,
-            row_w,
-            row_h - 3.0,
-            if pal.is_dark() { pal.bg } else { pal.surface_subtle },
-            pal.line,
-            2.5,
-        )?;
-        let (kbg, kbd, kfg) = drop_kind_style(item.kind, &pal);
-        let kw = draw_badge_pill(cr, right_x + 12.0, ry + 6.0, item.kind.label(), kbg, kbd, kfg)?;
+        if vis_i > 0 {
+            draw_divider(cr, x + pad + 78.0, x + pad + row_w, ry - 1.0, &pal)?;
+        }
+        let (kbg, _, kfg) = drop_kind_style(item.kind, &pal);
+        let badge_w = 68.0;
+        rounded_rect(cr, x + pad, ry + 6.0, badge_w, 20.0, 5.0);
+        cr.set_source_rgba(kbg.0, kbg.1, kbg.2, 0.98);
+        cr.fill()?;
+        let blay = pangocairo::functions::create_layout(cr);
+        blay.set_font_description(Some(&cached_font_desc("Cantarell Bold 7.3")));
+        blay.set_text(item.kind.label());
+        let (btw, bth) = blay.pixel_size();
+        cr.move_to(
+            x + pad + (badge_w - btw as f64) / 2.0,
+            ry + 6.0 + (20.0 - bth as f64) / 2.0,
+        );
+        cr.set_source_rgba(kfg.0, kfg.1, kfg.2, 1.0);
+        pangocairo::functions::show_layout(cr, &blay);
 
-        // Right controls: `−` `×N` `+` `×` + Value
-        let ctrl_end = right_x + 7.0 + row_w - 5.0;
-        let del_x = ctrl_end - 20.0;
-        let plus_x = del_x - 23.0;
-        let minus_x = plus_x - 23.0;
+        // Right controls: Value + `−` `+` `×`
+        let ctrl_end = x + pad + row_w;
+        let del_x = ctrl_end - 22.0;
+        let plus_x = del_x - 26.0;
+        let minus_x = plus_x - 26.0;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
             minus_x,
-            ry + 4.0,
-            20.0,
-            20.0,
+            ry + 5.0,
+            22.0,
+            22.0,
             "−",
             ButtonTone::Neutral,
             UiAction::RunAdjustLootQty(idx, -1),
@@ -21614,9 +21353,9 @@ fn render_runs_live_view(
             hitboxes,
             state.hover_pos,
             plus_x,
-            ry + 4.0,
-            20.0,
-            20.0,
+            ry + 5.0,
+            22.0,
+            22.0,
             "+",
             ButtonTone::Neutral,
             UiAction::RunAdjustLootQty(idx, 1),
@@ -21626,9 +21365,9 @@ fn render_runs_live_view(
             hitboxes,
             state.hover_pos,
             del_x,
-            ry + 4.0,
-            20.0,
-            20.0,
+            ry + 5.0,
+            22.0,
+            22.0,
             "×",
             ButtonTone::BadSoft,
             UiAction::RunRemoveLoot(idx),
@@ -21636,16 +21375,16 @@ fn render_runs_live_view(
 
         let val_str = format_ex_value(item.total_value_ex(), div_ex);
         let vlay = pangocairo::functions::create_layout(cr);
-        vlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.0")));
+        vlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.6")));
         vlay.set_text(&val_str);
         let (vtw, _) = vlay.pixel_size();
-        let val_x = minus_x - 8.0 - vtw as f64;
-        cr.move_to(val_x, ry + 7.0);
+        let val_x = minus_x - 14.0 - vtw as f64;
+        cr.move_to(val_x, ry + 8.5);
         cr.set_source_rgba(pal.warn.0, pal.warn.1, pal.warn.2, 1.0);
         pangocairo::functions::show_layout(cr, &vlay);
 
-        let name_x = right_x + 12.0 + kw + 7.0;
-        let name_w = (val_x - name_x - 6.0).max(60.0);
+        let name_x = x + pad + badge_w + 12.0;
+        let name_w = (val_x - name_x - 10.0).max(80.0);
         let name_lbl = if item.quantity > 1 {
             format!("{}× {}", item.quantity, item.name)
         } else {
@@ -21654,27 +21393,26 @@ fn render_runs_live_view(
         draw_text_single_line(
             cr,
             name_x,
-            ry + 6.5,
+            ry + 8.0,
             name_w,
             &name_lbl,
-            "Cantarell Bold 8.4",
+            "Cantarell Bold 8.8",
             pal.ink,
         );
         ry += row_h;
     }
 
     if needs_sb && max_skip > 0 {
-        let sb_x = right_x + right_w - 7.5;
+        let sb_x = x + w - pad - 3.0;
         let sb_h = (list_bottom - list_top).max(20.0);
         rounded_rect(cr, sb_x, list_top, 3.5, sb_h, 1.8);
-        cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.55);
+        cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 0.08);
         cr.fill()?;
         let ratio = (vis_cap as f64 / loot_slice.len() as f64).clamp(0.18, 0.90);
         let th = (sb_h * ratio).max(16.0);
         let frac = skip_n as f64 / max_skip as f64;
         rounded_rect(cr, sb_x, list_top + (sb_h - th) * frac, 3.5, th, 1.8);
-        let tc = if pal.is_dark() { pal.line_hover } else { pal.ink_3 };
-        cr.set_source_rgba(tc.0, tc.1, tc.2, 0.92);
+        cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 0.72);
         cr.fill()?;
     }
 
@@ -21840,7 +21578,9 @@ fn render_runs_rankings_view(
     );
     let mut spx = x + 56.0;
     for &s in RankingSort::ALL {
-        let sw = 76.0;
+        let sw = (measure_single_line_width(cr, s.label(), "Cantarell Bold 8.3") + 22.0)
+            .ceil()
+            .max(70.0);
         draw_toned_button(
             cr,
             hitboxes,
@@ -22251,116 +21991,71 @@ fn render_tab_campaign_notes(
     w: f64,
     h: f64,
 ) -> Result<()> {
-    let pal = active_palette();
-    if x >= 180.0 && state.guide_subtab == GuideSubTab::MyNotes {
+    if state.guide_subtab == GuideSubTab::MyNotes {
         return render_tab_notepad(cr, hitboxes, state, x, y, w, h);
     }
-    let seg_w = 276.0;
-    let seg_h = 26.0;
-    draw_segmented_track(cr, x, y, seg_w, seg_h, 3.0, &pal)?;
-    let half_w = (seg_w - 6.0) / 2.0;
-    let r_x = x + 3.0;
-    let n_x = x + 3.0 + half_w;
-    let is_rewards = state.guide_subtab == GuideSubTab::CampaignRewards;
-    if is_rewards {
-        draw_segmented_active(cr, r_x, y + 2.5, half_w, seg_h - 5.0, 2.5, &pal)?;
-    } else {
-        draw_segmented_active(cr, n_x, y + 2.5, half_w, seg_h - 5.0, 2.5, &pal)?;
-    }
-    let draw_sub = |sx: f64, label: &str, active: bool| {
-        let hov = state
-            .hover_pos
-            .is_some_and(|(mx, my)| mx >= sx && mx <= sx + half_w && my >= y && my <= y + seg_h);
-        let lay = pangocairo::functions::create_layout(cr);
-        lay.set_font_description(Some(&cached_font_desc(if active {
-            "Cantarell Bold 8.5"
-        } else {
-            "Cantarell 8.4"
-        })));
-        lay.set_text(label);
-        let (tw, th) = lay.pixel_size();
-        let col = if active {
-            if pal.is_dark() { pal.warn } else { pal.ink }
-        } else if hov {
-            pal.ink
-        } else {
-            pal.ink_3
-        };
-        cr.move_to(sx + (half_w - tw as f64) / 2.0, y + (seg_h - th as f64) / 2.0);
-        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-        pangocairo::functions::show_layout(cr, &lay);
-    };
-    draw_sub(r_x, "Campaign Rewards", is_rewards);
-    draw_sub(n_x, "My Notes", !is_rewards);
-    hitboxes.push(HitBox {
-        x: r_x,
+    // Campaign Rewards sheet view (still accessible when opened directly or via Quest HUD pin!)
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x,
         y,
-        w: half_w,
-        h: seg_h,
-        action: UiAction::SetGuideSubTab(GuideSubTab::CampaignRewards),
-    });
-    hitboxes.push(HitBox {
-        x: n_x,
-        y,
-        w: half_w,
-        h: seg_h,
-        action: UiAction::SetGuideSubTab(GuideSubTab::MyNotes),
-    });
-
-    if is_rewards {
-        // Show extra custom PNG reference buttons if the user dropped custom PNGs into images/
-        if state.sheets.len() > 1 {
-            let mut sx = x + seg_w + 8.0;
-            for (idx, sh) in state.sheets.iter().enumerate() {
-                let active = idx == state.active_sheet_idx;
-                let lbl = sh.name.chars().take(18).collect::<String>();
-                let bw = (measure_text(cr, &lbl, "Cantarell Bold 8.0", 150).0 as f64 + 14.0).max(70.0);
-                if sx + bw > x + w - 186.0 {
-                    break;
-                }
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    sx,
-                    y,
-                    bw,
-                    seg_h,
-                    &lbl,
-                    if active { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-                    UiAction::SelectSheet(idx),
-                );
-                sx += bw + 5.0;
+        118.0,
+        26.0,
+        "← Notebook",
+        ButtonTone::Neutral,
+        UiAction::SetGuideSubTab(GuideSubTab::MyNotes),
+    );
+    if state.sheets.len() > 1 {
+        let mut sx = x + 126.0;
+        for (idx, sh) in state.sheets.iter().enumerate() {
+            let active = idx == state.active_sheet_idx;
+            let lbl = sh.name.chars().take(18).collect::<String>();
+            let bw = (measure_text(cr, &lbl, "Cantarell Bold 8.0", 150).0 as f64 + 14.0).max(70.0);
+            if sx + bw > x + w - 186.0 {
+                break;
             }
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                sx,
+                y,
+                bw,
+                26.0,
+                &lbl,
+                if active { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                UiAction::SelectSheet(idx),
+            );
+            sx += bw + 6.0;
         }
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            x + w - 180.0,
-            y,
-            96.0,
-            seg_h,
-            if state.widgets.image_strip_pinned { "✓ Pinned" } else { "Pin HUD" },
-            if state.widgets.image_strip_pinned { ButtonTone::GoodSoft } else { ButtonTone::AccentSoft },
-            UiAction::TogglePinSheets,
-        );
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            x + w - 78.0,
-            y,
-            78.0,
-            seg_h,
-            "Reload",
-            ButtonTone::Neutral,
-            UiAction::ReloadSheets,
-        );
-        render_campaign_rewards_body(cr, hitboxes, state, x, y + 32.0, w, (h - 32.0).max(160.0))
-    } else {
-        render_tab_notepad(cr, hitboxes, state, x, y + 32.0, w, (h - 32.0).max(160.0))
     }
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - 180.0,
+        y,
+        96.0,
+        26.0,
+        if state.widgets.image_strip_pinned { "✓ Pinned" } else { "Pin HUD" },
+        if state.widgets.image_strip_pinned { ButtonTone::GoodSoft } else { ButtonTone::AccentSoft },
+        UiAction::TogglePinSheets,
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - 78.0,
+        y,
+        78.0,
+        26.0,
+        "Reload",
+        ButtonTone::Neutral,
+        UiAction::ReloadSheets,
+    );
+    render_campaign_rewards_body(cr, hitboxes, state, x, y + 34.0, w, (h - 34.0).max(160.0))
 }
 
 fn render_tab_notepad(
@@ -22373,95 +22068,87 @@ fn render_tab_notepad(
     h: f64,
 ) -> Result<()> {
     let pal = active_palette();
-    let hdr_col = if pal.is_dark() { pal.warn } else { pal.ink_2 };
     let editing = state.text_focus == TextFocus::Notepad;
 
-    // Main Notes Card with crisp PoE2 Trade section header & explicit Edit / Save & Done toggle!
-    let footer_bar_h = 30.0;
-    let card_h = (h - footer_bar_h - 6.0).max(180.0);
-    draw_card_surface(
-        cr,
-        x,
-        y,
-        w,
-        card_h,
-        if pal.is_dark() { pal.bg } else { pal.surface },
-        if editing { pal.warn } else { pal.line },
-        2.5,
-    )?;
-    draw_section_header(cr, x, y, w, 30.0, &pal)?;
-
-    draw_text_exact(
-        cr,
-        x + 12.0,
-        y + 8.0,
-        if editing {
-            "▾ OVERLAY NOTES  ·  ● EDITING (Esc or Done to finish)"
-        } else {
-            "▾ OVERLAY NOTES  ·  READ ONLY"
-        },
-        "Cantarell Bold 8.4",
-        if editing { pal.good } else { hdr_col },
-        (w - 372.0).max(120.0) as i32,
-    );
-
-    // Explicit Edit / Save & Done toggle button (never steals focus until player clicks Edit!)
+    // ── Clean Aperture Notebook Toolbar (flush top, zero boxed header bar!) ──
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        x + w - 356.0,
-        y + 4.0,
-        104.0,
-        22.0,
-        if editing { "✓ Save & Done" } else { "✎ Edit Notes" },
+        x,
+        y,
+        108.0,
+        28.0,
+        if editing { "Save & done" } else { "Edit notes" },
         if editing { ButtonTone::GoodSolid } else { ButtonTone::Primary },
         UiAction::ToggleEditNotepad,
     );
+
+    // Concentric S | M | L text scale segmented control
+    let sz_x = x + 116.0;
+    let sz_w = 90.0;
+    draw_segmented_track(cr, sz_x, y + 1.0, sz_w, 26.0, 7.0, &pal)?;
+    let sw = (sz_w - 6.0) / 3.0;
+    for (i, lbl) in ["S", "M", "L"].iter().enumerate() {
+        let sx = sz_x + 3.0 + i as f64 * sw;
+        let on = state.widgets.notepad_font_size == i as u8;
+        if on {
+            draw_segmented_active(cr, sx, y + 3.5, sw, 21.0, 5.0, &pal)?;
+        }
+        let lay = pangocairo::functions::create_layout(cr);
+        lay.set_font_description(Some(&cached_font_desc(if on {
+            "Cantarell Bold 8.2"
+        } else {
+            "Cantarell 8.2"
+        })));
+        lay.set_text(lbl);
+        let (tw, th) = lay.pixel_size();
+        let col = if on { pal.ink } else { pal.ink_2 };
+        cr.move_to(sx + (sw - tw as f64) / 2.0, y + 1.0 + (26.0 - th as f64) / 2.0);
+        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
+        pangocairo::functions::show_layout(cr, &lay);
+        hitboxes.push(HitBox {
+            x: sx,
+            y: y + 1.0,
+            w: sw,
+            h: 26.0,
+            action: UiAction::NotepadFontSize(i as u8),
+        });
+    }
+
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        x + w - 246.0,
-        y + 4.0,
+        sz_x + sz_w + 8.0,
+        y + 1.0,
+        78.0,
         26.0,
-        22.0,
-        "S",
-        if state.widgets.notepad_font_size == 0 { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-        UiAction::NotepadFontSize(0),
+        "Open file",
+        ButtonTone::Neutral,
+        UiAction::OpenNotesFile,
     );
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        x + w - 217.0,
-        y + 4.0,
+        sz_x + sz_w + 92.0,
+        y + 1.0,
+        62.0,
         26.0,
-        22.0,
-        "M",
-        if state.widgets.notepad_font_size == 1 { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-        UiAction::NotepadFontSize(1),
+        "Reload",
+        ButtonTone::Neutral,
+        UiAction::ReloadNotesFromDrive,
     );
+
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        x + w - 188.0,
-        y + 4.0,
+        x + w - 152.0,
+        y + 1.0,
+        56.0,
         26.0,
-        22.0,
-        "L",
-        if state.widgets.notepad_font_size == 2 { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-        UiAction::NotepadFontSize(2),
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + w - 156.0,
-        y + 4.0,
-        54.0,
-        22.0,
         "Clear",
         ButtonTone::BadSoft,
         UiAction::ClearNotepad,
@@ -22470,16 +22157,21 @@ fn render_tab_notepad(
         cr,
         hitboxes,
         state.hover_pos,
-        x + w - 96.0,
-        y + 4.0,
-        86.0,
-        22.0,
-        if state.widgets.notepad_pinned { "✓ Pinned" } else { "Pin HUD" },
-        if state.widgets.notepad_pinned { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+        x + w - 90.0,
+        y + 1.0,
+        90.0,
+        26.0,
+        if state.widgets.notepad_pinned { "✓ Pin HUD" } else { "Pin HUD" },
+        if state.widgets.notepad_pinned { ButtonTone::GoodSoft } else { ButtonTone::AccentSoft },
         UiAction::TogglePinNotepad,
     );
 
-    // Scrollable Notes Body (clipped cleanly inside card, NEVER steals focus on passive click!)
+    // ── >= 3:1 Bordered Full-Height Editor Sheet (AS-B08) ──
+    let footer_bar_h = 26.0;
+    let ed_y = y + 36.0;
+    let ed_h = (h - 36.0 - footer_bar_h - 6.0).max(160.0);
+    draw_input_box(cr, x, ed_y, w, ed_h, editing, &pal)?;
+
     let rect = notes_layout_rect_from_card(x, y, w, h);
     let font = notes_font_desc_str(state.widgets.notepad_font_size);
 
@@ -22492,7 +22184,7 @@ fn render_tab_notepad(
     let visible_slice = &text[slice_start..];
     let is_placeholder = !editing && text.trim().is_empty();
     let display_text = if is_placeholder {
-        "No notes yet — click '✎ Edit Notes' above to start typing, or edit the file directly on your drive."
+        "No notes yet — click Edit notes above to start typing, or edit notes.txt directly on your drive."
     } else {
         visible_slice
     };
@@ -22503,7 +22195,6 @@ fn render_tab_notepad(
     lay.set_wrap(pango::WrapMode::WordChar);
     lay.set_text(display_text);
 
-    // Pixel-accurate per-line selection highlight when editing!
     if editing {
         if let Some((sel_s, sel_e)) = state.note_editor.selection_range(text) {
             if sel_e > slice_start {
@@ -22555,7 +22246,6 @@ fn render_tab_notepad(
     cr.set_source_rgba(text_col.0, text_col.1, text_col.2, 1.0);
     pangocairo::functions::show_layout(cr, &lay);
 
-    // True in-place blinking vertical caret at the exact Pango byte offset!
     if editing && state.cursor_visible {
         let cur = NoteEditorState::snap_boundary(text, state.note_editor.cursor);
         if cur >= slice_start {
@@ -22564,70 +22254,35 @@ fn render_tab_notepad(
             let cx = rect.text_x + pos.x() as f64 / pango::SCALE as f64;
             let cy = rect.text_y + pos.y() as f64 / pango::SCALE as f64;
             let ch = (pos.height() as f64 / pango::SCALE as f64).max(15.0);
-            let caret_col = if pal.is_dark() { pal.warn } else { pal.accent };
-            cr.set_source_rgba(caret_col.0, caret_col.1, caret_col.2, 0.96);
+            cr.set_source_rgba(pal.accent_strong.0, pal.accent_strong.1, pal.accent_strong.2, 0.96);
             cr.rectangle(cx, cy, 1.8, ch);
             cr.fill()?;
         }
     }
     cr.restore()?;
 
-    // Drive File & Editor Status Bar right below the Notes box (saved directly on the user's drive!)
-    let bar_y = y + card_h + 6.0;
-    draw_card_surface(cr, x, bar_y, w, footer_bar_h, pal.surface, pal.line, 2.5)?;
+    // Quiet single-line drive/editor status below editor
+    let bar_y = ed_y + ed_h + 6.0;
     let footer_lbl = if editing {
         let cur = NoteEditorState::snap_boundary(text, state.note_editor.cursor);
         let (ln, col) = NoteEditorState::line_and_col(text, cur);
         if let Some((s, e)) = state.note_editor.selection_range(text) {
             let sel_chars = text[s..e].chars().count();
-            format!(
-                "Ln {}, Col {} · {} sel  ·  Ctrl+A/C/X/V/Z · Esc Done",
-                ln + 1,
-                col + 1,
-                sel_chars
-            )
+            format!("Editing  ·  Ln {}, Col {} ({} selected)  ·  Esc to finish", ln + 1, col + 1, sel_chars)
         } else {
-            format!(
-                "Ln {}, Col {}  ·  Arrows · Shift+Arrows · Ctrl+A/C/X/V/Z · Esc Done",
-                ln + 1,
-                col + 1
-            )
+            format!("Editing  ·  Ln {}, Col {}  ·  Esc to save & finish", ln + 1, col + 1)
         }
     } else {
         format!("Saved on drive: {}", notes_display_path())
     };
-    draw_text_exact(
+    draw_text_single_line(
         cr,
-        x + 12.0,
-        bar_y + 7.5,
+        x + 2.0,
+        bar_y + 4.0,
+        w - 4.0,
         &footer_lbl,
-        "JetBrains Mono 8.0",
-        if editing { pal.ink } else { pal.ink_2 },
-        (w - 186.0).max(120.0) as i32,
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + w - 166.0,
-        bar_y + 4.0,
-        82.0,
-        22.0,
-        "Open File",
-        ButtonTone::AccentSoft,
-        UiAction::OpenNotesFile,
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + w - 78.0,
-        bar_y + 4.0,
-        70.0,
-        22.0,
-        "Reload",
-        ButtonTone::Neutral,
-        UiAction::ReloadNotesFromDrive,
+        "JetBrains Mono 7.9",
+        if editing { pal.good } else { pal.ink_3 },
     );
     Ok(())
 }
@@ -22688,16 +22343,6 @@ fn render_campaign_rewards_body(
 
     // ── Built-in Live-Themed Path of Exile 2 Campaign Act Rewards Cheat Sheet ──
     draw_section_header(cr, x, card_y, w, 28.0, &pal)?;
-    draw_text_exact(
-        cr,
-        x + 12.0,
-        card_y + 7.0,
-        "▾ POE2 PERMANENT CAMPAIGN REWARDS (ACT 1–4 & INTERLUDES)",
-        "Cantarell Bold 8.3",
-        hdr_col,
-        (w - 320.0).max(140.0) as i32,
-    );
-
     // Interactive Act filter pills right inside the section header (also filters the Pinned HUD!)
     let act_tabs: [(u8, &str, f64); 6] = [
         (0, "All", 32.0),
@@ -22705,9 +22350,18 @@ fn render_campaign_rewards_body(
         (2, "A2", 32.0),
         (3, "A3", 32.0),
         (4, "A4", 32.0),
-        (5, "Interludes", 72.0),
+        (5, "Interludes", 84.0),
     ];
     let total_pill_w: f64 = act_tabs.iter().map(|t| t.2).sum::<f64>() + 4.0 * 5.0;
+    draw_text_single_line(
+        cr,
+        x + 12.0,
+        card_y + 7.0,
+        (w - total_pill_w - 28.0).max(140.0),
+        "PoE2 Permanent Campaign Rewards (Acts 1–4 & Interludes)",
+        "Cantarell Bold 8.4",
+        hdr_col,
+    );
     let mut px = x + w - total_pill_w - 8.0;
     for (id, lbl, pw) in act_tabs {
         let on = state.widgets.sheet_act_filter == id;
@@ -22874,12 +22528,15 @@ fn render_tab_settings(
 ) -> Result<()> {
     let pal = active_palette();
 
-    // Minimalist 2-tab switcher: `General` | `Customisations`
-    let seg_w = 248.0;
-    let seg_h = 26.0;
-    draw_segmented_track(cr, x, y, seg_w, seg_h, 3.0, &pal)?;
+    // Settings Header Row: standout `Settings` heading on left + concentric `General | Customisations` segmented pill on right!
+    draw_text_exact(cr, x, y + 3.0, "Settings", "Cantarell Bold 13.5", pal.ink, 180);
+
+    let seg_w = 236.0;
+    let seg_h = 30.0;
+    let seg_x = x + w - seg_w;
+    draw_segmented_track(cr, seg_x, y, seg_w, seg_h, 8.0, &pal)?;
     let tab_w = (seg_w - 6.0) / 2.0;
-    let g_x = x + 3.0;
+    let g_x = seg_x + 3.0;
     let c_x = g_x + tab_w;
     let is_general = state.settings_subtab == SettingsSubTab::General;
     let is_custom = state.settings_subtab == SettingsSubTab::Customisations;
@@ -22888,26 +22545,20 @@ fn render_tab_settings(
         UpdateCheckStatus::UpdateAvailable(_) | UpdateCheckStatus::ReadyToRestart(_)
     );
     let active_x = if is_general { g_x } else { c_x };
-    draw_segmented_active(cr, active_x, y + 2.5, tab_w, seg_h - 5.0, 2.5, &pal)?;
+    draw_segmented_active(cr, active_x, y + 3.0, tab_w, seg_h - 6.0, 5.5, &pal)?;
     let draw_sub = |sx: f64, label: &str, active: bool| {
         let hov = state
             .hover_pos
             .is_some_and(|(mx, my)| mx >= sx && mx <= sx + tab_w && my >= y && my <= y + seg_h);
         let lay = pangocairo::functions::create_layout(cr);
         lay.set_font_description(Some(&cached_font_desc(if active {
-            "Cantarell Bold 8.4"
+            "Cantarell Bold 8.6"
         } else {
-            "Cantarell 8.3"
+            "Cantarell 8.5"
         })));
         lay.set_text(label);
         let (tw, th) = lay.pixel_size();
-        let col = if active {
-            if pal.is_dark() { pal.warn } else { pal.ink }
-        } else if hov {
-            pal.ink
-        } else {
-            pal.ink_3
-        };
+        let col = if active || hov { pal.ink } else { pal.ink_2 };
         cr.move_to(sx + (tab_w - tw as f64) / 2.0, y + (seg_h - th as f64) / 2.0);
         cr.set_source_rgba(col.0, col.1, col.2, 1.0);
         pangocairo::functions::show_layout(cr, &lay);
@@ -22915,11 +22566,7 @@ fn render_tab_settings(
     draw_sub(g_x, "General", is_general);
     draw_sub(
         c_x,
-        if has_update {
-            "★ Customisations"
-        } else {
-            "Customisations"
-        },
+        if has_update { "Customisations •" } else { "Customisations" },
         is_custom,
     );
     hitboxes.push(HitBox {
@@ -22937,210 +22584,196 @@ fn render_tab_settings(
         action: UiAction::SetSettingsSubTab(SettingsSubTab::Customisations),
     });
 
-    let body_y = y + 34.0;
-    let body_h = (h - 34.0).max(200.0);
+    let body_y = y + 42.0;
+    let body_h = (h - 42.0).max(200.0);
     if is_custom {
         return render_settings_customisations_view(cr, hitboxes, state, x, body_y, w, body_h);
     }
 
+    // ── SETTINGS › GENERAL (Clean 1-Column Setting Lists, 20px Section Breathing Room, Pill Switches!) ──
     let pad = 16.0;
-    let gap = 10.0;
     let inner_w = w - pad * 2.0;
-    let col_gap = 22.0;
-    let col_w = (inner_w - col_gap) / 2.0;
-    let lbl_w = 88.0;
-    let ctrl_w = (col_w - lbl_w).max(110.0);
+    let mut cur_y = body_y;
 
-    // ── CARD 1: Preferences (Zero-layout-shift 3-row preferences + PoE2 Account + nested Exit + HUD strip) ──
     let show_connect_error = !state.poe_connected && state.poe_last_error.is_some();
     let show_connect_notice =
         !state.poe_connected && (state.poe_connect_prompt || show_connect_error);
-    let pref_h = 204.0;
-    draw_card_surface(cr, x, body_y, w, pref_h, pal.surface, pal.line, 3.0)?;
-    draw_text_exact(
-        cr,
-        x + pad,
-        body_y + 10.0,
-        "Preferences",
-        "Cantarell Bold 9.4",
-        pal.ink,
-        96,
-    );
+
+    draw_text_exact(cr, x, cur_y, "Preferences", "Cantarell Bold 9.4", pal.ink_2, 140);
     if show_connect_notice {
-        let nx = x + pad + 96.0;
-        let nw = (inner_w - 96.0).max(160.0);
-        let (nbg, nbd, ncol, ntxt) = if let Some(ref err) = state.poe_last_error {
-            (pal.bad_soft, pal.bad_line, pal.bad, err.as_str())
+        let nx = x + 98.0;
+        let nw = (w - 98.0).max(180.0);
+        let (nbg, ncol, ntxt) = if let Some(ref err) = state.poe_last_error {
+            (pal.bad_soft, pal.bad, err.as_str())
         } else {
             (
                 pal.warn_soft,
-                pal.warn_line,
                 pal.warn,
                 "Connect your Path of Exile 2 account below first to use Hideout travel.",
             )
         };
-        draw_card_surface(cr, nx, body_y + 6.0, nw, 22.0, nbg, nbd, 3.0)?;
-        draw_text_single_line(
-            cr,
-            nx + 10.0,
-            body_y + 10.0,
-            nw - 20.0,
-            ntxt,
-            "Cantarell Bold 8.0",
-            ncol,
-        );
+        draw_tonal_surface(cr, nx, cur_y - 3.0, nw, 22.0, nbg, 6.0)?;
+        draw_text_single_line(cr, nx + 10.0, cur_y + 1.0, nw - 20.0, ntxt, "Cantarell Bold 7.9", ncol);
     }
+    cur_y += 22.0;
 
-    let r1_y = body_y + 34.0;
-    let row_h = 26.0;
-    let c1_x = x + pad;
-    let c2_x = x + pad + col_w + col_gap;
+    // Preferences single elevated sheet (4 spacious 1-column rows with quiet inset hairlines)
+    let row_h = 40.0;
+    let pref_h = row_h * 4.0 + 4.0;
+    draw_aperture_sheet(cr, x, cur_y, w, pref_h, &pal)?;
 
-    // Row 1 Left: League
-    draw_text_exact(cr, c1_x, r1_y + 6.0, "League", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
+    let draw_pref_copy = |ry: f64, label: &str, hint: &str, ctrl_reserve: f64| {
+        let tw = (inner_w - ctrl_reserve - 16.0).max(160.0);
+        draw_text_single_line(cr, x + pad, ry + 6.0, tw, label, "Cantarell Bold 8.7", pal.ink);
+        draw_text_single_line(cr, x + pad, ry + 22.0, tw, hint, "Cantarell 7.8", pal.ink_3);
+    };
+
+    // Row 1: Active PoE2 league
+    let r1_y = cur_y + 2.0;
+    let league_w = 196.0;
+    draw_pref_copy(
+        r1_y,
+        "Active PoE2 league",
+        "Used for Trade2 price checks and live market searches",
+        league_w,
+    );
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        c1_x + lbl_w,
-        r1_y,
-        ctrl_w,
-        row_h,
+        x + w - pad - league_w,
+        r1_y + 7.0,
+        league_w,
+        26.0,
         &format!("{}  ▾", state.widgets.trade_league),
         ButtonTone::Neutral,
         UiAction::CycleLeague,
     );
+    draw_divider(cr, x + pad, x + w - pad, r1_y + row_h, &pal)?;
 
-    // Row 1 Right: Theme (☀ Light | ☾ Dark)
-    draw_text_exact(cr, c2_x, r1_y + 6.0, "Theme", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
-    let theme_x = c2_x + lbl_w;
-    draw_segmented_track(cr, theme_x, r1_y, ctrl_w, row_h, 3.0, &pal)?;
-    let seg_tw = (ctrl_w - 6.0) / 2.0;
-    let light_x = theme_x + 3.0;
-    let dark_x = theme_x + 3.0 + seg_tw;
-    let light_on = !state.widgets.dark_mode;
-    if light_on {
-        draw_segmented_active(cr, light_x, r1_y + 2.5, seg_tw, row_h - 5.0, 2.5, &pal)?;
-    } else {
-        draw_segmented_active(cr, dark_x, r1_y + 2.5, seg_tw, row_h - 5.0, 2.5, &pal)?;
-    }
-    let draw_seg_lbl = |sx: f64, label: &str, active: bool| {
-        let hov = state.hover_pos.is_some_and(|(mx, my)| {
-            mx >= sx && mx <= sx + seg_tw && my >= r1_y && my <= r1_y + row_h
-        });
-        let lay = pangocairo::functions::create_layout(cr);
-        lay.set_font_description(Some(&cached_font_desc(if active {
-            "Cantarell Bold 8.4"
-        } else {
-            "Cantarell 8.4"
-        })));
-        lay.set_text(label);
-        let (tw, th) = lay.pixel_size();
-        let col = if active || hov { pal.ink } else { pal.ink_3 };
-        cr.move_to(sx + (seg_tw - tw as f64) / 2.0, r1_y + (row_h - th as f64) / 2.0);
-        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-        pangocairo::functions::show_layout(cr, &lay);
-    };
-    draw_seg_lbl(light_x, "☀ Light", light_on);
-    draw_seg_lbl(dark_x, "☾ Dark", !light_on);
-    hitboxes.push(HitBox {
-        x: light_x,
-        y: r1_y,
-        w: seg_tw,
-        h: row_h,
-        action: UiAction::SetDarkMode(false),
-    });
-    hitboxes.push(HitBox {
-        x: dark_x,
-        y: r1_y,
-        w: seg_tw,
-        h: row_h,
-        action: UiAction::SetDarkMode(true),
-    });
-
-    // Row 2 Left: Minimize Target (`Taskbar | System Tray`) + Row 2 Right: Stash Scroll
-    let r2_y = r1_y + row_h + 8.0;
-    draw_text_exact(cr, c1_x, r2_y + 5.0, "Minimize", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
-    let min_x = c1_x + lbl_w;
-    draw_segmented_track(cr, min_x, r2_y, ctrl_w, row_h, 3.0, &pal)?;
-    let tb_x = min_x + 3.0;
-    let tr_x = min_x + 3.0 + seg_tw;
-    let to_tray = state.widgets.minimize_to_tray;
-    if !to_tray {
-        draw_segmented_active(cr, tb_x, r2_y + 2.5, seg_tw, row_h - 5.0, 2.5, &pal)?;
-    } else {
-        draw_segmented_active(cr, tr_x, r2_y + 2.5, seg_tw, row_h - 5.0, 2.5, &pal)?;
-    }
-    let draw_min_lbl = |sx: f64, label: &str, active: bool| {
-        let hov = state.hover_pos.is_some_and(|(mx, my)| {
-            mx >= sx && mx <= sx + seg_tw && my >= r2_y && my <= r2_y + row_h
-        });
-        let lay = pangocairo::functions::create_layout(cr);
-        lay.set_font_description(Some(&cached_font_desc(if active {
-            "Cantarell Bold 8.4"
-        } else {
-            "Cantarell 8.4"
-        })));
-        lay.set_text(label);
-        let (tw, th) = lay.pixel_size();
-        let col = if active || hov { pal.ink } else { pal.ink_3 };
-        cr.move_to(sx + (seg_tw - tw as f64) / 2.0, r2_y + (row_h - th as f64) / 2.0);
-        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-        pangocairo::functions::show_layout(cr, &lay);
-    };
-    draw_min_lbl(tb_x, "Taskbar", !to_tray);
-    draw_min_lbl(tr_x, "System Tray", to_tray);
-    hitboxes.push(HitBox {
-        x: tb_x,
-        y: r2_y,
-        w: seg_tw,
-        h: row_h,
-        action: UiAction::SetMinimizeToTray(false),
-    });
-    hitboxes.push(HitBox {
-        x: tr_x,
-        y: r2_y,
-        w: seg_tw,
-        h: row_h,
-        action: UiAction::SetMinimizeToTray(true),
-    });
-
-    // Row 2 Right: Stash Scroll
-    draw_text_exact(cr, c2_x, r2_y + 6.0, "Stash Scroll", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
-    draw_toned_button(
+    // Row 2: Minimize behavior (`Taskbar | System Tray`) + Appearance quick toggle (`Light | Dark`)
+    let r2_y = r1_y + row_h;
+    let seg_min_w = 152.0;
+    let seg_th_w = 112.0;
+    draw_pref_copy(
+        r2_y,
+        "Minimize & appearance",
+        "Choose where minimizing sends Exalted-UI and quick Dark/Light switch",
+        seg_min_w + seg_th_w + 10.0,
+    );
+    draw_segmented_pair(
         cr,
         hitboxes,
         state.hover_pos,
-        c2_x + lbl_w,
-        r2_y,
-        ctrl_w,
-        row_h,
-        if state.widgets.stash_scroll_enabled {
-            "● On (Ctrl + Wheel)"
-        } else {
-            "Off"
-        },
-        if state.widgets.stash_scroll_enabled {
-            ButtonTone::GoodSoft
-        } else {
-            ButtonTone::Neutral
-        },
-        UiAction::ToggleStashScroll,
-    );
+        &pal,
+        x + w - pad - seg_min_w - 8.0 - seg_th_w,
+        r2_y + 7.0,
+        seg_th_w,
+        26.0,
+        "Light",
+        "Dark",
+        !state.widgets.dark_mode,
+        UiAction::SetDarkMode(false),
+        UiAction::SetDarkMode(true),
+    )?;
+    draw_segmented_pair(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        x + w - pad - seg_min_w,
+        r2_y + 7.0,
+        seg_min_w,
+        26.0,
+        "Taskbar",
+        "System Tray",
+        !state.widgets.minimize_to_tray,
+        UiAction::SetMinimizeToTray(false),
+        UiAction::SetMinimizeToTray(true),
+    )?;
+    draw_divider(cr, x + pad, x + w - pad, r2_y + row_h, &pal)?;
 
-    // Row 3 Left: PoE2 Account (opt-in Hideout travel with mandatory Privacy & Security consent popup)
-    let r3_y = r2_y + row_h + 8.0;
-    draw_text_exact(cr, c1_x, r3_y + 6.0, "PoE2 Account", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
+    // Row 3: Stash tab mouse wheel & Trade chat popups (Pill toggle switches!)
+    let r3_y = r2_y + row_h;
+    let half_pref_w = (inner_w - 24.0) / 2.0;
+    let c2_pref_x = x + pad + half_pref_w + 24.0;
+    draw_text_single_line(
+        cr,
+        x + pad,
+        r3_y + 6.0,
+        half_pref_w - 48.0,
+        "Stash tab mouse wheel",
+        "Cantarell Bold 8.7",
+        pal.ink,
+    );
+    draw_text_single_line(
+        cr,
+        x + pad,
+        r3_y + 22.0,
+        half_pref_w - 48.0,
+        "Scroll stash with Ctrl + Wheel",
+        "Cantarell 7.8",
+        pal.ink_3,
+    );
+    draw_toggle_switch(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        x + pad + half_pref_w - 36.0,
+        r3_y + 10.0,
+        state.widgets.stash_scroll_enabled,
+        UiAction::ToggleStashScroll,
+    )?;
+    draw_text_single_line(
+        cr,
+        c2_pref_x,
+        r3_y + 6.0,
+        half_pref_w - 48.0,
+        "Trade chat popups",
+        "Cantarell Bold 8.7",
+        pal.ink,
+    );
+    draw_text_single_line(
+        cr,
+        c2_pref_x,
+        r3_y + 22.0,
+        half_pref_w - 48.0,
+        "Floating PoE2 whisper windows",
+        "Cantarell 7.8",
+        pal.ink_3,
+    );
+    draw_toggle_switch(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        x + w - pad - 36.0,
+        r3_y + 10.0,
+        state.widgets.trade_whisper_enabled,
+        UiAction::ToggleTradeWhispers,
+    )?;
+    draw_divider(cr, x + pad, x + w - pad, r3_y + row_h, &pal)?;
+
+    // Row 4: Path of Exile 2 account
+    let r4_y = r3_y + row_h;
+    let acct_w = 176.0;
+    draw_pref_copy(
+        r4_y,
+        "Path of Exile 2 account",
+        "Optional — only needed for one-click Instant Buyout Hideout travel",
+        acct_w,
+    );
     if state.poe_connecting {
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            c1_x + lbl_w,
-            r3_y,
-            ctrl_w,
-            row_h,
-            "Waiting for Sign-In · Cancel",
+            x + w - pad - acct_w,
+            r4_y + 7.0,
+            acct_w,
+            26.0,
+            "Waiting · Cancel",
             ButtonTone::WarnSoft,
             UiAction::CancelPoeLogin,
         );
@@ -23153,10 +22786,10 @@ fn render_tab_settings(
             cr,
             hitboxes,
             state.hover_pos,
-            c1_x + lbl_w,
-            r3_y,
-            ctrl_w,
-            row_h,
+            x + w - pad - acct_w,
+            r4_y + 7.0,
+            acct_w,
+            26.0,
             &conn_lbl,
             ButtonTone::GoodSoft,
             UiAction::DisconnectPoeAccount,
@@ -23166,196 +22799,152 @@ fn render_tab_settings(
             cr,
             hitboxes,
             state.hover_pos,
-            c1_x + lbl_w,
-            r3_y,
-            ctrl_w,
-            row_h,
-            "Connect PoE2 Account",
-            if show_connect_notice {
-                ButtonTone::WarnSoft
-            } else {
-                ButtonTone::AccentSoft
-            },
+            x + w - pad - acct_w,
+            r4_y + 7.0,
+            acct_w,
+            26.0,
+            "Connect PoE2",
+            if show_connect_notice { ButtonTone::WarnSoft } else { ButtonTone::AccentSoft },
             UiAction::OpenPoeConnectConsent,
         );
     }
 
-    // Row 3 Right: Exit Exalted-UI (nested cleanly inside Settings → General only!)
-    draw_text_exact(cr, c2_x, r3_y + 6.0, "Application", "Cantarell 8.6", pal.ink_3, lbl_w as i32);
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        c2_x + lbl_w,
-        r3_y,
-        ctrl_w,
-        row_h,
-        "Exit Exalted-UI",
-        ButtonTone::BadSoft,
-        UiAction::ExitApp,
-    );
+    cur_y += pref_h + 18.0;
 
-    // Subtle divider + clean 6-pill HUD strip
-    let div_y = r3_y + row_h + 10.0;
-    draw_divider(cr, x + pad, x + w - pad, div_y, &pal)?;
-    draw_text_exact(
-        cr,
-        x + pad,
-        div_y + 7.0,
-        "Pinned Overlay Widgets",
-        "Cantarell 8.0",
-        pal.ink_3,
-        220,
-    );
-
-    let pin_y = div_y + 25.0;
-    let pin_w = (inner_w - gap * 5.0) / 6.0;
-    let pin_items: [(&str, bool, UiAction); 6] = [
-        ("Floating Bar", state.widgets.floating_tab_enabled, UiAction::ToggleFloatingTab),
-        ("XP", state.widgets.xp_pinned, UiAction::TogglePinXp),
-        ("Dungeons", state.widgets.stopwatch_pinned, UiAction::TogglePinStopwatch),
-        ("Notes", state.widgets.notepad_pinned, UiAction::TogglePinNotepad),
-        ("Rewards", state.widgets.image_strip_pinned, UiAction::TogglePinSheets),
-        ("Trade Chat", state.widgets.trade_whisper_enabled, UiAction::ToggleTradeWhispers),
-    ];
-    for (i, (name, on, act)) in pin_items.into_iter().enumerate() {
-        let lbl = if on {
-            format!("● {name}")
-        } else {
-            name.to_string()
-        };
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            x + pad + i as f64 * (pin_w + gap),
-            pin_y,
-            pin_w,
-            24.0,
-            &lbl,
-            if on { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
-            act,
-        );
-    }
-
-    // ── CARD 2: Customizable Keyboard Shortcuts (click any keycap to rebind live!) ──
-    let hy = body_y + pref_h + 8.0;
-    let hh = (body_y + body_h - hy - 2.0).max(176.0);
-    draw_card_surface(cr, x, hy, w, hh, pal.surface, pal.line, 3.0)?;
-    draw_text_exact(
-        cr,
-        x + pad,
-        hy + 10.0,
-        "Keyboard Shortcuts",
-        "Cantarell Bold 9.4",
-        pal.ink,
-        160,
-    );
+    // ── SECTION 2: Keyboard Shortcuts (Open 2-Column Keycap Table, Click Any Key to Rebind Live) ──
+    draw_text_exact(cr, x, cur_y + 2.0, "Keyboard shortcuts", "Cantarell Bold 9.4", pal.ink_2, 160);
     draw_text_single_line(
         cr,
-        x + pad + 148.0,
-        hy + 11.5,
-        (inner_w - 260.0).max(120.0),
+        x + 148.0,
+        cur_y + 4.0,
+        (w - 266.0).max(120.0),
         if state.recording_hotkey.is_some() {
             "Press new key combo (Esc cancel · Backspace unbind)"
         } else {
-            "Click any key to rebind · Backspace to unbind"
+            "Click any keycap to rebind live · Backspace to unbind"
         },
-        "Cantarell 7.8",
-        if state.recording_hotkey.is_some() {
-            pal.accent_strong
-        } else {
-            pal.ink_3
-        },
+        "Cantarell 7.9",
+        if state.recording_hotkey.is_some() { pal.accent_strong } else { pal.ink_3 },
     );
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        x + w - pad - 96.0,
-        hy + 8.0,
-        96.0,
-        21.0,
-        "Reset Defaults",
+        x + w - 104.0,
+        cur_y,
+        104.0,
+        22.0,
+        "Reset defaults",
         ButtonTone::Neutral,
         UiAction::ResetHotkeys,
     );
+    cur_y += 28.0;
 
-    let keycap_w = 116.0;
-    let keycap_h = 23.0;
+    let app_row_h = 54.0;
+    let kbd_avail_h = (body_y + body_h - cur_y - app_row_h - 14.0).max(118.0);
+    draw_aperture_sheet(cr, x, cur_y, w, kbd_avail_h, &pal)?;
+
+    let col_gap = 20.0;
+    let col_w = (inner_w - col_gap) / 2.0;
+    let keycap_w = 104.0;
+    let keycap_h = 22.0;
     let keycap_bg = if pal.is_dark() { pal.bg } else { pal.surface_subtle };
+    let k_step = ((kbd_avail_h - 14.0) / 4.0).clamp(24.0, 32.0);
     for (idx, action) in HotkeyAction::ALL.into_iter().enumerate() {
         let col = idx % 2;
         let row = idx / 2;
-        let sx = if col == 0 { c1_x } else { c2_x };
-        let sy = hy + 34.0 + row as f64 * 27.5;
-        if sy + keycap_h > hy + hh - 20.0 {
+        let rx = x + pad + col as f64 * (col_w + col_gap);
+        let ry = cur_y + 8.0 + row as f64 * k_step;
+        if ry + keycap_h > cur_y + kbd_avail_h - 4.0 {
             break;
         }
         let binding = state.widgets.hotkeys.get(action);
         let is_rec = state.recording_hotkey == Some(action);
+        let kx = rx + col_w - keycap_w;
         let is_hov = state.hover_pos.is_some_and(|(mx, my)| {
-            mx >= sx && mx <= sx + keycap_w && my >= sy && my <= sy + keycap_h
+            mx >= rx && mx <= rx + col_w && my >= ry && my <= ry + keycap_h
         });
+        draw_text_single_line(
+            cr,
+            rx,
+            ry + 4.0,
+            (col_w - keycap_w - 10.0).max(80.0),
+            action.label(),
+            "Cantarell 8.4",
+            if is_rec || is_hov { pal.ink } else { pal.ink_2 },
+        );
+
         let (bg, bd, kcol) = if is_rec {
-            (pal.accent, pal.accent_line, pal.cta_ink)
+            (pal.accent, pal.accent_strong, pal.cta_ink)
         } else if is_hov {
             (pal.hover, pal.line_hover, pal.ink)
-        } else if binding.is_unbound() {
-            (keycap_bg, pal.line, pal.ink_3)
         } else {
-            (
-                keycap_bg,
-                pal.line_2,
-                if pal.is_dark() { pal.warn } else { pal.ink },
-            )
+            (keycap_bg, pal.line_2, if binding.is_unbound() { pal.ink_3 } else { pal.ink })
         };
-        draw_card_surface(cr, sx, sy, keycap_w, keycap_h, bg, bd, 3.0)?;
+        rounded_rect(cr, kx, ry, keycap_w, keycap_h, 5.0);
+        cr.set_source_rgba(bg.0, bg.1, bg.2, 0.99);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(bd.0, bd.1, bd.2, 0.72);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+
         let key_txt = if is_rec {
-            "Press keys...".to_string()
+            "Press keys…".to_string()
         } else {
             binding.display_label()
         };
         let klay = pangocairo::functions::create_layout(cr);
-        klay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.6")));
+        klay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.7")));
         klay.set_width(((keycap_w - 8.0) as i32) * pango::SCALE);
         klay.set_ellipsize(pango::EllipsizeMode::End);
         klay.set_text(&key_txt);
         let (kw, kh) = klay.pixel_size();
-        cr.move_to(
-            sx + ((keycap_w - kw as f64) / 2.0).max(4.0),
-            sy + (keycap_h - kh as f64) / 2.0,
-        );
+        cr.move_to(kx + ((keycap_w - kw as f64) / 2.0).max(4.0), ry + (keycap_h - kh as f64) / 2.0);
         cr.set_source_rgba(kcol.0, kcol.1, kcol.2, 1.0);
         pangocairo::functions::show_layout(cr, &klay);
 
         hitboxes.push(HitBox {
-            x: sx,
-            y: sy,
-            w: keycap_w,
+            x: rx,
+            y: ry,
+            w: col_w,
             h: keycap_h,
             action: UiAction::StartRecordHotkey(action),
         });
-
-        draw_text_single_line(
-            cr,
-            sx + keycap_w + 10.0,
-            sy + 4.5,
-            (col_w - keycap_w - 12.0).max(80.0),
-            action.label(),
-            "Cantarell 8.4",
-            if is_rec { pal.ink } else { pal.ink_2 },
-        );
     }
 
+    // ── SECTION 3: Application Quit Control ──
+    let app_y = cur_y + kbd_avail_h + 12.0;
+    let app_h = (body_y + body_h - app_y).clamp(46.0, 56.0);
+    draw_aperture_sheet(cr, x, app_y, w, app_h, &pal)?;
     draw_text_single_line(
         cr,
         x + pad,
-        hy + hh - 21.0,
-        inner_w,
-        "Controller: LB+D-Pad Price/Info/Market/Run · LB+Menu Dashboard · Hold L3 Compare · B Hide",
-        "Cantarell 7.8",
+        app_y + 9.0,
+        inner_w - 140.0,
+        "Quit Exalted-UI",
+        "Cantarell Bold 8.8",
+        pal.ink,
+    );
+    draw_text_single_line(
+        cr,
+        x + pad,
+        app_y + 26.0,
+        inner_w - 140.0,
+        "Stops global hotkeys, Trade2 polling, and system tray sync",
+        "Cantarell 7.9",
         pal.ink_3,
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - pad - 118.0,
+        app_y + (app_h - 28.0) / 2.0,
+        118.0,
+        28.0,
+        "Exit Exalted-UI",
+        ButtonTone::BadSoft,
+        UiAction::ExitApp,
     );
 
     Ok(())
@@ -23634,12 +23223,11 @@ fn draw_quiet_button(
     Ok(())
 }
 
-/// Settings -> Top Bar & Tray customization view (enhanced layout with borderless tonal surfaces,
-/// clean 4px grid spacing, concentric radii, crisp vector checkboxes, and a real standalone floating Preview window).
-/// Consolidated `Settings → Customisations` view:
-/// 1) Appearance (Dark / Light) + 7 Steelmoth Aperture Accent Swatches
-/// 2) Floating Top Bar & System Tray (hidden by default)
-/// 3) About, Updates, Changelog & Links
+/// Consolidated `Settings › Customisations` view (Aperture Steelmoth-grade visual picker):
+/// 1) Visual Dark / Light preview tiles
+/// 2) Full-name wrapping 7 Accent Color swatches (zero `Champag...` truncation!)
+/// 3) Floating Top Bar & Tray (clean switches by default, full bar customizer when pinned or previewing)
+/// 4) About, Updates, Changelog & Links (zero overlap!)
 fn render_settings_customisations_view(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -23652,56 +23240,81 @@ fn render_settings_customisations_view(
     let pal = active_palette();
     let is_horiz = state.widgets.hud_orientation == HudOrientation::Horizontal;
     let show_preview = state.hud_preview_enabled;
-
+    let expand_bar_details = state.widgets.floating_tab_enabled || show_preview;
     let pad = 14.0;
-    let sec_gap = 8.0;
     let inner_w = w - pad * 2.0;
-    let col_gap = 16.0;
-    let col_w = (inner_w - col_gap) / 2.0;
-    let lbl_w = 82.0;
-    let ctrl_w = (col_w - lbl_w).max(108.0);
-    let c1_x = x + pad;
-    let c2_x = x + pad + col_w + col_gap;
-    let row_h = 22.0;
 
-    // ── SECTION 1: Appearance & 7 Accent Color Presets ──
-    let s1_h = 84.0;
-    draw_tonal_surface(cr, x, y, w, s1_h, pal.surface, 6.0)?;
-    draw_text_exact(cr, c1_x, y + 11.0, "Appearance", "Cantarell Bold 9.2", pal.ink, 110);
-    draw_segmented_pair(
+    // ── SECTION 1: Appearance (Visual Dark & Light Preview Tiles matching v6_settings_custom) ──
+    let app_h = if expand_bar_details { 118.0 } else { 134.0 };
+    draw_aperture_sheet(cr, x, y, w, app_h, &pal)?;
+    draw_text_exact(cr, x + pad, y + 10.0, "Appearance", "Cantarell Bold 9.2", pal.ink_2, 140);
+
+    let tile_y = y + 32.0;
+    let tile_h = app_h - 42.0;
+    let tile_gap = 12.0;
+    let tile_w = (inner_w - tile_gap) / 2.0;
+    draw_theme_preview_tile(
         cr,
         hitboxes,
         state.hover_pos,
         &pal,
-        c1_x + lbl_w,
-        y + 8.0,
-        ctrl_w,
-        row_h,
-        "☀ Light",
-        "☾ Dark",
-        !state.widgets.dark_mode,
-        UiAction::SetDarkMode(false),
+        x + pad,
+        tile_y,
+        tile_w,
+        tile_h,
+        true,
+        state.widgets.dark_mode,
+        "Dark",
+        "Low-glare obsidian for PoE2 overlays",
         UiAction::SetDarkMode(true),
     )?;
-    draw_text_single_line(
+    draw_theme_preview_tile(
         cr,
-        c2_x,
-        y + 11.5,
-        col_w,
-        &format!("Accent color: {}", state.widgets.accent.label()),
-        "Cantarell 8.3",
-        pal.ink_2,
-    );
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        x + pad + tile_w + tile_gap,
+        tile_y,
+        tile_w,
+        tile_h,
+        false,
+        !state.widgets.dark_mode,
+        "Light",
+        "Crisp alabaster daylight workspace",
+        UiAction::SetDarkMode(false),
+    )?;
 
-    let sw_y = y + 40.0;
-    let sw_gap = 6.0;
-    let sw_w = (inner_w - sw_gap * (ThemeAccent::ALL.len() as f64 - 1.0)) / ThemeAccent::ALL.len() as f64;
+    // ── SECTION 2: Accent Color (Full-Width Auto-Measured Swatches, ZERO Truncation!) ──
+    let s2_y = y + app_h + 12.0;
+    let sw_h = 28.0;
+    let sw_gap = 7.0;
+    // Measure total width of all 7 swatches to decide cleanly between 1 spacious row or 2 wrapped rows!
+    let mut sw_widths: Vec<f64> = Vec::with_capacity(ThemeAccent::ALL.len());
+    let mut single_row_total = 0.0;
     for (i, &acc) in ThemeAccent::ALL.iter().enumerate() {
-        let sx = c1_x + i as f64 * (sw_w + sw_gap);
+        let tw = measure_single_line_width(cr, acc.label(), "Cantarell Bold 8.3");
+        let bw = (tw + 32.0).ceil().max(72.0);
+        sw_widths.push(bw);
+        single_row_total += bw + if i > 0 { sw_gap } else { 0.0 };
+    }
+    let needs_two_rows = single_row_total > inner_w;
+    let s2_h = if needs_two_rows { 96.0 } else { 66.0 };
+    draw_aperture_sheet(cr, x, s2_y, w, s2_h, &pal)?;
+    draw_text_exact(cr, x + pad, s2_y + 9.0, "Accent color", "Cantarell Bold 9.0", pal.ink_2, 140);
+
+    let mut sx = x + pad;
+    let mut sy = s2_y + 30.0;
+    for (i, &acc) in ThemeAccent::ALL.iter().enumerate() {
+        let bw = sw_widths[i];
+        if sx + bw > x + w - pad + 1.0 && sx > x + pad {
+            sx = x + pad;
+            sy += sw_h + 6.0;
+        }
         let active = state.widgets.accent == acc;
         let is_hov = state
             .hover_pos
-            .is_some_and(|(mx, my)| mx >= sx && mx <= sx + sw_w && my >= sw_y && my <= sw_y + 32.0);
+            .is_some_and(|(mx, my)| mx >= sx && mx <= sx + bw && my >= sy && my <= sy + sw_h);
+        rounded_rect(cr, sx, sy, bw, sw_h, 7.0);
         let fill = if active {
             pal.accent_soft
         } else if is_hov {
@@ -23709,64 +23322,89 @@ fn render_settings_customisations_view(
         } else {
             pal.surface_2
         };
-        let bd = if active {
-            pal.accent_line
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 0.98);
+        cr.fill_preserve()?;
+        if active {
+            let bd = if pal.is_dark() { pal.accent_strong } else { pal.accent };
+            cr.set_source_rgba(bd.0, bd.1, bd.2, 0.98);
+            cr.set_line_width(1.3);
+            cr.stroke()?;
         } else if is_hov {
-            pal.line_hover
+            cr.set_source_rgba(pal.line_hover.0, pal.line_hover.1, pal.line_hover.2, 0.80);
+            cr.set_line_width(1.0);
+            cr.stroke()?;
         } else {
-            pal.line
-        };
-        draw_card_surface(cr, sx, sw_y, sw_w, 32.0, fill, bd, 4.0)?;
+            cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 0.06);
+            cr.set_line_width(1.0);
+            cr.stroke()?;
+        }
         let dot_rgb = acc.swatch_rgb();
-        cr.arc(sx + 12.0, sw_y + 16.0, 5.0, 0.0, std::f64::consts::TAU);
+        cr.new_sub_path();
+        cr.arc(sx + 13.0, sy + sw_h / 2.0, 4.8, 0.0, std::f64::consts::TAU);
         cr.set_source_rgba(dot_rgb.0, dot_rgb.1, dot_rgb.2, 1.0);
         cr.fill()?;
         draw_text_single_line(
             cr,
-            sx + 22.0,
-            sw_y + 8.5,
-            (sw_w - 26.0).max(36.0),
+            sx + 23.0,
+            sy + 6.5,
+            bw - 26.0,
             acc.label(),
-            if active { "Cantarell Bold 8.0" } else { "Cantarell 7.9" },
-            if active { pal.ink } else { pal.ink_2 },
+            if active { "Cantarell Bold 8.3" } else { "Cantarell 8.2" },
+            if active || is_hov { pal.ink } else { pal.ink_2 },
         );
         hitboxes.push(HitBox {
             x: sx,
-            y: sw_y,
-            w: sw_w,
-            h: 32.0,
+            y: sy,
+            w: bw,
+            h: sw_h,
             action: UiAction::SetAccent(acc),
         });
+        sx += bw + sw_gap;
     }
 
-    // ── SECTION 2: Floating Top Bar & Tray ──
-    let s2_y = y + s1_h + sec_gap;
-    let s2_h = 198.0;
-    draw_tonal_surface(cr, x, s2_y, w, s2_h, pal.surface, 6.0)?;
+    // ── SECTION 3: Floating Top Bar and Tray (Clean Switches by Default, Full Customizer When Pinned/Previewing!) ──
+    let s3_y = s2_y + s2_h + 12.0;
+    let about_h = if expand_bar_details { 92.0 } else { 104.0 };
+    let s3_h = (y + h - s3_y - about_h - 12.0).max(114.0);
+    draw_aperture_sheet(cr, x, s3_y, w, s3_h, &pal)?;
 
-    let hdr_y = s2_y + 9.0;
-    draw_text_exact(cr, c1_x, hdr_y + 2.5, "Floating Top Bar & Tray", "Cantarell Bold 9.2", pal.ink, 180);
-
-    let m = measure_pinned_hud_layout_ex(state, true);
-    let dim_txt = if state.widgets.hud_custom_width.is_some() || state.widgets.hud_custom_height.is_some() {
-        format!("Custom {}×{} px", m.bar_w, m.bar_h)
+    let c1_x = x + pad;
+    draw_text_exact(
+        cr,
+        c1_x,
+        s3_y + 10.0,
+        "Floating top bar & tray",
+        "Cantarell Bold 9.0",
+        pal.ink_2,
+        180,
+    );
+    let badge_txt = if state.widgets.floating_tab_enabled {
+        "Pinned"
     } else {
-        format!("Auto {}×{} px", m.bar_w, m.bar_h)
+        "Unpinned (default)"
     };
-    draw_text_exact(cr, c1_x + 174.0, hdr_y + 4.0, &dim_txt, "JetBrains Mono 7.8", pal.ink_3, 130);
+    let _ = draw_soft_chip(
+        cr,
+        c1_x + 158.0,
+        s3_y + 8.0,
+        badge_txt,
+        if state.widgets.floating_tab_enabled { pal.good_soft } else { pal.surface_2 },
+        if state.widgets.floating_tab_enabled { pal.good } else { pal.ink_3 },
+    )?;
 
-    let reset_w = 58.0;
-    let pv_cb_w = 84.0;
+    // Top-right Preview + Reset controls cleanly aligned
+    let reset_w = 56.0;
+    let pv_w = 88.0;
     let reset_x = x + w - pad - reset_w;
-    let pv_cb_x = reset_x - 8.0 - pv_cb_w;
+    let pv_x = reset_x - 8.0 - pv_w;
     draw_vector_checkbox(
         cr,
         hitboxes,
         state.hover_pos,
         &pal,
-        pv_cb_x,
-        hdr_y,
-        pv_cb_w,
+        pv_x,
+        s3_y + 8.0,
+        pv_w,
         22.0,
         "Preview",
         show_preview,
@@ -23778,7 +23416,7 @@ fn render_settings_customisations_view(
         state.hover_pos,
         &pal,
         reset_x,
-        hdr_y,
+        s3_y + 8.0,
         reset_w,
         22.0,
         "Reset",
@@ -23786,33 +23424,33 @@ fn render_settings_customisations_view(
         UiAction::ResetHudLayout,
     )?;
 
-    let r1_y = s2_y + 36.0;
-    draw_text_exact(cr, c1_x, r1_y + 4.0, "Top bar", "Cantarell 8.3", pal.ink_3, lbl_w as i32);
-    draw_segmented_pair(
+    // Compact clean 2-row switch/orientation controls
+    let r1_y = s3_y + 36.0;
+    let half_w = (inner_w - 20.0) / 2.0;
+    let c2_x = c1_x + half_w + 20.0;
+
+    draw_text_single_line(cr, c1_x, r1_y + 3.0, half_w - 48.0, "Pin floating top bar", "Cantarell 8.5", pal.ink);
+    draw_toggle_switch(
         cr,
         hitboxes,
         state.hover_pos,
         &pal,
-        c1_x + lbl_w,
-        r1_y,
-        ctrl_w,
-        row_h,
-        "On",
-        "Off",
+        c1_x + half_w - 36.0,
+        r1_y + 2.0,
         state.widgets.floating_tab_enabled,
-        UiAction::SetFloatingTab(true),
-        UiAction::SetFloatingTab(false),
+        UiAction::SetFloatingTab(!state.widgets.floating_tab_enabled),
     )?;
-    draw_text_exact(cr, c2_x, r1_y + 4.0, "Layout", "Cantarell 8.3", pal.ink_3, lbl_w as i32);
+
+    draw_text_single_line(cr, c2_x, r1_y + 3.0, half_w - 150.0, "Orientation", "Cantarell 8.5", pal.ink);
     draw_segmented_pair(
         cr,
         hitboxes,
         state.hover_pos,
         &pal,
-        c2_x + lbl_w,
+        c2_x + half_w - 144.0,
         r1_y,
-        ctrl_w,
-        row_h,
+        144.0,
+        24.0,
         "Horizontal",
         "Vertical",
         is_horiz,
@@ -23820,254 +23458,231 @@ fn render_settings_customisations_view(
         UiAction::SetHudOrientation(HudOrientation::Vertical),
     )?;
 
-    let r2_y = r1_y + row_h + 6.0;
-    let cur_scale = state.widgets.hud_scale.clamp(0.75, 1.60);
-    draw_text_exact(
+    let r2_y = r1_y + 31.0;
+    let tb_always = state.widgets.show_in_taskbar_always;
+    draw_text_single_line(
         cr,
         c1_x,
-        r2_y + 4.0,
-        &format!("Size {}%", (cur_scale * 100.0).round() as i32),
-        "Cantarell 8.3",
-        pal.ink_3,
-        lbl_w as i32,
+        r2_y + 3.0,
+        half_w - 48.0,
+        "Show in taskbar always",
+        "Cantarell 8.5",
+        pal.ink,
     );
-    let sz_gap = 4.0;
-    let sz_btns: [(&str, bool, UiAction); 6] = [
-        ("−", false, UiAction::NudgeHudScale(-0.05)),
-        ("S", (cur_scale - 0.85).abs() < 0.03, UiAction::SetHudScale(0.85)),
-        ("M", (cur_scale - 1.00).abs() < 0.03, UiAction::SetHudScale(1.00)),
-        ("L", (cur_scale - 1.20).abs() < 0.03, UiAction::SetHudScale(1.20)),
-        ("XL", (cur_scale - 1.40).abs() < 0.03, UiAction::SetHudScale(1.40)),
-        ("+", false, UiAction::NudgeHudScale(0.05)),
-    ];
-    let sb_w = (ctrl_w - sz_gap * 5.0) / 6.0;
-    for (i, (lbl, active, act)) in sz_btns.into_iter().enumerate() {
-        draw_quiet_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            &pal,
-            c1_x + lbl_w + i as f64 * (sb_w + sz_gap),
-            r2_y,
-            sb_w,
-            row_h,
-            lbl,
-            active,
-            act,
-        )?;
-    }
+    draw_toggle_switch(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        c1_x + half_w - 36.0,
+        r2_y + 2.0,
+        tb_always,
+        UiAction::ToggleShowInTaskbarAlways,
+    )?;
 
+    // Opacity slider sits cleanly on right of row 2
     let eff_op = state.widgets.hud_opacity.clamp(0.20, 1.00);
-    draw_text_exact(
+    draw_text_single_line(
         cr,
         c2_x,
-        r2_y + 4.0,
+        r2_y + 3.0,
+        82.0,
         &format!("Opacity {}%", (eff_op * 100.0).round() as i32),
         "Cantarell 8.3",
-        pal.ink_3,
-        lbl_w as i32,
+        pal.ink_2,
     );
     draw_hud_opacity_slider(
         cr,
         hitboxes,
         state.hover_pos,
         &pal,
-        c2_x + lbl_w,
-        r2_y,
-        ctrl_w,
-        row_h,
+        c2_x + 84.0,
+        r2_y + 1.0,
+        (half_w - 84.0).max(90.0),
+        22.0,
         eff_op,
         false,
     )?;
 
-    let p_row_y = r2_y + row_h + 7.0;
-    draw_text_exact(cr, c1_x, p_row_y + 3.0, "Bar Widgets", "Cantarell Bold 8.1", pal.ink_2, 120);
-    let p_gap = 4.0;
-    let p_w = 64.0;
-    let p_start = x + w - pad - (p_w * 3.0 + p_gap * 2.0);
-    for (i, (plbl, preset)) in [
-        ("Minimal", HudBarPreset::Minimal),
-        ("Trader", HudBarPreset::Trader),
-        ("Full Dock", HudBarPreset::FullDock),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        draw_quiet_button(
+    // Expandable Size + Presets + 14 Bar Widget Toggles (cleanly shown when pinned or previewing!)
+    if expand_bar_details && s3_h >= 140.0 {
+        let r3_y = r2_y + 28.0;
+        let cur_scale = state.widgets.hud_scale.clamp(0.75, 1.60);
+        draw_text_single_line(
             cr,
-            hitboxes,
-            state.hover_pos,
-            &pal,
-            p_start + i as f64 * (p_w + p_gap),
-            p_row_y,
-            p_w,
-            20.0,
-            plbl,
-            false,
-            UiAction::ApplyHudPreset(preset),
-        )?;
-    }
-
-    let btns = &state.widgets.hud_buttons;
-    let row1_items: [(&str, bool, UiAction); 7] = [
-        ("Icon", btns.show_brand, UiAction::ToggleHudButton(HudBarButtonKind::Brand)),
-        ("Menu", btns.show_menu_btn, UiAction::ToggleHudButton(HudBarButtonKind::Menu)),
-        ("Price", btns.show_price_btn, UiAction::ToggleHudButton(HudBarButtonKind::Price)),
-        ("Info", btns.show_info_btn, UiAction::ToggleHudButton(HudBarButtonKind::Info)),
-        ("Market", btns.show_market_btn, UiAction::ToggleHudButton(HudBarButtonKind::Market)),
-        ("Dungeons", btns.show_runs_btn, UiAction::ToggleHudButton(HudBarButtonKind::Runs)),
-        ("Notes", btns.show_notes_btn, UiAction::ToggleHudButton(HudBarButtonKind::Notes)),
-    ];
-    let row2_items: [(&str, bool, UiAction); 7] = [
-        ("Settings", btns.show_settings_btn, UiAction::ToggleHudButton(HudBarButtonKind::Settings)),
-        ("Div Rate", btns.show_league_rate, UiAction::ToggleHudButton(HudBarButtonKind::LeagueRate)),
-        ("XP", state.widgets.xp_pinned, UiAction::TogglePinXp),
-        ("Timer", state.widgets.stopwatch_pinned, UiAction::TogglePinStopwatch),
-        ("Opacity", btns.show_opacity_slider, UiAction::ToggleHudButton(HudBarButtonKind::OpacitySlider)),
-        ("Hide", btns.show_hide_btn, UiAction::ToggleHudButton(HudBarButtonKind::HideButton)),
-        ("Rewards", state.widgets.image_strip_pinned, UiAction::TogglePinSheets),
-    ];
-    let chip_gap = 4.0;
-    let chip_w = (inner_w - chip_gap * 6.0) / 7.0;
-    let b_r1_y = p_row_y + 24.0;
-    let b_r2_y = b_r1_y + 25.0;
-    for (ry, items) in [(b_r1_y, row1_items), (b_r2_y, row2_items)] {
-        for (i, (name, on, act)) in items.into_iter().enumerate() {
-            draw_toggle_chip(
+            c1_x,
+            r3_y + 3.0,
+            64.0,
+            &format!("Size {}%", (cur_scale * 100.0).round() as i32),
+            "Cantarell 8.1",
+            pal.ink_3,
+        );
+        let sz_btns: [(&str, bool, UiAction); 6] = [
+            ("−", false, UiAction::NudgeHudScale(-0.05)),
+            ("S", (cur_scale - 0.85).abs() < 0.03, UiAction::SetHudScale(0.85)),
+            ("M", (cur_scale - 1.00).abs() < 0.03, UiAction::SetHudScale(1.00)),
+            ("L", (cur_scale - 1.20).abs() < 0.03, UiAction::SetHudScale(1.20)),
+            ("XL", (cur_scale - 1.40).abs() < 0.03, UiAction::SetHudScale(1.40)),
+            ("+", false, UiAction::NudgeHudScale(0.05)),
+        ];
+        let mut sx_s = c1_x + 68.0;
+        for (lbl, active, act) in sz_btns {
+            draw_quiet_button(cr, hitboxes, state.hover_pos, &pal, sx_s, r3_y, 26.0, 20.0, lbl, active, act)?;
+            sx_s += 29.0;
+        }
+        let p_w = 62.0;
+        let mut px_s = x + w - pad - (p_w * 3.0 + 8.0);
+        for (plbl, preset) in [
+            ("Minimal", HudBarPreset::Minimal),
+            ("Trader", HudBarPreset::Trader),
+            ("Full Dock", HudBarPreset::FullDock),
+        ] {
+            draw_quiet_button(
                 cr,
                 hitboxes,
                 state.hover_pos,
                 &pal,
-                c1_x + i as f64 * (chip_w + chip_gap),
-                ry,
-                chip_w,
-                21.0,
-                name,
-                on,
-                act,
+                px_s,
+                r3_y,
+                p_w,
+                20.0,
+                plbl,
+                false,
+                UiAction::ApplyHudPreset(preset),
             )?;
+            px_s += p_w + 4.0;
         }
+
+        let btns = &state.widgets.hud_buttons;
+        let row1_items: [(&str, bool, UiAction); 7] = [
+            ("Icon", btns.show_brand, UiAction::ToggleHudButton(HudBarButtonKind::Brand)),
+            ("Menu", btns.show_menu_btn, UiAction::ToggleHudButton(HudBarButtonKind::Menu)),
+            ("Price", btns.show_price_btn, UiAction::ToggleHudButton(HudBarButtonKind::Price)),
+            ("Info", btns.show_info_btn, UiAction::ToggleHudButton(HudBarButtonKind::Info)),
+            ("Market", btns.show_market_btn, UiAction::ToggleHudButton(HudBarButtonKind::Market)),
+            ("Dungeons", btns.show_runs_btn, UiAction::ToggleHudButton(HudBarButtonKind::Runs)),
+            ("Notes", btns.show_notes_btn, UiAction::ToggleHudButton(HudBarButtonKind::Notes)),
+        ];
+        let row2_items: [(&str, bool, UiAction); 7] = [
+            ("Settings", btns.show_settings_btn, UiAction::ToggleHudButton(HudBarButtonKind::Settings)),
+            ("Div Rate", btns.show_league_rate, UiAction::ToggleHudButton(HudBarButtonKind::LeagueRate)),
+            ("XP", state.widgets.xp_pinned, UiAction::TogglePinXp),
+            ("Timer", state.widgets.stopwatch_pinned, UiAction::TogglePinStopwatch),
+            ("Opacity", btns.show_opacity_slider, UiAction::ToggleHudButton(HudBarButtonKind::OpacitySlider)),
+            ("Hide", btns.show_hide_btn, UiAction::ToggleHudButton(HudBarButtonKind::HideButton)),
+            ("Rewards", state.widgets.image_strip_pinned, UiAction::TogglePinSheets),
+        ];
+        let chip_gap = 4.0;
+        let chip_w = (inner_w - chip_gap * 6.0) / 7.0;
+        let b_r1_y = r3_y + 25.0;
+        let b_r2_y = b_r1_y + 24.0;
+        for (ry, items) in [(b_r1_y, row1_items), (b_r2_y, row2_items)] {
+            if ry + 20.0 > s3_y + s3_h - 4.0 {
+                break;
+            }
+            for (i, (name, on, act)) in items.into_iter().enumerate() {
+                draw_toggle_chip(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    &pal,
+                    c1_x + i as f64 * (chip_w + chip_gap),
+                    ry,
+                    chip_w,
+                    20.0,
+                    name,
+                    on,
+                    act,
+                )?;
+            }
+        }
+    } else {
+        draw_text_single_line(
+            cr,
+            c1_x,
+            r2_y + 30.0,
+            inner_w,
+            "Pin the floating bar or check Preview above to customize bar size, presets, and visible widgets.",
+            "Cantarell 7.9",
+            pal.ink_3,
+        );
     }
 
-    let tb_always = state.widgets.show_in_taskbar_always;
-    let cb_y = b_r2_y + 26.0;
-    let cb_w = 172.0;
-    draw_vector_checkbox(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        &pal,
-        c1_x - 4.0,
-        cb_y,
-        cb_w,
-        22.0,
-        "Show in taskbar always",
-        tb_always,
-        UiAction::ToggleShowInTaskbarAlways,
-    )?;
-    draw_text_single_line(
-        cr,
-        c1_x + cb_w + 8.0,
-        cb_y + 4.0,
-        (x + w - pad - (c1_x + cb_w + 8.0)).max(120.0),
-        if tb_always {
-            "Taskbar stays visible when minimized or hidden"
-        } else {
-            "Off by default — system tray stays active while running"
-        },
-        "Cantarell 8.0",
-        pal.ink_3,
-    );
+    // ── SECTION 4: About & Updates (Zero overlap, clean single-row version + action strip!) ──
+    let s4_y = s3_y + s3_h + 12.0;
+    let s4_h = (y + h - s4_y).max(86.0);
+    draw_aperture_sheet(cr, x, s4_y, w, s4_h, &pal)?;
 
-    // ── SECTION 3: About & Updates ──
-    let s3_y = s2_y + s2_h + sec_gap;
-    let s3_h = (y + h - s3_y).max(132.0);
-    draw_tonal_surface(cr, x, s3_y, w, s3_h, pal.surface, 6.0)?;
-
-    draw_brand_mark(cr, c1_x, s3_y + 10.0, 24.0, &pal)?;
-    draw_text_exact(cr, c1_x + 32.0, s3_y + 11.0, "Exalted-UI", "Cantarell Bold 10.0", pal.ink, 110);
-    let vx = c1_x + 110.0;
-    draw_card_surface(cr, vx, s3_y + 10.5, 52.0, 19.0, pal.accent_soft, pal.accent_line, 3.0)?;
-    let vlay = pangocairo::functions::create_layout(cr);
-    vlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.6")));
-    vlay.set_text(&format!("v{APP_VERSION}"));
-    let (vw, vh) = vlay.pixel_size();
-    let vcol = if pal.is_dark() { pal.warn } else { pal.accent_strong };
-    cr.move_to(vx + (52.0 - vw as f64) / 2.0, s3_y + 10.5 + (19.0 - vh as f64) / 2.0);
-    cr.set_source_rgba(vcol.0, vcol.1, vcol.2, 1.0);
-    pangocairo::functions::show_layout(cr, &vlay);
+    draw_brand_mark(cr, c1_x, s4_y + 10.0, 22.0, &pal)?;
+    let brand_txt = format!("Exalted-UI v{APP_VERSION}");
+    let brand_w = measure_single_line_width(cr, &brand_txt, "Cantarell Bold 9.6").ceil();
+    draw_text_single_line(cr, c1_x + 30.0, s4_y + 12.0, brand_w + 8.0, &brand_txt, "Cantarell Bold 9.6", pal.ink);
 
     let (status_line, status_col, can_install, busy) = match &state.update_status {
-        UpdateCheckStatus::Idle => (format!("v{APP_VERSION} installed"), pal.ink_2, false, false),
-        UpdateCheckStatus::Checking => ("Checking for updates...".to_string(), pal.accent_strong, false, true),
-        UpdateCheckStatus::UpToDate(_) => (format!("Up to date (v{APP_VERSION})"), pal.good, false, false),
+        UpdateCheckStatus::Idle => (String::new(), pal.ink_3, false, false),
+        UpdateCheckStatus::Checking => ("Checking…".to_string(), pal.accent_strong, false, true),
+        UpdateCheckStatus::UpToDate(_) => ("Up to date".to_string(), pal.good, false, false),
         UpdateCheckStatus::UpdateAvailable(info) => (
             format!("{} — {}", info.release_name, info.notes_summary),
             pal.warn,
             true,
             false,
         ),
-        UpdateCheckStatus::NoPublishedRelease => ("No public release yet".to_string(), pal.ink_3, false, false),
-        UpdateCheckStatus::DownloadingBg(ver) => (format!("Downloading v{ver}..."), pal.accent_strong, false, true),
-        UpdateCheckStatus::ReadyToRestart(staged) => (format!("Update {} ready to restart", staged.tag_name), pal.good, true, false),
-        UpdateCheckStatus::Installing(ver) => (format!("Installing v{ver}..."), pal.accent_strong, false, true),
+        UpdateCheckStatus::NoPublishedRelease => ("No public release".to_string(), pal.ink_3, false, false),
+        UpdateCheckStatus::DownloadingBg(ver) => (format!("Downloading v{ver}…"), pal.accent_strong, false, true),
+        UpdateCheckStatus::ReadyToRestart(staged) => (format!("{} ready", staged.tag_name), pal.good, true, false),
+        UpdateCheckStatus::Installing(ver) => (format!("Installing v{ver}…"), pal.accent_strong, false, true),
         UpdateCheckStatus::Installed(msg) => (msg.clone(), pal.good, false, false),
         UpdateCheckStatus::Error(err) => (format!("Update check failed: {err}"), pal.bad, false, false),
     };
+
     let auto_on = state.widgets.auto_update_enabled;
-    let auto_w = 162.0;
-    draw_text_single_line(
-        cr,
-        vx + 60.0,
-        s3_y + 13.0,
-        (x + w - pad - auto_w - 8.0 - (vx + 60.0)).max(110.0),
-        &status_line,
-        "Cantarell Bold 8.1",
-        status_col,
-    );
+    let auto_x = c1_x + 30.0 + brand_w + 12.0;
+    let auto_w = 114.0;
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        x + w - pad - auto_w,
-        s3_y + 9.0,
+        auto_x,
+        s4_y + 9.0,
         auto_w,
         22.0,
-        if auto_on { "✓ Auto-install updates" } else { "☐ Auto-install updates" },
+        if auto_on { "Auto-update on" } else { "Auto-update off" },
         if auto_on { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
         UiAction::ToggleAutoUpdate,
     );
-
-    let u_gap = 6.0;
-    let u_row1_y = s3_y + 40.0;
-    let u_bw = ((inner_w - u_gap * 2.0) / 3.0).floor();
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        c1_x,
-        u_row1_y,
-        u_bw,
-        24.0,
-        if busy { "Checking..." } else { "Check for Updates" },
-        if busy { ButtonTone::Neutral } else { ButtonTone::Primary },
-        UiAction::CheckForUpdates,
-    );
+    // Top-right primary update buttons (auto-measured so "Install v0.0.15" NEVER truncates!)
     let install_lbl = match &state.update_status {
-        UpdateCheckStatus::ReadyToRestart(_) => "Restart to Update".to_string(),
+        UpdateCheckStatus::ReadyToRestart(_) => "Restart".to_string(),
         UpdateCheckStatus::UpdateAvailable(info) => format!("Install {}", info.tag_name),
-        UpdateCheckStatus::DownloadingBg(_) => "Downloading...".to_string(),
-        UpdateCheckStatus::Installing(_) => "Restarting...".to_string(),
-        _ => "Install Update".to_string(),
+        UpdateCheckStatus::DownloadingBg(_) => "Downloading…".to_string(),
+        UpdateCheckStatus::Installing(_) => "Restarting…".to_string(),
+        _ => "Install".to_string(),
     };
+    let inst_w = (measure_single_line_width(cr, &install_lbl, "Cantarell Bold 8.3") + 22.0)
+        .ceil()
+        .max(76.0);
+    let chk_w = 104.0;
+    if !status_line.is_empty() {
+        let status_max_w = (x + w - pad - inst_w - 6.0 - chk_w - 10.0 - (auto_x + auto_w + 10.0)).max(80.0);
+        draw_text_single_line(
+            cr,
+            auto_x + auto_w + 10.0,
+            s4_y + 12.5,
+            status_max_w,
+            &status_line,
+            "Cantarell Bold 8.0",
+            status_col,
+        );
+    }
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
-        c1_x + u_bw + u_gap,
-        u_row1_y,
-        u_bw,
-        24.0,
+        x + w - pad - inst_w,
+        s4_y + 9.0,
+        inst_w,
+        22.0,
         &install_lbl,
         if can_install { ButtonTone::GoodSolid } else { ButtonTone::Neutral },
         UiAction::InstallUpdate,
@@ -24076,55 +23691,47 @@ fn render_settings_customisations_view(
         cr,
         hitboxes,
         state.hover_pos,
-        c1_x + (u_bw + u_gap) * 2.0,
-        u_row1_y,
-        u_bw,
-        24.0,
-        "Changelog",
-        ButtonTone::AccentSoft,
-        UiAction::OpenChangelog,
+        x + w - pad - inst_w - 6.0 - chk_w,
+        s4_y + 9.0,
+        chk_w,
+        22.0,
+        if busy { "Checking…" } else { "Check updates" },
+        if busy { ButtonTone::Neutral } else { ButtonTone::Primary },
+        UiAction::CheckForUpdates,
     );
 
+    // Bottom clean links row + CanaryBuilds attribution
     let rel_url = match &state.update_status {
         UpdateCheckStatus::UpdateAvailable(info) | UpdateCheckStatus::UpToDate(info) => info.html_url.clone(),
         _ => GITHUB_RELEASES_URL.to_string(),
     };
-    let u_row2_y = u_row1_y + 30.0;
-    let lw = (inner_w - u_gap * 3.0) / 4.0;
-    let links: [(&str, ButtonTone, String); 4] = [
-        ("Website", ButtonTone::Neutral, EXALTED_UI_WEBSITE_URL.to_string()),
-        ("Releases", ButtonTone::Neutral, rel_url),
-        ("Report Bug", ButtonTone::BadSoft, github_bug_report_url()),
-        ("Feature Request", ButtonTone::AccentSoft, github_feature_request_url()),
-    ];
-    for (i, (lbl, tone, url)) in links.into_iter().enumerate() {
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            c1_x + i as f64 * (lw + u_gap),
-            u_row2_y,
-            lw,
-            23.0,
-            lbl,
-            tone,
-            UiAction::OpenUrl(url),
-        );
+    let row2_y = s4_y + 40.0;
+    let gap = 6.0;
+    let mut lx = c1_x;
+    for (lbl, tone, act) in [
+        ("Changelog", ButtonTone::Neutral, UiAction::OpenChangelog),
+        ("Website", ButtonTone::Neutral, UiAction::OpenUrl(EXALTED_UI_WEBSITE_URL.to_string())),
+        ("Releases", ButtonTone::Neutral, UiAction::OpenUrl(rel_url)),
+        ("Report bug", ButtonTone::BadSoft, UiAction::OpenUrl(github_bug_report_url())),
+        ("Feature request", ButtonTone::Neutral, UiAction::OpenUrl(github_feature_request_url())),
+    ] {
+        let bw = (measure_single_line_width(cr, lbl, "Cantarell Bold 8.0") + 20.0).ceil();
+        draw_toned_button(cr, hitboxes, state.hover_pos, lx, row2_y, bw, 23.0, lbl, tone, act);
+        lx += bw + gap;
     }
 
-    let foot_y = (u_row2_y + 30.0).min(s3_y + s3_h - 19.0);
+    let foot_y = (row2_y + 29.0).min(s4_y + s4_h - 17.0);
     let prefix = "Developed and maintained by CanaryBuilds · ";
     let url_txt = CANARYBUILDS_ORG_URL;
     let play = pangocairo::functions::create_layout(cr);
-    play.set_font_description(Some(&cached_font_desc("Cantarell 7.8")));
+    play.set_font_description(Some(&cached_font_desc("Cantarell 7.7")));
     play.set_text(prefix);
     let (pw, ph) = play.pixel_size();
     let ulay = pangocairo::functions::create_layout(cr);
-    ulay.set_font_description(Some(&cached_font_desc("Cantarell 7.8")));
+    ulay.set_font_description(Some(&cached_font_desc("Cantarell 7.7")));
     ulay.set_text(url_txt);
     let (uw, uh) = ulay.pixel_size();
-    let total_fw = pw as f64 + uw as f64;
-    let fx = x + ((w - total_fw) / 2.0).max(pad);
+    let fx = c1_x;
     let ux = fx + pw as f64;
     let link_hov = state.hover_pos.is_some_and(|(mx, my)| {
         mx >= ux - 2.0 && mx <= ux + uw as f64 + 2.0 && my >= foot_y - 2.0 && my <= foot_y + uh as f64 + 4.0
@@ -24132,7 +23739,6 @@ fn render_settings_customisations_view(
     cr.move_to(fx, foot_y);
     cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 1.0);
     pangocairo::functions::show_layout(cr, &play);
-
     let lcol = if link_hov { pal.ink } else { pal.accent_strong };
     cr.move_to(ux, foot_y);
     cr.set_source_rgba(lcol.0, lcol.1, lcol.2, 1.0);
@@ -24245,17 +23851,207 @@ fn draw_input_box(
     pal: &ThemePalette,
 ) -> Result<()> {
     let fill = if pal.is_dark() { pal.bg } else { pal.surface };
+    // Mandatory >= 3:1 non-text input border contrast (AS-B08)
     let border = if focused {
         if pal.is_dark() { pal.accent_strong } else { pal.accent }
     } else {
-        pal.line_2
+        pal.line_hover
     };
-    rounded_rect(cr, x, y, w, h, 2.5);
+    rounded_rect(cr, x, y, w, h, 6.0);
     cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
     cr.fill_preserve()?;
-    cr.set_source_rgba(border.0, border.1, border.2, 1.0);
-    cr.set_line_width(if focused { 1.3 } else { 1.0 });
+    cr.set_source_rgba(border.0, border.1, border.2, if focused { 1.0 } else { 0.85 });
+    cr.set_line_width(if focused { 1.5 } else { 1.1 });
     cr.stroke()?;
+    Ok(())
+}
+
+/// Borderless single-step elevated Aperture surface (`AS-B02` + `AS-B09`: background shift, zero card border).
+fn draw_aperture_sheet(
+    cr: &CairoCtx,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    pal: &ThemePalette,
+) -> Result<()> {
+    rounded_rect(cr, x, y, w, h, 10.0);
+    cr.set_source_rgba(pal.surface.0, pal.surface.1, pal.surface.2, 0.99);
+    cr.fill()?;
+    if !pal.is_dark() {
+        cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 0.06);
+        cr.set_line_width(1.0);
+        rounded_rect(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 10.0);
+        cr.stroke()?;
+    }
+    Ok(())
+}
+
+/// Borderless tonal soft chip / badge (`AS-B07`, `AS-D05`: quiet tonal fill, zero heavy outline).
+fn draw_soft_chip(
+    cr: &CairoCtx,
+    x: f64,
+    y: f64,
+    text: &str,
+    bg: Rgb,
+    fg: Rgb,
+) -> Result<f64> {
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 7.6")));
+    lay.set_text(text);
+    let (tw, th) = lay.pixel_size();
+    let pw = (tw as f64 + 14.0).max(40.0);
+    let ph = 20.0;
+    rounded_rect(cr, x, y, pw, ph, 5.0);
+    cr.set_source_rgba(bg.0, bg.1, bg.2, 0.98);
+    cr.fill()?;
+    cr.move_to(x + (pw - tw as f64) / 2.0, y + (ph - th as f64) / 2.0);
+    cr.set_source_rgba(fg.0, fg.1, fg.2, 1.0);
+    pangocairo::functions::show_layout(cr, &lay);
+    Ok(pw)
+}
+
+/// Accessible Aperture pill toggle switch (`36×20px`, circular knob, accent track when ON).
+#[allow(clippy::too_many_arguments)]
+fn draw_toggle_switch(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    hover_pos: Option<(f64, f64)>,
+    pal: &ThemePalette,
+    x: f64,
+    y: f64,
+    checked: bool,
+    action: UiAction,
+) -> Result<()> {
+    let w = 36.0;
+    let h = 20.0;
+    let is_hov = hover_pos
+        .is_some_and(|(mx, my)| mx >= x && mx <= x + w && my >= y && my <= y + h);
+    rounded_rect(cr, x, y, w, h, h / 2.0);
+    if checked {
+        let fill = if is_hov { pal.accent_hover } else { pal.accent };
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+        cr.fill()?;
+    } else {
+        let fill = if is_hov { pal.hover } else { pal.surface_2 };
+        cr.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(pal.line_hover.0, pal.line_hover.1, pal.line_hover.2, 0.85);
+        cr.set_line_width(1.1);
+        cr.stroke()?;
+    }
+    let knob_r = 7.0;
+    let kx = if checked { x + w - 10.0 } else { x + 10.0 };
+    let ky = y + h / 2.0;
+    cr.new_sub_path();
+    cr.arc(kx, ky, knob_r, 0.0, std::f64::consts::TAU);
+    let knob_col = if checked { pal.cta_ink } else { pal.ink_2 };
+    cr.set_source_rgba(knob_col.0, knob_col.1, knob_col.2, 1.0);
+    cr.fill()?;
+    hitboxes.push(HitBox { x, y, w, h, action });
+    Ok(())
+}
+
+/// Visual Dark / Light appearance preview tile matching Steelmoth & Exalted-UI Settings Customisations.
+#[allow(clippy::too_many_arguments)]
+fn draw_theme_preview_tile(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    hover_pos: Option<(f64, f64)>,
+    pal: &ThemePalette,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    is_dark_tile: bool,
+    active: bool,
+    title: &str,
+    subtitle: &str,
+    action: UiAction,
+) -> Result<()> {
+    let is_hov = hover_pos
+        .is_some_and(|(mx, my)| mx >= x && mx <= x + w && my >= y && my <= y + h);
+    rounded_rect(cr, x, y, w, h, 9.0);
+    let tile_bg = if active {
+        pal.accent_soft
+    } else if is_hov {
+        pal.hover
+    } else {
+        pal.surface_2
+    };
+    cr.set_source_rgba(tile_bg.0, tile_bg.1, tile_bg.2, 0.96);
+    cr.fill_preserve()?;
+    if active {
+        let bd = if pal.is_dark() { pal.accent_strong } else { pal.accent };
+        cr.set_source_rgba(bd.0, bd.1, bd.2, 0.98);
+        cr.set_line_width(1.6);
+        cr.stroke()?;
+    } else if is_hov {
+        cr.set_source_rgba(pal.line_hover.0, pal.line_hover.1, pal.line_hover.2, 0.85);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+    } else {
+        cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, if pal.is_dark() { 0.08 } else { 0.10 });
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+    }
+
+    // Mini window preview frame (sidebar rail + accent bar + subtle content bar)
+    let px = x + 10.0;
+    let py = y + 7.0;
+    let pw = w - 20.0;
+    let ph = (h - 48.0).clamp(24.0, 40.0);
+    let (pv_bg, pv_rail, pv_pane, pv_line) = if is_dark_tile {
+        ((0.067, 0.071, 0.078), (0.090, 0.098, 0.114), (0.125, 0.137, 0.161), (0.28, 0.31, 0.37))
+    } else {
+        ((0.935, 0.945, 0.965), (0.992, 0.994, 0.998), (0.965, 0.973, 0.986), (0.76, 0.80, 0.86))
+    };
+    rounded_rect(cr, px, py, pw, ph, 5.0);
+    cr.set_source_rgba(pv_bg.0, pv_bg.1, pv_bg.2, 1.0);
+    cr.fill_preserve()?;
+    cr.set_source_rgba(pv_line.0, pv_line.1, pv_line.2, 0.45);
+    cr.set_line_width(0.9);
+    cr.stroke()?;
+
+    let rail_w = (pw * 0.24).clamp(44.0, 64.0);
+    rounded_rect(cr, px + 4.0, py + 4.0, rail_w, ph - 8.0, 3.0);
+    cr.set_source_rgba(pv_rail.0, pv_rail.1, pv_rail.2, 1.0);
+    cr.fill()?;
+
+    let pane_x = px + rail_w + 9.0;
+    let pane_w = (pw - rail_w - 13.0).max(40.0);
+    rounded_rect(cr, pane_x, py + 4.0, pane_w, ph - 8.0, 3.0);
+    cr.set_source_rgba(pv_pane.0, pv_pane.1, pv_pane.2, 1.0);
+    cr.fill()?;
+
+    // Accent bar inside preview pane (reflects user's selected accent live!)
+    let acc_col = pal.accent;
+    rounded_rect(cr, pane_x + 7.0, py + 9.0, (pane_w * 0.42).min(96.0), 4.5, 2.2);
+    cr.set_source_rgba(acc_col.0, acc_col.1, acc_col.2, 1.0);
+    cr.fill()?;
+    rounded_rect(cr, pane_x + 7.0, py + 19.0, (pane_w * 0.68).min(148.0), 3.5, 1.8);
+    cr.set_source_rgba(pv_line.0, pv_line.1, pv_line.2, 0.72);
+    cr.fill()?;
+
+    draw_text_single_line(
+        cr,
+        px,
+        py + ph + 5.0,
+        pw,
+        title,
+        "Cantarell Bold 9.1",
+        pal.ink,
+    );
+    draw_text_single_line(
+        cr,
+        px,
+        py + ph + 20.0,
+        pw,
+        subtitle,
+        "Cantarell 7.8",
+        pal.ink_3,
+    );
+    hitboxes.push(HitBox { x, y, w, h, action });
     Ok(())
 }
 
@@ -24332,20 +24128,6 @@ fn draw_reactive_input_text(
     Ok(())
 }
 
-fn draw_panel(
-    cr: &CairoCtx,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    bg: (f64, f64, f64),
-    border: (f64, f64, f64),
-) {
-    let pal = active_palette();
-    let (fill, bd) = pal.adapt_panel(bg, border);
-    let _ = draw_card_surface(cr, x, y, w, h, fill, bd, 2.5);
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_toned_button(
     cr: &CairoCtx,
@@ -24365,15 +24147,27 @@ fn draw_toned_button(
         .unwrap_or(false);
     let (fill, bd, txt) = pal.button_colors(tone, is_hover);
 
-    rounded_rect(cr, x, y, w, h, 2.5);
+    rounded_rect(cr, x, y, w, h, 6.0);
     cr.set_source_rgba(fill.0, fill.1, fill.2, 0.99);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(bd.0, bd.1, bd.2, 0.98);
-    cr.set_line_width(if is_hover { 1.15 } else { 1.0 });
-    let _ = cr.stroke();
+    if matches!(tone, ButtonTone::Neutral) && !is_hover {
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(
+            pal.ink.0,
+            pal.ink.1,
+            pal.ink.2,
+            if pal.is_dark() { 0.08 } else { 0.11 },
+        );
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+    } else {
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(bd.0, bd.1, bd.2, if is_hover { 0.98 } else { 0.72 });
+        cr.set_line_width(if is_hover { 1.15 } else { 1.0 });
+        let _ = cr.stroke();
+    }
 
     let lay = pangocairo::functions::create_layout(cr);
-    lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 8.5")));
+    lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 8.4")));
     lay.set_width(((w - 10.0).max(14.0) as i32) * pango::SCALE);
     lay.set_ellipsize(pango::EllipsizeMode::End);
     lay.set_text(label);
@@ -25023,8 +24817,8 @@ mod tests {
             for &(tab, _) in DashboardTab::ALL {
                 state.tab = tab;
                 let (surf, hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
-                assert_eq!(surf.width(), 760);
-                assert_eq!(surf.height(), 560);
+                assert_eq!(surf.width(), 960);
+                assert_eq!(surf.height(), 620);
                 assert!(!hbs.is_empty());
                 if let Some(ref d) = preview_dir {
                     if tab == DashboardTab::PriceCheck {
@@ -25428,7 +25222,7 @@ mod tests {
                 }
                 state.settings_subtab = SettingsSubTab::General;
             }
-            assert_eq!(res_surf.width(), 760);
+            assert_eq!(res_surf.width(), 960);
             if let Some(ref d) = preview_dir {
                 let mut f = File::create(format!("{d}/{tag}_search_results.png")).unwrap();
                 res_surf.write_to_png(&mut f).unwrap();
@@ -25436,13 +25230,13 @@ mod tests {
             state.search_subtab = SearchSubTab::Filters;
             state.category_picker_open = true;
             let (cat_surf, _) = render_interactive_dashboard(&state, 0.93).unwrap();
-            assert_eq!(cat_surf.width(), 760);
+            assert_eq!(cat_surf.width(), 960);
             state.category_picker_open = false;
 
             state.tab = DashboardTab::PriceCheck;
             state.price_selected_listing = Some(2);
             let (insp_surf, insp_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
-            assert_eq!(insp_surf.width(), 760);
+            assert_eq!(insp_surf.width(), 960);
             assert!(insp_hbs.len() >= 10);
             if let Some(ref d) = preview_dir {
                 let mut f = File::create(format!("{d}/{tag}_price_inspector.png")).unwrap();
@@ -25512,7 +25306,13 @@ mod tests {
                 .any(|h| matches!(h.action, UiAction::SetInfoDbFilter(InfoDbFilter::BossOrMob))));
             assert!(idb_home_hbs
                 .iter()
+                .any(|h| matches!(h.action, UiAction::SelectInfoDbEntry(0))));
+            state.info_subtab = InfoSubTab::History;
+            let (_, idb_hist_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
+            assert!(idb_hist_hbs
+                .iter()
                 .any(|h| matches!(h.action, UiAction::RunInfoDbHistoryItem(0))));
+            state.info_subtab = InfoSubTab::Search;
             if let Some(ref d) = preview_dir {
                 let mut f = File::create(format!("{d}/{tag}_info_db_search.png")).unwrap();
                 idb_home.write_to_png(&mut f).unwrap();
@@ -25811,8 +25611,15 @@ mod tests {
                 let mut f = File::create(format!("{d}/{tag}_info_db_skill.png")).unwrap();
                 idb_skill.write_to_png(&mut f).unwrap();
             }
-            state.info_db_result = None;
-            state.info_db_selected_idx = None;
+            let reset_local = crate::wiki_db::search_local_catalog("", InfoDbFilter::All);
+            state.info_db_selected_idx = if reset_local.is_empty() { None } else { Some(0) };
+            state.info_db_result = Some(WikiDbSearchResult {
+                query: String::new(),
+                filter: InfoDbFilter::All,
+                elapsed_ms: 0,
+                from_cache: true,
+                entries: reset_local,
+            });
             state.info_db_query.clear();
             state.widgets.info_db_history.clear();
 
@@ -25820,7 +25627,7 @@ mod tests {
             state.info_subtab = InfoSubTab::Inspect;
             state.tab = DashboardTab::ItemInfo;
             let (ws_surf, _) = render_interactive_dashboard(&state, 0.93).unwrap();
-            assert_eq!(ws_surf.width(), 760);
+            assert_eq!(ws_surf.width(), 960);
             if let Some(ref d) = preview_dir {
                 let mut f = File::create(format!("{d}/{tag}_waystone.png")).unwrap();
                 ws_surf.write_to_png(&mut f).unwrap();
@@ -26305,16 +26112,14 @@ mod tests {
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::TravelToHideout(_))), "Price Check Instant Buyout listings must show Hideout button");
         state.price_check = None;
 
-        // 4) Info tab contract: Search + Results + dedicated History sub-tabs, History preserved,
+        // 4) Database tab contract: Unified automatic Search + Inspect + dedicated History,
         //    BIG left-side item artwork (same scale as Market), Granted Skills, Shop Market ->
         state.tab = DashboardTab::ItemInfo;
         state.info_subtab = InfoSubTab::Search;
         let (_, info_home_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
-        assert!(info_home_hbs.iter().any(|h| matches!(h.action, UiAction::SetInfoSubTab(InfoSubTab::Search))), "Info Search sub-tab missing");
-        assert!(info_home_hbs.iter().any(|h| matches!(h.action, UiAction::SetInfoSubTab(InfoSubTab::Results))), "Info Results sub-tab missing");
-        assert!(info_home_hbs.iter().any(|h| matches!(h.action, UiAction::SetInfoSubTab(InfoSubTab::History))), "Info dedicated History sub-tab missing");
-        assert!(info_home_hbs.iter().any(|h| matches!(h.action, UiAction::RunInfoDbHistoryItem(0))), "Info Search home must display recent Info DB search history");
-        assert!(info_home_hbs.iter().any(|h| matches!(h.action, UiAction::OpenInfoHistoryItem(0))), "Info Search home must display recent Ctrl+W inspect history");
+        assert!(info_home_hbs.iter().any(|h| matches!(h.action, UiAction::SetInfoSubTab(InfoSubTab::Search))), "Database Search sidebar leaf missing");
+        assert!(info_home_hbs.iter().any(|h| matches!(h.action, UiAction::SetInfoSubTab(InfoSubTab::Inspect))), "Database Inspect sidebar leaf missing");
+        assert!(info_home_hbs.iter().any(|h| matches!(h.action, UiAction::SetInfoSubTab(InfoSubTab::History))), "Database dedicated History sidebar leaf missing");
         for &f in InfoDbFilter::ALL {
             assert!(info_home_hbs.iter().any(|h| matches!(h.action, UiAction::SetInfoDbFilter(x) if x == f)), "Missing Info category filter {:?}", f);
         }
@@ -26378,11 +26183,13 @@ mod tests {
         // Pixel-check the BIG left-side artwork region inside the Info detail panel
         // to guarantee artwork stays large (not shrunk back to a tiny 40x40 inline header icon)!
         let stride = info_res_surf.stride() as usize;
+        let sw = info_res_surf.width() as usize;
+        let sh = info_res_surf.height() as usize;
         let red_art_pixels = {
             let data = info_res_surf.data().unwrap();
             let mut count = 0usize;
-            for py in 150usize..325usize {
-                for px in 350usize..485usize {
+            for py in 140usize..sh.min(380) {
+                for px in (sw / 2)..sw {
                     let off = py * stride + px * 4;
                     let b = data[off];
                     let g = data[off + 1];
@@ -26962,7 +26769,7 @@ mod tests {
         state.loading_anim_tick = 5;
         state.market_search_started_at = Some(Instant::now() - Duration::from_secs(7));
         let (m_slow_surf, _) = render_interactive_dashboard(&state, 0.93).unwrap();
-        assert_eq!(m_slow_surf.width(), 760);
+        assert_eq!(m_slow_surf.width(), 960);
         if let Ok(d) = std::env::var("EXALTED_UI_DASH_PREVIEW_DIR") {
             let mut f = File::create(format!("{d}/dark_market_slow_skeleton.png")).unwrap();
             m_slow_surf.write_to_png(&mut f).unwrap();
@@ -28543,11 +28350,11 @@ mod tests {
         macro_rules! capture_dash {
             ($id:expr, $col:expr, $name:expr, $file:expr, $desc:expr, $tag:expr, $tone:expr, $scope:expr) => {{
                 state.widgets.dark_mode = true;
-                let d_std = render_dash_variant(&out_dir, &format!("{}_dark_std.png", $id), &state, 760, 560);
-                let d_cmp = render_dash_variant(&out_dir, &format!("{}_dark_compact.png", $id), &state, 680, 520);
+                let d_std = render_dash_variant(&out_dir, &format!("{}_dark_std.png", $id), &state, 960, 620);
+                let d_cmp = render_dash_variant(&out_dir, &format!("{}_dark_compact.png", $id), &state, 760, 560);
                 state.widgets.dark_mode = false;
-                let l_std = render_dash_variant(&out_dir, &format!("{}_light_std.png", $id), &state, 760, 560);
-                let l_cmp = render_dash_variant(&out_dir, &format!("{}_light_compact.png", $id), &state, 680, 520);
+                let l_std = render_dash_variant(&out_dir, &format!("{}_light_std.png", $id), &state, 960, 620);
+                let l_cmp = render_dash_variant(&out_dir, &format!("{}_light_compact.png", $id), &state, 760, 560);
                 state.widgets.dark_mode = true;
                 specimens.push(serde_json::json!({
                     "id": $id,

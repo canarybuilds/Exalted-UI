@@ -281,6 +281,26 @@ fn fetch_poe_verify_url(
     url: &str,
     cookie_header: &str,
 ) -> std::result::Result<(u16, Option<String>, String), String> {
+    if !url.starts_with("https://www.pathofexile.com/")
+        || url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || url.contains('@')
+        || url.contains('\\')
+        || url.contains("..")
+    {
+        return Err("Blocked account verification request to untrusted URL.".to_string());
+    }
+    const MAX_VERIFY_BODY_BYTES: usize = 2 * 1024 * 1024;
+    let read_capped = |resp: ureq::Response| -> std::result::Result<String, String> {
+        let mut buf = Vec::with_capacity(16_384);
+        resp.into_reader()
+            .take((MAX_VERIFY_BODY_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|_| "Interrupted while reading account verification response.".to_string())?;
+        if buf.len() > MAX_VERIFY_BODY_BYTES {
+            return Err("Account verification response exceeded safety size limit.".to_string());
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    };
     match agent
         .get(url)
         .set("Cookie", cookie_header)
@@ -291,7 +311,7 @@ fn fetch_poe_verify_url(
             let status = resp.status();
             let location = resp.header("location").map(|s| s.to_string());
             let body = if status == 200 {
-                resp.into_string().unwrap_or_default()
+                read_capped(resp)?
             } else {
                 String::new()
             };
@@ -299,12 +319,15 @@ fn fetch_poe_verify_url(
         }
         Err(ureq::Error::Status(code, resp)) => {
             let location = resp.header("location").map(|s| s.to_string());
-            let body = resp.into_string().unwrap_or_default();
+            let body = read_capped(resp).unwrap_or_default();
             Ok((code, location, body))
         }
-        Err(ureq::Error::Transport(t)) => Err(format!(
-            "Could not reach pathofexile.com to verify sign-in ({t})"
-        )),
+        Err(ureq::Error::Transport(t)) => {
+            let scrubbed = crate::trade::sanitize_trade_error_text(&t.to_string());
+            Err(format!(
+                "Could not reach pathofexile.com to verify sign-in ({scrubbed})"
+            ))
+        }
     }
 }
 

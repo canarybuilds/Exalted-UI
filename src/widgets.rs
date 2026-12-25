@@ -501,12 +501,12 @@ impl Default for WidgetsConfig {
             dark_mode: true,
             accent: crate::theme::ThemeAccent::Blue,
             sidebar_collapsed: false,
-            ui_layout_version: 2,
+            ui_layout_version: 3,
             auto_update_enabled: true,
             minimize_to_tray: false,
             show_in_taskbar_always: false,
             hotkeys: CustomHotkeys::default(),
-            floating_tab_enabled: false,
+            floating_tab_enabled: true,
             floating_bar_hidden: false,
             pinned_hud_collapsed: false,
             window_width: 960,
@@ -610,8 +610,12 @@ pub fn load_widgets_config() -> WidgetsConfig {
         cfg.window_width = cfg.window_width.max(960);
         cfg.window_height = cfg.window_height.max(620);
         cfg.sidebar_collapsed = false;
-        cfg.floating_tab_enabled = false;
-        cfg.ui_layout_version = 2;
+    }
+    // Restore clickable floating top bar launcher (v0.0.16) while keeping pinned XP/Notes/Timer off by default.
+    if cfg.ui_layout_version < 3 {
+        cfg.floating_tab_enabled = true;
+        cfg.floating_bar_hidden = false;
+        cfg.ui_layout_version = 3;
     }
     cfg.window_width = cfg.window_width.clamp(680, 1440);
     cfg.window_height = cfg.window_height.clamp(520, 980);

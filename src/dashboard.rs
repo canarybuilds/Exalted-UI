@@ -6949,6 +6949,7 @@ impl DashboardRuntime {
         }
         match action {
             UiAction::MinimizeWindow => {
+                self.user_opened_once = true;
                 self.state.interactive = false;
                 self.state.hover_pos = None;
                 self.close_market_sort_popover();
@@ -6978,6 +6979,7 @@ impl DashboardRuntime {
                 let _ = save_widgets_config(&self.state.widgets);
             }
             UiAction::MinimizeToTray => {
+                self.user_opened_once = true;
                 self.state.interactive = false;
                 self.state.hover_pos = None;
                 self.close_market_sort_popover();
@@ -10071,15 +10073,14 @@ fn render_pinned_hud_surface(
             let btn_x = (bw - inner_w) / 2.0;
             let mid_x = bw / 2.0;
 
-            if state.widgets.floating_tab_enabled {
-                hitboxes.push(HitBox {
-                    x: 0.0,
-                    y: 4.0,
-                    w: bw,
-                    h: (grip_top - 4.0).max(1.0),
-                    action: UiAction::OpenFromFloatingTab(None),
-                });
-            }
+            // Clicking anywhere on the floating top bar opens the menu right away!
+            hitboxes.push(HitBox {
+                x: 0.0,
+                y: 4.0,
+                w: bw,
+                h: (grip_top - 4.0).max(1.0),
+                action: UiAction::OpenFromFloatingTab(None),
+            });
 
             // Bottom 6-dot drag grip (3 cols × 2 rows, cleanly above the 6px bottom resize rim)
             let grip_hov = hover.is_some_and(|(mx, my)| {
@@ -10400,15 +10401,14 @@ fn render_pinned_hud_surface(
             let btn_h = (bh - pad_cross * 2.0).max(16.0);
             let btn_y = (bh - btn_h) / 2.0;
 
-            if state.widgets.floating_tab_enabled {
-                hitboxes.push(HitBox {
-                    x: grip_w,
-                    y: 0.0,
-                    w: (bw - grip_w - 10.0).max(1.0),
-                    h: bh,
-                    action: UiAction::OpenFromFloatingTab(None),
-                });
-            }
+            // Clicking anywhere on the floating top bar opens the menu right away!
+            hitboxes.push(HitBox {
+                x: grip_w,
+                y: 0.0,
+                w: (bw - grip_w - 10.0).max(1.0),
+                h: bh,
+                action: UiAction::OpenFromFloatingTab(None),
+            });
 
             // Left 6-dot drag grip (2 cols × 3 rows, centered cleanly inside `bh`)
             let grip_hov = hover
@@ -23377,9 +23377,9 @@ fn render_settings_customisations_view(
         180,
     );
     let badge_txt = if state.widgets.floating_tab_enabled {
-        "Pinned"
+        "Active"
     } else {
-        "Unpinned (default)"
+        "Hidden"
     };
     let _ = draw_soft_chip(
         cr,
@@ -23427,7 +23427,7 @@ fn render_settings_customisations_view(
     let half_w = (inner_w - 20.0) / 2.0;
     let c2_x = c1_x + half_w + 20.0;
 
-    draw_text_single_line(cr, c1_x, r1_y + 3.0, half_w - 48.0, "Pin floating top bar", "Cantarell 8.5", pal.ink);
+    draw_text_single_line(cr, c1_x, r1_y + 3.0, half_w - 48.0, "Show floating top bar", "Cantarell 8.5", pal.ink);
     draw_toggle_switch(
         cr,
         hitboxes,
@@ -23595,12 +23595,17 @@ fn render_settings_customisations_view(
             }
         }
     } else {
+        let hint = if expand_bar_details {
+            "Resize window taller to customize bar size, presets, and visible widgets."
+        } else {
+            "Enable the floating top bar or check Preview above to customize bar size, presets, and visible widgets."
+        };
         draw_text_single_line(
             cr,
             c1_x,
             r2_y + 30.0,
             inner_w,
-            "Pin the floating bar or check Preview above to customize bar size, presets, and visible widgets.",
+            hint,
             "Cantarell 7.9",
             pal.ink_3,
         );
@@ -24371,9 +24376,15 @@ mod tests {
         state.live_zone = "G1_7".to_string();
         state.interactive = true;
 
-        // Pinning is disabled by default; explicitly enable it here to verify pinned HUD rendering.
-        assert!(!state.widgets.floating_tab_enabled && !state.widgets.xp_pinned);
-        state.widgets.floating_tab_enabled = true;
+        // Clickable floating top bar is enabled by default while pinned info (XP/Timer/Notes/Rewards) stays hidden.
+        assert!(state.widgets.floating_tab_enabled && !state.widgets.xp_pinned);
+        let compact_lay = measure_pinned_hud_layout(&state);
+        let mut compact_surf = ImageSurface::create(Format::ARgb32, compact_lay.total_w, compact_lay.total_h).unwrap();
+        let compact_hbs = render_pinned_hud_into(&mut compact_surf, &state, 0.93).unwrap();
+        assert!(
+            compact_hbs.iter().any(|h| matches!(h.action, UiAction::OpenFromFloatingTab(None))),
+            "Clicking the default floating top bar must open the menu immediately"
+        );
         state.widgets.xp_pinned = true;
         let hud = render_pinned_hud(&state, 0.93).unwrap();
         assert!(hud.width() >= 400 && hud.height() >= 32);
@@ -26252,8 +26263,8 @@ mod tests {
         state.hud_preview_enabled = true;
         let (set_tb_surf, set_tb_hbs) = render_interactive_dashboard(&state, 0.93).unwrap();
         assert!(
-            !WidgetsConfig::default().floating_tab_enabled,
-            "Floating top bar must default to disabled (pin disabled by default)"
+            WidgetsConfig::default().floating_tab_enabled,
+            "Clickable floating top bar must default to enabled so clicking it opens the menu immediately"
         );
         assert!(
             !WidgetsConfig::default().xp_pinned,

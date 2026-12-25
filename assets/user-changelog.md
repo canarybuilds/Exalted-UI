@@ -1,5 +1,10 @@
 # What's New in Exalted-UI
 
+## [0.0.16] - 2026-12-25
+
+### Fixed
+- **Click the Floating Top Bar to open the menu right away:** Restored the compact clickable Exalted-UI top bar by default (and automatically re-enabled it for anyone upgrading from v0.0.15) so clicking the top bar immediately opens the main menu instead of needing to click from the taskbar, while keeping pinned XP, timer, notes, and rewards info hidden until you choose to pin them.
+
 ## [0.0.15] - 2026-12-25
 
 ### New

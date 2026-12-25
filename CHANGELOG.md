@@ -4,6 +4,13 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.16] - 2026-12-25
+
+### Fixed
+- **Restored One-Click Floating Top Bar Launcher (`src/widgets.rs`, `src/dashboard.rs`):**
+  - Restored `WidgetsConfig::floating_tab_enabled = true` by default (with automatic `ui_layout_version` v3 migration for users upgrading from v0.0.15) while keeping pinned telemetry widgets (`xp_pinned`, `stopwatch_pinned`, `notepad_pinned`, `image_strip_pinned`) hidden by default.
+  - Clicking the floating top bar now immediately opens the Exalted-UI menu right away without needing to restore from the taskbar, including right after minimizing or closing to tray even before Path of Exile 2 is launched.
+
 ## [0.0.15] - 2026-12-25
 
 ### Added

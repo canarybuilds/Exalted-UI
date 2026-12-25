@@ -1847,7 +1847,7 @@ Trade Notes:
         <div class="rd-setting-list">
           <div class="rd-setting-row">
             <div class="rd-row rd-row--start rd-row--nowrap">
-              <span class="rd-setting-label rd-kpi-inline">Exalted-UI v0.0.15</span>
+              <span class="rd-setting-label rd-kpi-inline">Exalted-UI v0.0.16</span>
               <span class="rd-chip rd-chip--good">Auto-update on</span>
             </div>
             <div class="rd-row rd-row--tight">
@@ -2112,7 +2112,7 @@ Trade Notes:
               <span class="rd-foot__item"><span class="rd-foot__key">Ctrl+W</span><span>Database</span></span>
               <span class="rd-foot__item"><span class="rd-foot__key">F7/F8</span><span>Dungeons</span></span>
             </div>
-            <span class="rd-foot__ver">v0.0.15</span>
+            <span class="rd-foot__ver">v0.0.16</span>
           </footer>
         </section>
       </div>

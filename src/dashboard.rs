@@ -993,6 +993,7 @@ enum UiAction {
     // Price Check actions
     ToggleStatFilter(usize),
     AdjustStatMin(usize, f64),
+    FocusPriceStatMin(usize),
     TogglePriceStatPicker,
     FocusPriceStatSearch,
     AddCustomPriceStat {
@@ -1176,6 +1177,7 @@ struct HitBox {
 pub enum TextFocus {
     None,
     PriceStatSearch,
+    PriceStatMin(usize),
     SlotAugmentSearch,
     InfoDbSearch,
     ItemSearch,
@@ -4112,6 +4114,9 @@ impl DashboardRuntime {
                 "Path of Exile 2 account{who} connected — Hideout travel is ready."
             ));
         }
+        if self.state.interactive {
+            self.focus_overlay_window();
+        }
     }
 
     fn load_or_queue_icon_url(
@@ -4670,6 +4675,18 @@ impl DashboardRuntime {
                     st.max_value = val;
                 }
             }
+            TextFocus::PriceStatMin(idx) => {
+                let signed_val = self.state.num_edit_buf.trim().parse::<f64>().ok();
+                if let Some(ref mut pc) = self.state.price_check {
+                    if let Some(f) = pc.stat_filters.get_mut(idx) {
+                        f.min_value = signed_val;
+                        if signed_val.is_some() {
+                            f.enabled = true;
+                        }
+                        pc.active_preset = None;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -4735,6 +4752,14 @@ impl DashboardRuntime {
                 .custom_stats
                 .get(i)
                 .and_then(|s| s.max_value)
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_default(),
+            TextFocus::PriceStatMin(i) => self
+                .state
+                .price_check
+                .as_ref()
+                .and_then(|pc| pc.stat_filters.get(i))
+                .and_then(|f| f.min_value)
                 .map(|v| format!("{v:.0}"))
                 .unwrap_or_default(),
             _ => String::new(),
@@ -5195,16 +5220,21 @@ impl DashboardRuntime {
             }
             TextFocus::MarketNumeric(_)
             | TextFocus::CustomStatMin(_)
-            | TextFocus::CustomStatMax(_) => {
+            | TextFocus::CustomStatMax(_)
+            | TextFocus::PriceStatMin(_) => {
+                let allow_neg = matches!(self.state.text_focus, TextFocus::PriceStatMin(_));
                 if self.state.text_selected_all {
                     self.state.num_edit_buf.clear();
                     self.state.text_selected_all = false;
                 }
                 for ch in trimmed.chars() {
-                    if self.state.num_edit_buf.len() >= 6 {
+                    if self.state.num_edit_buf.len() >= 7 {
                         break;
                     }
-                    if ch.is_ascii_digit() || (ch == '.' && !self.state.num_edit_buf.contains('.')) {
+                    if ch.is_ascii_digit()
+                        || (ch == '.' && !self.state.num_edit_buf.contains('.'))
+                        || (allow_neg && ch == '-' && self.state.num_edit_buf.is_empty())
+                    {
                         self.state.num_edit_buf.push(ch);
                     }
                 }
@@ -6784,24 +6814,45 @@ impl DashboardRuntime {
                     }
                 }
             }
-            TextFocus::MarketNumeric(_) | TextFocus::CustomStatMin(_) | TextFocus::CustomStatMax(_) => {
+            TextFocus::MarketNumeric(_)
+            | TextFocus::CustomStatMin(_)
+            | TextFocus::CustomStatMax(_)
+            | TextFocus::PriceStatMin(_) => {
+                let is_price_stat = matches!(self.state.text_focus, TextFocus::PriceStatMin(_));
                 if keysym == XK_BACKSPACE {
-                    self.state.num_edit_buf.pop();
+                    if self.state.text_selected_all {
+                        self.state.num_edit_buf.clear();
+                        self.state.text_selected_all = false;
+                    } else {
+                        self.state.num_edit_buf.pop();
+                    }
                     self.apply_numeric_buffer();
                 } else if is_enter {
                     self.state.text_selected_all = false;
                     self.apply_numeric_buffer();
                     self.state.text_focus = TextFocus::None;
-                    self.dispatch_market_search();
-                } else if (b'0' as u32..=b'9' as u32).contains(&keysym) || keysym == b'.' as u32 {
+                    if is_price_stat {
+                        self.dispatch_trade_search();
+                    } else {
+                        self.dispatch_market_search();
+                    }
+                } else if (b'0' as u32..=b'9' as u32).contains(&keysym)
+                    || keysym == b'.' as u32
+                    || (is_price_stat && keysym == b'-' as u32)
+                {
                     if self.state.text_selected_all {
                         self.state.num_edit_buf.clear();
                         self.state.text_selected_all = false;
                     }
                     let ch = (keysym as u8) as char;
-                    if self.state.num_edit_buf.len() < 6
-                        && (ch != '.' || !self.state.num_edit_buf.contains('.'))
-                    {
+                    let allow_ch = if ch == '.' {
+                        !self.state.num_edit_buf.contains('.')
+                    } else if ch == '-' {
+                        self.state.num_edit_buf.is_empty()
+                    } else {
+                        true
+                    };
+                    if self.state.num_edit_buf.len() < 7 && allow_ch {
                         self.state.num_edit_buf.push(ch);
                         self.apply_numeric_buffer();
                     }
@@ -6852,7 +6903,8 @@ impl DashboardRuntime {
             TextFocus::MarketSortStatSearch => Some(self.state.market_sort_stat_query.clone()),
             TextFocus::MarketNumeric(_)
             | TextFocus::CustomStatMin(_)
-            | TextFocus::CustomStatMax(_) => Some(self.state.num_edit_buf.clone()),
+            | TextFocus::CustomStatMax(_)
+            | TextFocus::PriceStatMin(_) => Some(self.state.num_edit_buf.clone()),
             TextFocus::Notepad => Some(self.state.widgets.notepad_text.clone()),
             TextFocus::None => None,
         }
@@ -6877,7 +6929,8 @@ impl DashboardRuntime {
             }
             TextFocus::MarketNumeric(_)
             | TextFocus::CustomStatMin(_)
-            | TextFocus::CustomStatMax(_) => {
+            | TextFocus::CustomStatMax(_)
+            | TextFocus::PriceStatMin(_) => {
                 self.state.num_edit_buf.clear();
                 self.apply_numeric_buffer();
             }
@@ -7388,6 +7441,18 @@ impl DashboardRuntime {
                     pc.adjust_filter_min(idx, delta);
                     pc.active_preset = None;
                 }
+                if self.state.text_focus == TextFocus::PriceStatMin(idx) {
+                    self.seed_numeric_buffer(TextFocus::PriceStatMin(idx));
+                }
+            }
+            UiAction::FocusPriceStatMin(idx) => {
+                self.close_status_popover();
+                let focus = TextFocus::PriceStatMin(idx);
+                self.state.text_focus = focus;
+                self.seed_numeric_buffer(focus);
+                self.state.text_selected_all = !self.state.num_edit_buf.is_empty();
+                self.state.cursor_visible = true;
+                self.grab_keyboard_focus();
             }
             UiAction::TogglePriceStatPicker => {
                 self.close_status_popover();
@@ -12292,17 +12357,51 @@ fn render_tab_price_check(
     };
 
     let pal = active_palette();
-    let (_, _, _, rar_title) = pal.rarity_palette(&pc.item.rarity);
-    let (rar_bg, _, _, _) = pal.rarity_palette(&pc.item.rarity);
+    let (rar_bg, rar_bd, rar_accent, rar_title) = pal.rarity_palette(&pc.item.rarity);
 
-    // ── 1) OPEN APPRAISAL MASTHEAD (Flush on canvas, zero gradient box, zero left stripe) ──
-    let mast_h = 54.0;
-    let icon_sz = 44.0;
+    // ── 1) RARITY-TINTED APPRAISAL MASTHEAD + PROMINENT TOP CONSTRAINTS (Comments #32 & #33) ──
+    let show_slot_row = (pc.editor.is_weapon || pc.editor.is_armour) && pc.editor.slots_visible;
+    let mast_h = if show_slot_row { 122.0 } else { 94.0 };
+    let mpad = 12.0;
+
+    // Full-width rarity-colored hero title block so Rare / Magic / Unique / Gem / Currency is unmistakable immediately!
+    rounded_rect(cr, x, y, w, mast_h, 10.0);
+    let grad = cairo::LinearGradient::new(x, y, x, y + mast_h);
+    let top_mix = if pal.is_dark() { 0.16 } else { 0.12 };
+    grad.add_color_stop_rgba(
+        0.0,
+        rar_bg.0 * (1.0 - top_mix) + rar_accent.0 * top_mix,
+        rar_bg.1 * (1.0 - top_mix) + rar_accent.1 * top_mix,
+        rar_bg.2 * (1.0 - top_mix) + rar_accent.2 * top_mix,
+        0.99,
+    );
+    grad.add_color_stop_rgba(1.0, rar_bg.0, rar_bg.1, rar_bg.2, 0.98);
+    let _ = cr.set_source(&grad);
+    cr.fill_preserve()?;
+    cr.set_source_rgba(
+        rar_accent.0,
+        rar_accent.1,
+        rar_accent.2,
+        if pal.is_dark() { 0.62 } else { 0.56 },
+    );
+    cr.set_line_width(1.35);
+    cr.stroke()?;
+
+    // Subtle clipped rarity top highlight bar inside the rounded header edge
+    cr.save()?;
+    rounded_rect(cr, x + 0.75, y + 0.75, w - 1.5, mast_h - 1.5, 9.25);
+    cr.clip();
+    cr.rectangle(x, y, w, 2.5);
+    cr.set_source_rgba(rar_accent.0, rar_accent.1, rar_accent.2, 0.90);
+    cr.fill()?;
+    cr.restore()?;
+
+    let icon_sz = 42.0;
     let icon_key = icon_cache_key(&pc.item);
     draw_simulator_item_image_box(
         cr,
-        x,
-        y + 4.0,
+        x + mpad,
+        y + 10.0,
         icon_sz,
         icon_sz,
         &pc.item,
@@ -12323,15 +12422,15 @@ fn render_tab_price_check(
         + wiki_w
         + link_gap
         + db_w;
-    let mut lx = x + w - total_links_w;
+    let mut lx = x + w - mpad - total_links_w;
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
         lx,
-        y + 8.0,
+        y + 11.0,
         drop_w,
-        26.0,
+        25.0,
         "+ Log drop",
         ButtonTone::GoodSoft,
         UiAction::LogActivePriceCheckToRun,
@@ -12343,9 +12442,9 @@ fn render_tab_price_check(
             hitboxes,
             state.hover_pos,
             lx,
-            y + 8.0,
+            y + 11.0,
             hist_w,
-            26.0,
+            25.0,
             "History",
             ButtonTone::AccentSoft,
             UiAction::ClearActivePriceCheck,
@@ -12357,9 +12456,9 @@ fn render_tab_price_check(
         hitboxes,
         state.hover_pos,
         lx,
-        y + 8.0,
+        y + 11.0,
         wiki_w,
-        26.0,
+        25.0,
         "Wiki",
         ButtonTone::Neutral,
         UiAction::OpenUrl(poe2_wiki_url(&pc.item.name)),
@@ -12370,45 +12469,59 @@ fn render_tab_price_check(
         hitboxes,
         state.hover_pos,
         lx,
-        y + 8.0,
+        y + 11.0,
         db_w,
-        26.0,
+        25.0,
         "PoE2DB",
         ButtonTone::Neutral,
         UiAction::OpenUrl(poe2db_url(&pc.item)),
     );
 
-    // Title + Rarity chip cleanly bounded left of links
-    let title_x = x + icon_sz + 12.0;
-    let title_avail = (x + w - total_links_w - title_x - 10.0).max(140.0);
+    // Title + High-Visibility Rarity Pill cleanly bounded left of links
+    let title_x = x + mpad + icon_sz + 11.0;
+    let title_avail = (x + w - mpad - total_links_w - title_x - 10.0).max(140.0);
     let rarity_lbl = if pc.item.rarity.trim().is_empty() {
-        "Item"
+        "ITEM".to_string()
     } else {
-        pc.item.rarity.as_str()
+        pc.item.rarity.to_uppercase()
     };
-    let chip_est_w = (measure_single_line_width(cr, rarity_lbl, "Cantarell Bold 7.6") + 16.0).max(44.0);
-    let title_txt = pc.item.display_title();
+    let chip_est_w = (measure_single_line_width(cr, &rarity_lbl, "Cantarell Bold 7.6") + 16.0).max(46.0);
+    let raw_title = pc.item.display_title();
+    let dup_suffix = format!(" ({})", pc.item.rarity);
+    let title_txt = raw_title
+        .strip_suffix(&dup_suffix)
+        .unwrap_or(&raw_title)
+        .to_string();
     let title_max_w = (title_avail - chip_est_w - 8.0).max(100.0);
-    let actual_tw = measure_single_line_width(cr, &title_txt, "Cantarell Bold 12.4").min(title_max_w);
+    let actual_tw = measure_single_line_width(cr, &title_txt, "Cantarell Bold 12.2").min(title_max_w);
     draw_text_single_line(
         cr,
         title_x,
-        y + 4.0,
+        y + 9.0,
         title_max_w,
         &title_txt,
-        "Cantarell Bold 12.4",
+        "Cantarell Bold 12.2",
         rar_title,
     );
-    let _ = draw_soft_chip(
+    let pill_x = title_x + actual_tw + 8.0;
+    let pill_y = y + 11.0;
+    rounded_rect(cr, pill_x, pill_y, chip_est_w, 19.0, 5.0);
+    cr.set_source_rgba(rar_accent.0, rar_accent.1, rar_accent.2, if pal.is_dark() { 0.22 } else { 0.16 });
+    cr.fill_preserve()?;
+    cr.set_source_rgba(rar_accent.0, rar_accent.1, rar_accent.2, 0.72);
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+    draw_text_single_line(
         cr,
-        title_x + actual_tw + 8.0,
-        y + 6.0,
-        rarity_lbl,
-        rar_bg,
+        pill_x + 8.0,
+        pill_y + 3.0,
+        chip_est_w - 12.0,
+        &rarity_lbl,
+        "Cantarell Bold 7.6",
         rar_title,
-    )?;
+    );
 
-    // Spec strip cleanly on row 2 (full width below buttons!)
+    // Spec strip cleanly on row 2
     let mut sub_parts = vec![
         pc.item.slot.clone(),
         format!(
@@ -12449,15 +12562,254 @@ fn render_tab_price_check(
     draw_text_single_line(
         cr,
         title_x,
-        y + 30.0,
-        (x + w - title_x).max(180.0),
+        y + 34.0,
+        (x + w - mpad - title_x).max(180.0),
         &sub_parts.join("   "),
-        "Cantarell 8.5",
+        "Cantarell 8.3",
         pal.ink_2,
     );
 
-    let cy = y + mast_h + 8.0;
-    let ch = (h - mast_h - 8.0).max(200.0);
+    // Subtle rarity hairline separating item identity from Prominent Top Constraints Strip (#33)
+    cr.save()?;
+    cr.set_source_rgba(rar_bd.0, rar_bd.1, rar_bd.2, if pal.is_dark() { 0.42 } else { 0.48 });
+    cr.set_line_width(1.0);
+    cr.move_to(x + mpad, y + 57.5);
+    cr.line_to(x + w - mpad, y + 57.5);
+    cr.stroke()?;
+    cr.restore()?;
+
+    // Row 3 inside Masthead: Prominent Item Constraints & Simulator Controls RIGHT AT THE TOP (#33!)
+    let mut bx = x + mpad;
+    let by = y + 63.0;
+    let chip_h = 23.0;
+    let mut sim_dropdown_anchor_y: Option<f64> = None;
+
+    draw_text_single_line(
+        cr,
+        bx,
+        by + 4.0,
+        44.0,
+        "Filters",
+        "Cantarell Bold 8.1",
+        rar_title,
+    );
+    bx += 46.0;
+
+    if let Some(ilvl) = pc.min_ilvl {
+        let lbl = format!("iLvl {ilvl}+");
+        let iw = (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.1") + 18.0).max(62.0);
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            bx,
+            by,
+            iw,
+            chip_h,
+            &lbl,
+            if pc.filter_ilvl { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+            UiAction::ToggleFilterIlvl,
+        );
+        bx += iw + 6.0;
+    }
+    if let Some(dps) = pc.min_dps {
+        let lbl = format!("DPS {dps:.0}+");
+        let dw = (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.1") + 18.0).max(70.0);
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            bx,
+            by,
+            dw,
+            chip_h,
+            &lbl,
+            if pc.filter_dps { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+            UiAction::ToggleFilterDps,
+        );
+        bx += dw + 6.0;
+    } else if let Some(sk) = pc.min_sockets {
+        let lbl = format!("Sockets {sk}+");
+        let sw = (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.1") + 18.0).max(76.0);
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            bx,
+            by,
+            sw,
+            chip_h,
+            &lbl,
+            if pc.filter_sockets { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+            UiAction::ToggleFilterSockets,
+        );
+        bx += sw + 6.0;
+    }
+    let corr_lbl = pc.corrupted_filter.label();
+    let corr_w = (measure_single_line_width(cr, corr_lbl, "Cantarell Bold 8.1") + 18.0).max(70.0);
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        bx,
+        by,
+        corr_w,
+        chip_h,
+        corr_lbl,
+        if pc.corrupted_filter != crate::trade::CorruptedFilter::Any {
+            ButtonTone::BadSoft
+        } else {
+            ButtonTone::Neutral
+        },
+        UiAction::CycleCorruptedFilter,
+    );
+    bx += corr_w + 6.0;
+
+    let cur_active = !pc.price_currency.is_empty() && pc.price_currency != "any";
+    let cur_lbl = if cur_active {
+        format!("Currency: {} ▾", pc.short_price_currency())
+    } else {
+        "Currency: Any ▾".to_string()
+    };
+    let cur_w = (measure_single_line_width(cr, &cur_lbl, "Cantarell Bold 8.1") + 18.0).max(94.0);
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        bx,
+        by,
+        cur_w,
+        chip_h,
+        &cur_lbl,
+        if cur_active { ButtonTone::WarnSoft } else { ButtonTone::Neutral },
+        UiAction::CyclePriceCurrency,
+    );
+    bx += cur_w + 6.0;
+
+    if pc.editor.is_weapon || pc.editor.is_armour {
+        let q_w = 66.0;
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            bx,
+            by,
+            q_w,
+            chip_h,
+            if pc.editor.simulate_q20 { "✓ Q20%" } else { "Q20%" },
+            if pc.editor.simulate_q20 { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+            UiAction::ToggleQ20,
+        );
+        bx += q_w + 6.0;
+
+        if pc.editor.picking_slot_count {
+            for count in [1usize, 2, 3] {
+                let slbl = if count == 1 { "1 Slot".to_string() } else { format!("{count} Slots") };
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    bx,
+                    by,
+                    54.0,
+                    chip_h,
+                    &slbl,
+                    ButtonTone::AccentSoft,
+                    UiAction::SetSlotCount(count),
+                );
+                bx += 58.0;
+            }
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                bx,
+                by,
+                24.0,
+                chip_h,
+                "×",
+                ButtonTone::Neutral,
+                UiAction::CancelSlotPicker,
+            );
+        } else if pc.editor.slots_visible {
+            for count in [1usize, 2, 3] {
+                let is_cur = pc.editor.sockets.len() == count;
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    bx,
+                    by,
+                    24.0,
+                    chip_h,
+                    &count.to_string(),
+                    if is_cur { ButtonTone::Primary } else { ButtonTone::Neutral },
+                    UiAction::SetSlotCount(count),
+                );
+                bx += 28.0;
+            }
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                bx,
+                by,
+                46.0,
+                chip_h,
+                "Hide",
+                ButtonTone::Neutral,
+                UiAction::SetSlotCount(0),
+            );
+            let slot_y = by + chip_h + 6.0;
+            let mut sx = x + mpad;
+            let slot_bw = ((w - mpad * 2.0 - 12.0) / 3.0).clamp(110.0, 210.0);
+            for (i, aug) in pc.editor.sockets.iter().enumerate() {
+                let is_open = state.slot_picker_idx == Some(i);
+                let slbl = format!(
+                    "Slot {}: {} {}",
+                    i + 1,
+                    aug.short_label(),
+                    if is_open { "▴" } else { "▾" }
+                );
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    sx,
+                    slot_y,
+                    slot_bw,
+                    22.0,
+                    &slbl,
+                    if is_open {
+                        ButtonTone::Primary
+                    } else if *aug != AugmentKind::Empty {
+                        ButtonTone::AccentSoft
+                    } else {
+                        ButtonTone::Neutral
+                    },
+                    UiAction::OpenSlotAugmentPicker(i),
+                );
+                sx += slot_bw + 6.0;
+            }
+            sim_dropdown_anchor_y = Some(slot_y + 26.0);
+        } else {
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                bx,
+                by,
+                90.0,
+                chip_h,
+                "+ Add Slots",
+                ButtonTone::AccentSoft,
+                UiAction::OpenSlotPicker,
+            );
+        }
+    }
+
+    let cy = y + mast_h + 10.0;
+    let ch = (h - mast_h - 10.0).max(200.0);
 
     // If the user clicked a listing row to inspect full PoE2 item mods, give the inspector the full width cleanly!
     let inspected_listing = state.price_selected_listing.and_then(|sel_idx| {
@@ -12484,7 +12836,7 @@ fn render_tab_price_check(
     }
 
     // ── 2) SINGLE ELEVATED ESTIMATE & LIVE TRADE2 LISTINGS SHEET (Full Width — AS-L07) ──
-    let sheet_h = (ch * 0.46).clamp(186.0, 238.0);
+    let sheet_h = (ch * 0.45).clamp(168.0, 218.0);
     draw_aperture_sheet(cr, x, cy, w, sheet_h, &pal)?;
 
     let pad = 14.0;
@@ -13002,228 +13354,8 @@ fn render_tab_price_check(
         UiAction::TogglePriceStatPicker,
     );
 
-    // Clean full-word Constraint & Simulator Strip (iLvl, DPS/Sock, Corrupted, Currency, Q20%, + Add Slots)
-    let mut bx = x;
-    let by = filt_y + 32.0;
-    let chip_h = 24.0;
-    let mut sim_dropdown_anchor_y: Option<f64> = None;
-
-    if let Some(ilvl) = pc.min_ilvl {
-        let lbl = format!("iLvl {ilvl}+");
-        let iw = (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.2") + 20.0).max(66.0);
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            bx,
-            by,
-            iw,
-            chip_h,
-            &lbl,
-            if pc.filter_ilvl { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
-            UiAction::ToggleFilterIlvl,
-        );
-        bx += iw + 6.0;
-    }
-    if let Some(dps) = pc.min_dps {
-        let lbl = format!("DPS {dps:.0}+");
-        let dw = (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.2") + 20.0).max(74.0);
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            bx,
-            by,
-            dw,
-            chip_h,
-            &lbl,
-            if pc.filter_dps { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
-            UiAction::ToggleFilterDps,
-        );
-        bx += dw + 6.0;
-    } else if let Some(sk) = pc.min_sockets {
-        let lbl = format!("Sockets {sk}+");
-        let sw = (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.2") + 20.0).max(80.0);
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            bx,
-            by,
-            sw,
-            chip_h,
-            &lbl,
-            if pc.filter_sockets { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
-            UiAction::ToggleFilterSockets,
-        );
-        bx += sw + 6.0;
-    }
-    let corr_lbl = pc.corrupted_filter.label();
-    let corr_w = (measure_single_line_width(cr, corr_lbl, "Cantarell Bold 8.2") + 20.0).max(72.0);
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        bx,
-        by,
-        corr_w,
-        chip_h,
-        corr_lbl,
-        if pc.corrupted_filter != crate::trade::CorruptedFilter::Any {
-            ButtonTone::BadSoft
-        } else {
-            ButtonTone::Neutral
-        },
-        UiAction::CycleCorruptedFilter,
-    );
-    bx += corr_w + 6.0;
-
-    let cur_active = !pc.price_currency.is_empty() && pc.price_currency != "any";
-    let cur_lbl = if cur_active {
-        format!("Currency: {} ▾", pc.short_price_currency())
-    } else {
-        "Currency: Any ▾".to_string()
-    };
-    let cur_w = (measure_single_line_width(cr, &cur_lbl, "Cantarell Bold 8.2") + 20.0).max(96.0);
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        bx,
-        by,
-        cur_w,
-        chip_h,
-        &cur_lbl,
-        if cur_active { ButtonTone::WarnSoft } else { ButtonTone::Neutral },
-        UiAction::CyclePriceCurrency,
-    );
-    bx += cur_w + 6.0;
-
-    // Inline Q20% & Rune Slot Simulator Controls for Weapons & Armour (zero dedicated column wasted!)
-    let mut fy = by + chip_h + 8.0;
-    if pc.editor.is_weapon || pc.editor.is_armour {
-        let q_w = 68.0;
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            bx,
-            by,
-            q_w,
-            chip_h,
-            if pc.editor.simulate_q20 { "✓ Q20%" } else { "Q20%" },
-            if pc.editor.simulate_q20 { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
-            UiAction::ToggleQ20,
-        );
-        bx += q_w + 6.0;
-
-        if pc.editor.picking_slot_count {
-            for count in [1usize, 2, 3] {
-                let slbl = if count == 1 { "1 Slot".to_string() } else { format!("{count} Slots") };
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    bx,
-                    by,
-                    56.0,
-                    chip_h,
-                    &slbl,
-                    ButtonTone::AccentSoft,
-                    UiAction::SetSlotCount(count),
-                );
-                bx += 60.0;
-            }
-            draw_toned_button(
-                cr,
-                hitboxes,
-                state.hover_pos,
-                bx,
-                by,
-                26.0,
-                chip_h,
-                "×",
-                ButtonTone::Neutral,
-                UiAction::CancelSlotPicker,
-            );
-        } else if pc.editor.slots_visible {
-            for count in [1usize, 2, 3] {
-                let is_cur = pc.editor.sockets.len() == count;
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    bx,
-                    by,
-                    24.0,
-                    chip_h,
-                    &count.to_string(),
-                    if is_cur { ButtonTone::Primary } else { ButtonTone::Neutral },
-                    UiAction::SetSlotCount(count),
-                );
-                bx += 28.0;
-            }
-            draw_toned_button(
-                cr,
-                hitboxes,
-                state.hover_pos,
-                bx,
-                by,
-                46.0,
-                chip_h,
-                "Hide",
-                ButtonTone::Neutral,
-                UiAction::SetSlotCount(0),
-            );
-            // Render clickable Rune/Soul Core slot buttons cleanly on the next compact strip!
-            let mut sx = x;
-            let slot_bw = ((w - 12.0) / 3.0).clamp(110.0, 210.0);
-            for (i, aug) in pc.editor.sockets.iter().enumerate() {
-                let is_open = state.slot_picker_idx == Some(i);
-                let slbl = format!(
-                    "Slot {}: {} {}",
-                    i + 1,
-                    aug.short_label(),
-                    if is_open { "▴" } else { "▾" }
-                );
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    sx,
-                    fy,
-                    slot_bw,
-                    23.0,
-                    &slbl,
-                    if is_open {
-                        ButtonTone::Primary
-                    } else if *aug != AugmentKind::Empty {
-                        ButtonTone::AccentSoft
-                    } else {
-                        ButtonTone::Neutral
-                    },
-                    UiAction::OpenSlotAugmentPicker(i),
-                );
-                sx += slot_bw + 6.0;
-            }
-            sim_dropdown_anchor_y = Some(fy + 26.0);
-            fy += 29.0;
-        } else {
-            draw_toned_button(
-                cr,
-                hitboxes,
-                state.hover_pos,
-                bx,
-                by,
-                92.0,
-                chip_h,
-                "+ Add Slots",
-                ButtonTone::AccentSoft,
-                UiAction::OpenSlotPicker,
-            );
-        }
-    }
-
+    // Stat rows begin directly below the Stat filters header (constraints now sit prominently in the top masthead — #33!)
+    let mut fy = filt_y + 32.0;
     let btn_y = filt_y + filt_h - 30.0;
 
     // Inline Custom Stat Picker when `+ Add stat` is active
@@ -13350,7 +13482,7 @@ fn render_tab_price_check(
             break;
         }
         let rh = 26.0;
-        let right_ctrl_w = if f.is_custom { 128.0 } else { 100.0 };
+        let right_ctrl_w = if f.is_custom { 134.0 } else { 106.0 };
         let toggle_w = (w - right_ctrl_w - 8.0).max(160.0);
         let row_hov = state
             .hover_pos
@@ -13417,7 +13549,7 @@ fn render_tab_price_check(
             action: UiAction::ToggleStatFilter(idx),
         });
 
-        // Clean right-aligned stepper: `−`  `≥75`  `+` (and `×` for custom)
+        // Clean right-aligned stepper WITH directly editable minimum value box: `−`  [≥75]  `+` (Comment #31!)
         let step = if f.rolled_value.abs() <= 40.0 && f.min_value.unwrap_or(0.0).abs() <= 40.0 {
             1.0
         } else {
@@ -13436,28 +13568,86 @@ fn render_tab_price_check(
             ButtonTone::Neutral,
             UiAction::AdjustStatMin(idx, -step),
         );
-        let min_badge = match f.min_value {
-            Some(m) => format!("≥{m:.0}"),
-            None if f.is_custom => "any".to_string(),
-            None => "—".to_string(),
+        let inp_x = sx + 25.0;
+        let inp_w = 52.0;
+        let inp_y = fy + 2.0;
+        let inp_h = 22.0;
+        let min_focused = state.text_focus == TextFocus::PriceStatMin(idx);
+        let min_hov = state
+            .hover_pos
+            .is_some_and(|(mx, my)| mx >= inp_x && mx <= inp_x + inp_w && my >= inp_y && my <= inp_y + inp_h);
+        rounded_rect(cr, inp_x, inp_y, inp_w, inp_h, 5.0);
+        let ibg = if min_focused {
+            pal.bg
+        } else if min_hov {
+            pal.hover
+        } else {
+            pal.surface_2
         };
-        let mlay = pangocairo::functions::create_layout(cr);
-        mlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.2")));
-        mlay.set_text(&min_badge);
-        let (mtw, mth) = mlay.pixel_size();
-        let val_col = if f.enabled { pal.ink } else { pal.ink_3 };
-        cr.move_to(
-            sx + 24.0 + (48.0 - mtw as f64) / 2.0,
-            fy + (rh - mth as f64) / 2.0,
-        );
-        cr.set_source_rgba(val_col.0, val_col.1, val_col.2, 1.0);
-        pangocairo::functions::show_layout(cr, &mlay);
+        cr.set_source_rgba(ibg.0, ibg.1, ibg.2, 0.98);
+        cr.fill_preserve()?;
+        if min_focused {
+            let bd = if pal.is_dark() { pal.accent_strong } else { pal.accent };
+            cr.set_source_rgba(bd.0, bd.1, bd.2, 0.98);
+            cr.set_line_width(1.35);
+            cr.stroke()?;
+        } else {
+            cr.set_source_rgba(
+                pal.line_hover.0,
+                pal.line_hover.1,
+                pal.line_hover.2,
+                if min_hov { 0.95 } else { 0.72 },
+            );
+            cr.set_line_width(1.0);
+            cr.stroke()?;
+        }
+        if min_focused {
+            draw_reactive_input_text(
+                cr,
+                inp_x + 6.0,
+                inp_y,
+                inp_w - 10.0,
+                inp_h,
+                &state.num_edit_buf,
+                "min",
+                "JetBrains Mono Bold 8.1",
+                true,
+                state.text_selected_all,
+                state.cursor_visible,
+                pal.ink,
+                &pal,
+            )?;
+        } else {
+            let min_badge = match f.min_value {
+                Some(m) => format!("≥{m:.0}"),
+                None if f.is_custom => "any".to_string(),
+                None => "min".to_string(),
+            };
+            let mlay = pangocairo::functions::create_layout(cr);
+            mlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.1")));
+            mlay.set_text(&min_badge);
+            let (mtw, mth) = mlay.pixel_size();
+            let val_col = if f.enabled { pal.ink } else { pal.ink_3 };
+            cr.move_to(
+                inp_x + (inp_w - mtw as f64) / 2.0,
+                inp_y + (inp_h - mth as f64) / 2.0,
+            );
+            cr.set_source_rgba(val_col.0, val_col.1, val_col.2, 1.0);
+            pangocairo::functions::show_layout(cr, &mlay);
+        }
+        hitboxes.push(HitBox {
+            x: inp_x,
+            y: inp_y,
+            w: inp_w,
+            h: inp_h,
+            action: UiAction::FocusPriceStatMin(idx),
+        });
 
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            sx + 74.0,
+            sx + 80.0,
             fy + 2.0,
             22.0,
             22.0,
@@ -13470,7 +13660,7 @@ fn render_tab_price_check(
                 cr,
                 hitboxes,
                 state.hover_pos,
-                sx + 100.0,
+                sx + 106.0,
                 fy + 2.0,
                 22.0,
                 22.0,
@@ -26111,6 +26301,11 @@ mod tests {
             .find(|h| matches!(h.action, UiAction::AdjustStatMin(0, d) if d < 0.0))
             .expect("Price stat minus button missing");
         assert!(chk.x < minus.x, "Stat filter checkbox must stay anchored to the LEFT of - / + buttons");
+        let edit_min = pc_hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::FocusPriceStatMin(0)))
+            .expect("Price stat filter minimum value must be directly editable (FocusPriceStatMin)");
+        assert!(edit_min.x > minus.x, "Editable minimum input must sit cleanly right of minus button");
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::TogglePriceStatPicker)), "Price +Add custom stat filter missing");
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleStatusPopover(StatusPopoverTarget::PriceCheck))), "Price Trade Status trigger missing");
         assert!(pc_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleQ20)), "Price Q20% simulator toggle missing");

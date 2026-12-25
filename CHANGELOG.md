@@ -4,6 +4,20 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.17] - 2026-12-25
+
+### Fixed
+- **Path of Exile 2 Account Sign-In Across Steam, Epic, PlayStation, Xbox & GGG Email (`src/poe_auth.rs`, `src/dashboard.rs`):**
+  - Fixed `parse_my_account_response` & `verify_raw_cookie_live` to recognize `HTTP 302` redirects from `/my-account` straight to `/account/view-profile/<AccountSlug>` (and follow at most 1 strictly same-origin `www.pathofexile.com` hop) as confirmed `SignedIn` instead of looping on an unexpected redirect error.
+  - Replaced `--app=` browser mode with an isolated `--new-window` + `--disable-popup-blocking` + `--remote-allow-origins=*` profile so external OAuth providers (Steam, Epic Games, PlayStation, Xbox) never get hijacked into the user's regular browser profile or blocked.
+  - Upgraded the loopback CDP client to read exact `Content-Length` framing (eliminating keep-alive timeouts and proxy interference), reassemble fragmented RFC 6455 WebSocket frames + reply to Pings, query browser-level `Storage.getCookies` across all domains/tabs/OAuth popups, verify signed-in status inside the browser when Cloudflare challenges Rust's HTTP stack, and cleanly shut down every browser window via CDP `Browser.close` immediately upon login.
+
+### Improved
+- **Price Check Rarity Title Block, Prominent Top Filters & Editable Stat Minimums (`src/dashboard.rs`, `dev/ui-workbench/`):**
+  - Styled the entire Price Check title masthead with a full-width rarity-tinted block (Rare gold, Magic blue, Unique copper, Gem teal, Currency champagne) and bordered rarity pill so item rarity is unmistakable at a glance in both Dark and Light themes.
+  - Moved item constraint filters (`iLvl`, `DPS`/`Sockets`, `Corrupted`, `Currency`, `Q20%`, `+ Add Slots`) directly into the top masthead strip right above the estimate card.
+  - Made every Price Check stat filter minimum box (`≥75`, `≥30`, etc.) directly click-to-type editable alongside `−` / `+` steppers (supporting digits, decimals, negative rolls, copy/paste, and pressing `Enter` to search immediately).
+
 ## [0.0.16] - 2026-12-25
 
 ### Fixed

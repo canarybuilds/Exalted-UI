@@ -447,6 +447,14 @@
           const st = p.stats.find((s) => s.id === act.id);
           if (st) st.min = Math.max(1, st.min + act.dir * st.step);
           renderBoard();
+        } else if (act.type === 'statSet') {
+          const p = ensureProto();
+          const st = p.stats.find((s) => s.id === act.id);
+          if (st) {
+            st.min = act.value;
+            st.on = true;
+          }
+          renderBoard();
         } else if (act.type === 'addDrop') {
           const p = ensureProto();
           const existing = p.runDrops.find((d) => d.name === act.name);

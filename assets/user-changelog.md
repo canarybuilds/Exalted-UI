@@ -1,5 +1,15 @@
 # What's New in Exalted-UI
 
+## [0.0.17] - 2026-12-25
+
+### Fixed
+- **Path of Exile 2 sign-in now works reliably with Steam and all login methods:** Fixed a bug where connecting your Path of Exile 2 account via Steam (or Epic, PlayStation, Xbox, or email) left the temporary browser open and stayed stuck on Connect PoE2. Sign-in now detects your account immediately across all login providers, closes the temporary browser automatically, and brings you right back to Exalted-UI connected.
+
+### Improved
+- **Unmistakable rarity header in Price Check:** The entire Price Check item title block now tints clearly to match the item's rarity (gold for Rare, blue for Magic, copper-orange for Unique, teal for Gems) so you can tell rarity at a single glance in both Dark and Light modes.
+- **Top-level item filters:** Moved the item level, corrupted, currency, quality, and rune slot controls right to the top of Price Check for immediate visibility.
+- **Click-to-type stat minimums:** Click directly on any stat filter's minimum value box to type an exact number (and press Enter to search) instead of relying only on the minus and plus buttons.
+
 ## [0.0.16] - 2026-12-25
 
 ### Fixed

@@ -965,31 +965,42 @@
       const tradeObj = TRADE_MODES.find((m) => m.id === proto.tradeMode) || TRADE_MODES[0];
 
       return `
-        <header class="rd-masthead" data-el="Price Check › Item Title Hero">
-          <span class="rd-masthead__art rd-masthead__art--rare">
-            <img src="/renders/icons/b_linen_belt.png" alt="Linen Belt" width="40" height="40" />
-          </span>
-          <div class="rd-masthead__main">
-            <div class="rd-masthead__top">
-              <h2 class="rd-masthead__title rd-txt-rare">Bramble Bond</h2>
-              <span class="rd-masthead__base">Linen Belt</span>
-              <span class="rd-chip rd-chip--rare">Rare</span>
+        <header class="rd-masthead rd-masthead--rare" data-el="Price Check › Item Title Hero">
+          <div class="rd-masthead__head">
+            <span class="rd-masthead__art rd-masthead__art--rare">
+              <img src="/renders/icons/b_linen_belt.png" alt="Linen Belt" width="40" height="40" />
+            </span>
+            <div class="rd-masthead__main">
+              <div class="rd-masthead__top">
+                <h2 class="rd-masthead__title rd-txt-rare">Bramble Bond</h2>
+                <span class="rd-masthead__base">Linen Belt</span>
+                <span class="rd-chip rd-chip--rare">RARE</span>
+              </div>
+              <div class="rd-spec-strip">
+                <span>iLvl <strong>78</strong></span>
+                <span>Q <strong>0%</strong></span>
+                <span>Eff. Life <strong>178</strong></span>
+                <span>EleRes <strong>38%</strong></span>
+                <span><strong>3</strong> open affixes</span>
+              </div>
             </div>
-            <div class="rd-spec-strip">
-              <span>iLvl <strong>78</strong></span>
-              <span>Q <strong>0%</strong></span>
-              <span>Eff. Life <strong>178</strong></span>
-              <span>EleRes <strong>38%</strong></span>
-              <span><strong>3</strong> open affixes</span>
+            <div class="rd-row rd-row--tight" data-el="Price Check › Quick Links">
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--good" data-rd-quick-log="Bramble Bond" data-rd-copy-btn="Logged">
+                ${svg('plus', 'rd-svg rd-svg--xs')}
+                <span>Log drop</span>
+              </button>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">Wiki</button>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">PoE2DB</button>
             </div>
           </div>
-          <div class="rd-row rd-row--tight" data-el="Price Check › Quick Links">
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--good" data-rd-quick-log="Bramble Bond" data-rd-copy-btn="Logged">
-              ${svg('plus', 'rd-svg rd-svg--xs')}
-              <span>Log drop</span>
-            </button>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">Wiki</button>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">PoE2DB</button>
+
+          <div class="rd-masthead__constraints" data-el="Price Check › Item Constraints">
+            <span class="rd-masthead__filters-lbl rd-txt-rare">Filters</span>
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--good">iLvl 78+</button>
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--bad">Corr: No</button>
+            <button type="button" class="rd-btn rd-btn--xs">Currency: Any ▾</button>
+            <button type="button" class="rd-btn rd-btn--xs">Q20%</button>
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--accent">+ Add Slots</button>
           </div>
         </header>
 
@@ -1081,25 +1092,6 @@
             </div>
           </div>
 
-          <div class="rd-meta-grid" data-el="Price Check › Item Constraints">
-            <div class="rd-meta-cell">
-              <span class="rd-meta-cell__k">Min item level</span>
-              <span class="rd-meta-cell__v">iLvl 78+</span>
-            </div>
-            <div class="rd-meta-cell">
-              <span class="rd-meta-cell__k">Corrupted</span>
-              <span class="rd-meta-cell__v rd-txt-bad">No</span>
-            </div>
-            <div class="rd-meta-cell">
-              <span class="rd-meta-cell__k">Currency</span>
-              <span class="rd-meta-cell__v">Any</span>
-            </div>
-            <div class="rd-meta-cell">
-              <span class="rd-meta-cell__k">Simulator</span>
-              <span class="rd-meta-cell__v">Q20% + Slots</span>
-            </div>
-          </div>
-
           <div class="rd-stat-list" data-el="Price Check › Stat Filter Rows">
             ${proto.stats.map((st) => `
               <div class="rd-stat-row${st.on ? ' is-on' : ''}">
@@ -1109,7 +1101,7 @@
                 </button>
                 <span class="rd-stepper">
                   <button type="button" class="rd-stepper__btn" data-rd-stat-step="${st.id}:-1" aria-label="Decrease minimum for ${escapeAttr(st.label)}">${svg('minus', 'rd-svg rd-svg--xs')}</button>
-                  <span class="rd-stepper__val">≥${st.min}</span>
+                  <input type="text" inputmode="numeric" class="rd-stepper__input" data-rd-stat-input="${st.id}" value="${st.min}" aria-label="Minimum value for ${escapeAttr(st.label)}" />
                   <button type="button" class="rd-stepper__btn" data-rd-stat-step="${st.id}:1" aria-label="Increase minimum for ${escapeAttr(st.label)}">${svg('plus', 'rd-svg rd-svg--xs')}</button>
                 </span>
               </div>
@@ -1847,7 +1839,7 @@ Trade Notes:
         <div class="rd-setting-list">
           <div class="rd-setting-row">
             <div class="rd-row rd-row--start rd-row--nowrap">
-              <span class="rd-setting-label rd-kpi-inline">Exalted-UI v0.0.16</span>
+              <span class="rd-setting-label rd-kpi-inline">Exalted-UI v0.0.17</span>
               <span class="rd-chip rd-chip--good">Auto-update on</span>
             </div>
             <div class="rd-row rd-row--tight">
@@ -2112,7 +2104,7 @@ Trade Notes:
               <span class="rd-foot__item"><span class="rd-foot__key">Ctrl+W</span><span>Database</span></span>
               <span class="rd-foot__item"><span class="rd-foot__key">F7/F8</span><span>Dungeons</span></span>
             </div>
-            <span class="rd-foot__ver">v0.0.16</span>
+            <span class="rd-foot__ver">v0.0.17</span>
           </footer>
         </section>
       </div>
@@ -2284,6 +2276,15 @@ Trade Notes:
         if (dbOpenBtn) {
           onAction({ type: 'dbEntry', value: dbOpenBtn.dataset.rdDbOpen, openSearch: true });
         }
+      });
+
+      win.querySelectorAll('[data-rd-stat-input]').forEach((inp) => {
+        inp.addEventListener('change', () => {
+          const parsed = Number(inp.value.trim());
+          if (!Number.isNaN(parsed)) {
+            onAction({ type: 'statSet', id: inp.dataset.rdStatInput, value: parsed });
+          }
+        });
       });
 
       const dbInput = win.querySelector('.rd-db-search-input');

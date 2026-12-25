@@ -236,8 +236,53 @@ fn verify_raw_cookie_live(
         .timeout(Duration::from_secs(10))
         .user_agent(user_agent)
         .build();
+    let (status, location, body) = fetch_poe_verify_url(&agent, ACCOUNT_VERIFY_URL, cookie_header)?;
+    let parsed = parse_my_account_response(status, location.as_deref(), &body);
+    match parsed {
+        Ok(AccountVerifyResult::SignedIn { account_name }) => {
+            // If /my-account redirected straight to /account/view-profile/<slug>, try 1 strictly
+            // same-origin GET to read the canonical display name (e.g. `Exile#1234`), falling back
+            // gracefully to the slug-derived name if that optional follow-up fails.
+            if (300..=399).contains(&status) {
+                if let Some(next_url) = location.as_deref().and_then(resolve_same_origin_poe_url) {
+                    if let Ok((200, _, next_body)) =
+                        fetch_poe_verify_url(&agent, &next_url, cookie_header)
+                    {
+                        if let Some(exact) = extract_poe_account_name(&next_body) {
+                            return Ok(AccountVerifyResult::SignedIn {
+                                account_name: Some(exact),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(AccountVerifyResult::SignedIn { account_name })
+        }
+        Err(_) if (300..=399).contains(&status) => {
+            // Follow at most 1 strictly same-origin redirect on www.pathofexile.com (never sending
+            // session cookies to any external host) in case GGG routes /my-account through another
+            // authenticated account endpoint.
+            if let Some(next_url) = location.as_deref().and_then(resolve_same_origin_poe_url) {
+                let low = next_url.to_ascii_lowercase();
+                if !is_signed_out_redirect_location(&low) {
+                    let (st2, loc2, body2) =
+                        fetch_poe_verify_url(&agent, &next_url, cookie_header)?;
+                    return parse_my_account_response(st2, loc2.as_deref(), &body2);
+                }
+            }
+            parsed
+        }
+        other => other,
+    }
+}
+
+fn fetch_poe_verify_url(
+    agent: &ureq::Agent,
+    url: &str,
+    cookie_header: &str,
+) -> std::result::Result<(u16, Option<String>, String), String> {
     match agent
-        .get(ACCOUNT_VERIFY_URL)
+        .get(url)
         .set("Cookie", cookie_header)
         .set("Accept", "text/html,application/xhtml+xml")
         .call()
@@ -250,17 +295,48 @@ fn verify_raw_cookie_live(
             } else {
                 String::new()
             };
-            parse_my_account_response(status, location.as_deref(), &body)
+            Ok((status, location, body))
         }
         Err(ureq::Error::Status(code, resp)) => {
             let location = resp.header("location").map(|s| s.to_string());
             let body = resp.into_string().unwrap_or_default();
-            parse_my_account_response(code, location.as_deref(), &body)
+            Ok((code, location, body))
         }
         Err(ureq::Error::Transport(t)) => Err(format!(
             "Could not reach pathofexile.com to verify sign-in ({t})"
         )),
     }
+}
+
+fn resolve_same_origin_poe_url(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://www.pathofexile.com/") {
+        if rest.contains('@') || rest.contains('\\') || rest.contains("..") {
+            return None;
+        }
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        if trimmed.contains('@') || trimmed.contains('\\') || trimmed.contains("..") {
+            return None;
+        }
+        return Some(format!("https://www.pathofexile.com{trimmed}"));
+    }
+    None
+}
+
+fn is_signed_out_redirect_location(lower_loc: &str) -> bool {
+    lower_loc.contains("/login")
+        || lower_loc.contains("/oauth")
+        || lower_loc.contains("/openid")
+        || lower_loc.contains("/two-factor")
+        || lower_loc.contains("steamcommunity.com")
+        || lower_loc.contains("epicgames.com")
+        || lower_loc.contains("login.live.com")
+        || lower_loc.contains("sony.com")
 }
 
 /// Verify a freshly captured `(poesessid, cf_clearance, user_agent)` tuple directly from Rust.
@@ -331,16 +407,23 @@ fn parse_my_account_response(
         }
         401 => Ok(AccountVerifyResult::SignedOut),
         300..=399 => {
-            if location.is_some_and(|loc| {
+            if let Some(loc) = location {
                 let l = loc.to_ascii_lowercase();
-                l.contains("/login") || l.contains("/oauth")
-            }) {
-                Ok(AccountVerifyResult::SignedOut)
-            } else {
-                Err(format!(
-                    "Unexpected redirect while verifying Path of Exile account (HTTP {status})."
-                ))
+                if is_signed_out_redirect_location(&l) {
+                    return Ok(AccountVerifyResult::SignedOut);
+                }
+                // On pathofexile.com, GET /my-account commonly returns HTTP 302 straight to
+                // `/account/view-profile/<AccountSlug>` for authenticated players (including Steam,
+                // Epic, PlayStation, Xbox, and GGG email accounts).
+                if let Some(name) = extract_poe_account_name_from_profile_url(loc) {
+                    return Ok(AccountVerifyResult::SignedIn {
+                        account_name: Some(name),
+                    });
+                }
             }
+            Err(format!(
+                "Unexpected redirect while verifying Path of Exile account (HTTP {status})."
+            ))
         }
         403 => Err(
             "Cloudflare temporarily challenged account verification (HTTP 403) — wait a moment and try again."
@@ -352,6 +435,27 @@ fn parse_my_account_response(
     }
 }
 
+fn extract_poe_account_name_from_profile_url(url_or_path: &str) -> Option<String> {
+    const MARKER: &str = "/account/view-profile/";
+    let start = url_or_path.find(MARKER)? + MARKER.len();
+    let rest = &url_or_path[start..];
+    let path_end = rest
+        .find(['"', '\'', '/', '?', '#', '>', ' '])
+        .unwrap_or(rest.len());
+    let decoded = percent_decode_simple(&rest[..path_end]);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 {
+        return None;
+    }
+    // PoE2 profile URLs encode `AccountName#1234` as `AccountName-1234`.
+    if let Some((base, disc)) = trimmed.rsplit_once('-') {
+        if !base.is_empty() && disc.len() == 4 && disc.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(format!("{base}#{disc}"));
+        }
+    }
+    Some(trimmed.to_string())
+}
+
 fn extract_poe_account_name(html: &str) -> Option<String> {
     const MARKER: &str = "/account/view-profile/";
     let start = html.find(MARKER)? + MARKER.len();
@@ -359,7 +463,7 @@ fn extract_poe_account_name(html: &str) -> Option<String> {
     let path_end = rest
         .find(['"', '\'', '/', '?', '#', '>', ' '])
         .unwrap_or(rest.len());
-    let from_path = percent_decode_simple(&rest[..path_end]);
+    let from_path = extract_poe_account_name_from_profile_url(&format!("{MARKER}{}", &rest[..path_end]));
     let from_text = rest
         .find('>')
         .map(|open| &rest[open + 1..])
@@ -373,7 +477,7 @@ fn extract_poe_account_name(html: &str) -> Option<String> {
         })
         .filter(|text| !text.is_empty() && !text.contains('<'));
     from_text
-        .or((!from_path.is_empty()).then_some(from_path))
+        .or(from_path)
         .filter(|name| name.chars().count() <= 64)
 }
 
@@ -644,6 +748,10 @@ struct StreamedCookieCandidate {
     #[serde(default)]
     user_agent: Option<String>,
     #[serde(default)]
+    browser_verified: bool,
+    #[serde(default)]
+    account_name: Option<String>,
+    #[serde(default)]
     force: bool,
 }
 
@@ -712,14 +820,19 @@ win.set_position(Gtk.WindowPosition.CENTER)
 wv = WebKit2.WebView.new_with_context(ctx)
 win.add(wv)
 
-state = {'last_key': None, 'ua': None, 'closing': False, 'polling': False}
+state = {'last_key': None, 'ua': None, 'closing': False, 'polling': False, 'verified': False, 'account_name': None}
 
 def emit_cookies(cookies, force=False):
     cf = None
     sess_vals = []
     for c in cookies:
         dom = (c.get_domain() or '').lower().lstrip('.')
-        if dom and not (dom == 'pathofexile.com' or dom.endswith('.pathofexile.com')):
+        if dom and not (
+            dom == 'pathofexile.com'
+            or dom.endswith('.pathofexile.com')
+            or dom == 'pathofexile2.com'
+            or dom.endswith('.pathofexile2.com')
+        ):
             continue
         name = c.get_name()
         val = c.get_value()
@@ -729,7 +842,7 @@ def emit_cookies(cookies, force=False):
             if val not in sess_vals:
                 sess_vals.append(val)
     for sv in sess_vals:
-        key = (sv, cf)
+        key = (sv, cf, state['verified'], state['account_name'])
         changed = key != state['last_key']
         if changed:
             state['last_key'] = key
@@ -739,9 +852,43 @@ def emit_cookies(cookies, force=False):
             'poesessid': sv,
             'cf_clearance': cf,
             'user_agent': state['ua'],
+            'browser_verified': bool(state['verified']),
+            'account_name': state['account_name'],
             'force': bool(force or changed),
         }) + '\n')
         sys.stdout.flush()
+
+def probe_logged_in_dom():
+    uri = (wv.get_uri() or '').lower()
+    if 'pathofexile.com' not in uri and 'pathofexile2.com' not in uri:
+        return
+    if any(p in uri for p in ('/login', '/oauth', '/openid', '/two-factor')):
+        return
+    if hasattr(wv, 'evaluate_javascript'):
+        js = r"""(function(){
+          var a = document.querySelector('a[href*="/account/view-profile/"]');
+          var out = document.querySelector('a[href*="/logout"]');
+          var logged = !!(a || out || document.querySelector('.loggedInStatus'));
+          var name = a ? (a.textContent || '').trim() : null;
+          if (!name && a && a.getAttribute('href')) name = a.getAttribute('href');
+          return JSON.stringify({ok: logged, name: name});
+        })()"""
+        def on_eval(view, res):
+            try:
+                val = view.evaluate_javascript_finish(res)
+                raw = val.to_string()
+                if raw and raw.startswith('{'):
+                    obj = json.loads(raw)
+                    if obj.get('ok'):
+                        state['verified'] = True
+                        if obj.get('name'):
+                            state['account_name'] = obj.get('name')
+            except Exception:
+                pass
+        try:
+            wv.evaluate_javascript(js, -1, None, None, None, on_eval)
+        except Exception:
+            pass
 
 def poll_cookies(quit_after=False, force=False):
     if state['polling'] and not quit_after:
@@ -790,6 +937,7 @@ def on_load(_v, ev):
         pass
     if ev in (WebKit2.LoadEvent.COMMITTED, WebKit2.LoadEvent.FINISHED):
         capture_ua()
+        probe_logged_in_dom()
         poll_cookies(False, force=True)
 
 def on_policy(view, decision, d_type):
@@ -893,16 +1041,36 @@ sys.exit(2)
                 cand.cf_clearance.as_deref(),
                 cand.user_agent.as_deref(),
             );
-            zeroize_string(&mut cand.poesessid);
             match res {
                 Ok(Some(sess)) => {
+                    zeroize_string(&mut cand.poesessid);
                     kill_child(&mut child);
                     return Ok(sess);
                 }
                 Ok(None) => {
+                    zeroize_string(&mut cand.poesessid);
                     // Guest (not yet signed in) POESESSID — will re-check on navigation or next tick.
                 }
                 Err(e) => {
+                    // If Cloudflare challenged Rust's HTTP client (HTTP 403) while the WebView
+                    // itself proved the user is signed in on pathofexile.com, accept the session
+                    // paired with cf_clearance + User-Agent!
+                    if cand.browser_verified {
+                        let acct = cand
+                            .account_name
+                            .as_deref()
+                            .and_then(|s| extract_poe_account_name_from_profile_url(s).or_else(|| Some(s.to_string())));
+                        if let Ok(sess) = PoeSession::new(
+                            cand.poesessid.clone(),
+                            cand.cf_clearance.clone(),
+                            cand.user_agent.clone(),
+                        ) {
+                            zeroize_string(&mut cand.poesessid);
+                            kill_child(&mut child);
+                            return Ok(sess.with_account_name(acct));
+                        }
+                    }
+                    zeroize_string(&mut cand.poesessid);
                     last_verify_err = Some(e);
                 }
             }
@@ -969,14 +1137,27 @@ sys.exit(2)
 struct EphemeralBrowserGuard {
     child: std::process::Child,
     profile_dir: PathBuf,
+    cdp_port: u16,
 }
 
 impl Drop for EphemeralBrowserGuard {
     fn drop(&mut self) {
+        // 1) Ask the temporary browser to exit cleanly over loopback CDP (`Browser.close`).
+        // This closes every window and child process even on Windows when msedge.exe/chrome.exe
+        // hands off from a launcher stub to a child browser process!
+        cdp_close_browser(self.cdp_port);
+        let wait_until = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < wait_until {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // 2) Force-kill fallback if the spawned process is still alive.
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // Best-effort cleanup of the isolated temporary profile directory.
-        for _ in 0..5 {
+        // 3) Best-effort cleanup of the isolated temporary profile directory.
+        for _ in 0..8 {
             if !self.profile_dir.exists() || fs::remove_dir_all(&self.profile_dir).is_ok() {
                 break;
             }
@@ -1051,15 +1232,22 @@ fn try_ephemeral_browser_cdp_login(
     let _ = fs::create_dir_all(&profile_dir);
 
     let mut cmd = Command::new(&browser);
+    // Use `--new-window` (NOT `--app=`) + `--disable-popup-blocking` so external OAuth providers
+    // (Steam, Epic Games, PlayStation, Xbox, and GGG email/2FA) stay cleanly inside this isolated
+    // temporary browser profile instead of being hijacked into the user's regular browser profile.
     cmd.args([
-        "--app=https://www.pathofexile.com/login",
+        "--new-window",
+        "https://www.pathofexile.com/login",
         "--no-first-run",
         "--no-default-browser-check",
         "--no-service-autorun",
         "--disable-background-mode",
         "--disable-extensions",
-        "--remote-allow-origins=http://127.0.0.1",
-        "--window-size=900,720",
+        "--disable-sync",
+        "--disable-popup-blocking",
+        "--disable-features=msEdgeSidebarV2,EdgeWorkspaces",
+        "--remote-allow-origins=*",
+        "--window-size=960,760",
     ])
     .arg(format!("--user-data-dir={}", profile_dir.display()))
     .arg(format!("--remote-debugging-port={port}"))
@@ -1077,41 +1265,65 @@ fn try_ephemeral_browser_cdp_login(
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed opening temporary sign-in window: {e}"))?;
-    let mut guard = EphemeralBrowserGuard { child, profile_dir };
+    let mut guard = EphemeralBrowserGuard {
+        child,
+        profile_dir,
+        cdp_port: port,
+    };
 
     let started_at = Instant::now();
-    let deadline = started_at + Duration::from_secs(240);
-    let startup_grace = Duration::from_secs(12);
+    let deadline = started_at + Duration::from_secs(300);
+    let startup_grace = Duration::from_secs(15);
+    let mut saw_cdp = false;
     let mut saw_page_target = false;
+    let mut cdp_lost_since: Option<Instant> = None;
+    let mut empty_targets_since: Option<Instant> = None;
+    let mut child_exited = false;
     let mut last_checked: HashMap<String, Instant> = HashMap::new();
-    let mut last_seen_url = String::new();
+    let mut last_seen_urls = String::new();
     let mut last_verify_err: Option<String> = None;
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(2))
-        .build();
-    let list_url = format!("http://127.0.0.1:{port}/json/list");
+    let mut last_snapshot: Option<CdpCookieSnapshot> = None;
 
     while Instant::now() < deadline {
         if cancel_flag.load(Ordering::Relaxed) {
             return Err("Sign-in cancelled".to_string());
         }
-        if let Ok(Some(_)) = guard.child.try_wait() {
-            if let Some(err) = last_verify_err {
-                return Err(err);
-            }
-            return Err("Sign-in window closed before Path of Exile login completed.".to_string());
+        if !child_exited && matches!(guard.child.try_wait(), Ok(Some(_))) {
+            child_exited = true;
         }
-        std::thread::sleep(Duration::from_millis(550));
+
+        std::thread::sleep(Duration::from_millis(500));
         if cancel_flag.load(Ordering::Relaxed) {
             return Err("Sign-in cancelled".to_string());
         }
-        let Ok(resp) = agent.get(&list_url).call() else {
+
+        let Ok(targets_val) = cdp_http_get_json(port, "/json/list") else {
+            // Do NOT abort immediately on Windows if the initial launcher stub exited while the
+            // browser is still starting up or handing off — wait for CDP loss after `saw_cdp` or
+            // after `startup_grace`.
+            if saw_cdp {
+                let lost_at = *cdp_lost_since.get_or_insert_with(Instant::now);
+                if child_exited || lost_at.elapsed() >= Duration::from_secs(2) {
+                    if let Some(sess) = final_verify_last_snapshot(&mut last_snapshot, &mut last_verify_err) {
+                        return Ok(sess);
+                    }
+                    if let Some(err) = last_verify_err {
+                        return Err(err);
+                    }
+                    return Err("Sign-in window closed before Path of Exile login completed.".to_string());
+                }
+            } else if started_at.elapsed() > startup_grace {
+                return Err(
+                    "Temporary sign-in browser did not expose a local login session — please close any hung browser popup and try again."
+                        .to_string(),
+                );
+            }
             continue;
         };
-        let Ok(targets) = resp.into_json::<serde_json::Value>() else {
-            continue;
-        };
-        let Some(arr) = targets.as_array() else {
+        saw_cdp = true;
+        cdp_lost_since = None;
+
+        let Some(arr) = targets_val.as_array() else {
             continue;
         };
         let page_targets: Vec<&serde_json::Value> = arr
@@ -1125,19 +1337,385 @@ fn try_ephemeral_browser_cdp_login(
             .collect();
         if !page_targets.is_empty() {
             saw_page_target = true;
-        } else if saw_page_target || started_at.elapsed() > startup_grace {
-            if let Some(err) = last_verify_err {
-                return Err(err);
+            empty_targets_since = None;
+        } else if saw_page_target {
+            // Give OAuth popup/tab replacements (Steam, Epic, Sony, Xbox) a clean 2s grace window
+            // before treating zero tabs as user-closed!
+            let empty_at = *empty_targets_since.get_or_insert_with(Instant::now);
+            if empty_at.elapsed() >= Duration::from_secs(2) {
+                if let Some(sess) = final_verify_last_snapshot(&mut last_snapshot, &mut last_verify_err) {
+                    return Ok(sess);
+                }
+                if let Some(err) = last_verify_err {
+                    return Err(err);
+                }
+                return Err("Sign-in window closed before Path of Exile login completed.".to_string());
             }
+            continue;
+        } else if started_at.elapsed() > startup_grace {
             return Err("Sign-in window closed before Path of Exile login completed.".to_string());
         } else {
             continue;
         }
 
-        // Read POESESSID cookies from any active page target (regardless of whether PoE redirected
-        // to pathofexile2.com, /, /my-account, or /trade2) and verify live via /my-account.
-        // Re-checks whenever cookies change, URL changes, or every ~2.2s so both rotated and
-        // in-place promoted guest->authenticated POESESSIDs are caught immediately.
+        // Track combined active page URLs so any OAuth redirect back onto pathofexile.com or
+        // pathofexile2.com immediately triggers an accelerated verification pass.
+        let mut cur_urls = String::new();
+        for t in &page_targets {
+            if let Some(u) = t.get("url").and_then(|v| v.as_str()) {
+                cur_urls.push_str(u);
+                cur_urls.push('|');
+            }
+        }
+        let url_changed = !cur_urls.is_empty() && cur_urls != last_seen_urls;
+        if url_changed {
+            last_seen_urls = cur_urls;
+        }
+
+        // Query the entire temporary browser cookie jar (browser-level Storage.getCookies first,
+        // with page-target Storage/Network fallbacks) so cookies set across Steam, Epic, Sony,
+        // Xbox, or GGG email redirects are ALWAYS visible regardless of which tab is focused.
+        let snap = query_cdp_browser_snapshot(port, &page_targets);
+        if snap.poesessids.is_empty() {
+            continue;
+        }
+        let (candidates, cf, ua) = (
+            snap.poesessids.clone(),
+            snap.cf_clearance.clone(),
+            snap.user_agent.clone(),
+        );
+        last_snapshot = Some(snap);
+
+        let now = Instant::now();
+        let min_gap = if url_changed {
+            Duration::from_millis(550)
+        } else {
+            Duration::from_millis(1600)
+        };
+        for mut sess_id in candidates {
+            let key = format!("{}::{}", sess_id, cf.as_deref().unwrap_or(""));
+            if last_checked
+                .get(&key)
+                .is_some_and(|prev| now.duration_since(*prev) < min_gap)
+            {
+                zeroize_string(&mut sess_id);
+                continue;
+            }
+            last_checked.insert(key, now);
+            let res = verify_and_build_session(&sess_id, cf.as_deref(), ua.as_deref());
+            match res {
+                Ok(Some(sess)) => {
+                    zeroize_string(&mut sess_id);
+                    return Ok(sess);
+                }
+                Ok(None) => {
+                    // Guest POESESSID — wait for user to finish OAuth / Steam / email sign-in.
+                    zeroize_string(&mut sess_id);
+                }
+                Err(e) => {
+                    last_verify_err = Some(e);
+                    // Fallback: if Cloudflare challenged Rust's TLS client (HTTP 403) while the
+                    // temporary browser itself has already signed into pathofexile.com, verify
+                    // directly inside the browser via same-origin `/my-account` fetch over CDP!
+                    if let Some(acct_opt) = verify_poe_login_in_browser_cdp(&page_targets) {
+                        if let Ok(sess) = PoeSession::new(
+                            sess_id.clone(),
+                            cf.clone(),
+                            ua.clone(),
+                        ) {
+                            zeroize_string(&mut sess_id);
+                            return Ok(sess.with_account_name(acct_opt));
+                        }
+                    }
+                    zeroize_string(&mut sess_id);
+                }
+            }
+        }
+    }
+    Err("Sign-in timed out — please try again.".to_string())
+}
+
+fn final_verify_last_snapshot(
+    last_snapshot: &mut Option<CdpCookieSnapshot>,
+    last_verify_err: &mut Option<String>,
+) -> Option<PoeSession> {
+    let mut snap = last_snapshot.take()?;
+    let cf = snap.cf_clearance.as_deref();
+    let ua = snap.user_agent.as_deref();
+    for sess_id in &mut snap.poesessids {
+        let res = verify_and_build_session(sess_id, cf, ua);
+        zeroize_string(sess_id);
+        match res {
+            Ok(Some(sess)) => return Some(sess),
+            Ok(None) => {}
+            Err(e) => *last_verify_err = Some(e),
+        }
+    }
+    None
+}
+
+#[derive(Clone)]
+struct CdpCookieSnapshot {
+    poesessids: Vec<String>,
+    cf_clearance: Option<String>,
+    user_agent: Option<String>,
+}
+
+/// Direct loopback HTTP/1.1 GET returning JSON from `127.0.0.1:{port}{path}` with zero proxy
+/// interference (critical on Windows systems with VPN/proxy settings) and exact `Content-Length`
+/// framing so Chrome/Edge's HTTP/1.1 keep-alive debug server returns in <1ms without waiting for EOF.
+fn cdp_http_get_json(port: u16, path: &str) -> std::result::Result<serde_json::Value, String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("Loopback HTTP connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("Loopback HTTP write failed: {e}"))?;
+
+    // Read headers strictly up to `\r\n\r\n`.
+    let mut hdr = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while hdr.len() < 8192 {
+        stream
+            .read_exact(&mut byte)
+            .map_err(|e| format!("Loopback HTTP header read failed: {e}"))?;
+        hdr.push(byte[0]);
+        if hdr.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let hdr_text = String::from_utf8_lossy(&hdr);
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in hdr_text.split("\r\n") {
+        let lower = line.to_ascii_lowercase();
+        if let Some(val) = lower.strip_prefix("content-length:") {
+            if let Ok(n) = val.trim().parse::<usize>() {
+                content_len = Some(n);
+            }
+        } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            is_chunked = true;
+        }
+    }
+
+    let body_bytes = if let Some(len) = content_len {
+        if len > 4 * 1024 * 1024 {
+            return Err("Loopback HTTP response too large".to_string());
+        }
+        let mut buf = vec![0u8; len];
+        stream
+            .read_exact(&mut buf)
+            .map_err(|e| format!("Loopback HTTP body read failed: {e}"))?;
+        buf
+    } else if is_chunked {
+        let mut raw = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 1024];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&tmp[..n]);
+                    if raw.ends_with(b"0\r\n\r\n") || raw.len() > 4 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        decode_http_chunked(&raw)
+    } else {
+        let mut raw = Vec::with_capacity(4096);
+        let _ = stream.read_to_end(&mut raw);
+        raw
+    };
+    serde_json::from_slice(&body_bytes)
+        .map_err(|e| format!("Malformed loopback JSON response: {e}"))
+}
+
+fn decode_http_chunked(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    loop {
+        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = String::from_utf8_lossy(&data[..pos]);
+        let hex = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
+            break;
+        };
+        data = &data[pos + 2..];
+        if chunk_len == 0 || data.len() < chunk_len {
+            break;
+        }
+        out.extend_from_slice(&data[..chunk_len]);
+        data = &data[chunk_len..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        }
+    }
+    out
+}
+
+struct CdpConn {
+    stream: TcpStream,
+    next_id: u64,
+}
+
+impl CdpConn {
+    fn connect(ws_url: &str) -> std::result::Result<Self, String> {
+        let rest = ws_url
+            .strip_prefix("ws://127.0.0.1:")
+            .or_else(|| ws_url.strip_prefix("ws://localhost:"))
+            .ok_or_else(|| "Refused non-loopback debug socket".to_string())?;
+        let (port_str, path) = rest
+            .split_once('/')
+            .ok_or_else(|| "Malformed debug socket URL".to_string())?;
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| "Invalid debug socket port".to_string())?;
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .map_err(|e| format!("Loopback connect failed: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+        let handshake = format!(
+            "GET /{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream
+            .write_all(handshake.as_bytes())
+            .map_err(|e| format!("Handshake write failed: {e}"))?;
+
+        let mut hdr = Vec::with_capacity(512);
+        let mut byte = [0u8; 1];
+        while hdr.len() < 4096 {
+            stream
+                .read_exact(&mut byte)
+                .map_err(|e| format!("Handshake read failed: {e}"))?;
+            hdr.push(byte[0]);
+            if hdr.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        if !String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101") {
+            return Err("WebSocket upgrade rejected".to_string());
+        }
+        Ok(Self { stream, next_id: 1 })
+    }
+
+    fn call(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = serde_json::json!({
+            "id": id,
+            "method": method,
+            "params": params
+        })
+        .to_string();
+        ws_send_masked_frame(&mut self.stream, 0x1, req.as_bytes())?;
+        ws_read_cdp_response(&mut self.stream, id)
+    }
+}
+
+/// Gracefully shut down every window and subprocess of the temporary sign-in browser over CDP.
+fn cdp_close_browser(port: u16) {
+    if let Ok(ver) = cdp_http_get_json(port, "/json/version") {
+        if let Some(ws) = ver.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+            if let Ok(mut conn) = CdpConn::connect(ws) {
+                let _ = conn.call("Browser.close", serde_json::json!({}));
+                return;
+            }
+        }
+    }
+    // Fallback: close all open page targets if browser-level endpoint was unavailable.
+    if let Ok(list) = cdp_http_get_json(port, "/json/list") {
+        if let Some(arr) = list.as_array() {
+            for t in arr {
+                if let Some(id) = t.get("id").and_then(|v| v.as_str()) {
+                    let _ = cdp_http_get_json(port, &format!("/json/close/{id}"));
+                }
+            }
+        }
+    }
+}
+
+fn collect_poe_cookies_from_cdp_value(
+    resp: &serde_json::Value,
+    poesessids: &mut Vec<String>,
+    cf_clearance: &mut Option<String>,
+) {
+    let Some(cookies) = resp.pointer("/result/cookies").and_then(|c| c.as_array()) else {
+        return;
+    };
+    for c in cookies {
+        let domain = c
+            .get("domain")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if !domain.is_empty()
+            && domain != "pathofexile.com"
+            && !domain.ends_with(".pathofexile.com")
+            && domain != "pathofexile2.com"
+            && !domain.ends_with(".pathofexile2.com")
+        {
+            continue;
+        }
+        let name = c.get("name").and_then(|s| s.as_str()).unwrap_or("");
+        let val = c.get("value").and_then(|s| s.as_str()).unwrap_or("");
+        if name == "POESESSID" && val.len() >= 16 && !poesessids.iter().any(|x| x == val) {
+            poesessids.push(val.to_string());
+        } else if name == "cf_clearance" && !val.is_empty() {
+            *cf_clearance = Some(val.to_string());
+        }
+    }
+}
+
+/// Read `POESESSID` (and optional `cf_clearance` + `User-Agent`) across the entire isolated
+/// browser profile using browser-level `Storage.getCookies` first, falling back to page-level
+/// `Storage.getCookies`, `Network.getCookies`, and `Network.getAllCookies`.
+fn query_cdp_browser_snapshot(
+    port: u16,
+    page_targets: &[&serde_json::Value],
+) -> CdpCookieSnapshot {
+    let mut poesessids: Vec<String> = Vec::new();
+    let mut cf_clearance: Option<String> = None;
+    let mut user_agent: Option<String> = None;
+
+    // 1) Browser-level WebSocket (`/json/version`) sees ALL cookies across ALL tabs & OAuth popups!
+    if let Ok(ver) = cdp_http_get_json(port, "/json/version") {
+        if let Some(ua) = ver.get("User-Agent").and_then(|v| v.as_str()) {
+            if !ua.trim().is_empty() {
+                user_agent = Some(ua.trim().to_string());
+            }
+        }
+        if let Some(ws) = ver.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+            if let Ok(mut conn) = CdpConn::connect(ws) {
+                if let Ok(resp) = conn.call("Storage.getCookies", serde_json::json!({})) {
+                    collect_poe_cookies_from_cdp_value(&resp, &mut poesessids, &mut cf_clearance);
+                }
+                if user_agent.is_none() {
+                    if let Ok(vresp) = conn.call("Browser.getVersion", serde_json::json!({})) {
+                        user_agent = vresp
+                            .pointer("/result/userAgent")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Page-target fallback (covers older Chromium/Edge builds or partitioned page contexts).
+    if poesessids.is_empty() || user_agent.is_none() {
         for t in page_targets {
             let ws_url = t
                 .get("webSocketDebuggerUrl")
@@ -1146,160 +1724,149 @@ fn try_ephemeral_browser_cdp_login(
             if ws_url.is_empty() {
                 continue;
             }
-            let cur_url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let url_changed = !cur_url.is_empty() && cur_url != last_seen_url;
-            if url_changed {
-                last_seen_url = cur_url.to_string();
-            }
-            let Ok(snap) = query_cdp_poe_cookies(ws_url) else {
+            let Ok(mut conn) = CdpConn::connect(ws_url) else {
                 continue;
             };
-            let (candidates, cf, ua) = (snap.poesessids, snap.cf_clearance, snap.user_agent);
-            let now = Instant::now();
-            let min_gap = if url_changed {
-                Duration::from_millis(650)
-            } else {
-                Duration::from_millis(2200)
-            };
-            for mut sess_id in candidates {
-                let key = format!("{}::{}", sess_id, cf.as_deref().unwrap_or(""));
-                if last_checked
-                    .get(&key)
-                    .is_some_and(|prev| now.duration_since(*prev) < min_gap)
-                {
-                    zeroize_string(&mut sess_id);
-                    continue;
-                }
-                last_checked.insert(key, now);
-                let res = verify_and_build_session(&sess_id, cf.as_deref(), ua.as_deref());
-                zeroize_string(&mut sess_id);
-                match res {
-                    Ok(Some(sess)) => return Ok(sess),
-                    Ok(None) => {}
-                    Err(e) => last_verify_err = Some(e),
+            if poesessids.is_empty() {
+                if let Ok(r) = conn.call("Storage.getCookies", serde_json::json!({})) {
+                    collect_poe_cookies_from_cdp_value(&r, &mut poesessids, &mut cf_clearance);
                 }
             }
-        }
-    }
-    Err("Sign-in timed out — please try again.".to_string())
-}
-
-struct CdpCookieSnapshot {
-    poesessids: Vec<String>,
-    cf_clearance: Option<String>,
-    user_agent: Option<String>,
-}
-
-/// Minimal loopback-only RFC 6455 client used strictly for `127.0.0.1` CDP calls during login.
-/// Reads `POESESSID` (and optional `cf_clearance` + `User-Agent`) strictly for `pathofexile.com`.
-fn query_cdp_poe_cookies(ws_url: &str) -> std::result::Result<CdpCookieSnapshot, String> {
-    let rest = ws_url
-        .strip_prefix("ws://127.0.0.1:")
-        .or_else(|| ws_url.strip_prefix("ws://localhost:"))
-        .ok_or_else(|| "Refused non-loopback debug socket".to_string())?;
-    let (port_str, path) = rest
-        .split_once('/')
-        .ok_or_else(|| "Malformed debug socket URL".to_string())?;
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| "Invalid debug socket port".to_string())?;
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
-        .map_err(|e| format!("Loopback connect failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-    let handshake = format!(
-        "GET /{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    );
-    stream
-        .write_all(handshake.as_bytes())
-        .map_err(|e| format!("Handshake write failed: {e}"))?;
-
-    // Read HTTP 101 response header up to `\r\n\r\n`.
-    let mut hdr = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
-    while hdr.len() < 4096 {
-        stream
-            .read_exact(&mut byte)
-            .map_err(|e| format!("Handshake read failed: {e}"))?;
-        hdr.push(byte[0]);
-        if hdr.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
-    if !String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101") {
-        return Err("WebSocket upgrade rejected".to_string());
-    }
-
-    // Read cookies strictly for `https://www.pathofexile.com` (works regardless of active page URL).
-    let cookie_req = serde_json::json!({
-        "id": 1,
-        "method": "Network.getCookies",
-        "params": { "urls": ["https://www.pathofexile.com"] }
-    })
-    .to_string();
-    ws_send_masked_text(&mut stream, &cookie_req)?;
-    let cookie_resp = ws_read_cdp_response(&mut stream, 1)?;
-    let mut poesessids: Vec<String> = Vec::new();
-    let mut cf_clearance: Option<String> = None;
-    if let Some(cookies) = cookie_resp
-        .pointer("/result/cookies")
-        .and_then(|c| c.as_array())
-    {
-        for c in cookies {
-            let domain = c
-                .get("domain")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .trim_start_matches('.')
-                .to_ascii_lowercase();
-            if !domain.is_empty()
-                && domain != "pathofexile.com"
-                && !domain.ends_with(".pathofexile.com")
-            {
-                continue;
+            if poesessids.is_empty() {
+                if let Ok(r) = conn.call(
+                    "Network.getCookies",
+                    serde_json::json!({
+                        "urls": [
+                            "https://www.pathofexile.com",
+                            "https://pathofexile.com",
+                            "https://www.pathofexile2.com",
+                            "https://pathofexile2.com"
+                        ]
+                    }),
+                ) {
+                    collect_poe_cookies_from_cdp_value(&r, &mut poesessids, &mut cf_clearance);
+                }
             }
-            let name = c.get("name").and_then(|s| s.as_str()).unwrap_or("");
-            let val = c.get("value").and_then(|s| s.as_str()).unwrap_or("");
-            if name == "POESESSID" && val.len() >= 16 && !poesessids.iter().any(|x| x == val) {
-                poesessids.push(val.to_string());
-            } else if name == "cf_clearance" && !val.is_empty() {
-                cf_clearance = Some(val.to_string());
+            if poesessids.is_empty() {
+                if let Ok(r) = conn.call("Network.getAllCookies", serde_json::json!({})) {
+                    collect_poe_cookies_from_cdp_value(&r, &mut poesessids, &mut cf_clearance);
+                }
+            }
+            if user_agent.is_none() {
+                if let Ok(r) = conn.call(
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": "navigator.userAgent",
+                        "returnByValue": true
+                    }),
+                ) {
+                    user_agent = r
+                        .pointer("/result/result/value")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                }
+            }
+            if !poesessids.is_empty() && user_agent.is_some() {
+                break;
             }
         }
     }
 
-    let mut ua: Option<String> = None;
-    if !poesessids.is_empty() {
-        let eval_req = serde_json::json!({
-            "id": 2,
-            "method": "Runtime.evaluate",
-            "params": {
-                "expression": "navigator.userAgent",
-                "returnByValue": true
-            }
-        })
-        .to_string();
-        if ws_send_masked_text(&mut stream, &eval_req).is_ok() {
-            if let Ok(eval_resp) = ws_read_cdp_response(&mut stream, 2) {
-                ua = eval_resp
-                    .pointer("/result/result/value")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-            }
-        }
-    }
-    Ok(CdpCookieSnapshot {
+    CdpCookieSnapshot {
         poesessids,
         cf_clearance,
-        user_agent: ua,
-    })
+        user_agent,
+    }
 }
 
-fn ws_send_masked_text(stream: &mut TcpStream, text: &str) -> std::result::Result<(), String> {
-    let payload = text.as_bytes();
+/// Fallback browser-side sign-in check used ONLY when Rust's HTTP stack receives a Cloudflare
+/// challenge (HTTP 403) during verification. Runs a same-origin `fetch('/my-account')` inside
+/// an authenticated `pathofexile.com` page target (which already holds real browser TLS clearance).
+fn verify_poe_login_in_browser_cdp(
+    page_targets: &[&serde_json::Value],
+) -> Option<Option<String>> {
+    const JS: &str = r#"(async () => {
+      try {
+        const cur = (window.location.href || '').toLowerCase();
+        if (!cur.includes('pathofexile.com')) return JSON.stringify({ok:false});
+        if (cur.includes('/login') || cur.includes('/oauth') || cur.includes('/openid') || cur.includes('/two-factor')) {
+          return JSON.stringify({ok:false});
+        }
+        const domLink = document.querySelector('a[href*="/account/view-profile/"]');
+        const domLogout = document.querySelector('a[href*="/logout"], .loggedInStatus');
+        if (domLink || domLogout) {
+          const name = domLink ? ((domLink.textContent || '').trim() || domLink.getAttribute('href')) : null;
+          return JSON.stringify({ok:true, name});
+        }
+        const resp = await fetch('/my-account', { credentials: 'include' });
+        const finalUrl = (resp.url || '').toLowerCase();
+        if (finalUrl.includes('/login') || finalUrl.includes('/oauth') || resp.status !== 200) {
+          return JSON.stringify({ok:false});
+        }
+        const html = await resp.text();
+        const m = html.match(/\/account\/view-profile\/([^"'\/?#>\s]+)/);
+        const low = html.toLowerCase();
+        const logged = Boolean(m) || low.includes('/logout') || low.includes('loggedinstatus');
+        return JSON.stringify({ok: logged, name: m ? ('/account/view-profile/' + m[1]) : null});
+      } catch (_e) {
+        return JSON.stringify({ok:false});
+      }
+    })()"#;
+
+    for t in page_targets {
+        let cur_url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let low = cur_url.to_ascii_lowercase();
+        if !low.contains("pathofexile.com") || is_signed_out_redirect_location(&low) {
+            continue;
+        }
+        // Fast path: if the browser itself already landed on `/account/view-profile/<Name>`,
+        // still confirm via DOM/fetch below so we never trust a guest profile page!
+        let ws_url = t
+            .get("webSocketDebuggerUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if ws_url.is_empty() {
+            continue;
+        }
+        let Ok(mut conn) = CdpConn::connect(ws_url) else {
+            continue;
+        };
+        let Ok(resp) = conn.call(
+            "Runtime.evaluate",
+            serde_json::json!({
+                "expression": JS,
+                "awaitPromise": true,
+                "returnByValue": true
+            }),
+        ) else {
+            continue;
+        };
+        let Some(raw) = resp.pointer("/result/result/value").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            let acct = val.get("name").and_then(|v| v.as_str()).and_then(|s| {
+                extract_poe_account_name_from_profile_url(s).or_else(|| {
+                    let t = s.trim();
+                    (!t.is_empty() && t.chars().count() <= 64).then(|| t.to_string())
+                })
+            });
+            return Some(acct);
+        }
+    }
+    None
+}
+
+fn ws_send_masked_frame(
+    stream: &mut TcpStream,
+    opcode: u8,
+    payload: &[u8],
+) -> std::result::Result<(), String> {
     let mut frame = Vec::with_capacity(payload.len() + 14);
-    frame.push(0x81); // FIN + text frame
+    frame.push(0x80 | (opcode & 0x0f)); // FIN + opcode
     let mask_bit = 0x80u8;
     if payload.len() < 126 {
         frame.push(mask_bit | payload.len() as u8);
@@ -1324,11 +1891,15 @@ fn ws_read_cdp_response(
     stream: &mut TcpStream,
     expected_id: u64,
 ) -> std::result::Result<serde_json::Value, String> {
-    for _ in 0..16 {
+    let mut frag_buf: Vec<u8> = Vec::new();
+    let mut in_frag = false;
+
+    for _ in 0..64 {
         let mut hdr = [0u8; 2];
         stream
             .read_exact(&mut hdr)
             .map_err(|e| format!("WebSocket header read failed: {e}"))?;
+        let fin = (hdr[0] & 0x80) != 0;
         let opcode = hdr[0] & 0x0f;
         let masked = (hdr[1] & 0x80) != 0;
         let len_code = hdr[1] & 0x7f;
@@ -1350,7 +1921,7 @@ fn ws_read_cdp_response(
             }
             _ => unreachable!(),
         };
-        if payload_len > 2 * 1024 * 1024 {
+        if payload_len > 4 * 1024 * 1024 {
             return Err("WebSocket frame too large".to_string());
         }
         let mut mask = [0u8; 4];
@@ -1368,16 +1939,45 @@ fn ws_read_cdp_response(
                 *b ^= mask[i & 3];
             }
         }
-        if opcode == 0x8 {
-            return Err("WebSocket closed".to_string());
-        }
-        if opcode != 0x1 {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&data) {
-            if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
-                return Ok(val);
+        match opcode {
+            0x8 => return Err("WebSocket closed".to_string()),
+            0x9 => {
+                // Reply to Ping with Pong per RFC 6455 so Chrome/Edge never drops the debug socket.
+                let _ = ws_send_masked_frame(stream, 0xA, &data);
+                continue;
             }
+            0xA => continue, // Pong
+            0x1 => {
+                if fin {
+                    in_frag = false;
+                    frag_buf.clear();
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&data) {
+                        if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+                            return Ok(val);
+                        }
+                    }
+                } else {
+                    frag_buf.clear();
+                    frag_buf.extend_from_slice(&data);
+                    in_frag = true;
+                }
+            }
+            0x0 if in_frag => {
+                if frag_buf.len() + data.len() > 4 * 1024 * 1024 {
+                    return Err("Fragmented WebSocket message too large".to_string());
+                }
+                frag_buf.extend_from_slice(&data);
+                if fin {
+                    in_frag = false;
+                    let completed = std::mem::take(&mut frag_buf);
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&completed) {
+                        if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+                            return Ok(val);
+                        }
+                    }
+                }
+            }
+            _ => continue,
         }
     }
     Err("Timed out waiting for browser login response".to_string())
@@ -1487,8 +2087,130 @@ mod tests {
             parse_my_account_response(302, Some("https://www.pathofexile.com/login"), ""),
             Ok(AccountVerifyResult::SignedOut)
         );
+        assert_eq!(
+            parse_my_account_response(302, Some("https://steamcommunity.com/openid/login?x=1"), ""),
+            Ok(AccountVerifyResult::SignedOut)
+        );
+        // Authenticated Steam/Epic/Sony/Xbox/Email sessions commonly 302 from /my-account straight
+        // to /account/view-profile/<Account-1234> — must be recognized immediately as SignedIn!
+        assert_eq!(
+            parse_my_account_response(302, Some("/account/view-profile/ForgeLord-4210"), ""),
+            Ok(AccountVerifyResult::SignedIn {
+                account_name: Some("ForgeLord#4210".to_string())
+            })
+        );
+        assert_eq!(
+            parse_my_account_response(
+                302,
+                Some("https://www.pathofexile.com/account/view-profile/SteamExile-7788"),
+                ""
+            ),
+            Ok(AccountVerifyResult::SignedIn {
+                account_name: Some("SteamExile#7788".to_string())
+            })
+        );
         assert!(parse_my_account_response(403, None, "<!DOCTYPE html><title>Just a moment...</title>").is_err());
         assert!(parse_my_account_response(200, None, "<title>Just a moment...</title>").is_err());
+    }
+
+    #[test]
+    fn cdp_websocket_reassembles_fragmented_frames_and_extracts_cookies() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            );
+            // Read client masked request
+            let mut hdr = [0u8; 2];
+            sock.read_exact(&mut hdr).unwrap();
+            let mut plen = (hdr[1] & 0x7f) as usize;
+            if plen == 126 {
+                let mut ext = [0u8; 2];
+                sock.read_exact(&mut ext).unwrap();
+                plen = u16::from_be_bytes(ext) as usize;
+            }
+            let mut m = [0u8; 4];
+            sock.read_exact(&mut m).unwrap();
+            let mut body = vec![0u8; plen];
+            sock.read_exact(&mut body).unwrap();
+
+            // Send unsolicited Ping frame first (0x89), then split response across 2 fragmented frames!
+            let _ = sock.write_all(&[0x89, 0x02, b'h', b'i']);
+            let full = serde_json::json!({
+                "id": 1,
+                "result": {
+                    "cookies": [
+                        {"domain": ".pathofexile.com", "name": "POESESSID", "value": "abcdef0123456789abcdef0123456789"},
+                        {"domain": ".pathofexile.com", "name": "cf_clearance", "value": "cf_tok_12345678"}
+                    ]
+                }
+            })
+            .to_string();
+            let bytes = full.as_bytes();
+            let mid = bytes.len() / 2;
+            let write_srv_frame = |s: &mut TcpStream, fin: bool, op: u8, data: &[u8]| {
+                let mut f = vec![(if fin { 0x80 } else { 0x00 }) | op];
+                if data.len() < 126 {
+                    f.push(data.len() as u8);
+                } else {
+                    f.push(126);
+                    f.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                }
+                f.extend_from_slice(data);
+                s.write_all(&f).unwrap();
+            };
+            write_srv_frame(&mut sock, false, 0x1, &bytes[..mid]);
+            write_srv_frame(&mut sock, true, 0x0, &bytes[mid..]);
+            // Read the client's Pong reply so the test server doesn't RST the socket prematurely!
+            let mut pong_hdr = [0u8; 8];
+            let _ = sock.read_exact(&mut pong_hdr);
+            assert_eq!(pong_hdr[0] & 0x0f, 0xA, "client must reply to Ping with Pong");
+        });
+
+        let ws = format!("ws://127.0.0.1:{port}/devtools/browser/test");
+        let mut conn = CdpConn::connect(&ws).expect("connect mock CDP");
+        let resp = conn
+            .call("Storage.getCookies", serde_json::json!({}))
+            .expect("reassemble fragmented CDP response");
+        let mut sess = Vec::new();
+        let mut cf = None;
+        collect_poe_cookies_from_cdp_value(&resp, &mut sess, &mut cf);
+        assert_eq!(sess, vec!["abcdef0123456789abcdef0123456789".to_string()]);
+        assert_eq!(cf.as_deref(), Some("cf_tok_12345678"));
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn cdp_http_get_json_handles_chrome_keepalive_content_length_without_blocking() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = sock.read(&mut req);
+            let body = r#"{"Browser":"Chrome/155.0","webSocketDebuggerUrl":"ws://127.0.0.1:1234/devtools/browser/abc"}"#;
+            // Exact Chrome DevTools format: no space after colon in Content-Length, socket kept open!
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length:{}\r\nContent-Type:application/json; charset=UTF-8\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            // Intentionally keep socket open to prove client does NOT block waiting for EOF!
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let t0 = Instant::now();
+        let val = cdp_http_get_json(port, "/json/version").expect("must parse Chrome keep-alive JSON");
+        assert!(t0.elapsed() < Duration::from_millis(300), "must not wait for keep-alive timeout");
+        assert_eq!(
+            val.get("Browser").and_then(|v| v.as_str()),
+            Some("Chrome/155.0")
+        );
+        let _ = srv.join();
     }
 
     #[test]

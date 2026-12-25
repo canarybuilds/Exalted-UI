@@ -1538,10 +1538,7 @@ fn cdp_http_get_json(port: u16, path: &str) -> std::result::Result<serde_json::V
 
 fn decode_http_chunked(mut data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let size_str = String::from_utf8_lossy(&data[..pos]);
         let hex = size_str.split(';').next().unwrap_or("").trim();
         let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {

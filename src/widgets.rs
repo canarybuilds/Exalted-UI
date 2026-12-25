@@ -284,9 +284,35 @@ pub struct SavedMarketSearch {
     pub min_ilvl: Option<u32>,
     pub min_sockets: Option<u32>,
     pub min_dps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pdps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_edps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_aps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_crit: Option<f64>,
     pub min_armour: Option<u32>,
     pub min_evasion: Option<u32>,
     pub min_es: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_block: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_spirit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_str: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_dex: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_int: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_open_prefixes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_open_suffixes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_age_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapse_by_account: Option<bool>,
     pub instant_buyout_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_id: Option<String>,
@@ -295,6 +321,8 @@ pub struct SavedMarketSearch {
     pub sort_spec: Option<crate::trade::MarketSort>,
     pub active_stats: Vec<(String, f64)>,
     pub custom_stats: Vec<SavedCustomStat>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_stats: Vec<SavedCustomStat>,
 }
 
 impl SavedMarketSearch {

@@ -469,6 +469,16 @@ impl ThemePalette {
         }
     }
 
+    /// Subtle muted-accent inline wiki hyperlink styling (`AS-C04` >= 4.5:1 contrast, `AS-V05` restraint).
+    /// Returns `(hovered_text_rgb, underline_rgb, resting_underline_alpha, hover_pill_bg)`.
+    pub fn wiki_link_style(&self) -> (Rgb, Rgb, f64, Rgb) {
+        if self.is_dark() {
+            (self.accent_strong, self.accent_strong, 0.45, self.accent_soft)
+        } else {
+            (self.accent_strong, self.accent, 0.45, self.accent_soft)
+        }
+    }
+
     /// Button `(fill, border, text_color)` matching PoE2 Trade's clean sharp controls.
     pub fn button_colors(&self, tone: ButtonTone, is_hover: bool) -> (Rgb, Rgb, Rgb) {
         match tone {

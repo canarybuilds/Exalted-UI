@@ -60,12 +60,15 @@ use crate::theme::{
     draw_status_dot, draw_window_frame, rounded_rect, ButtonTone, Rgb, ThemeAccent, ThemePalette,
 };
 use crate::trade::{
-    base_icon_cache_key, cache_item_icon_alias, fetch_and_cache_item_icon, icon_cache_key,
+    base_icon_cache_key, cache_item_icon_alias, collapse_listings_by_seller,
+    current_trade_rate_limit_status, fetch_and_cache_item_icon, icon_cache_key,
     listing_icon_cache_key, load_cached_item_icon, pick_best_icon_url, resolve_sort_preset,
-    search_stat_index, shorten_stat_label, sort_market_listings_locally, CorruptedFilter,
-    EconomyDatabase, FilterPreset, ListingSortBadge, MarketCategory, MarketRarityFilter,
-    MarketSearchQuery, MarketSort, MarketSortPreset, MarketStatEntry, MarketStatusFilter,
-    PriceCheckState, PriceEstimate, SortStatWeight, TradeClient, TradeListing, TradeSearchResult,
+    resort_listings_instant, resort_search_result_locally, search_stat_index, shorten_stat_label,
+    sort_market_listings_locally, CorruptedFilter, EconomyDatabase, FilterPreset, ListedAgeFilter,
+    ListingSortBadge, MarketCategory, MarketRarityFilter, MarketSearchQuery, MarketSort,
+    MarketSortPreset, MarketStatEntry, MarketStatusFilter, PriceCheckState, PriceEstimate,
+    SmartStatPreset, SortStatWeight, StatGroupMode, TradeClient, TradeListing, TradeSearchResult,
+    WeightedStatFilter,
 };
 use crate::widgets::{
     calc_xp_penalty, load_cheat_sheet_images, load_notes_from_drive, load_widgets_config,
@@ -75,7 +78,12 @@ use crate::widgets::{
     POE2_ACT_REWARDS,
 };
 use crate::wiki_db::{
-    DbEntryKind, InfoDbFilter, SourceCategory, WikiDbClient, WikiDbEntry, WikiDbSearchResult,
+    analyze_waystone_for_archetype, anoint_recipes, build_stash_regex_for_entry,
+    get_wiki_entry_by_id, link_wiki_text_cached, resolve_wiki_link, search_anoint_recipes,
+    search_wiki_instant, AnointRecipe, DbEntryKind, InfoDbFilter, MarketOriginMarker,
+    SourceCategory, StashRegexPreset, WaystoneBuildArchetype, WikiCategory, WikiDbClient,
+    WikiDbEntry, WikiDbSearchResult, WikiLinkSession, WikiNavHistory, WikiNavTarget,
+    WikiSearchOptions, WikiSortMode, WikiTextSegment, POE2_STASH_REGEX_MAX_CHARS,
 };
 
 thread_local! {
@@ -744,14 +752,158 @@ pub enum RunsSubTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WikiLinkOrigin {
+    Database,
+    Market,
+    PriceCheck,
+    Inspect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DbCategoryPill {
+    #[default]
+    All,
+    Uniques,
+    Gems,
+    Mechanics,
+    Socketables,
+    Crafting,
+    Passives,
+    Quests,
+    Rewards,
+    Bosses,
+    Bases,
+}
+
+impl DbCategoryPill {
+    pub const ALL: &'static [DbCategoryPill] = &[
+        DbCategoryPill::All,
+        DbCategoryPill::Uniques,
+        DbCategoryPill::Gems,
+        DbCategoryPill::Mechanics,
+        DbCategoryPill::Socketables,
+        DbCategoryPill::Crafting,
+        DbCategoryPill::Passives,
+        DbCategoryPill::Quests,
+        DbCategoryPill::Rewards,
+        DbCategoryPill::Bosses,
+        DbCategoryPill::Bases,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Uniques => "Uniques",
+            Self::Gems => "Gems",
+            Self::Mechanics => "Mechanics",
+            Self::Socketables => "Socketables",
+            Self::Crafting => "Crafting",
+            Self::Passives => "Passives",
+            Self::Quests => "Quests",
+            Self::Rewards => "Rewards",
+            Self::Bosses => "Bosses",
+            Self::Bases => "Bases",
+        }
+    }
+
+    pub const fn from_legacy(f: InfoDbFilter) -> Self {
+        match f {
+            InfoDbFilter::All => Self::All,
+            InfoDbFilter::Unique => Self::Uniques,
+            InfoDbFilter::Gems => Self::Gems,
+            InfoDbFilter::Quest => Self::Quests,
+            InfoDbFilter::BossOrMob => Self::Bosses,
+            InfoDbFilter::Reward => Self::Rewards,
+        }
+    }
+
+    pub const fn to_legacy(self) -> InfoDbFilter {
+        match self {
+            Self::Uniques => InfoDbFilter::Unique,
+            Self::Gems => InfoDbFilter::Gems,
+            Self::Quests => InfoDbFilter::Quest,
+            Self::Rewards => InfoDbFilter::Reward,
+            Self::Bosses => InfoDbFilter::BossOrMob,
+            _ => InfoDbFilter::All,
+        }
+    }
+
+    pub const fn single_wiki_category(self) -> Option<WikiCategory> {
+        match self {
+            Self::Uniques => Some(WikiCategory::Unique),
+            Self::Gems => Some(WikiCategory::Gem),
+            Self::Mechanics => Some(WikiCategory::Mechanic),
+            Self::Socketables => Some(WikiCategory::Socketable),
+            Self::Crafting => Some(WikiCategory::Crafting),
+            Self::Quests => Some(WikiCategory::Quest),
+            Self::Bosses => Some(WikiCategory::Boss),
+            Self::Bases => Some(WikiCategory::ItemBase),
+            Self::All | Self::Passives | Self::Rewards => None,
+        }
+    }
+
+    pub fn matches_entry(self, entry: &WikiDbEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Passives => matches!(
+                entry.wiki_category(),
+                WikiCategory::Keystone | WikiCategory::Ascendancy
+            ),
+            Self::Rewards => entry.entry_kind == DbEntryKind::Reward,
+            other => other
+                .single_wiki_category()
+                .is_none_or(|c| entry.wiki_category() == c),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MarketEquipDrawer {
+    #[default]
+    Core,
+    Offense,
+    Defense,
+    Equippable,
+}
+
+impl MarketEquipDrawer {
+    pub const ALL: &'static [MarketEquipDrawer] = &[
+        MarketEquipDrawer::Core,
+        MarketEquipDrawer::Offense,
+        MarketEquipDrawer::Defense,
+        MarketEquipDrawer::Equippable,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Core => "Core",
+            Self::Offense => "Offense",
+            Self::Defense => "Defense",
+            Self::Equippable => "Reqs",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarketNumericField {
     MaxPrice,
     MinDps,
+    MinPdps,
+    MinEdps,
+    MinAps,
+    MinCrit,
     MinArmour,
     MinEvasion,
     MinEs,
+    MinBlock,
+    MinSpirit,
     MinIlvl,
     MaxReqLevel,
+    MaxStr,
+    MaxDex,
+    MaxInt,
+    MinOpenPrefixes,
+    MinOpenSuffixes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -964,10 +1116,20 @@ enum UiAction {
     ClearPriceHistory,
     ClearActivePriceCheck,
     // Info & PoE2 Item Database actions
+    OpenWikiLink {
+        target_id: String,
+        origin: WikiLinkOrigin,
+    },
+    WikiNavBack,
+    WikiNavForward,
+    WikiReturnToOrigin,
     SetInfoSubTab(InfoSubTab),
     FocusInfoDbSearch,
     ClearInfoDbSearch,
     SetInfoDbFilter(InfoDbFilter),
+    SetDbCategoryPill(DbCategoryPill),
+    CycleWikiSortMode,
+    ToggleWikiTradeableOnly,
     ExecuteInfoDbSearch,
     QuickInfoDbSearch {
         query: String,
@@ -1009,6 +1171,7 @@ enum UiAction {
     ToggleFilterSockets,
     CycleCorruptedFilter,
     CyclePriceCurrency,
+    CyclePriceCheckSort,
     ToggleStatusPopover(StatusPopoverTarget),
     CloseStatusPopover,
     SetTradeStatus {
@@ -1054,6 +1217,15 @@ enum UiAction {
     CycleMarketSockets,
     ToggleMarketMyLevel,
     CycleMarketCorrupted,
+    CycleMarketListedAge,
+    ToggleMarketCollapseSellers,
+    SetMarketEquipDrawer(MarketEquipDrawer),
+    SetMarketStatMode(StatGroupMode),
+    ApplySmartStatPreset(SmartStatPreset),
+    RemoveExcludedMarketStat(usize),
+    RemoveMarketStatGroup(usize),
+    CycleStatGroupThreshold(usize),
+    CycleStatGroupWeight(usize, usize),
     ToggleMarketSortPopover,
     CloseMarketSortPopover,
     SetMarketSort(MarketSort),
@@ -1093,8 +1265,11 @@ enum UiAction {
     SwitchToPriceCheckFromItem,
     // Merged Campaign & Notes sub-tab switcher
     SetGuideSubTab(GuideSubTab),
-    // Waystone actions
+    // Waystone & Stash Regex actions
     CycleWaystoneMod(String),
+    SetWaystoneArchetype(WaystoneBuildArchetype),
+    SetStashRegexPreset(StashRegexPreset),
+    CopyStashRegexText(String),
     ApplySafeWaystoneRegexStash,
     CopySafeWaystoneRegex,
     // Item Search actions
@@ -2084,6 +2259,18 @@ pub struct DashboardState {
     pub poe_return_tab: Option<DashboardTab>,
     pub poe_in_demand_listing_id: Option<String>,
     pub window_maximized: bool,
+    pub wiki_nav: WikiNavHistory,
+    pub info_db_pill: DbCategoryPill,
+    pub info_db_sort: WikiSortMode,
+    pub info_db_tradeable_only: bool,
+    pub info_db_elapsed_us: u64,
+    pub info_db_anoints: Vec<&'static AnointRecipe>,
+    pub waystone_archetype: WaystoneBuildArchetype,
+    pub stash_regex_preset: StashRegexPreset,
+    pub market_equip_drawer: MarketEquipDrawer,
+    pub market_stat_mode: StatGroupMode,
+    pub market_active_smart_preset: Option<SmartStatPreset>,
+    pub price_local_sort: MarketSort,
 }
 
 impl DashboardState {
@@ -2100,14 +2287,14 @@ impl DashboardState {
             market_query.divine_to_chaos = db.divine_to_chaos;
         }
         let note_editor = NoteEditorState::new_at_end(&widgets.notepad_text);
-        let initial_local_db = crate::wiki_db::search_local_catalog("", InfoDbFilter::All);
-        let initial_db_sel = if initial_local_db.is_empty() { None } else { Some(0) };
+        let instant_init = search_wiki_instant("", &WikiSearchOptions { limit: 80, ..WikiSearchOptions::default() });
+        let initial_db_sel = if instant_init.entries.is_empty() { None } else { Some(0) };
         let initial_db_result = Some(WikiDbSearchResult {
             query: String::new(),
             filter: InfoDbFilter::All,
             elapsed_ms: 0,
             from_cache: true,
-            entries: initial_local_db,
+            entries: instant_init.entries,
         });
         Self {
             interactive: false,
@@ -2213,6 +2400,379 @@ impl DashboardState {
             poe_return_tab: None,
             poe_in_demand_listing_id: None,
             window_maximized: false,
+            wiki_nav: WikiNavHistory::new(),
+            info_db_pill: DbCategoryPill::All,
+            info_db_sort: WikiSortMode::Relevance,
+            info_db_tradeable_only: false,
+            info_db_elapsed_us: instant_init.elapsed_us,
+            info_db_anoints: Vec::new(),
+            waystone_archetype: WaystoneBuildArchetype::GeneralHardcore,
+            stash_regex_preset: StashRegexPreset::VendorBootsMoveSpeed20,
+            market_equip_drawer: MarketEquipDrawer::Core,
+            market_stat_mode: StatGroupMode::And,
+            market_active_smart_preset: None,
+            price_local_sort: MarketSort::PriceAsc,
+        }
+    }
+
+    /// Execute `<0.5ms` browser-free offline search across all 10 PoE2 Database categories + 3-Emotion Anoints.
+    pub fn run_instant_wiki_search(&mut self) {
+        let q = self.info_db_query.trim().to_string();
+        let pill = self.info_db_pill;
+        let opts = WikiSearchOptions {
+            category: pill.single_wiki_category(),
+            legacy_filter: if matches!(pill, DbCategoryPill::Rewards) {
+                InfoDbFilter::Reward
+            } else {
+                InfoDbFilter::All
+            },
+            tradeable_only: self.info_db_tradeable_only,
+            sort: self.info_db_sort,
+            limit: if pill == DbCategoryPill::Passives { 2000 } else { 80 },
+        };
+        let mut instant = search_wiki_instant(&q, &opts);
+        if pill == DbCategoryPill::Passives {
+            instant.entries.retain(|e| pill.matches_entry(e));
+            instant.entries.truncate(80);
+        }
+
+        // Surface matching 3-Emotion Amulet Anoint Recipes when searching stats, notables, or emotions
+        let allow_anoints = matches!(
+            pill,
+            DbCategoryPill::All | DbCategoryPill::Crafting | DbCategoryPill::Passives
+        );
+        self.info_db_anoints = if !allow_anoints {
+            Vec::new()
+        } else if !q.is_empty() {
+            let mut m = search_anoint_recipes(&q);
+            m.truncate(6);
+            m
+        } else if pill == DbCategoryPill::Crafting {
+            anoint_recipes().iter().take(4).collect()
+        } else {
+            Vec::new()
+        };
+
+        // Ensure every matching Anoint notable is also directly inspectable as a full Detail row
+        for rec in &self.info_db_anoints {
+            if !instant
+                .entries
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(rec.notable))
+            {
+                let [e1, e2, e3] = rec.emotions;
+                let mut stat_lines: Vec<String> = rec.stats.iter().map(|s| (*s).to_string()).collect();
+                stat_lines.push(format!("Instil Order: 1. {e1} + 2. {e2} + 3. {e3}"));
+                instant.entries.push(WikiDbEntry {
+                    page_name: rec.notable.to_string(),
+                    name: format!("{} (Anoint)", rec.notable),
+                    item_class: format!("Amulet Anoint · {}", rec.archetype),
+                    rarity: "Currency".to_string(),
+                    entry_kind: DbEntryKind::Item,
+                    buyable: true,
+                    base_item: Some(e1.to_string()),
+                    required_level: None,
+                    drop_level: None,
+                    source_category: SourceCategory::Mechanic,
+                    source_short: format!("{e1} + {e2} + {e3}"),
+                    where_to_find: vec![
+                        format!("Instil on any Amulet in exact order: 1. {e1}, 2. {e2}, 3. {e3}."),
+                        "Right-click any Distilled Emotion in inventory to open the Instilling window.".to_string(),
+                    ],
+                    equipment_props: vec![rec.archetype.to_string()],
+                    granted_skills: Vec::new(),
+                    stat_lines,
+                    help_text: Some(format!("Shop primary emotion: {e1}")),
+                    icon_url: None,
+                    icon_cache_key: None,
+                    wiki_url: "https://www.poe2wiki.net/wiki/Distilled_Emotion".to_string(),
+                    poe2db_url: "https://poe2db.tw/us/Distilled_Emotions".to_string(),
+                    extra_notes: None,
+                    skill_details: None,
+                    quest_details: None,
+                    boss_details: None,
+                    match_reason: Some(format!("Anoint: {e1} → {e2} → {e3}")),
+                });
+            }
+        }
+
+        self.info_db_elapsed_us = instant.elapsed_us;
+        self.info_db_is_searching = false;
+        self.info_db_error = None;
+        self.info_db_scroll = 0;
+        self.info_db_selected_idx = if instant.entries.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        self.info_db_result = Some(WikiDbSearchResult {
+            query: q,
+            filter: self.info_db_filter,
+            elapsed_ms: instant.elapsed_us / 1000,
+            from_cache: true,
+            entries: instant.entries,
+        });
+    }
+
+    fn select_or_inject_wiki_entry(&mut self, entry: WikiDbEntry) {
+        let cid = entry.canonical_id();
+        let target_name = entry.name.clone();
+        if let Some(ref mut res) = self.info_db_result {
+            if let Some(pos) = res.entries.iter().position(|e| {
+                e.canonical_id().eq_ignore_ascii_case(&cid)
+                    || e.name.eq_ignore_ascii_case(&target_name)
+                    || e.page_name.eq_ignore_ascii_case(&entry.page_name)
+            }) {
+                self.info_db_selected_idx = Some(pos);
+                let vis_cap = 7usize;
+                if pos < self.info_db_scroll {
+                    self.info_db_scroll = pos;
+                } else if pos >= self.info_db_scroll + vis_cap {
+                    self.info_db_scroll = pos.saturating_sub(vis_cap - 1);
+                }
+                return;
+            }
+            res.entries.insert(0, entry);
+            self.info_db_selected_idx = Some(0);
+            self.info_db_scroll = 0;
+        } else {
+            self.info_db_result = Some(WikiDbSearchResult {
+                query: target_name,
+                filter: InfoDbFilter::All,
+                elapsed_ms: 0,
+                from_cache: true,
+                entries: vec![entry],
+            });
+            self.info_db_selected_idx = Some(0);
+            self.info_db_scroll = 0;
+        }
+    }
+
+    /// Navigate straight to an in-app Wiki entry from Database, Marketplace, Price Check, or Inspect!
+    pub fn open_wiki_link_target(&mut self, target_id: &str, origin: WikiLinkOrigin) -> bool {
+        let entry = get_wiki_entry_by_id(target_id).or_else(|| {
+            let mut fb = search_wiki_instant(target_id, &WikiSearchOptions::default());
+            if fb.entries.is_empty() {
+                None
+            } else {
+                Some(fb.entries.swap_remove(0))
+            }
+        });
+        let Some(entry) = entry else {
+            return false;
+        };
+        let nav_target = WikiNavTarget::new(
+            entry.canonical_id(),
+            entry.name.clone(),
+            Some(entry.wiki_category()),
+        );
+
+        match origin {
+            WikiLinkOrigin::Database => {
+                // Seed current entry on first intra-DB jump so `← Back` returns to the starting entry!
+                if self.wiki_nav.current().is_none() {
+                    if let Some(cur_entry) = self.info_db_selected_idx.and_then(|i| {
+                        self.info_db_result.as_ref().and_then(|r| r.entries.get(i))
+                    }) {
+                        let cur_cid = cur_entry.canonical_id();
+                        if !cur_cid.eq_ignore_ascii_case(&nav_target.entry_id) {
+                            self.wiki_nav.navigate_to(WikiNavTarget::new(
+                                cur_cid,
+                                cur_entry.name.clone(),
+                                Some(cur_entry.wiki_category()),
+                            ));
+                        }
+                    }
+                }
+                self.wiki_nav.navigate_to(nav_target);
+            }
+            WikiLinkOrigin::Market => {
+                let ctx = self
+                    .market_selected_idx
+                    .and_then(|i| self.market_result.as_ref().and_then(|r| r.listings.get(i)))
+                    .map(|l| l.display_title())
+                    .or_else(|| {
+                        let s = self.market_query.summary_title();
+                        (!s.is_empty()).then_some(s)
+                    });
+                let marker = MarketOriginMarker::market(ctx, self.market_selected_idx);
+                self.wiki_nav.open_from_origin(marker, nav_target);
+            }
+            WikiLinkOrigin::PriceCheck => {
+                let item_nm = self
+                    .price_check
+                    .as_ref()
+                    .map(|pc| pc.item.display_title());
+                let mut marker = MarketOriginMarker::price_check(item_nm);
+                marker.listing_index = self.price_selected_listing;
+                self.wiki_nav.open_from_origin(marker, nav_target);
+            }
+            WikiLinkOrigin::Inspect => {
+                let marker = MarketOriginMarker {
+                    label: "Back to Inspect".to_string(),
+                    origin_tab: "inspect".to_string(),
+                    context_query: None,
+                    listing_index: None,
+                };
+                self.wiki_nav.open_from_origin(marker, nav_target);
+            }
+        }
+
+        self.tab = DashboardTab::ItemInfo;
+        self.info_subtab = InfoSubTab::Results;
+        self.text_focus = TextFocus::None;
+        self.select_or_inject_wiki_entry(entry);
+        true
+    }
+
+    pub fn wiki_nav_go_back(&mut self) -> bool {
+        let Some(prev_id) = self.wiki_nav.go_back().map(|t| t.entry_id.clone()) else {
+            return false;
+        };
+        if let Some(entry) = get_wiki_entry_by_id(&prev_id) {
+            self.tab = DashboardTab::ItemInfo;
+            self.info_subtab = InfoSubTab::Results;
+            self.select_or_inject_wiki_entry(entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn wiki_nav_go_forward(&mut self) -> bool {
+        let Some(next_id) = self.wiki_nav.go_forward().map(|t| t.entry_id.clone()) else {
+            return false;
+        };
+        if let Some(entry) = get_wiki_entry_by_id(&next_id) {
+            self.tab = DashboardTab::ItemInfo;
+            self.info_subtab = InfoSubTab::Results;
+            self.select_or_inject_wiki_entry(entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn wiki_return_to_origin(&mut self) -> Option<MarketOriginMarker> {
+        let marker = self.wiki_nav.take_market_origin()?;
+        self.text_focus = TextFocus::None;
+        match marker.origin_tab.as_str() {
+            "market" => {
+                self.tab = DashboardTab::ItemSearch;
+                self.search_subtab = if self.market_result.is_some() {
+                    SearchSubTab::Results
+                } else {
+                    SearchSubTab::Filters
+                };
+                if let Some(idx) = marker.listing_index {
+                    let valid = self
+                        .market_result
+                        .as_ref()
+                        .is_some_and(|r| idx < r.listings.len());
+                    if valid {
+                        self.market_selected_idx = Some(idx);
+                    }
+                }
+            }
+            "price_check" => {
+                self.tab = DashboardTab::PriceCheck;
+                self.price_selected_listing = marker.listing_index;
+            }
+            "inspect" => {
+                self.tab = DashboardTab::ItemInfo;
+                self.info_subtab = InfoSubTab::Inspect;
+            }
+            _ => {}
+        }
+        Some(marker)
+    }
+
+    /// Parse inline Market shorthand (`belt life 80 res 60 <=50ex !corrupted ilvl:75+ maxlvl:65`)
+    /// into structured `MarketSearchQuery` fields immediately.
+    pub fn apply_market_shorthand_input(&mut self) -> crate::trade::ParsedShorthandQuery {
+        let raw = self.search_query.trim().to_string();
+        if raw.is_empty() {
+            self.market_query.name_query.clear();
+            return crate::trade::ParsedShorthandQuery::default();
+        }
+        let parsed = self
+            .market_query
+            .apply_shorthand_query(&raw, &self.stat_index, None);
+        self.search_query = parsed.leftover_text.clone();
+        parsed
+    }
+
+    /// Execute `<0.1ms`, `0-HTTP` local re-sort on loaded Market results when eligible.
+    pub fn apply_market_sort_locally_if_possible(&mut self, next_sort: MarketSort) -> bool {
+        let prev_sort = self.market_query.sort.clone();
+        self.market_query.sort = next_sort.clone();
+        self.market_sort_combo_draft = next_sort.combo_entries().to_vec();
+        let (div_to_ex, div_to_chaos) = self
+            .economy
+            .as_ref()
+            .map(|e| (e.divine_to_exalted, e.divine_to_chaos))
+            .unwrap_or((
+                self.market_query.divine_to_exalted,
+                self.market_query.divine_to_chaos,
+            ));
+        let can_local = self.market_error.is_none()
+            && self
+                .market_result
+                .as_ref()
+                .is_some_and(|r| !r.listings.is_empty() && next_sort.can_resort_result_locally(&prev_sort, r));
+        if can_local {
+            if let Some(ref mut res) = self.market_result {
+                resort_search_result_locally(
+                    res,
+                    &self.market_query.sort,
+                    &self.market_query.custom_stats,
+                    div_to_ex,
+                    div_to_chaos,
+                );
+                self.market_scroll = 0;
+                self.market_selected_idx = Some(0);
+                self.status_banner = Some(format!(
+                    "Ranked locally (0 HTTP): {}",
+                    self.market_query.sort.label()
+                ));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Cycle Price Check listings sort locally (`0` HTTP requests, `<0.1ms` Exalt-normalized!).
+    pub fn cycle_price_check_sort_locally(&mut self) {
+        let next = match self.price_local_sort {
+            MarketSort::PriceAsc => MarketSort::BestValue { entries: Vec::new() },
+            MarketSort::BestValue { .. } | MarketSort::ComboValueDesc { .. } => MarketSort::DpsDesc,
+            MarketSort::DpsDesc => MarketSort::DefenseDesc,
+            MarketSort::DefenseDesc => MarketSort::NewestFirst,
+            _ => MarketSort::PriceAsc,
+        };
+        self.price_local_sort = next.clone();
+        if let Some(ref mut pc) = self.price_check {
+            let ex_rate = pc.divine_to_exalted.max(1.0);
+            let c_rate = pc.divine_to_chaos.max(1.0);
+            let pseudo_stats: Vec<MarketStatEntry> = pc
+                .stat_filters
+                .iter()
+                .filter(|f| f.enabled)
+                .filter_map(|f| {
+                    f.trade_stat_id.as_ref().map(|id| MarketStatEntry {
+                        trade_stat_id: id.clone(),
+                        group: "EXPLICIT".to_string(),
+                        label: f.label.clone(),
+                        min_value: f.min_value,
+                        max_value: None,
+                        enabled: true,
+                    })
+                })
+                .collect();
+            if let Some(ref mut res) = pc.trade_result {
+                resort_listings_instant(&mut res.listings, &next, &pseudo_stats, ex_rate, c_rate);
+                self.price_listing_scroll = 0;
+            }
         }
     }
 
@@ -3832,10 +4392,24 @@ impl DashboardRuntime {
                             } else {
                                 None
                             };
-                            sort_market_listings_locally(
+                            let (ex_rate, c_rate) = self
+                                .state
+                                .economy
+                                .as_ref()
+                                .map(|e| (e.divine_to_exalted, e.divine_to_chaos))
+                                .unwrap_or((
+                                    self.state.market_query.divine_to_exalted,
+                                    self.state.market_query.divine_to_chaos,
+                                ));
+                            if self.state.market_query.collapse_by_account {
+                                res.listings = collapse_listings_by_seller(&res.listings);
+                            }
+                            resort_listings_instant(
                                 &mut res.listings,
                                 &self.state.market_query.sort,
                                 &self.state.market_query.custom_stats,
+                                ex_rate,
+                                c_rate,
                             );
                             let next_sel = if res.listings.is_empty() {
                                 None
@@ -4435,8 +5009,17 @@ impl DashboardRuntime {
     }
 
     fn dispatch_market_search(&mut self) {
+        self.dispatch_market_search_ex(true);
+    }
+
+    fn dispatch_market_search_ex(&mut self, parse_shorthand: bool) {
         self.next_request_id = self.next_request_id.wrapping_add(1);
         let req_id = self.next_request_id;
+        if parse_shorthand {
+            self.state.apply_market_shorthand_input();
+        } else {
+            self.state.market_query.name_query = self.state.search_query.clone();
+        }
         self.state.market_request_id = req_id;
         self.state.market_is_searching = true;
         self.state.market_search_started_at = Some(Instant::now());
@@ -4504,30 +5087,52 @@ impl DashboardRuntime {
     }
 
     fn dispatch_info_db_search(&mut self) {
-        self.next_request_id = self.next_request_id.wrapping_add(1);
-        let req_id = self.next_request_id;
         let query = self.state.info_db_query.trim().to_string();
+        let pill = self.state.info_db_pill;
         let filter = self.state.info_db_filter;
-        self.state.info_db_request_id = req_id;
-        self.state.info_db_is_searching = true;
-        self.state.info_db_search_started_at = Some(Instant::now());
-        self.state.info_db_error = None;
-        self.state.info_db_scroll = 0;
         self.state.info_subtab = InfoSubTab::Results;
         self.state.text_focus = TextFocus::None;
+        self.state.run_instant_wiki_search();
+        self.ensure_visible_icons_queued();
+
+        let hit_count = self
+            .state
+            .info_db_result
+            .as_ref()
+            .map(|r| r.entries.len())
+            .unwrap_or(0);
+        let first_summary = self
+            .state
+            .info_db_result
+            .as_ref()
+            .and_then(|r| r.entries.first())
+            .map(|e| format!("{} · {}", e.source_category.badge(), e.source_short))
+            .unwrap_or_else(|| "0 matches".to_string());
 
         let label = if query.is_empty() {
-            format!("Browse: {}", filter.label())
-        } else if filter == InfoDbFilter::All {
+            format!("Browse: {}", pill.label())
+        } else if pill == DbCategoryPill::All {
             query.clone()
         } else {
-            format!("{query} ({})", filter.label())
+            format!("{query} ({})", pill.label())
         };
+        let summary = if hit_count == 0 {
+            if query.is_empty() {
+                "0 matches".to_string()
+            } else {
+                format!("{} · Searching live wiki…", pill.label())
+            }
+        } else if hit_count == 1 {
+            first_summary
+        } else {
+            format!("{hit_count} matches · {first_summary}")
+        };
+
         let hist = InfoDbHistoryEntry {
             query: query.clone(),
             filter_id: filter.id().to_string(),
-            label: label.clone(),
-            summary: format!("{} · Searching...", filter.label()),
+            label,
+            summary,
             timestamp: chrono::Local::now().format("%b %d %H:%M").to_string(),
             entry_kind: String::new(),
             entry_id: String::new(),
@@ -4539,11 +5144,25 @@ impl DashboardRuntime {
         self.state.widgets.info_db_history.truncate(15);
         let _ = save_widgets_config(&self.state.widgets);
 
-        let _ = self.trade_tx.send(TradeWorkReq::SearchWikiDb {
-            request_id: req_id,
-            query,
-            filter,
-        });
+        // Only query remote poe2wiki Cargo API as fallback when offline 1.0 catalog has 0 matches!
+        if hit_count == 0
+            && !query.is_empty()
+            && matches!(
+                pill,
+                DbCategoryPill::All | DbCategoryPill::Uniques | DbCategoryPill::Gems | DbCategoryPill::Bases
+            )
+        {
+            self.next_request_id = self.next_request_id.wrapping_add(1);
+            let req_id = self.next_request_id;
+            self.state.info_db_request_id = req_id;
+            self.state.info_db_is_searching = true;
+            self.state.info_db_search_started_at = Some(Instant::now());
+            let _ = self.trade_tx.send(TradeWorkReq::SearchWikiDb {
+                request_id: req_id,
+                query,
+                filter,
+            });
+        }
     }
 
     fn snapshot_current_market_search(&self) -> SavedMarketSearch {
@@ -4564,37 +5183,70 @@ impl DashboardRuntime {
                 )
             })
             .collect();
-        let st = self.state.market_query.status;
+        let excluded_stats = self
+            .state
+            .market_query
+            .excluded_stats
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| {
+                (
+                    s.trade_stat_id.clone(),
+                    s.group.clone(),
+                    s.label.clone(),
+                    s.min_value,
+                    s.max_value,
+                )
+            })
+            .collect();
+        let mq = &self.state.market_query;
+        let st = mq.status;
         SavedMarketSearch {
             label,
             timestamp: chrono::Local::now().format("%b %d %H:%M").to_string(),
             name_query: self.state.search_query.clone(),
-            category_id: self.state.market_query.category.id().to_string(),
-            rarity: self.state.market_query.rarity.id().to_string(),
-            max_price: self.state.market_query.max_price.as_ref().map(|(a, _)| *a),
-            max_price_currency: self.state.market_query.max_price_currency.clone(),
-            use_my_level: self.state.market_query.use_my_level,
-            max_req_level: self.state.market_query.max_req_level,
-            min_ilvl: self.state.market_query.min_ilvl,
-            min_sockets: self.state.market_query.min_sockets,
-            min_dps: self.state.market_query.min_dps,
-            min_armour: self.state.market_query.min_armour,
-            min_evasion: self.state.market_query.min_evasion,
-            min_es: self.state.market_query.min_es,
+            category_id: mq.category.id().to_string(),
+            rarity: mq.rarity.id().to_string(),
+            max_price: mq.max_price.as_ref().map(|(a, _)| *a),
+            max_price_currency: mq.max_price_currency.clone(),
+            use_my_level: mq.use_my_level,
+            max_req_level: mq.max_req_level,
+            min_ilvl: mq.min_ilvl,
+            min_sockets: mq.min_sockets,
+            min_dps: mq.min_dps,
+            min_pdps: mq.min_pdps,
+            min_edps: mq.min_edps,
+            min_aps: mq.min_aps,
+            min_crit: mq.min_crit,
+            min_armour: mq.min_armour,
+            min_evasion: mq.min_evasion,
+            min_es: mq.min_es,
+            min_block: mq.min_block,
+            min_spirit: mq.min_spirit,
+            max_str: mq.max_str,
+            max_dex: mq.max_dex,
+            max_int: mq.max_int,
+            min_open_prefixes: mq.min_open_prefixes,
+            min_open_suffixes: mq.min_open_suffixes,
+            listed_age_id: (mq.listed_age != ListedAgeFilter::Any)
+                .then(|| mq.listed_age.id().to_string()),
+            collapse_by_account: Some(mq.collapse_by_account),
             instant_buyout_only: st == MarketStatusFilter::InstantBuyout,
             status_id: (st != MarketStatusFilter::Available)
                 .then(|| st.trade2_option().to_string()),
-            sort_id: self.state.market_query.sort.id(),
-            sort_spec: (!self.state.market_query.sort.is_default())
-                .then(|| self.state.market_query.sort.clone()),
+            sort_id: mq.sort.id(),
+            sort_spec: (!mq.sort.is_default()).then(|| mq.sort.clone()),
             active_stats: Vec::new(),
             custom_stats,
+            excluded_stats,
         }
     }
 
     fn apply_saved_market_search(&mut self, s: SavedMarketSearch) {
         self.close_market_sort_popover();
         self.close_status_popover();
+        self.state.market_query.reset_filters();
+        self.state.market_active_smart_preset = None;
         self.state.search_query = s.name_query.clone();
         self.state.market_query.category = MarketCategory::from_id(&s.category_id);
         self.state.market_query.rarity = MarketRarityFilter::from_id(&s.rarity);
@@ -4613,10 +5265,29 @@ impl DashboardRuntime {
         self.state.market_query.max_req_level = s.max_req_level;
         self.state.market_query.min_ilvl = s.min_ilvl;
         self.state.market_query.min_sockets = s.min_sockets;
+        self.state.market_query.min_rune_sockets = s.min_sockets;
         self.state.market_query.min_dps = s.min_dps;
+        self.state.market_query.min_total_dps = s.min_dps;
+        self.state.market_query.min_pdps = s.min_pdps;
+        self.state.market_query.min_edps = s.min_edps;
+        self.state.market_query.min_aps = s.min_aps;
+        self.state.market_query.min_crit = s.min_crit;
         self.state.market_query.min_armour = s.min_armour;
         self.state.market_query.min_evasion = s.min_evasion;
         self.state.market_query.min_es = s.min_es;
+        self.state.market_query.min_block = s.min_block;
+        self.state.market_query.min_spirit = s.min_spirit;
+        self.state.market_query.max_str = s.max_str;
+        self.state.market_query.max_dex = s.max_dex;
+        self.state.market_query.max_int = s.max_int;
+        self.state.market_query.min_open_prefixes = s.min_open_prefixes;
+        self.state.market_query.min_open_suffixes = s.min_open_suffixes;
+        self.state.market_query.listed_age = s
+            .listed_age_id
+            .as_deref()
+            .and_then(ListedAgeFilter::from_id)
+            .unwrap_or(ListedAgeFilter::Any);
+        self.state.market_query.collapse_by_account = s.collapse_by_account.unwrap_or(true);
         self.state.market_query.status = s.resolved_status();
         self.state.market_query.sort = s.resolved_sort();
         self.state.market_sort_combo_draft = self.state.market_query.sort.combo_entries().to_vec();
@@ -4632,7 +5303,19 @@ impl DashboardRuntime {
                 enabled: true,
             })
             .collect();
-        self.dispatch_market_search();
+        self.state.market_query.excluded_stats = s
+            .excluded_stats
+            .into_iter()
+            .map(|(id, group, label, min_value, max_value)| MarketStatEntry {
+                trade_stat_id: id,
+                group,
+                label,
+                min_value,
+                max_value,
+                enabled: true,
+            })
+            .collect();
+        self.dispatch_market_search_ex(false);
     }
 
     fn apply_numeric_buffer(&mut self) {
@@ -4645,6 +5328,19 @@ impl DashboardRuntime {
                 }
                 MarketNumericField::MinDps => {
                     self.state.market_query.min_dps = val;
+                    self.state.market_query.min_total_dps = val;
+                }
+                MarketNumericField::MinPdps => {
+                    self.state.market_query.min_pdps = val;
+                }
+                MarketNumericField::MinEdps => {
+                    self.state.market_query.min_edps = val;
+                }
+                MarketNumericField::MinAps => {
+                    self.state.market_query.min_aps = val;
+                }
+                MarketNumericField::MinCrit => {
+                    self.state.market_query.min_crit = val;
                 }
                 MarketNumericField::MinArmour => {
                     self.state.market_query.min_armour = val.map(|v| v.round() as u32);
@@ -4655,6 +5351,12 @@ impl DashboardRuntime {
                 MarketNumericField::MinEs => {
                     self.state.market_query.min_es = val.map(|v| v.round() as u32);
                 }
+                MarketNumericField::MinBlock => {
+                    self.state.market_query.min_block = val.map(|v| v.round() as u32);
+                }
+                MarketNumericField::MinSpirit => {
+                    self.state.market_query.min_spirit = val.map(|v| v.round() as u32);
+                }
                 MarketNumericField::MinIlvl => {
                     self.state.market_query.min_ilvl = val.map(|v| v.round() as u32);
                 }
@@ -4663,6 +5365,21 @@ impl DashboardRuntime {
                     if self.state.market_query.max_req_level.is_some() {
                         self.state.market_query.use_my_level = false;
                     }
+                }
+                MarketNumericField::MaxStr => {
+                    self.state.market_query.max_str = val.map(|v| v.round() as u32);
+                }
+                MarketNumericField::MaxDex => {
+                    self.state.market_query.max_dex = val.map(|v| v.round() as u32);
+                }
+                MarketNumericField::MaxInt => {
+                    self.state.market_query.max_int = val.map(|v| v.round() as u32);
+                }
+                MarketNumericField::MinOpenPrefixes => {
+                    self.state.market_query.min_open_prefixes = val.map(|v| (v.round() as u32).min(3));
+                }
+                MarketNumericField::MinOpenSuffixes => {
+                    self.state.market_query.min_open_suffixes = val.map(|v| (v.round() as u32).min(3));
                 }
             },
             TextFocus::CustomStatMin(idx) => {
@@ -4692,49 +5409,71 @@ impl DashboardRuntime {
     }
 
     fn seed_numeric_buffer(&mut self, focus: TextFocus) {
+        let mq = &self.state.market_query;
         self.state.num_edit_buf = match focus {
             TextFocus::MarketNumeric(f) => match f {
-                MarketNumericField::MaxPrice => self
-                    .state
-                    .market_query
+                MarketNumericField::MaxPrice => mq
                     .max_price
                     .as_ref()
                     .map(|(a, _)| format!("{a:.0}"))
                     .unwrap_or_default(),
-                MarketNumericField::MinDps => self
-                    .state
-                    .market_query
-                    .min_dps
+                MarketNumericField::MinDps => mq
+                    .effective_min_total_dps()
                     .map(|v| format!("{v:.0}"))
                     .unwrap_or_default(),
-                MarketNumericField::MinArmour => self
-                    .state
-                    .market_query
+                MarketNumericField::MinPdps => mq
+                    .min_pdps
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_default(),
+                MarketNumericField::MinEdps => mq
+                    .min_edps
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_default(),
+                MarketNumericField::MinAps => mq
+                    .min_aps
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_default(),
+                MarketNumericField::MinCrit => mq
+                    .min_crit
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_default(),
+                MarketNumericField::MinArmour => mq
                     .min_armour
                     .map(|v| v.to_string())
                     .unwrap_or_default(),
-                MarketNumericField::MinEvasion => self
-                    .state
-                    .market_query
+                MarketNumericField::MinEvasion => mq
                     .min_evasion
                     .map(|v| v.to_string())
                     .unwrap_or_default(),
-                MarketNumericField::MinEs => self
-                    .state
-                    .market_query
+                MarketNumericField::MinEs => mq
                     .min_es
                     .map(|v| v.to_string())
                     .unwrap_or_default(),
-                MarketNumericField::MinIlvl => self
-                    .state
-                    .market_query
+                MarketNumericField::MinBlock => mq
+                    .min_block
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                MarketNumericField::MinSpirit => mq
+                    .min_spirit
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                MarketNumericField::MinIlvl => mq
                     .min_ilvl
                     .map(|v| v.to_string())
                     .unwrap_or_default(),
-                MarketNumericField::MaxReqLevel => self
-                    .state
-                    .market_query
+                MarketNumericField::MaxReqLevel => mq
                     .max_req_level
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                MarketNumericField::MaxStr => mq.max_str.map(|v| v.to_string()).unwrap_or_default(),
+                MarketNumericField::MaxDex => mq.max_dex.map(|v| v.to_string()).unwrap_or_default(),
+                MarketNumericField::MaxInt => mq.max_int.map(|v| v.to_string()).unwrap_or_default(),
+                MarketNumericField::MinOpenPrefixes => mq
+                    .min_open_prefixes
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                MarketNumericField::MinOpenSuffixes => mq
+                    .min_open_suffixes
                     .map(|v| v.to_string())
                     .unwrap_or_default(),
             },
@@ -5178,10 +5917,13 @@ impl DashboardRuntime {
                     self.state.text_selected_all = false;
                 }
                 for ch in trimmed.chars() {
-                    if self.state.info_db_query.len() + ch.len_utf8() <= 56 {
+                    if self.state.info_db_query.len() + ch.len_utf8() <= 96 {
                         self.state.info_db_query.push(ch);
                     }
                 }
+                self.state.info_subtab = InfoSubTab::Results;
+                self.state.run_instant_wiki_search();
+                self.ensure_visible_icons_queued();
             }
             TextFocus::ItemSearch => {
                 if self.state.text_selected_all {
@@ -5189,7 +5931,7 @@ impl DashboardRuntime {
                     self.state.text_selected_all = false;
                 }
                 for ch in trimmed.chars() {
-                    if self.state.search_query.len() + ch.len_utf8() <= 48 {
+                    if self.state.search_query.len() + ch.len_utf8() <= 120 {
                         self.state.search_query.push(ch);
                     }
                 }
@@ -6734,6 +7476,9 @@ impl DashboardRuntime {
             TextFocus::InfoDbSearch => {
                 if keysym == XK_BACKSPACE {
                     self.state.info_db_query.pop();
+                    self.state.info_subtab = InfoSubTab::Results;
+                    self.state.run_instant_wiki_search();
+                    self.ensure_visible_icons_queued();
                 } else if is_enter {
                     self.state.text_selected_all = false;
                     self.dispatch_info_db_search();
@@ -6742,8 +7487,11 @@ impl DashboardRuntime {
                         self.state.info_db_query.clear();
                         self.state.text_selected_all = false;
                     }
-                    if self.state.info_db_query.len() < 56 {
+                    if self.state.info_db_query.len() < 96 {
                         self.state.info_db_query.push((keysym as u8) as char);
+                        self.state.info_subtab = InfoSubTab::Results;
+                        self.state.run_instant_wiki_search();
+                        self.ensure_visible_icons_queued();
                     }
                 }
             }
@@ -6759,7 +7507,7 @@ impl DashboardRuntime {
                         self.state.search_query.clear();
                         self.state.text_selected_all = false;
                     }
-                    if self.state.search_query.len() < 48 {
+                    if self.state.search_query.len() < 120 {
                         self.state.search_query.push((keysym as u8) as char);
                         self.state.search_scroll = 0;
                     }
@@ -6958,38 +7706,21 @@ impl DashboardRuntime {
 
     fn apply_market_sort(&mut self, next_sort: MarketSort) {
         let prev_sort = self.state.market_query.sort.clone();
-        self.state.market_query.sort = next_sort.clone();
-        self.state.market_sort_combo_draft = next_sort.combo_entries().to_vec();
         self.close_market_sort_popover();
         self.close_status_popover();
         if self.state.search_subtab == SearchSubTab::Results {
-            let can_local = self.state.market_error.is_none()
-                && self
-                    .state
-                    .market_result
-                    .as_ref()
-                    .is_some_and(|r| !r.listings.is_empty())
-                && next_sort.can_resort_locally_from(&prev_sort);
-            if can_local {
-                if let Some(ref mut res) = self.state.market_result {
-                    sort_market_listings_locally(
-                        &mut res.listings,
-                        &self.state.market_query.sort,
-                        &self.state.market_query.custom_stats,
-                    );
-                    self.state.market_scroll = 0;
-                    self.state.market_selected_idx = Some(0);
-                    self.state.status_banner = Some(format!(
-                        "Ranked locally: {}",
-                        self.state.market_query.sort.label()
-                    ));
-                }
-            } else if next_sort != prev_sort
+            if self.state.apply_market_sort_locally_if_possible(next_sort.clone()) {
+                return;
+            }
+            if next_sort != prev_sort
                 || self.state.market_result.is_none()
                 || self.state.market_error.is_some()
             {
-                self.dispatch_market_search();
+                self.dispatch_market_search_ex(false);
             }
+        } else {
+            self.state.market_query.sort = next_sort.clone();
+            self.state.market_sort_combo_draft = next_sort.combo_entries().to_vec();
         }
     }
 
@@ -7186,6 +7917,28 @@ impl DashboardRuntime {
                 self.state.price_history_scroll = 0;
                 self.close_status_popover();
             }
+            UiAction::OpenWikiLink { target_id, origin } => {
+                self.close_market_sort_popover();
+                self.close_status_popover();
+                if self.state.open_wiki_link_target(&target_id, origin) {
+                    self.ensure_visible_icons_queued();
+                }
+            }
+            UiAction::WikiNavBack => {
+                if self.state.wiki_nav_go_back() {
+                    self.ensure_visible_icons_queued();
+                }
+            }
+            UiAction::WikiNavForward => {
+                if self.state.wiki_nav_go_forward() {
+                    self.ensure_visible_icons_queued();
+                }
+            }
+            UiAction::WikiReturnToOrigin => {
+                if self.state.wiki_return_to_origin().is_some() {
+                    self.ensure_visible_icons_queued();
+                }
+            }
             UiAction::SetInfoSubTab(sub) => {
                 self.state.info_subtab = sub;
                 if sub != InfoSubTab::Search && self.state.text_focus == TextFocus::InfoDbSearch {
@@ -7199,58 +7952,64 @@ impl DashboardRuntime {
             UiAction::ClearInfoDbSearch => {
                 self.state.info_db_query.clear();
                 self.state.info_db_filter = InfoDbFilter::All;
-                let local_entries = crate::wiki_db::search_local_catalog("", InfoDbFilter::All);
-                self.state.info_db_selected_idx = if local_entries.is_empty() { None } else { Some(0) };
-                self.state.info_db_result = Some(WikiDbSearchResult {
-                    query: String::new(),
-                    filter: InfoDbFilter::All,
-                    elapsed_ms: 0,
-                    from_cache: true,
-                    entries: local_entries,
-                });
-                self.state.info_db_error = None;
-                self.state.info_db_scroll = 0;
+                self.state.info_db_pill = DbCategoryPill::All;
+                self.state.info_db_tradeable_only = false;
+                self.state.info_db_sort = WikiSortMode::Relevance;
+                self.state.run_instant_wiki_search();
                 self.state.info_subtab = InfoSubTab::Search;
                 self.state.text_focus = TextFocus::InfoDbSearch;
                 self.grab_keyboard_focus();
             }
             UiAction::SetInfoDbFilter(f) => {
                 self.state.info_db_filter = f;
-                if matches!(self.state.info_subtab, InfoSubTab::Search | InfoSubTab::Results)
-                    || matches!(
-                        f,
-                        InfoDbFilter::Quest | InfoDbFilter::BossOrMob | InfoDbFilter::Reward
-                    )
-                {
-                    if self.state.info_db_query.trim().is_empty()
-                        && matches!(
-                            f,
-                            InfoDbFilter::All | InfoDbFilter::Quest | InfoDbFilter::BossOrMob | InfoDbFilter::Reward
-                        )
-                    {
-                        let local_entries = crate::wiki_db::search_local_catalog("", f);
-                        self.state.info_db_selected_idx = if local_entries.is_empty() { None } else { Some(0) };
-                        self.state.info_db_result = Some(WikiDbSearchResult {
-                            query: String::new(),
-                            filter: f,
-                            elapsed_ms: 0,
-                            from_cache: true,
-                            entries: local_entries,
-                        });
-                        self.state.info_db_scroll = 0;
-                    } else {
-                        self.dispatch_info_db_search();
-                    }
-                }
+                self.state.info_db_pill = DbCategoryPill::from_legacy(f);
+                self.state.info_subtab = InfoSubTab::Results;
+                self.state.run_instant_wiki_search();
+                self.ensure_visible_icons_queued();
+            }
+            UiAction::SetDbCategoryPill(pill) => {
+                self.state.info_db_pill = pill;
+                self.state.info_db_filter = pill.to_legacy();
+                self.state.info_subtab = InfoSubTab::Results;
+                self.state.run_instant_wiki_search();
+                self.ensure_visible_icons_queued();
+            }
+            UiAction::CycleWikiSortMode => {
+                let modes = WikiSortMode::ALL;
+                let cur_idx = modes
+                    .iter()
+                    .position(|&m| m == self.state.info_db_sort)
+                    .unwrap_or(0);
+                self.state.info_db_sort = modes[(cur_idx + 1) % modes.len()];
+                self.state.run_instant_wiki_search();
+                self.ensure_visible_icons_queued();
+            }
+            UiAction::ToggleWikiTradeableOnly => {
+                self.state.info_db_tradeable_only = !self.state.info_db_tradeable_only;
+                self.state.run_instant_wiki_search();
+                self.ensure_visible_icons_queued();
             }
             UiAction::ExecuteInfoDbSearch => {
                 self.dispatch_info_db_search();
             }
             UiAction::QuickInfoDbSearch { query, filter } => {
                 self.state.tab = DashboardTab::ItemInfo;
-                self.state.info_db_query = query;
+                self.state.info_db_query = query.clone();
                 self.state.info_db_filter = filter;
+                self.state.info_db_pill = DbCategoryPill::from_legacy(filter);
                 self.dispatch_info_db_search();
+                if let Some(entry) = self
+                    .state
+                    .info_db_result
+                    .as_ref()
+                    .and_then(|r| r.entries.first())
+                {
+                    self.state.wiki_nav.navigate_to(WikiNavTarget::new(
+                        entry.canonical_id(),
+                        entry.name.clone(),
+                        Some(entry.wiki_category()),
+                    ));
+                }
             }
             UiAction::SelectInfoDbEntry(idx) => {
                 self.state.info_db_selected_idx = Some(idx);
@@ -7544,6 +8303,13 @@ impl DashboardRuntime {
                 }
                 self.dispatch_trade_search();
             }
+            UiAction::CyclePriceCheckSort => {
+                self.state.cycle_price_check_sort_locally();
+                self.state.status_banner = Some(format!(
+                    "Price listings sorted locally (0 HTTP): {}",
+                    self.state.price_local_sort.label()
+                ));
+            }
             UiAction::ToggleStatusPopover(target) => {
                 if self.state.status_popover == Some(target) {
                     self.close_status_popover();
@@ -7729,7 +8495,7 @@ impl DashboardRuntime {
             UiAction::PickItemAutocomplete(name) => {
                 self.state.search_query = name;
                 self.state.text_focus = TextFocus::None;
-                self.dispatch_market_search();
+                self.dispatch_market_search_ex(false);
             }
             UiAction::ExecuteMarketSearch => {
                 self.state.text_focus = TextFocus::None;
@@ -7743,6 +8509,9 @@ impl DashboardRuntime {
                 self.close_market_sort_popover();
                 self.close_status_popover();
                 self.state.market_sort_combo_draft.clear();
+                self.state.market_active_smart_preset = None;
+                self.state.market_stat_mode = StatGroupMode::And;
+                self.state.market_equip_drawer = MarketEquipDrawer::Core;
                 self.state.market_query.reset_filters();
                 self.state.status_banner = Some("Reset all Market Search filters".to_string());
             }
@@ -7787,6 +8556,113 @@ impl DashboardRuntime {
             }
             UiAction::CycleMarketCorrupted => {
                 self.state.market_query.corrupted = self.state.market_query.corrupted.cycle();
+            }
+            UiAction::CycleMarketListedAge => {
+                self.state.market_query.listed_age = self.state.market_query.listed_age.cycle();
+            }
+            UiAction::ToggleMarketCollapseSellers => {
+                self.state.market_query.collapse_by_account =
+                    !self.state.market_query.collapse_by_account;
+                if self.state.market_query.collapse_by_account {
+                    if let Some(ref mut res) = self.state.market_result {
+                        res.listings = collapse_listings_by_seller(&res.listings);
+                        self.state.market_selected_idx =
+                            (!res.listings.is_empty()).then_some(0);
+                    }
+                }
+            }
+            UiAction::SetMarketEquipDrawer(drawer) => {
+                self.state.market_equip_drawer = drawer;
+                self.state.text_focus = TextFocus::None;
+            }
+            UiAction::SetMarketStatMode(mode) => {
+                self.state.market_stat_mode = mode;
+            }
+            UiAction::ApplySmartStatPreset(preset) => {
+                self.close_market_sort_popover();
+                self.close_status_popover();
+                if self.state.market_active_smart_preset == Some(preset) {
+                    self.state.market_active_smart_preset = None;
+                    self.state
+                        .market_query
+                        .stat_groups
+                        .retain(|g| g.label != preset.label());
+                    self.state.market_query.sort = MarketSort::PriceAsc;
+                    self.state.status_banner =
+                        Some(format!("Cleared Smart Preset: {}", preset.label()));
+                } else {
+                    self.state.market_active_smart_preset = Some(preset);
+                    self.state.market_query.apply_smart_stat_preset(
+                        preset,
+                        &self.state.stat_index,
+                        None,
+                        true,
+                    );
+                    self.state.market_sort_combo_draft =
+                        self.state.market_query.sort.combo_entries().to_vec();
+                    self.state.status_banner = Some(format!(
+                        "Smart Preset: {} · Best Value (Score/ex)",
+                        preset.label()
+                    ));
+                    if self.state.search_subtab == SearchSubTab::Results {
+                        self.dispatch_market_search_ex(false);
+                    }
+                }
+            }
+            UiAction::RemoveExcludedMarketStat(idx) => {
+                if idx < self.state.market_query.excluded_stats.len() {
+                    self.state.market_query.excluded_stats.remove(idx);
+                }
+            }
+            UiAction::RemoveMarketStatGroup(idx) => {
+                if idx < self.state.market_query.stat_groups.len() {
+                    let removed = self.state.market_query.stat_groups.remove(idx);
+                    if self
+                        .state
+                        .market_active_smart_preset
+                        .is_some_and(|p| p.label() == removed.label)
+                    {
+                        self.state.market_active_smart_preset = None;
+                    }
+                }
+            }
+            UiAction::CycleStatGroupThreshold(idx) => {
+                if let Some(grp) = self.state.market_query.stat_groups.get_mut(idx) {
+                    match grp.mode {
+                        StatGroupMode::Count => {
+                            let max_n = grp.filters.len().max(1) as f64;
+                            let cur = grp.min_threshold.unwrap_or(1.0).round();
+                            let next = if cur >= max_n { 1.0 } else { cur + 1.0 };
+                            grp.min_threshold = Some(next);
+                        }
+                        StatGroupMode::Weight => {
+                            let cur = grp.min_threshold.unwrap_or(0.0).round() as i64;
+                            let next = match cur {
+                                0 => Some(40.0),
+                                1..=59 => Some(60.0),
+                                60..=89 => Some(90.0),
+                                90..=119 => Some(120.0),
+                                _ => None,
+                            };
+                            grp.min_threshold = next;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            UiAction::CycleStatGroupWeight(g_idx, f_idx) => {
+                if let Some(grp) = self.state.market_query.stat_groups.get_mut(g_idx) {
+                    if let Some(flt) = grp.filters.get_mut(f_idx) {
+                        let cur = flt.weight.unwrap_or(1.0);
+                        flt.weight = Some(if cur < 1.5 {
+                            2.0
+                        } else if cur < 2.5 {
+                            3.0
+                        } else {
+                            1.0
+                        });
+                    }
+                }
             }
             UiAction::ToggleMarketSortPopover => {
                 self.close_status_popover();
@@ -7888,32 +8764,79 @@ impl DashboardRuntime {
             }
             UiAction::AddCustomMarketStat { id, group, label } => {
                 self.state.stat_search_query.clear();
-                if let Some(pos) = self
-                    .state
-                    .market_query
-                    .custom_stats
-                    .iter()
-                    .position(|s| s.trade_stat_id == id)
-                {
-                    self.state.market_query.custom_stats[pos].enabled = true;
-                    let focus = TextFocus::CustomStatMin(pos);
-                    self.state.text_focus = focus;
-                    self.seed_numeric_buffer(focus);
-                } else if self.state.market_query.custom_stats.len() < 8 {
-                    let idx = self.state.market_query.custom_stats.len();
-                    self.state.market_query.custom_stats.push(MarketStatEntry {
-                        trade_stat_id: id,
-                        group,
-                        label,
-                        min_value: None,
-                        max_value: None,
-                        enabled: true,
-                    });
-                    let focus = TextFocus::CustomStatMin(idx);
-                    self.state.text_focus = focus;
-                    self.seed_numeric_buffer(focus);
+                match self.state.market_stat_mode {
+                    StatGroupMode::And => {
+                        if let Some(pos) = self
+                            .state
+                            .market_query
+                            .custom_stats
+                            .iter()
+                            .position(|s| s.trade_stat_id == id)
+                        {
+                            self.state.market_query.custom_stats[pos].enabled = true;
+                            let focus = TextFocus::CustomStatMin(pos);
+                            self.state.text_focus = focus;
+                            self.seed_numeric_buffer(focus);
+                        } else if self.state.market_query.custom_stats.len() < 8 {
+                            let idx = self.state.market_query.custom_stats.len();
+                            self.state.market_query.custom_stats.push(MarketStatEntry {
+                                trade_stat_id: id,
+                                group,
+                                label,
+                                min_value: None,
+                                max_value: None,
+                                enabled: true,
+                            });
+                            let focus = TextFocus::CustomStatMin(idx);
+                            self.state.text_focus = focus;
+                            self.seed_numeric_buffer(focus);
+                        }
+                        self.grab_keyboard_focus();
+                    }
+                    StatGroupMode::Not => {
+                        self.state.market_query.add_not_stat(id, label.clone(), None, None);
+                        self.state.text_focus = TextFocus::None;
+                        self.state.status_banner = Some(format!("Excluded brick mod (NOT): {label}"));
+                    }
+                    StatGroupMode::Count => {
+                        let wf = WeightedStatFilter::new(id.clone(), label.clone());
+                        if let Some(grp) = self
+                            .state
+                            .market_query
+                            .stat_groups
+                            .iter_mut()
+                            .find(|g| g.mode == StatGroupMode::Count)
+                        {
+                            if !grp.filters.iter().any(|f| f.trade_stat_id == id) {
+                                grp.filters.push(wf);
+                            }
+                        } else {
+                            self.state
+                                .market_query
+                                .add_count_group("Count Pool", 1, vec![wf]);
+                        }
+                        self.state.text_focus = TextFocus::None;
+                    }
+                    StatGroupMode::Weight => {
+                        let wf = WeightedStatFilter::new(id.clone(), label.clone()).with_weight(1.0);
+                        if let Some(grp) = self
+                            .state
+                            .market_query
+                            .stat_groups
+                            .iter_mut()
+                            .find(|g| g.mode == StatGroupMode::Weight)
+                        {
+                            if !grp.filters.iter().any(|f| f.trade_stat_id == id) {
+                                grp.filters.push(wf);
+                            }
+                        } else {
+                            self.state
+                                .market_query
+                                .add_weight_group("Custom Weights", Some(40.0), vec![wf]);
+                        }
+                        self.state.text_focus = TextFocus::None;
+                    }
                 }
-                self.grab_keyboard_focus();
             }
             UiAction::QuickAddPopularStat(needle) => {
                 let top = search_stat_index(&self.state.stat_index, needle, 1);
@@ -7937,6 +8860,9 @@ impl DashboardRuntime {
             }
             UiAction::ClearCustomMarketStats => {
                 self.state.market_query.custom_stats.clear();
+                self.state.market_query.excluded_stats.clear();
+                self.state.market_query.stat_groups.clear();
+                self.state.market_active_smart_preset = None;
                 self.state.stat_search_query.clear();
                 self.state.text_focus = TextFocus::None;
             }
@@ -7982,8 +8908,9 @@ impl DashboardRuntime {
                 self.close_market_sort_popover();
                 self.close_status_popover();
                 self.state.market_sort_combo_draft.clear();
+                self.state.market_active_smart_preset = None;
                 self.state.market_query.reset_filters();
-                self.dispatch_market_search();
+                self.dispatch_market_search_ex(false);
             }
             UiAction::ShopPriceCheckInMarket => {
                 let Some(pc) = self.state.price_check.clone() else {
@@ -8050,8 +8977,31 @@ impl DashboardRuntime {
                         Some(analyze_waystone(raw, &self.state.widgets.waystone_rules));
                 }
             }
+            UiAction::SetWaystoneArchetype(arch) => {
+                self.state.waystone_archetype = arch;
+                self.state.waystone_scroll = 0;
+                self.state.status_banner = Some(format!(
+                    "Waystone Safety profile: {}",
+                    arch.label()
+                ));
+            }
+            UiAction::SetStashRegexPreset(preset) => {
+                self.state.stash_regex_preset = preset;
+            }
+            UiAction::CopyStashRegexText(rx) => {
+                let n = rx.chars().count();
+                let _ = self.effect_tx.send(DashboardEffect::CopyText(rx));
+                self.state.status_banner = Some(format!(
+                    "Copied PoE2 stash regex ({n}/{POE2_STASH_REGEX_MAX_CHARS} chars) — paste in Stash search"
+                ));
+            }
             UiAction::ApplySafeWaystoneRegexStash => {
-                let rx = build_safe_waystone_regex(&self.state.widgets.waystone_rules, false);
+                let rx = if let Some(ref raw) = self.state.item_info_raw {
+                    analyze_waystone_for_archetype(raw, self.state.waystone_archetype)
+                        .safe_stash_regex
+                } else {
+                    build_safe_waystone_regex(&self.state.widgets.waystone_rules, false)
+                };
                 if !rx.is_empty() {
                     self.state.text_focus = TextFocus::None;
                     self.state.status_banner = Some(
@@ -8063,11 +9013,16 @@ impl DashboardRuntime {
                 }
             }
             UiAction::CopySafeWaystoneRegex => {
-                let rx = build_safe_waystone_regex(&self.state.widgets.waystone_rules, false);
-                let len = rx.len();
+                let rx = if let Some(ref raw) = self.state.item_info_raw {
+                    analyze_waystone_for_archetype(raw, self.state.waystone_archetype)
+                        .safe_stash_regex
+                } else {
+                    build_safe_waystone_regex(&self.state.widgets.waystone_rules, false)
+                };
+                let len = rx.chars().count();
                 let _ = self.effect_tx.send(DashboardEffect::CopyText(rx));
                 self.state.status_banner = Some(format!(
-                    "Copied safe Waystone stash regex ({len} chars) — paste in Stash search!"
+                    "Copied safe Waystone regex ({len}/{POE2_STASH_REGEX_MAX_CHARS} chars)"
                 ));
             }
             UiAction::FocusSearchInput => {
@@ -11834,6 +12789,43 @@ fn render_interactive_dashboard_into(
                 && matches!(h.action, UiAction::MinimizeToTray)
         })
     });
+    let hovered_wiki_msg: Option<String> = state.hover_pos.and_then(|(mx, my)| {
+        hitboxes.iter().rev().find_map(|h| {
+            if mx >= h.x && mx <= h.x + h.w && my >= h.y && my <= h.y + h.h {
+                if let UiAction::OpenWikiLink { ref target_id, .. } = h.action {
+                    let msg = crate::wiki_db::lookup_static_entry(target_id)
+                        .map(|st| {
+                            format!(
+                                "Open in Database: {} ({}) — {}",
+                                st.name,
+                                st.category.short_badge(),
+                                st.source_short
+                            )
+                        })
+                        .unwrap_or_else(|| format!("Open in Database: {target_id}"));
+                    return Some(msg);
+                }
+            }
+            None
+        })
+    });
+    let rl_status = current_trade_rate_limit_status();
+    let rl_pacing_msg = if matches!(state.tab, DashboardTab::PriceCheck | DashboardTab::ItemSearch) {
+        if rl_status.throttled && rl_status.cooldown_secs > 0 {
+            Some(
+                rl_status.calm_message.unwrap_or_else(|| {
+                    format!(
+                        "Pacing PoE2 Trade2 requests ({}s cooldown remaining)",
+                        rl_status.cooldown_secs
+                    )
+                }),
+            )
+        } else {
+            rl_status.calm_message
+        }
+    } else {
+        None
+    };
     draw_divider(&cr, side_w + 1.0, wf - 1.0, hf - 28.0, &pal)?;
     let default_foot = format!(
         "{} Price   {} Market   {} Database   F7/F8 Dungeons",
@@ -11858,10 +12850,14 @@ fn render_interactive_dashboard_into(
         "Restart to apply update"
     } else if let Some(tip) = rail_hover_tip {
         tip
+    } else if let Some(ref wmsg) = hovered_wiki_msg {
+        wmsg.as_str()
     } else if hovering_tray {
         "Close to system tray (hides taskbar indicator until restored)"
     } else if hovering_stash {
         "Requires Stash open in Path of Exile 2 — focuses Stash filter (Ctrl+F) and highlights matching items"
+    } else if let Some(ref rl_msg) = rl_pacing_msg {
+        rl_msg.as_str()
     } else if let Some(ref slow_msg) = slow_icons_msg {
         slow_msg.as_str()
     } else {
@@ -11879,14 +12875,21 @@ fn render_interactive_dashboard_into(
         hf - 20.5,
         (ver_x - side_w - 24.0).max(160.0),
         foot,
-        if refresh_hovered || hovering_stash || slow_icons_msg.is_some() {
+        if refresh_hovered
+            || hovering_stash
+            || hovered_wiki_msg.is_some()
+            || rl_pacing_msg.is_some()
+            || slow_icons_msg.is_some()
+        {
             "Cantarell Bold 8.3"
         } else {
             "Cantarell 8.3"
         },
         if refresh_hovered {
             pal.good
-        } else if hovering_stash || slow_icons_msg.is_some() {
+        } else if hovered_wiki_msg.is_some() {
+            pal.accent_strong
+        } else if hovering_stash || rl_pacing_msg.is_some() || slow_icons_msg.is_some() {
             pal.warn
         } else {
             pal.ink_3
@@ -12493,16 +13496,20 @@ fn render_tab_price_check(
         .unwrap_or(&raw_title)
         .to_string();
     let title_max_w = (title_avail - chip_est_w - 8.0).max(100.0);
-    let actual_tw = measure_single_line_width(cr, &title_txt, "Cantarell Bold 12.2").min(title_max_w);
-    draw_text_single_line(
+    let actual_tw = draw_wiki_resolved_title_line(
         cr,
+        hitboxes,
+        state,
         title_x,
         y + 9.0,
         title_max_w,
         &title_txt,
+        pc.item.base_type.as_deref(),
         "Cantarell Bold 12.2",
         rar_title,
-    );
+        WikiLinkOrigin::PriceCheck,
+    )
+    .min(title_max_w);
     let pill_x = title_x + actual_tw + 8.0;
     let pill_y = y + 11.0;
     rounded_rect(cr, pill_x, pill_y, chip_est_w, 19.0, 5.0);
@@ -12892,24 +13899,39 @@ fn render_tab_price_check(
             } else {
                 est.range_label.clone()
             };
-            let delta = pc
-                .economy_match
-                .as_ref()
-                .map(|e| (format!("{:+.1}% vs 7d", e.sparkline_change), e.sparkline_change >= 0.0))
-                .or_else(|| {
-                    est.trend_pct
-                        .map(|p| (format!("{:+.0}% vs 7d", p), p >= 0.0))
-                })
-                .unwrap_or_else(|| {
-                    (
-                        if est.price_fixer_suspected {
-                            "Outlier trimmed".to_string()
-                        } else {
-                            format!("{} listings", est.sample_count)
-                        },
-                        !est.price_fixer_suspected,
-                    )
-                });
+            let delta = if est.outlier_count > 0 {
+                (
+                    format!(
+                        "{} low outlier{} trimmed",
+                        est.outlier_count,
+                        if est.outlier_count == 1 { "" } else { "s" }
+                    ),
+                    false,
+                )
+            } else {
+                pc.economy_match
+                    .as_ref()
+                    .map(|e| {
+                        (
+                            format!("{:+.1}% vs 7d", e.sparkline_change),
+                            e.sparkline_change >= 0.0,
+                        )
+                    })
+                    .or_else(|| {
+                        est.trend_pct
+                            .map(|p| (format!("{:+.0}% vs 7d", p), p >= 0.0))
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            if est.price_fixer_suspected {
+                                "Outlier trimmed".to_string()
+                            } else {
+                                format!("{} listings", est.sample_count)
+                            },
+                            !est.price_fixer_suspected,
+                        )
+                    })
+            };
             (hero, Some(delta.0), delta.1)
         } else if let Some(ref eco) = pc.economy_match {
             let price_str = state
@@ -12952,14 +13974,25 @@ fn render_tab_price_check(
         pal.ink_3,
     );
     if let Some(ref delta) = est_delta_opt {
+        let has_outliers = pc
+            .trade_result
+            .as_ref()
+            .and_then(|r| r.estimate.as_ref())
+            .is_some_and(|e| e.outlier_count > 0 || e.price_fixer_suspected);
         draw_text_single_line(
             cr,
             x + pad + 56.0,
             cy + 9.0,
-            136.0,
+            (status_x - (x + pad + 56.0) - 10.0).clamp(124.0, 210.0),
             delta,
             "JetBrains Mono Bold 7.8",
-            if est_delta_good { pal.good } else { pal.bad },
+            if est_delta_good {
+                pal.good
+            } else if has_outliers {
+                pal.warn
+            } else {
+                pal.bad
+            },
         );
     }
     let hero_max_w = (status_x - (x + pad) - 16.0).clamp(110.0, 210.0);
@@ -13117,8 +14150,12 @@ fn render_tab_price_check(
                 let age_x = act_x - if act_w > 0.0 { 10.0 } else { 0.0 } - age_w;
                 let ilvl_w = 56.0;
                 let ilvl_x = age_x - 8.0 - ilvl_w;
+                let is_outlier = l.is_price_outlier();
+                let outlier_w = if is_outlier { 74.0 } else { 0.0 };
+                let outlier_x = ilvl_x - if is_outlier { 8.0 + outlier_w } else { 0.0 };
                 let seller_x = x + pad + 136.0;
-                let seller_w = (ilvl_x - seller_x - 10.0).max(80.0);
+                let seller_right_lim = if is_outlier { outlier_x } else { ilvl_x };
+                let seller_w = (seller_right_lim - seller_x - 10.0).max(64.0);
 
                 draw_text_single_line(
                     cr,
@@ -13129,6 +14166,16 @@ fn render_tab_price_check(
                     "Cantarell Bold 8.6",
                     pal.ink,
                 );
+                if is_outlier {
+                    let _ = draw_soft_chip(
+                        cr,
+                        outlier_x,
+                        row_y + 3.0,
+                        "Low outlier",
+                        pal.warn_soft,
+                        pal.warn,
+                    )?;
+                }
                 draw_text_single_line(
                     cr,
                     ilvl_x,
@@ -13222,30 +14269,85 @@ fn render_tab_price_check(
             }
         }
 
-        // Sheet footer: match summary left + Load 10 more right (Shop Market lives cleanly in the bottom toolbar)
+        // Sheet footer: match + fair-value cluster summary left, instant 0-HTTP Sort + Load 10 more right
         let total_hits = res.total_matches.max(res.all_result_ids.len() as u64);
         let speed = if res.cached {
             "cached".to_string()
         } else {
             format!("{}ms", res.elapsed_ms)
         };
-        let lm_w = 112.0;
+        let outlier_note = res
+            .estimate
+            .as_ref()
+            .filter(|e| e.outlier_count > 0)
+            .map(|e| {
+                if e.fair_value_ex >= 1.0 {
+                    format!(" · Fair ~{:.0} ex ({} low outlier)", e.fair_value_ex, e.outlier_count)
+                } else {
+                    format!(" · {} low outlier", e.outlier_count)
+                }
+            })
+            .unwrap_or_default();
+        let lm_w = 104.0;
         let show_lm = res.has_more() || state.price_loading_more;
+        let show_pc_sort = res.listings.len() >= 2;
+        let pc_sort_lbl = state.price_local_sort.short_button_label();
+        let pc_sort_w = if show_pc_sort {
+            (measure_single_line_width(cr, &pc_sort_lbl, "Cantarell Bold 8.0") + 16.0)
+                .ceil()
+                .clamp(84.0, 122.0)
+        } else {
+            0.0
+        };
+        let right_btns_w = (if show_lm { lm_w + 8.0 } else { 0.0 })
+            + (if show_pc_sort { pc_sort_w + 8.0 } else { 0.0 });
         draw_text_single_line(
             cr,
             x + pad,
             sheet_foot_y + 4.0,
-            (inner_w - if show_lm { lm_w + 14.0 } else { 8.0 }).max(120.0),
-            &format!("Showing {} of {total_hits} live matches · {speed}", res.listings.len()),
+            (inner_w - right_btns_w - 6.0).max(110.0),
+            &format!(
+                "Showing {} of {total_hits} live matches · {speed}{outlier_note}",
+                res.listings.len()
+            ),
             "Cantarell 8.0",
             pal.ink_3,
         );
+        let lm_x = x + w - pad - lm_w;
+        if show_pc_sort {
+            let sx = if show_lm {
+                lm_x - 6.0 - pc_sort_w
+            } else {
+                x + w - pad - pc_sort_w
+            };
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                sx,
+                sheet_foot_y,
+                pc_sort_w,
+                22.0,
+                &pc_sort_lbl,
+                if matches!(
+                    state.price_local_sort,
+                    MarketSort::BestValue { .. } | MarketSort::ComboValueDesc { .. }
+                ) {
+                    ButtonTone::GoodSoft
+                } else if !state.price_local_sort.is_default() {
+                    ButtonTone::AccentSoft
+                } else {
+                    ButtonTone::Neutral
+                },
+                UiAction::CyclePriceCheckSort,
+            );
+        }
         if show_lm {
             draw_toned_button(
                 cr,
                 hitboxes,
                 state.hover_pos,
-                x + w - pad - lm_w,
+                lm_x,
                 sheet_foot_y,
                 lm_w,
                 22.0,
@@ -13466,7 +14568,8 @@ fn render_tab_price_check(
         }
     }
 
-    // Full-Width Clean Stat Filter Rows (Vector Checkbox + Full Uncut Stat Text + Clean `− | ≥75 | +` Stepper)
+    // Full-Width Clean Stat Filter Rows (Vector Checkbox + Inline Wiki Links + Clean `− | ≥75 | +` Stepper)
+    let mut pc_wiki_session = WikiLinkSession::new(None);
     let row_step = 30.0;
     let max_rows = (((btn_y - fy) / row_step).floor().max(1.0)) as usize;
     let skip_n = state.price_scroll.min(pc.stat_filters.len().saturating_sub(1));
@@ -13532,15 +14635,6 @@ fn render_tab_price_check(
             cr.stroke()?;
         }
 
-        draw_text_single_line(
-            cr,
-            cbx + cbs + 10.0,
-            fy + 5.5,
-            (toggle_w - cbs - 22.0).max(80.0),
-            &f.label,
-            if f.enabled { "Cantarell Bold 8.6" } else { "Cantarell 8.5" },
-            if f.enabled { pal.ink } else { pal.ink_2 },
-        );
         hitboxes.push(HitBox {
             x,
             y: fy,
@@ -13548,6 +14642,19 @@ fn render_tab_price_check(
             h: rh,
             action: UiAction::ToggleStatFilter(idx),
         });
+        draw_wiki_linked_single_line_session(
+            cr,
+            hitboxes,
+            state,
+            &mut pc_wiki_session,
+            cbx + cbs + 10.0,
+            fy + 5.5,
+            (toggle_w - cbs - 22.0).max(80.0),
+            &f.label,
+            if f.enabled { "Cantarell Bold 8.6" } else { "Cantarell 8.5" },
+            if f.enabled { pal.ink } else { pal.ink_2 },
+            WikiLinkOrigin::PriceCheck,
+        );
 
         // Clean right-aligned stepper WITH directly editable minimum value box: `−`  [≥75]  `+` (Comment #31!)
         let step = if f.rolled_value.abs() <= 40.0 && f.min_value.unwrap_or(0.0).abs() <= 40.0 {
@@ -14856,6 +15963,109 @@ fn draw_price_estimate_box(
     Ok(())
 }
 
+fn draw_db_category_filter_bar(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    state: &DashboardState,
+    x: f64,
+    y: f64,
+    w: f64,
+    show_sort_and_tradeable: bool,
+) -> Result<f64> {
+    let pill_h = 22.0;
+    let gap = 4.0;
+    let row_gap = 4.0;
+    let mut fx = x;
+    let mut fy = y;
+
+    for &pill in DbCategoryPill::ALL {
+        let lbl = pill.label();
+        let fw = (measure_single_line_width(cr, lbl, "Cantarell Bold 8.4") + 16.0).ceil();
+        if fx > x && fx + fw > x + w {
+            fx = x;
+            fy += pill_h + row_gap;
+        }
+        let on = state.info_db_pill == pill;
+        let action = match pill {
+            DbCategoryPill::All
+            | DbCategoryPill::Uniques
+            | DbCategoryPill::Gems
+            | DbCategoryPill::Quests
+            | DbCategoryPill::Rewards
+            | DbCategoryPill::Bosses => UiAction::SetInfoDbFilter(pill.to_legacy()),
+            other => UiAction::SetDbCategoryPill(other),
+        };
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            fx,
+            fy,
+            fw,
+            pill_h,
+            lbl,
+            if on {
+                ButtonTone::AccentSoft
+            } else {
+                ButtonTone::Neutral
+            },
+            action,
+        );
+        fx += fw + gap;
+    }
+
+    if show_sort_and_tradeable {
+        let tr_lbl = if state.info_db_tradeable_only {
+            "✓ Tradeable"
+        } else {
+            "Tradeable"
+        };
+        let tr_w = (measure_single_line_width(cr, tr_lbl, "Cantarell Bold 8.4") + 16.0).ceil();
+        let sort_lbl = format!("Sort: {}", state.info_db_sort.label());
+        let sort_w = (measure_single_line_width(cr, &sort_lbl, "Cantarell Bold 8.4") + 16.0).ceil();
+        let pair_w = tr_w + gap + sort_w;
+        if fx > x && fx + pair_w > x + w {
+            fy += pill_h + row_gap;
+        }
+        let sort_x = x + w - sort_w;
+        let tr_x = (sort_x - gap - tr_w).max(x);
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            tr_x,
+            fy,
+            tr_w,
+            pill_h,
+            tr_lbl,
+            if state.info_db_tradeable_only {
+                ButtonTone::GoodSoft
+            } else {
+                ButtonTone::Neutral
+            },
+            UiAction::ToggleWikiTradeableOnly,
+        );
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            sort_x,
+            fy,
+            sort_w,
+            pill_h,
+            &sort_lbl,
+            if state.info_db_sort != WikiSortMode::Relevance {
+                ButtonTone::AccentSoft
+            } else {
+                ButtonTone::Neutral
+            },
+            UiAction::CycleWikiSortMode,
+        );
+    }
+
+    Ok((fy - y) + pill_h)
+}
+
 fn render_tab_item_info(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -14866,16 +16076,146 @@ fn render_tab_item_info(
     h: f64,
 ) -> Result<()> {
     let pal = active_palette();
+    let mut cur_y = y;
+
+    // ── Sleek In-App Wiki Navigation Strip (`← Back to Market`, `← Back`, `→`, Breadcrumbs) ──
+    let crumbs = state.wiki_nav.breadcrumbs(3);
+    let show_nav_strip = state.info_subtab != InfoSubTab::History
+        && (state.wiki_nav.market_origin().is_some()
+            || state.wiki_nav.can_go_back()
+            || state.wiki_nav.can_go_forward()
+            || crumbs.len() > 1);
+    if show_nav_strip {
+        let nav_h = 24.0;
+        let mut nx = x;
+        if let Some(origin) = state.wiki_nav.market_origin() {
+            let ret_lbl = match origin.origin_tab.as_str() {
+                "market" => "← Back to Market",
+                "price_check" => "← Back to Price Check",
+                "inspect" => "← Back to Inspect",
+                _ => origin.label.as_str(),
+            };
+            let rw = (measure_single_line_width(cr, ret_lbl, "Cantarell Bold 8.4") + 18.0)
+                .ceil()
+                .max(122.0);
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                nx,
+                cur_y,
+                rw,
+                nav_h,
+                ret_lbl,
+                ButtonTone::GoodSoft,
+                UiAction::WikiReturnToOrigin,
+            );
+            nx += rw + 6.0;
+        }
+
+        let can_back = state.wiki_nav.can_go_back();
+        let can_fwd = state.wiki_nav.can_go_forward();
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            nx,
+            cur_y,
+            62.0,
+            nav_h,
+            "← Back",
+            if can_back {
+                ButtonTone::AccentSoft
+            } else {
+                ButtonTone::Neutral
+            },
+            UiAction::WikiNavBack,
+        );
+        nx += 66.0;
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            nx,
+            cur_y,
+            28.0,
+            nav_h,
+            "→",
+            if can_fwd {
+                ButtonTone::AccentSoft
+            } else {
+                ButtonTone::Neutral
+            },
+            UiAction::WikiNavForward,
+        );
+        nx += 36.0;
+
+        for (ci, crumb) in crumbs.iter().enumerate() {
+            if nx + 64.0 > x + w {
+                break;
+            }
+            if ci > 0 {
+                draw_text_exact(
+                    cr,
+                    nx,
+                    cur_y + 4.5,
+                    "›",
+                    "Cantarell Bold 8.4",
+                    pal.ink_3,
+                    12,
+                );
+                nx += 12.0;
+            }
+            let is_last = ci + 1 == crumbs.len();
+            let rem_w = (x + w - nx - 4.0).max(48.0);
+            let cw_pill = (measure_single_line_width(cr, &crumb.title, "Cantarell Bold 8.4") + 16.0)
+                .ceil()
+                .min(rem_w.min(220.0));
+            if is_last {
+                rounded_rect(cr, nx, cur_y + 1.0, cw_pill, nav_h - 2.0, 5.0);
+                cr.set_source_rgba(pal.surface_2.0, pal.surface_2.1, pal.surface_2.2, 0.95);
+                cr.fill()?;
+                draw_text_single_line(
+                    cr,
+                    nx + 7.0,
+                    cur_y + 4.5,
+                    (cw_pill - 14.0).max(24.0),
+                    &crumb.title,
+                    "Cantarell Bold 7.9",
+                    pal.ink,
+                );
+            } else {
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    nx,
+                    cur_y + 1.0,
+                    cw_pill,
+                    nav_h - 2.0,
+                    &crumb.title,
+                    ButtonTone::Neutral,
+                    UiAction::OpenWikiLink {
+                        target_id: crumb.entry_id.clone(),
+                        origin: WikiLinkOrigin::Database,
+                    },
+                );
+            }
+            nx += cw_pill + 5.0;
+        }
+
+        cur_y += nav_h + 6.0;
+    }
 
     // Left sidebar tree & collapsed icon rail own Database sub-views (Search / Inspect / History) —
     // ZERO horizontal top sub-tab bar! Full width dedicated to the unified Database search bar.
     let right_w = 148.0;
     let inp_w = (w - right_w - 8.0).max(180.0);
     let focused = state.text_focus == TextFocus::InfoDbSearch;
-    draw_input_box(cr, x, y, inp_w, 32.0, focused, &pal)?;
+    draw_input_box(cr, x, cur_y, inp_w, 32.0, focused, &pal)?;
     hitboxes.push(HitBox {
         x,
-        y,
+        y: cur_y,
         w: inp_w,
         h: 32.0,
         action: UiAction::FocusInfoDbSearch,
@@ -14883,11 +16223,11 @@ fn render_tab_item_info(
     draw_reactive_input_text(
         cr,
         x + 11.0,
-        y,
+        cur_y,
         inp_w - 22.0,
         32.0,
         &state.info_db_query,
-        "Search items, gems, skills, quests, bosses, or campaign rewards...",
+        "Search items, skills, mechanics, runes, anoints, keystones, quests, bosses...",
         "Cantarell 9.0",
         focused,
         state.text_selected_all,
@@ -14902,7 +16242,7 @@ fn render_tab_item_info(
         hitboxes,
         state.hover_pos,
         bx,
-        y,
+        cur_y,
         82.0,
         32.0,
         if state.info_db_is_searching { "Searching…" } else { "Search" },
@@ -14914,7 +16254,7 @@ fn render_tab_item_info(
         hitboxes,
         state.hover_pos,
         bx + 88.0,
-        y,
+        cur_y,
         60.0,
         32.0,
         "Clear",
@@ -14922,8 +16262,8 @@ fn render_tab_item_info(
         UiAction::ClearInfoDbSearch,
     );
 
-    let body_y = y + 40.0;
-    let body_h = (h - 40.0).max(160.0);
+    let body_y = cur_y + 40.0;
+    let body_h = (y + h - body_y).max(160.0);
 
     match state.info_subtab {
         InfoSubTab::Search => {
@@ -14967,15 +16307,51 @@ fn source_category_style(cat: SourceCategory, pal: &ThemePalette) -> (Rgb, Rgb, 
 }
 
 fn db_entry_accent_colors(entry: &WikiDbEntry, pal: &ThemePalette) -> (Rgb, Rgb) {
-    match entry.entry_kind {
-        DbEntryKind::Quest => (pal.accent_strong, pal.accent_strong),
-        DbEntryKind::Boss => (pal.bad, pal.bad),
-        DbEntryKind::Reward => (pal.warn, pal.warn),
-        DbEntryKind::Gem => (pal.good, pal.good),
-        _ => {
+    match entry.wiki_category() {
+        WikiCategory::Mechanic => (pal.teal, pal.teal),
+        WikiCategory::Socketable => (pal.mod_enchant, pal.mod_enchant),
+        WikiCategory::Crafting => (pal.warn, pal.warn),
+        WikiCategory::Keystone => (pal.violet, pal.violet),
+        WikiCategory::Ascendancy => (pal.orange, pal.orange),
+        WikiCategory::Quest => {
+            if entry.entry_kind == DbEntryKind::Reward {
+                (pal.warn, pal.warn)
+            } else {
+                (pal.accent_strong, pal.accent_strong)
+            }
+        }
+        WikiCategory::Boss => (pal.bad, pal.bad),
+        WikiCategory::Gem => (pal.good, pal.good),
+        WikiCategory::Unique | WikiCategory::ItemBase => {
             let (_, _, rar_accent, rar_title) = pal.rarity_palette(&entry.rarity);
             (rar_accent, rar_title)
         }
+    }
+}
+
+const fn short_waystone_archetype_pill(a: WaystoneBuildArchetype) -> &'static str {
+    match a {
+        WaystoneBuildArchetype::GeneralHardcore => "HC",
+        WaystoneBuildArchetype::ChaosInoculation => "CI",
+        WaystoneBuildArchetype::ArchmageMindOverMatter => "MoM",
+        WaystoneBuildArchetype::BloodMageLifeCost => "Life",
+        WaystoneBuildArchetype::EvasionEsCaster => "EV / Crit",
+        WaystoneBuildArchetype::ArmourMelee => "Armour",
+    }
+}
+
+const fn short_stash_regex_pill(p: StashRegexPreset) -> &'static str {
+    match p {
+        StashRegexPreset::VendorBootsMoveSpeed10 => "Boots 10%+ MS",
+        StashRegexPreset::VendorBootsMoveSpeed20 => "Boots 20%+ MS",
+        StashRegexPreset::VendorPlusSkillLevels => "+Skill Levels",
+        StashRegexPreset::VendorSpiritGear => "+Spirit Gear",
+        StashRegexPreset::SalvageFuelSocketsOrQuality => "Salvage Bench",
+        StashRegexPreset::SafeHcWaystones => "HC Safe Maps",
+        StashRegexPreset::SafeJuicedWaystones => "Safe + Juiced",
+        StashRegexPreset::HighValuePrecursorTablets => "Tablets",
+        StashRegexPreset::BisSekhemasRelics => "Sekhemas Relics",
+        StashRegexPreset::ValuableJewels => "Valuable Jewels",
     }
 }
 
@@ -14989,39 +16365,88 @@ fn render_waystone_inspect_empty_state(
     h: f64,
 ) -> Result<()> {
     let pal = active_palette();
-    draw_card_surface(cr, x, y, w, h, pal.surface, pal.line, 3.0)?;
+    draw_aperture_sheet(cr, x, y, w, h, &pal)?;
     let info_key = state.widgets.hotkeys.item_info.display_label();
-    let pad = 20.0;
+    let pad = 18.0;
     let cw = (w - pad * 2.0).max(200.0);
+    let mut cy = y + 16.0;
+
+    // ── GROUP 1: BUILD-ARCHETYPE WAYSTONE & ITEM INSPECTOR ──
     draw_text_exact(
         cr,
         x + pad,
-        y + 24.0,
-        "Waystone & Item Inspector",
+        cy,
+        "Waystone safety & item inspector",
         "Cantarell Bold 11.2",
         pal.ink,
         cw as i32,
     );
+    cy += 22.0;
     draw_text_exact(
         cr,
         x + pad,
-        y + 48.0,
+        cy,
         &format!(
-            "Hover any Waystone or item in Path of Exile 2 and press {info_key} to check Hardcore danger mods (Deadly / Caution / Good), generate a safe stash regex, or inspect full item stats."
+            "Hover any Waystone or item in Path of Exile 2 and press {info_key} to check build-specific danger mods, lethal multi-mod combos (One-Shot Triangle, Stunlock Blender), or item stats."
         ),
-        "Cantarell 8.9",
+        "Cantarell 8.5",
         pal.ink_2,
         cw as i32,
     );
+    cy += 38.0;
+
+    draw_text_exact(
+        cr,
+        x + pad,
+        cy + 4.0,
+        "Build profile",
+        "Cantarell Bold 8.0",
+        pal.ink_3,
+        84,
+    );
+    let mut ax = x + pad + 82.0;
+    for &arch in WaystoneBuildArchetype::ALL {
+        let lbl = short_waystone_archetype_pill(arch);
+        let aw = (measure_single_line_width(cr, lbl, "Cantarell Bold 7.9") + 16.0).ceil();
+        if ax + aw > x + pad + cw {
+            break;
+        }
+        let active = state.waystone_archetype == arch;
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            ax,
+            cy,
+            aw,
+            24.0,
+            lbl,
+            if active {
+                ButtonTone::AccentSoft
+            } else {
+                ButtonTone::Neutral
+            },
+            UiAction::SetWaystoneArchetype(arch),
+        );
+        ax += aw + 5.0;
+    }
+    cy += 32.0;
+
+    let safe_rx = build_safe_waystone_regex(&state.widgets.waystone_rules, false);
+    let safe_len = safe_rx.chars().count();
+    let safe_lbl = format!("Copy Safe Regex ({safe_len}/{POE2_STASH_REGEX_MAX_CHARS})");
+    let safe_bw = (measure_single_line_width(cr, &safe_lbl, "Cantarell Bold 8.4") + 20.0)
+        .ceil()
+        .max(182.0);
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
         x + pad,
-        y + 104.0,
-        164.0,
+        cy,
+        safe_bw,
         28.0,
-        "Copy Safe Stash Regex",
+        &safe_lbl,
         ButtonTone::Primary,
         UiAction::CopySafeWaystoneRegex,
     );
@@ -15029,14 +16454,118 @@ fn render_waystone_inspect_empty_state(
         cr,
         hitboxes,
         state.hover_pos,
-        x + pad + 172.0,
-        y + 104.0,
-        156.0,
+        x + pad + safe_bw + 8.0,
+        cy,
+        142.0,
         28.0,
         "Browse Database",
         ButtonTone::Neutral,
         UiAction::SetInfoSubTab(InfoSubTab::Search),
     );
+    cy += 52.0; // 24px inter-group whitespace separation (`AS-B01`)!
+
+    // ── GROUP 2: 1-CLICK `<=248`-CHAR POE2 STASH & VENDOR REGEX BUILDER ──
+    if cy + 120.0 <= y + h - 10.0 {
+        let active_rx = state.stash_regex_preset.regex();
+        let rx_chars = active_rx.chars().count();
+
+        draw_text_exact(
+            cr,
+            x + pad,
+            cy,
+            "PoE2 stash & vendor regex presets",
+            "Cantarell Bold 10.2",
+            pal.ink,
+            (cw - 140.0) as i32,
+        );
+        let cap_badge = format!("{rx_chars}/{POE2_STASH_REGEX_MAX_CHARS} chars");
+        let cap_w = (measure_single_line_width(cr, &cap_badge, "JetBrains Mono Bold 7.6") + 16.0).ceil();
+        let _ = draw_soft_chip(
+            cr,
+            x + w - pad - cap_w,
+            cy - 1.0,
+            &cap_badge,
+            pal.good_soft,
+            pal.good,
+        )?;
+        cy += 24.0;
+
+        let cols = 5usize;
+        let p_gap = 6.0;
+        let pw = ((cw - p_gap * (cols as f64 - 1.0)) / cols as f64).floor();
+        let ph = 25.0;
+        for (i, &preset) in StashRegexPreset::ALL.iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let px = x + pad + col as f64 * (pw + p_gap);
+            let py = cy + row as f64 * (ph + 6.0);
+            if py + ph > y + h - 46.0 {
+                break;
+            }
+            let on = state.stash_regex_preset == preset;
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                px,
+                py,
+                pw,
+                ph,
+                short_stash_regex_pill(preset),
+                if on {
+                    ButtonTone::AccentSoft
+                } else {
+                    ButtonTone::Neutral
+                },
+                UiAction::SetStashRegexPreset(preset),
+            );
+        }
+        cy += (ph + 6.0) * 2.0 + 6.0;
+
+        if cy + 32.0 <= y + h - 8.0 {
+            let send_w = 106.0;
+            let copy_lbl = format!("Copy Regex ({rx_chars}/{POE2_STASH_REGEX_MAX_CHARS})");
+            let copy_w = (measure_single_line_width(cr, &copy_lbl, "Cantarell Bold 8.3") + 18.0)
+                .ceil()
+                .max(142.0);
+            let box_w = (cw - copy_w - send_w - 12.0).max(120.0);
+            draw_input_box(cr, x + pad, cy, box_w, 28.0, false, &pal)?;
+            draw_text_single_line(
+                cr,
+                x + pad + 10.0,
+                cy + 6.5,
+                box_w - 20.0,
+                &active_rx,
+                "JetBrains Mono 8.0",
+                pal.ink,
+            );
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                x + pad + box_w + 6.0,
+                cy,
+                copy_w,
+                28.0,
+                &copy_lbl,
+                ButtonTone::AccentSoft,
+                UiAction::CopyStashRegexText(active_rx.clone()),
+            );
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                x + pad + box_w + 6.0 + copy_w + 6.0,
+                cy,
+                send_w,
+                28.0,
+                "Send to Stash",
+                ButtonTone::Neutral,
+                UiAction::StashSearch(active_rx),
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -15143,30 +16672,12 @@ fn render_info_db_search_home(
         &pal,
     )?;
 
-    // Sleek single-row filter pills (minimalist, zero wasted vertical space!)
+    // Sleek category filter pills across all 10 PoE2 domains (wrapping cleanly on compact viewports)
     let pill_y = y + banner_h + 7.0;
-    let pill_h = 24.0;
-    let gap = 6.0;
-    let pills = InfoDbFilter::ALL;
-    let pw = ((w - gap * (pills.len() as f64 - 1.0)) / pills.len() as f64).floor();
-    for (i, &f) in pills.iter().enumerate() {
-        let on = state.info_db_filter == f;
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            x + i as f64 * (pw + gap),
-            pill_y,
-            pw,
-            pill_h,
-            f.label(),
-            if on { ButtonTone::Primary } else { ButtonTone::Neutral },
-            UiAction::SetInfoDbFilter(f),
-        );
-    }
+    let bar_h = draw_db_category_filter_bar(cr, hitboxes, state, x, pill_y, w, false)?;
 
     // History Card below filters (shows recent DB searches + recent inspected items!)
-    let hy = pill_y + pill_h + 8.0;
+    let hy = pill_y + bar_h + 8.0;
     let hh = (h - (hy - y)).max(120.0);
     render_info_history_card(cr, hitboxes, state, x, hy, w, hh, true)
 }
@@ -15492,32 +17003,11 @@ fn render_info_db_results_view(
 ) -> Result<()> {
     let pal = active_palette();
 
-    // Clean full-word automatic filter chips measured by text width (ZERO `Uniqu...` / `Ques...` truncation!)
-    let mut fx = x;
-    for &f in InfoDbFilter::ALL {
-        let lbl = f.label();
-        let fw = (measure_single_line_width(cr, lbl, "Cantarell Bold 8.1") + 20.0).ceil();
-        if fx + fw > x + w - 4.0 {
-            break;
-        }
-        let on = state.info_db_filter == f;
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            fx,
-            y,
-            fw,
-            24.0,
-            lbl,
-            if on { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-            UiAction::SetInfoDbFilter(f),
-        );
-        fx += fw + 6.0;
-    }
+    // Clean full-word category filter pills + Tradeable + WikiSortMode selector (ZERO truncation!)
+    let bar_h = draw_db_category_filter_bar(cr, hitboxes, state, x, y, w, true)?;
 
-    let split_y = y + 32.0;
-    let split_h = (h - 32.0).max(160.0);
+    let split_y = y + bar_h + 8.0;
+    let split_h = (h - bar_h - 8.0).max(160.0);
     let left_w = (w * 0.42).clamp(260.0, 340.0);
     let right_x = x + left_w + 14.0;
     let right_w = w - left_w - 14.0;
@@ -15528,10 +17018,14 @@ fn render_info_db_results_view(
     } else if let Some(ref res) = state.info_db_result {
         let n = res.entries.len();
         let cnt = format!("{n} {}", if n == 1 { "match" } else { "matches" });
-        let spd = if res.elapsed_ms == 0 {
-            "local".to_string()
-        } else if res.from_cache {
-            "cached".to_string()
+        let spd = if state.info_db_elapsed_us > 0 && res.from_cache {
+            if state.info_db_elapsed_us < 1000 {
+                format!("{}µs", state.info_db_elapsed_us)
+            } else {
+                format!("{:.1}ms", state.info_db_elapsed_us as f64 / 1000.0)
+            }
+        } else if res.elapsed_ms == 0 {
+            "<0.5ms".to_string()
         } else {
             format!("{}ms", res.elapsed_ms)
         };
@@ -15665,24 +17159,34 @@ fn render_info_db_results_view(
                     mx >= x && mx <= x + row_w && my >= ry && my <= ry + row_h - 4.0
                 });
                 let (_rar_accent, rar_title) = db_entry_accent_colors(e, &pal);
-                let (kind_lbl, kind_bg, kind_fg) = match e.entry_kind {
-                    DbEntryKind::Quest => ("Quest", pal.accent_soft, pal.accent_strong),
-                    DbEntryKind::Boss => ("Boss", pal.bad_soft, pal.bad),
-                    DbEntryKind::Reward => ("Reward", pal.warn_soft, pal.warn),
-                    DbEntryKind::Gem => {
-                        if e.item_class.to_ascii_lowercase().contains("spirit") {
-                            ("Spirit", pal.accent_soft, pal.violet)
-                        } else {
-                            ("Skill", pal.good_soft, pal.good)
+                let (kind_lbl, kind_bg, kind_fg) = if e.item_class.starts_with("Amulet Anoint") {
+                    ("Anoint", pal.warn_soft, pal.warn)
+                } else {
+                    match e.wiki_category() {
+                        WikiCategory::Quest => {
+                            if e.entry_kind == DbEntryKind::Reward {
+                                ("Reward", pal.warn_soft, pal.warn)
+                            } else {
+                                ("Quest", pal.accent_soft, pal.accent_strong)
+                            }
                         }
-                    }
-                    _ => {
-                        if e.rarity.eq_ignore_ascii_case("Unique") {
+                        WikiCategory::Boss => ("Boss", pal.bad_soft, pal.bad),
+                        WikiCategory::Mechanic => ("Mechanic", pal.teal_soft, pal.teal),
+                        WikiCategory::Socketable => ("Augment", pal.accent_soft, pal.mod_enchant),
+                        WikiCategory::Crafting => ("Craft", pal.warn_soft, pal.warn),
+                        WikiCategory::Keystone => ("Keystone", pal.accent_soft, pal.violet),
+                        WikiCategory::Ascendancy => ("Class", pal.warn_soft, pal.orange),
+                        WikiCategory::ItemBase => ("Base", pal.surface_2, pal.ink_2),
+                        WikiCategory::Gem => {
+                            if e.item_class.to_ascii_lowercase().contains("spirit") {
+                                ("Spirit", pal.accent_soft, pal.violet)
+                            } else {
+                                ("Skill", pal.good_soft, pal.good)
+                            }
+                        }
+                        WikiCategory::Unique => {
                             let (bg, _, _, fg) = pal.rarity_palette("Unique");
                             ("Unique", bg, fg)
-                        } else {
-                            let (bg, _, fg, _) = source_category_style(e.source_category, &pal);
-                            (e.entry_kind.label(), bg, fg)
                         }
                     }
                 };
@@ -15821,11 +17325,58 @@ fn render_info_db_entry_inspector(
     let pal = active_palette();
     draw_aperture_sheet(cr, x, y, w, h, &pal)?;
 
+    let exclude_id = entry.canonical_id();
+    let mut link_session = WikiLinkSession::new(Some(&exclude_id));
+    let related = entry.related_entries();
+
     let pad = 16.0;
     let cw = w - pad * 2.0;
     let mut cur_y = y + 14.0;
     let footer_y = y + h - 40.0;
-    let max_content_y = footer_y - 10.0;
+    let related_reserve = if related.is_empty() { 0.0 } else { 24.0 };
+    let max_content_y = footer_y - 10.0 - related_reserve;
+
+    let draw_related_chips = |cr: &CairoCtx,
+                              hitboxes: &mut Vec<HitBox>,
+                              ry: f64|
+     -> Result<()> {
+        if related.is_empty() || ry + 20.0 > footer_y - 4.0 {
+            return Ok(());
+        }
+        draw_text_exact(
+            cr,
+            x + pad,
+            ry + 3.5,
+            "Related",
+            "Cantarell Bold 7.6",
+            pal.ink_3,
+            52,
+        );
+        let mut rx = x + pad + 48.0;
+        for st in related.iter().take(4) {
+            let rw = (measure_single_line_width(cr, st.name, "Cantarell Bold 8.4") + 16.0).ceil();
+            if rx + rw > x + w - pad {
+                break;
+            }
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                rx,
+                ry,
+                rw,
+                20.0,
+                st.name,
+                ButtonTone::Neutral,
+                UiAction::OpenWikiLink {
+                    target_id: st.id.to_string(),
+                    origin: WikiLinkOrigin::Database,
+                },
+            );
+            rx += rw + 5.0;
+        }
+        Ok(())
+    };
 
     // ── FIRST-CLASS QUEST & CAMPAIGN REWARD INSPECTOR ──
     if let Some(ref qd) = entry.quest_details {
@@ -15857,14 +17408,18 @@ fn render_info_db_entry_inspector(
             },
             qd.zone
         );
-        draw_text_single_line(
+        draw_wiki_linked_single_line_session(
             cr,
+            hitboxes,
+            state,
+            &mut link_session,
             x + pad,
             cur_y + 25.0,
             cw,
             &meta,
             "Cantarell 8.3",
             pal.ink_2,
+            WikiLinkOrigin::Database,
         );
         cur_y += 46.0;
         draw_divider(cr, x + pad, x + w - pad, cur_y, &pal)?;
@@ -15880,14 +17435,18 @@ fn render_info_db_entry_inspector(
         }
         for (k, v) in &q_specs {
             draw_text_single_line(cr, x + pad, cur_y, 84.0, k, "Cantarell 8.1", pal.ink_3);
-            draw_text_single_line(
+            draw_wiki_linked_single_line_session(
                 cr,
+                hitboxes,
+                state,
+                &mut link_session,
                 x + pad + 90.0,
                 cur_y,
                 (cw - 92.0).max(100.0),
                 v,
                 "Cantarell Bold 8.3",
                 pal.ink,
+                WikiLinkOrigin::Database,
             );
             cur_y += 20.0;
         }
@@ -15926,14 +17485,18 @@ fn render_info_db_entry_inspector(
             if ry + 12.0 > cur_y + rew_h - 4.0 {
                 break;
             }
-            let (_, lh) = draw_text_exact(
+            let (_, lh) = draw_wiki_linked_text_session(
                 cr,
+                hitboxes,
+                state,
+                &mut link_session,
                 x + pad + 12.0,
                 ry,
                 rl,
                 "Cantarell 8.3",
                 pal.ink,
                 rew_inner_w,
+                WikiLinkOrigin::Database,
             );
             ry += lh as f64 + 3.0;
         }
@@ -15964,18 +17527,24 @@ fn render_info_db_entry_inspector(
                     pal.accent_strong,
                     22,
                 );
-                let (_, lh) = draw_text_exact(
+                let (_, lh) = draw_wiki_linked_text_session(
                     cr,
+                    hitboxes,
+                    state,
+                    &mut link_session,
                     x + pad + 24.0,
                     cur_y,
                     step,
                     "Cantarell 8.4",
                     pal.ink,
                     (cw - 26.0).max(120.0) as i32,
+                    WikiLinkOrigin::Database,
                 );
                 cur_y += lh as f64 + 5.0;
             }
         }
+
+        draw_related_chips(cr, hitboxes, footer_y - 30.0)?;
 
         // Bottom Action Bar: Pin Quest/Rewards HUD + PoE2 Wiki + PoE2DB (NO Shop Market!)
         draw_divider(cr, x + pad, x + w - pad, footer_y - 6.0, &pal)?;
@@ -16036,14 +17605,18 @@ fn render_info_db_entry_inspector(
             "Cantarell Bold 11.8",
             pal.bad,
         );
-        draw_text_single_line(
+        draw_wiki_linked_single_line_session(
             cr,
+            hitboxes,
+            state,
+            &mut link_session,
             x + pad,
             cur_y + 25.0,
             cw,
             &format!("{}   {}", bd.arena, bd.category),
             "Cantarell 8.3",
             pal.ink_2,
+            WikiLinkOrigin::Database,
         );
         cur_y += 46.0;
         draw_divider(cr, x + pad, x + w - pad, cur_y, &pal)?;
@@ -16057,14 +17630,18 @@ fn render_info_db_entry_inspector(
         ];
         for (k, v) in b_specs {
             draw_text_single_line(cr, x + pad, cur_y, 78.0, k, "Cantarell 8.1", pal.ink_3);
-            draw_text_single_line(
+            draw_wiki_linked_single_line_session(
                 cr,
+                hitboxes,
+                state,
+                &mut link_session,
                 x + pad + 84.0,
                 cur_y,
                 (cw - 86.0).max(100.0),
                 v,
                 "Cantarell Bold 8.2",
                 pal.ink,
+                WikiLinkOrigin::Database,
             );
             cur_y += 20.0;
         }
@@ -16141,17 +17718,22 @@ fn render_info_db_entry_inspector(
                 pal.good,
                 (cw - 24.0) as i32,
             );
-            draw_text_exact(
+            draw_wiki_linked_text_session(
                 cr,
+                hitboxes,
+                state,
+                &mut link_session,
                 x + pad + 12.0,
                 cur_y + 23.0,
                 note,
                 "Cantarell 8.2",
                 pal.ink,
                 (cw - 24.0) as i32,
+                WikiLinkOrigin::Database,
             );
         }
 
+        draw_related_chips(cr, hitboxes, footer_y - 30.0)?;
         draw_divider(cr, x + pad, x + w - pad, footer_y - 6.0, &pal)?;
         let wiki_w = 88.0;
         let db_w = 78.0;
@@ -16182,12 +17764,12 @@ fn render_info_db_entry_inspector(
         return Ok(());
     }
 
-    // ── ITEM & GEM APERTURE INSPECTOR (Zero Left Stripe, Zero Box-in-Box, Zero Truncation!) ──
-    let (_rar_bg, _rar_bd, _rar_accent, rar_title) = pal.rarity_palette(&entry.rarity);
+    // ── ITEM, GEM, MECHANIC, SOCKETABLE, CRAFTING & PASSIVE APERTURE INSPECTOR ──
+    let (_rar_accent, rar_title) = db_entry_accent_colors(entry, &pal);
     let (badge_bg, _badge_bd, badge_fg, source_heading) =
         source_category_style(entry.source_category, &pal);
 
-    let b_txt = entry.source_category.badge();
+    let b_txt = entry.wiki_category().short_badge();
     let chip_est = (measure_single_line_width(cr, b_txt, "Cantarell Bold 7.6") + 16.0).max(52.0);
     let _ = draw_soft_chip(cr, x + w - pad - chip_est, cur_y + 1.0, b_txt, badge_bg, badge_fg)?;
     draw_text_single_line(
@@ -16229,21 +17811,76 @@ fn render_info_db_entry_inspector(
     if meta_parts.is_empty() {
         meta_parts.push(entry.item_class.clone());
     }
-    draw_text_single_line(
+    draw_wiki_linked_single_line_session(
         cr,
+        hitboxes,
+        state,
+        &mut link_session,
         x + pad,
         cur_y + 24.0,
         cw,
         &meta_parts.join("   "),
         "Cantarell 8.3",
         pal.ink_2,
+        WikiLinkOrigin::Database,
     );
     cur_y += 44.0;
     draw_divider(cr, x + pad, x + w - pad, cur_y, &pal)?;
     cur_y += 10.0;
 
+    // Optional compact 3-Emotion Amulet Anoint Recipe Strip when matching recipes exist!
+    if !state.info_db_anoints.is_empty()
+        && !entry.item_class.starts_with("Amulet Anoint")
+        && cur_y + 44.0 <= max_content_y - 120.0
+    {
+        let rec = state.info_db_anoints[0];
+        let [e1, e2, e3] = rec.emotions;
+        draw_tonal_surface(cr, x + pad, cur_y, cw, 38.0, pal.warn_soft, 7.0)?;
+        let shop_an_w = 64.0;
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + w - pad - shop_an_w - 6.0,
+            cur_y + 8.0,
+            shop_an_w,
+            22.0,
+            "Shop →",
+            ButtonTone::WarnSoft,
+            UiAction::ShopCatalogItemLive(e1.to_string()),
+        );
+        let head_an = format!(
+            "Anoint: {} — {}",
+            rec.notable,
+            rec.stats.first().copied().unwrap_or(rec.archetype)
+        );
+        draw_text_single_line(
+            cr,
+            x + pad + 10.0,
+            cur_y + 4.0,
+            (cw - shop_an_w - 24.0).max(100.0),
+            &head_an,
+            "Cantarell Bold 7.9",
+            pal.warn,
+        );
+        let order_line = format!("Order: 1. {e1}  +  2. {e2}  +  3. {e3}");
+        draw_wiki_linked_single_line_session(
+            cr,
+            hitboxes,
+            state,
+            &mut link_session,
+            x + pad + 10.0,
+            cur_y + 20.0,
+            (cw - shop_an_w - 24.0).max(100.0),
+            &order_line,
+            "Cantarell 7.8",
+            pal.ink,
+            WikiLinkOrigin::Database,
+        );
+        cur_y += 44.0;
+    }
+
     // Bottom pinned action buttons reserve (footer_y / max_content_y already computed above)
-    // Pre-measure `WHERE TO FIND` card so it ALWAYS fits cleanly at the bottom below the big art + stats!
     let inner_w = (cw - 20.0).max(120.0) as i32;
     let mut measured_where_h = 24.0;
     for line in &entry.where_to_find {
@@ -16264,8 +17901,8 @@ fn render_info_db_entry_inspector(
     }
 
     let avail_total = (max_content_y - cur_y).max(110.0);
-    let reserved_where_h = (measured_where_h + 8.0).clamp(52.0, (avail_total * 0.36).max(62.0));
-    let upper_max_y = (max_content_y - reserved_where_h - 8.0).max(cur_y + 88.0);
+    let reserved_where_h = (measured_where_h + 8.0).clamp(50.0, (avail_total * 0.35).max(60.0));
+    let upper_max_y = (max_content_y - reserved_where_h - 8.0).max(cur_y + 84.0);
 
     // ── Compact Portrait + Wide Spec Grid, then Full-Width Aligned Stats Below ──
     let body_y = cur_y;
@@ -16289,23 +17926,27 @@ fn render_info_db_entry_inspector(
     let stats_w = (cw - art_w - 10.0).max(160.0);
     let mut stats_y = body_y;
 
-    // 1) Equipment Base Properties Strip (Armour / Evasion / ES / DPS / APS / Crit / Spirit / Req)
+    // 1) Equipment Base Properties Strip
     if !entry.equipment_props.is_empty() && stats_y + 18.0 <= upper_max_y {
         let joined = entry.equipment_props.join("  ·  ");
-        draw_text_single_line(
+        draw_wiki_linked_single_line_session(
             cr,
+            hitboxes,
+            state,
+            &mut link_session,
             stats_x + 2.0,
             stats_y,
             stats_w - 4.0,
             &joined,
             "JetBrains Mono Bold 7.8",
             pal.ink,
+            WikiLinkOrigin::Database,
         );
         draw_divider(cr, stats_x + 2.0, stats_x + stats_w - 2.0, stats_y + 16.0, &pal)?;
         stats_y += 20.0;
     }
 
-    // 2) Structured Gem / Skill Summary Box (Cut Gem Level, Char Level, Spirit/Cost, Weapon, Tags)
+    // 2) Structured Gem / Skill Summary Box
     if let Some(ref sd) = entry.skill_details {
         let mut spec_rows: Vec<(String, String, Rgb)> = Vec::new();
         if let Some(ref uncut) = sd.uncut_gem_requirement {
@@ -16394,14 +18035,18 @@ fn render_info_db_entry_inspector(
                         "Cantarell 7.8",
                         pal.ink_3,
                     );
-                    draw_text_single_line(
+                    draw_wiki_linked_single_line_session(
                         cr,
+                        hitboxes,
+                        state,
+                        &mut link_session,
                         stats_x + 2.0 + lbl_w,
                         sy,
                         (stats_w - lbl_w - 6.0).max(80.0),
                         v,
                         "Cantarell Bold 8.0",
                         *val_col,
+                        WikiLinkOrigin::Database,
                     );
                     sy += row_h;
                 }
@@ -16410,13 +18055,13 @@ fn render_info_db_entry_inspector(
         }
     }
 
-    // 3) `GRANTS SKILL` Section (Armours / Gloves / Boots / Weapons / Amulets / Sceptres granting skills!)
+    // 3) `GRANTS SKILL` Section with Clickable Inline Skill Links!
     if !entry.granted_skills.is_empty() && stats_y + 24.0 <= upper_max_y {
         let mut gs_box_h = 18.0;
         let gs_inner_w = (stats_w - 16.0).max(110.0) as i32;
         let show_desc = entry.granted_skills.len() == 1;
         for gs in &entry.granted_skills {
-            let (_, hh) = measure_text(cr, &format!("★ {}", gs.header), "Cantarell Bold 8.1", gs_inner_w);
+            let (_, hh) = measure_text(cr, &format!("• {}", gs.header), "Cantarell Bold 8.1", gs_inner_w);
             gs_box_h += hh as f64 + 2.5;
             if show_desc {
                 if let Some(ref desc) = gs.description {
@@ -16447,14 +18092,18 @@ fn render_info_db_entry_inspector(
             if gy + 12.0 > gs_limit {
                 break;
             }
-            let (_, hh) = draw_text_exact(
+            let (_, hh) = draw_wiki_linked_text_session(
                 cr,
+                hitboxes,
+                state,
+                &mut link_session,
                 stats_x + 8.0,
                 gy,
-                &format!("★ {}", gs.header),
+                &format!("• {}", gs.header),
                 "Cantarell Bold 8.1",
                 pal.ink,
                 gs_inner_w,
+                WikiLinkOrigin::Database,
             );
             gy += hh as f64 + 2.0;
             if show_desc {
@@ -16465,14 +18114,18 @@ fn render_info_db_entry_inspector(
                         } else {
                             desc.clone()
                         };
-                        let (_, dh) = draw_text_exact(
+                        let (_, dh) = draw_wiki_linked_text_session(
                             cr,
+                            hitboxes,
+                            state,
+                            &mut link_session,
                             stats_x + 8.0,
                             gy,
                             &short_d,
                             "Cantarell 7.7",
                             pal.ink_2,
                             gs_inner_w,
+                            WikiLinkOrigin::Database,
                         );
                         gy += dh as f64 + 2.0;
                     }
@@ -16482,7 +18135,7 @@ fn render_info_db_entry_inspector(
         stats_y += gs_box_h + 6.0;
     }
 
-    // 4) Skill Description + `STATS & EFFECTS` + Usage / Help Text beside (and below if taller than) the big art!
+    // 4) Skill Description + `Stats & effects` + Usage / Help Text (all with inline wiki hyperlinks!)
     let art_bottom = body_y + art_h;
     let skill_desc_opt = entry
         .skill_details
@@ -16496,19 +18149,23 @@ fn render_info_db_entry_inspector(
             } else {
                 (stats_x + 2.0, stats_w - 4.0)
             };
-            let short_desc = if desc.len() > 175 {
-                format!("{}…", desc.chars().take(170).collect::<String>())
+            let short_desc = if desc.len() > 185 {
+                format!("{}…", desc.chars().take(180).collect::<String>())
             } else {
                 desc.to_string()
             };
-            let (_, dh) = draw_text_exact(
+            let (_, dh) = draw_wiki_linked_text_session(
                 cr,
+                hitboxes,
+                state,
+                &mut link_session,
                 tx,
                 stats_y,
                 &short_desc,
                 "Cantarell 8.0",
                 pal.ink_2,
                 tw as i32,
+                WikiLinkOrigin::Database,
             );
             stats_y += (dh as f64).min((upper_max_y - stats_y).max(16.0)) + 5.0;
         }
@@ -16527,12 +18184,12 @@ fn render_info_db_entry_inspector(
             cr,
             hx,
             stats_y,
-            "STATS & EFFECTS",
-            "Cantarell Bold 7.4",
-            pal.ink_3,
+            "Stats & effects",
+            "Cantarell Bold 7.8",
+            pal.ink_2,
             hw as i32,
         );
-        stats_y += 14.5;
+        stats_y += 15.0;
         for line in &entry.stat_lines {
             if stats_y + 13.5 > upper_max_y {
                 break;
@@ -16551,16 +18208,20 @@ fn render_info_db_entry_inspector(
                     if pal.is_dark() { pal.warn } else { pal.accent },
                 )
             } else {
-                ("Cantarell 8.0", pal.accent_strong)
+                ("Cantarell 8.0", pal.ink)
             };
-            let (_, lh) = draw_text_exact(
+            let (_, lh) = draw_wiki_linked_text_session(
                 cr,
+                hitboxes,
+                state,
+                &mut link_session,
                 lx,
                 stats_y,
                 &format!("• {line}"),
                 stat_font,
                 stat_col,
                 lw as i32,
+                WikiLinkOrigin::Database,
             );
             stats_y += lh as f64 + 1.8;
         }
@@ -16574,25 +18235,29 @@ fn render_info_db_entry_inspector(
             } else {
                 (stats_x + 2.0, stats_w - 4.0)
             };
-            let (_, hh) = draw_text_exact(
+            let (_, hh) = draw_wiki_linked_text_session(
                 cr,
+                hitboxes,
+                state,
+                &mut link_session,
                 hx,
                 stats_y,
                 help,
                 "Cantarell 8.0",
                 pal.warn,
                 hw as i32,
+                WikiLinkOrigin::Database,
             );
             stats_y += hh as f64 + 4.0;
         }
     }
 
-    // Advance below BOTH the big left-side artwork AND the right-side stats before `WHERE TO FIND`!
+    // Advance below BOTH the big left-side artwork AND the right-side stats before `Where to find`!
     cur_y = stats_y.max(art_bottom + 6.0);
 
-    // ── Bottom Section: Borderless Tonal `Where to find` Band cleanly below Big Art + Stats ──
-    let where_card_h = (measured_where_h + 8.0).min((max_content_y - cur_y).max(50.0));
-    if cur_y + 42.0 <= max_content_y {
+    // ── Bottom Section: Borderless Tonal `Where to find` Band with Clickable Inline Source Links ──
+    let where_card_h = (measured_where_h + 8.0).min((max_content_y - cur_y).max(48.0));
+    if cur_y + 40.0 <= max_content_y {
         draw_tonal_surface(cr, x + pad, cur_y, cw, where_card_h, badge_bg, 8.0)?;
         draw_text_exact(
             cr,
@@ -16609,14 +18274,18 @@ fn render_info_db_entry_inspector(
             if wy + 12.5 > where_limit {
                 break;
             }
-            let (_, lh) = draw_text_exact(
+            let (_, lh) = draw_wiki_linked_text_session(
                 cr,
+                hitboxes,
+                state,
+                &mut link_session,
                 x + pad + 12.0,
                 wy,
                 line,
                 "Cantarell 8.2",
                 pal.ink,
                 inner_w,
+                WikiLinkOrigin::Database,
             );
             wy += lh as f64 + 3.0;
         }
@@ -16627,14 +18296,18 @@ fn render_info_db_entry_inspector(
                     if wy + 12.5 > where_limit {
                         break;
                     }
-                    let (_, lh) = draw_text_exact(
+                    let (_, lh) = draw_wiki_linked_text_session(
                         cr,
+                        hitboxes,
+                        state,
+                        &mut link_session,
                         x + pad + 12.0,
                         wy,
                         nl,
                         "Cantarell 7.9",
                         pal.ink_2,
                         inner_w,
+                        WikiLinkOrigin::Database,
                     );
                     wy += lh as f64 + 2.5;
                 }
@@ -16642,8 +18315,12 @@ fn render_info_db_entry_inspector(
         }
     }
 
-    // ── Bottom Action Bar (`Shop Market →` full width + quiet `Wiki`, `PoE2DB`, `Stash` on right) ──
+    draw_related_chips(cr, hitboxes, footer_y - 30.0)?;
+
+    // ── Bottom Action Bar (`Shop Market →` + `Copy Regex (N/248)` + `Stash` + `Wiki` + `PoE2DB`) ──
     draw_divider(cr, x + pad, x + w - pad, footer_y - 6.0, &pal)?;
+    let entry_regex = build_stash_regex_for_entry(entry);
+    let entry_rx_len = entry_regex.chars().count();
     let granted_shop_item: Option<String> = if entry.item_class.eq_ignore_ascii_case("Granted Skill") {
         entry.skill_details.as_ref().and_then(|sd| {
             sd.granted_by
@@ -16654,16 +18331,18 @@ fn render_info_db_entry_inspector(
                 .map(|(_, nm)| nm.trim().to_string())
                 .filter(|nm| !nm.is_empty())
         })
+    } else if entry.item_class.starts_with("Amulet Anoint") {
+        entry.base_item.clone()
     } else {
         None
     };
     let is_non_tradeable = !entry.buyable
         || entry.item_class.eq_ignore_ascii_case("Quest Item")
         || (entry.item_class.eq_ignore_ascii_case("Granted Skill") && granted_shop_item.is_none());
-    let gap = 6.0;
+    let gap = 5.0;
     if is_non_tradeable {
-        let wiki_w = 88.0;
-        let db_w = 78.0;
+        let wiki_w = 82.0;
+        let db_w = 72.0;
         draw_toned_button(
             cr,
             hitboxes,
@@ -16688,12 +18367,42 @@ fn render_info_db_entry_inspector(
             ButtonTone::Neutral,
             UiAction::OpenUrl(entry.poe2db_url.clone()),
         );
+        if !matches!(
+            entry.wiki_category(),
+            WikiCategory::Mechanic | WikiCategory::Keystone | WikiCategory::Ascendancy
+        ) {
+            let rx_lbl = format!("Copy Regex ({entry_rx_len}/{POE2_STASH_REGEX_MAX_CHARS})");
+            let rx_w = (measure_single_line_width(cr, &rx_lbl, "Cantarell Bold 8.4") + 16.0)
+                .ceil()
+                .min((cw - wiki_w - db_w - gap * 2.0 - 4.0).max(86.0));
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                x + w - pad - rx_w,
+                footer_y + 2.0,
+                rx_w,
+                28.0,
+                &rx_lbl,
+                ButtonTone::AccentSoft,
+                UiAction::CopyStashRegexText(entry_regex),
+            );
+        }
     } else {
         let shop_target = granted_shop_item.unwrap_or_else(|| entry.name.clone());
-        let shop_w = 122.0;
-        let stash_w = 56.0;
-        let db_w = 66.0;
-        let wiki_w = 50.0;
+        let compact_foot = cw < 395.0;
+        let shop_w = if compact_foot { 98.0 } else { 114.0 };
+        let stash_w = 50.0;
+        let db_w = if compact_foot { 54.0 } else { 60.0 };
+        let wiki_w = 46.0;
+        let rx_lbl = if compact_foot {
+            format!("Regex {entry_rx_len}/248")
+        } else {
+            format!("Regex ({entry_rx_len}/248)")
+        };
+        let rx_w = (measure_single_line_width(cr, &rx_lbl, "Cantarell Bold 8.4") + 16.0)
+            .ceil()
+            .min(118.0);
         draw_toned_button(
             cr,
             hitboxes,
@@ -16702,7 +18411,7 @@ fn render_info_db_entry_inspector(
             footer_y + 2.0,
             shop_w,
             28.0,
-            "Shop Market →",
+            if compact_foot { "Shop →" } else { "Shop Market →" },
             ButtonTone::Primary,
             UiAction::ShopCatalogItemLive(shop_target.clone()),
         );
@@ -16719,32 +18428,51 @@ fn render_info_db_entry_inspector(
             ButtonTone::Neutral,
             UiAction::StashSearch(format!("\"{shop_target}\"")),
         );
+        rx -= gap + rx_w;
+        if rx >= x + pad + shop_w + gap {
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                rx,
+                footer_y + 2.0,
+                rx_w,
+                28.0,
+                &rx_lbl,
+                ButtonTone::AccentSoft,
+                UiAction::CopyStashRegexText(entry_regex),
+            );
+        }
         rx -= gap + db_w;
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            rx,
-            footer_y + 2.0,
-            db_w,
-            28.0,
-            "PoE2DB",
-            ButtonTone::Neutral,
-            UiAction::OpenUrl(entry.poe2db_url.clone()),
-        );
+        if rx >= x + pad + shop_w + gap {
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                rx,
+                footer_y + 2.0,
+                db_w,
+                28.0,
+                "PoE2DB",
+                ButtonTone::Neutral,
+                UiAction::OpenUrl(entry.poe2db_url.clone()),
+            );
+        }
         rx -= gap + wiki_w;
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            rx,
-            footer_y + 2.0,
-            wiki_w,
-            28.0,
-            "Wiki",
-            ButtonTone::Neutral,
-            UiAction::OpenUrl(entry.wiki_url.clone()),
-        );
+        if rx >= x + pad + shop_w + gap {
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                rx,
+                footer_y + 2.0,
+                wiki_w,
+                28.0,
+                "Wiki",
+                ButtonTone::Neutral,
+                UiAction::OpenUrl(entry.wiki_url.clone()),
+            );
+        }
     }
 
     Ok(())
@@ -16764,14 +18492,19 @@ fn render_in_game_item_inspect(
 ) -> Result<()> {
     let pal = active_palette();
     draw_card_surface(cr, x, y, w, h, pal.surface, pal.line_2, 3.0)?;
-    draw_text_single_line(
+    let mut inspect_links = WikiLinkSession::new(None);
+    draw_wiki_resolved_title_line(
         cr,
+        hitboxes,
+        state,
         x + 14.0,
         y + 12.0,
         w - 190.0,
         &item.display_title(),
+        Some(&item.name),
         "Cantarell Bold 12.5",
         if pal.is_dark() { pal.warn } else { pal.ink },
+        WikiLinkOrigin::Inspect,
     );
     draw_toned_button(
         cr,
@@ -16866,14 +18599,18 @@ fn render_in_game_item_inspect(
         sy += 24.0;
     }
     for line in &item.display_lines {
-        draw_text(
+        draw_wiki_linked_text_session(
             cr,
+            hitboxes,
+            state,
+            &mut inspect_links,
             x + 18.0,
             sy,
             &format!("• {line}"),
             "Cantarell 10",
-            (0.88, 0.92, 0.98),
+            pal.ink,
             (w - 36.0) as i32,
+            WikiLinkOrigin::Inspect,
         );
         sy += 20.0;
         if sy > y + h - 30.0 {
@@ -16884,14 +18621,18 @@ fn render_in_game_item_inspect(
         if sy > y + h - 30.0 {
             break;
         }
-        draw_text(
+        draw_wiki_linked_text_session(
             cr,
+            hitboxes,
+            state,
+            &mut inspect_links,
             x + 18.0,
             sy,
             &format!("• {line}"),
             "Cantarell 9.5",
-            (0.76, 0.84, 0.94),
+            pal.ink_2,
             (w - 36.0) as i32,
+            WikiLinkOrigin::Inspect,
         );
         sy += 20.0;
     }
@@ -16910,48 +18651,86 @@ fn render_waystone_checker(
     h: f64,
 ) -> Result<()> {
     let pal = active_palette();
-    let (banner_col, banner_bg, banner_bd, banner_txt) = match rep.overall {
+    let raw_ws = state.item_info_raw.as_deref().unwrap_or("");
+    let arch = state.waystone_archetype;
+    let arch_analysis = if !raw_ws.trim().is_empty() {
+        Some(analyze_waystone_for_archetype(raw_ws, arch))
+    } else if !rep.mods.is_empty() {
+        let mut synth = format!("Item Class: Waystones\nRarity: Rare\n{}\nWaystone\n--------\n", rep.title);
+        for m in &rep.mods {
+            synth.push_str(&m.line);
+            synth.push('\n');
+        }
+        Some(analyze_waystone_for_archetype(&synth, arch))
+    } else {
+        None
+    };
+
+    let overall_sev = arch_analysis
+        .as_ref()
+        .map(|a| a.overall_severity)
+        .unwrap_or(rep.overall);
+    let deadly_cnt = arch_analysis
+        .as_ref()
+        .map(|a| {
+            a.mods
+                .iter()
+                .filter(|m| m.severity == crate::map_check::ModSeverity::Deadly)
+                .count()
+        })
+        .unwrap_or(rep.deadly_count);
+    let caution_cnt = arch_analysis
+        .as_ref()
+        .map(|a| {
+            a.mods
+                .iter()
+                .filter(|m| m.severity == crate::map_check::ModSeverity::Caution)
+                .count()
+        })
+        .unwrap_or(rep.caution_count);
+
+    let (banner_col, banner_bg, banner_bd, banner_txt) = match overall_sev {
         crate::map_check::ModSeverity::Deadly => (
             pal.bad,
             pal.bad_soft,
             pal.bad_line,
-            format!("DEADLY FOR HARDCORE — {} RED-FLAG MOD(S)!", rep.deadly_count),
+            format!("DEADLY ({}) — {deadly_cnt} RED-FLAG MOD(S)", short_waystone_archetype_pill(arch)),
         ),
         crate::map_check::ModSeverity::Caution => (
             pal.warn,
             pal.warn_soft,
             pal.warn_line,
-            format!("CAUTION — {} MOD(S) TO WATCH", rep.caution_count),
+            format!("CAUTION ({}) — {caution_cnt} MOD(S) TO WATCH", short_waystone_archetype_pill(arch)),
         ),
         _ => (
             pal.good,
             pal.good_soft,
             pal.good_line,
-            "SAFE TO RUN — NO RED-FLAG MODS".to_string(),
+            format!("SAFE FOR {} — NO RED-FLAG MODS", short_waystone_archetype_pill(arch)),
         ),
     };
 
-    draw_card_surface(cr, x, y, w, 54.0, banner_bg, banner_bd, 3.0)?;
-    draw_text(
+    draw_card_surface(cr, x, y, w, 50.0, banner_bg, banner_bd, 6.0)?;
+    draw_text_single_line(
         cr,
         x + 14.0,
-        y + 7.0,
+        y + 6.0,
+        w - 138.0,
         &format!("{}  —  {banner_txt}", rep.title),
-        "Cantarell Bold 11.5",
+        "Cantarell Bold 10.8",
         banner_col,
-        (w - 135.0) as i32,
     );
-    draw_text(
+    draw_text_single_line(
         cr,
         x + w - 116.0,
-        y + 9.0,
+        y + 8.0,
+        104.0,
         &format!("[{}]", rep.juice_label()),
-        "Cantarell Bold 9",
+        "Cantarell Bold 8.6",
         pal.warn,
-        106,
     );
     let stats_line = format!(
-        "Tier: {}  ·  Monster Lv: {}  ·  Revives: {}  ·  Waystone Drop: +{}%  ·  Pack Size: +{}%  ·  Item Rarity: +{}%",
+        "Tier: {}  ·  Monster Lv: {}  ·  Revives: {}  ·  Drop: +{}%  ·  Pack: +{}%  ·  Rarity: +{}%",
         rep.tier.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
         rep.monster_level.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
         rep.revives.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
@@ -16959,90 +18738,192 @@ fn render_waystone_checker(
         rep.pack_size_pct.unwrap_or(0),
         rep.item_rarity_pct.unwrap_or(0),
     );
-    draw_text(
-        cr,
-        x + 14.0,
-        y + 30.0,
-        &stats_line,
-        "Cantarell 9",
-        pal.ink,
-        (w - 28.0) as i32,
-    );
-
     draw_text_single_line(
         cr,
-        x + 4.0,
-        y + 65.0,
-        (w - 360.0).max(160.0),
-        "Click any mod to cycle danger tag (auto-saved)",
+        x + 14.0,
+        y + 27.0,
+        w - 28.0,
+        &stats_line,
         "Cantarell 8.4",
-        pal.ink_2,
+        pal.ink,
     );
-    if !state.widgets.info_history.is_empty() {
+
+    // Build Archetype Selector + Safe Stash Regex Controls (`N/248`)
+    let bar_y = y + 56.0;
+    let safe_rx = arch_analysis
+        .as_ref()
+        .map(|a| a.safe_stash_regex.clone())
+        .unwrap_or_else(|| build_safe_waystone_regex(&state.widgets.waystone_rules, false));
+    let rx_len = safe_rx.chars().count();
+    let copy_lbl = format!("Copy Regex ({rx_len}/{POE2_STASH_REGEX_MAX_CHARS})");
+    let copy_w = (measure_single_line_width(cr, &copy_lbl, "Cantarell Bold 8.4") + 18.0)
+        .ceil()
+        .max(134.0);
+    let stash_w = 88.0;
+    let hist_w = if state.widgets.info_history.is_empty() { 0.0 } else { 62.0 };
+
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - copy_w,
+        bar_y,
+        copy_w,
+        23.0,
+        &copy_lbl,
+        ButtonTone::Neutral,
+        UiAction::CopySafeWaystoneRegex,
+    );
+    let stash_x = x + w - copy_w - 6.0 - stash_w;
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        stash_x,
+        bar_y,
+        stash_w,
+        23.0,
+        "Safe Stash",
+        ButtonTone::GoodSoft,
+        UiAction::ApplySafeWaystoneRegexStash,
+    );
+    let right_limit = if hist_w > 0.0 {
+        let hx = stash_x - 6.0 - hist_w;
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
-            x + w - 348.0,
-            y + 60.0,
-            64.0,
-            24.0,
+            hx,
+            bar_y,
+            hist_w,
+            23.0,
             "History",
             ButtonTone::AccentSoft,
             UiAction::ClearActiveItemInfo,
         );
-    }
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + w - 278.0,
-        y + 60.0,
-        146.0,
-        24.0,
-        "Safe Maps in Stash",
-        ButtonTone::GoodSoft,
-        UiAction::ApplySafeWaystoneRegexStash,
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + w - 124.0,
-        y + 60.0,
-        124.0,
-        24.0,
-        "Copy Safe Regex",
-        ButtonTone::Neutral,
-        UiAction::CopySafeWaystoneRegex,
-    );
+        hx - 8.0
+    } else {
+        stash_x - 8.0
+    };
 
-    let mut my = y + 90.0;
+    let mut ax = x;
+    for &a in WaystoneBuildArchetype::ALL {
+        let lbl = short_waystone_archetype_pill(a);
+        let aw = (measure_single_line_width(cr, lbl, "Cantarell Bold 8.4") + 16.0).ceil();
+        if ax + aw > right_limit {
+            break;
+        }
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            ax,
+            bar_y,
+            aw,
+            23.0,
+            lbl,
+            if arch == a {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Neutral
+            },
+            UiAction::SetWaystoneArchetype(a),
+        );
+        ax += aw + 4.0;
+    }
+
+    let mut my = bar_y + 29.0;
+
+    // Unmistakable Lethal Multi-Mod Synergy Callout (e.g. One-Shot Triangle, Stunlock Blender)
+    if let Some(combo) = arch_analysis.as_ref().and_then(|a| a.lethal_combos.first()) {
+        let ch = 40.0;
+        draw_card_surface(cr, x, my, w, ch, pal.bad_soft, pal.bad_line, 6.0)?;
+        draw_text_single_line(
+            cr,
+            x + 12.0,
+            my + 4.5,
+            w - 24.0,
+            &format!("Lethal synergy: {}", combo.title),
+            "Cantarell Bold 8.6",
+            pal.bad,
+        );
+        draw_text_single_line(
+            cr,
+            x + 12.0,
+            my + 21.5,
+            w - 24.0,
+            combo.explanation,
+            "Cantarell 8.0",
+            pal.ink,
+        );
+        my += ch + 6.0;
+    }
+
+    let row_h = 29.0;
     let skip_n = state.waystone_scroll.min(rep.mods.len().saturating_sub(1));
     for m in rep.mods.iter().skip(skip_n).take(10) {
-        let tone = match m.severity {
+        if my + row_h > y + h - 4.0 {
+            break;
+        }
+        let arch_eval = arch_analysis
+            .as_ref()
+            .and_then(|a| a.mods.iter().find(|em| em.line == m.line));
+        let user_override = state.widgets.waystone_rules.get(&m.rule_key).copied();
+        let eff_sev = user_override
+            .or_else(|| arch_eval.map(|e| e.severity))
+            .unwrap_or(m.severity);
+        let is_free = user_override.is_none() && arch_eval.is_some_and(|e| e.is_build_free);
+        let linked_wiki = arch_eval.and_then(|e| e.linked_wiki_id);
+
+        let tone = match eff_sev {
             crate::map_check::ModSeverity::Deadly => ButtonTone::BadSoft,
             crate::map_check::ModSeverity::Caution => ButtonTone::WarnSoft,
             crate::map_check::ModSeverity::Good => ButtonTone::GoodSoft,
             crate::map_check::ModSeverity::Ignore => ButtonTone::Neutral,
         };
-        let label = format!("[{}]  {}", m.severity.tag(), m.line);
+        let tag = if is_free { "FREE" } else { eff_sev.tag() };
+        let wiki_btn_w = if linked_wiki.is_some() { 56.0 } else { 0.0 };
+        let main_w = if wiki_btn_w > 0.0 {
+            (w - wiki_btn_w - 5.0).max(160.0)
+        } else {
+            w
+        };
+        let label = match arch_eval.filter(|_e| is_free || eff_sev == crate::map_check::ModSeverity::Deadly) {
+            Some(ev) if !ev.reason.is_empty() && main_w >= 480.0 => {
+                format!("[{tag}]  {}  —  {}", m.line, ev.reason)
+            }
+            _ => format!("[{tag}]  {}", m.line),
+        };
         draw_toned_button(
             cr,
             hitboxes,
             state.hover_pos,
             x,
             my,
-            w,
-            30.0,
+            main_w,
+            row_h,
             &label,
             tone,
             UiAction::CycleWaystoneMod(m.rule_key.clone()),
         );
-        my += 35.0;
-        if my > y + h - 34.0 {
-            break;
+        if let Some(wid) = linked_wiki {
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                x + main_w + 5.0,
+                my,
+                wiki_btn_w,
+                row_h,
+                "Wiki →",
+                ButtonTone::Neutral,
+                UiAction::OpenWikiLink {
+                    target_id: wid.to_string(),
+                    origin: WikiLinkOrigin::Inspect,
+                },
+            );
         }
+        my += row_h + 4.0;
     }
     Ok(())
 }
@@ -17125,7 +19006,14 @@ fn render_listing_inspector(
         cur_y += 27.0;
     }
 
-    // ── Full-Width Top Rarity Title Banner (official PoE2 Trade style) ──
+    let link_origin = if price_nav.is_some() {
+        WikiLinkOrigin::PriceCheck
+    } else {
+        WikiLinkOrigin::Market
+    };
+    let mut mod_link_session = WikiLinkSession::new(None);
+
+    // ── Full-Width Top Rarity Title Banner (with Clickable Unique/Base Wiki Link & Open Affix Badge!) ──
     let banner_h = 38.0;
     let title_rgb = draw_item_banner(cr, x + pad, cur_y, cw, banner_h, &listing.rarity, &pal)?;
     let title = if !listing.item_name.is_empty() {
@@ -17133,14 +19021,47 @@ fn render_listing_inspector(
     } else {
         listing.base_type.as_str()
     };
-    let lay = pangocairo::functions::create_layout(cr);
-    lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 10.2")));
-    lay.set_width(((cw - 20.0) as i32) * pango::SCALE);
-    lay.set_ellipsize(pango::EllipsizeMode::End);
-    lay.set_text(title);
-    cr.move_to(x + pad + 10.0, cur_y + 3.5);
-    cr.set_source_rgba(title_rgb.0, title_rgb.1, title_rgb.2, 1.0);
-    pangocairo::functions::show_layout(cr, &lay);
+    let open_p = listing.open_prefixes().unwrap_or(0);
+    let open_s = listing.open_suffixes().unwrap_or(0);
+    let open_badge_txt = if open_p > 0 || open_s > 0 {
+        Some(format!("Open {open_p}P · {open_s}S"))
+    } else {
+        None
+    };
+    let open_badge_w = open_badge_txt
+        .as_deref()
+        .map(|s| (measure_single_line_width(cr, s, "JetBrains Mono Bold 7.3") + 14.0).ceil())
+        .unwrap_or(0.0);
+    if let Some(ref ob) = open_badge_txt {
+        let bx_open = x + pad + cw - open_badge_w - 8.0;
+        rounded_rect(cr, bx_open, cur_y + 4.0, open_badge_w, 17.0, 4.0);
+        cr.set_source_rgba(pal.good_soft.0, pal.good_soft.1, pal.good_soft.2, 0.95);
+        cr.fill()?;
+        draw_text_single_line(
+            cr,
+            bx_open + 7.0,
+            cur_y + 6.0,
+            open_badge_w - 10.0,
+            ob,
+            "JetBrains Mono Bold 7.3",
+            pal.good,
+        );
+    }
+
+    let title_max_w = (cw - 20.0 - open_badge_w - if open_badge_w > 0.0 { 8.0 } else { 0.0 }).max(80.0);
+    draw_wiki_resolved_title_line(
+        cr,
+        hitboxes,
+        state,
+        x + pad + 10.0,
+        cur_y + 3.5,
+        title_max_w,
+        title,
+        (!listing.base_type.is_empty()).then_some(listing.base_type.as_str()),
+        "Cantarell Bold 10.2",
+        title_rgb,
+        link_origin,
+    );
 
     let mut sub_bits: Vec<String> = Vec::new();
     if !listing.base_type.is_empty() && !listing.base_type.eq_ignore_ascii_case(title) {
@@ -17158,17 +19079,45 @@ fn render_listing_inspector(
     if let Some(s) = listing.sockets.filter(|&s| s > 0) {
         sub_bits.push(format!("{s} Soc"));
     }
-    let sub_str = sub_bits.join(" · ");
-    draw_text_single_line(
+    let sub_str = sub_bits.join("   ");
+    draw_wiki_linked_single_line_session(
         cr,
+        hitboxes,
+        state,
+        &mut mod_link_session,
         x + pad + 10.0,
         cur_y + 21.0,
         cw - 18.0,
         &sub_str,
         "Cantarell 8.0",
         pal.ink_2,
+        link_origin,
     );
-    cur_y += banner_h + 7.0;
+    cur_y += banner_h + 6.0;
+
+    // Subtle, unmistakable Price-Fixer `Low outlier` warning strip with exact outlier_reason!
+    if listing.is_price_outlier() {
+        let out_h = 21.0;
+        rounded_rect(cr, x + pad, cur_y, cw, out_h, 5.0);
+        cr.set_source_rgba(pal.warn_soft.0, pal.warn_soft.1, pal.warn_soft.2, 0.98);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(pal.warn_line.0, pal.warn_line.1, pal.warn_line.2, 0.80);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+        let reason = listing
+            .outlier_reason()
+            .unwrap_or_else(|| "Priced far below market fair-value cluster".to_string());
+        draw_text_single_line(
+            cr,
+            x + pad + 8.0,
+            cur_y + 3.5,
+            cw - 16.0,
+            &format!("Low outlier — {reason}"),
+            "Cantarell Bold 7.8",
+            pal.warn,
+        );
+        cur_y += out_h + 5.0;
+    }
 
     // Quiet tonal score readout strip when a Market stat/combo/value sort is active
     if let Some(badge) = sort_badge {
@@ -17354,38 +19303,99 @@ fn render_listing_inspector(
         stats_y += 22.0;
     }
 
-    // ── Official PoE2 Trade Centered Colored Modifier List beside the Item Art ──
-    let draw_mod_row = |m_text: &str, tier: Option<&str>, col: Rgb, my: &mut f64| {
+    // ── Official PoE2 Trade Centered Colored Modifier List (Clickable Inline Wiki Links + P1/S1 Tier Chips!) ──
+    let hov_allowed = wiki_hover_allowed(state);
+    let mut draw_mod_row = |m_text: &str, tier: Option<&str>, col: Rgb, my: &mut f64| {
         if *my + 15.0 > mods_limit_y {
             return;
         }
-        let max_text_w = if tier.is_some() { stats_w - 34.0 } else { stats_w - 6.0 };
+        let max_text_w = if tier.is_some() {
+            (stats_w - 36.0).max(40.0)
+        } else {
+            (stats_w - 6.0).max(40.0)
+        };
         let mlay = pangocairo::functions::create_layout(cr);
         mlay.set_font_description(Some(&cached_font_desc("Cantarell 8.5")));
-        mlay.set_width((max_text_w.max(40.0) as i32) * pango::SCALE);
+        mlay.set_width((max_text_w as i32) * pango::SCALE);
         mlay.set_ellipsize(pango::EllipsizeMode::End);
+        mlay.set_height(-1);
         mlay.set_text(m_text);
         let (mtw, _) = mlay.pixel_size();
         let center_x = stats_x + ((stats_w - mtw as f64) / 2.0).max(2.0);
         let draw_x = if tier.is_some() {
             center_x
-                .min(stats_x + stats_w - 30.0 - mtw as f64)
+                .min(stats_x + stats_w - 32.0 - mtw as f64)
                 .max(stats_x + 2.0)
         } else {
             center_x
         };
-        cr.move_to(draw_x, *my);
-        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-        pangocairo::functions::show_layout(cr, &mlay);
+
+        let segs = mod_link_session.link_line(m_text);
+        if segs.iter().any(|s| s.is_link()) {
+            let base_ptr = m_text.as_ptr() as usize;
+            let mut spans = Vec::new();
+            for seg in &segs {
+                if let Some(tid) = seg.target_id {
+                    let start = (seg.text.as_ptr() as usize).saturating_sub(base_ptr);
+                    let end = (start + seg.text.len()).min(m_text.len());
+                    let rects =
+                        measure_pango_link_rects(&mlay, m_text, (start, end), draw_x, *my, max_text_w);
+                    if !rects.is_empty() {
+                        spans.push(ResolvedWikiSpan {
+                            target_id: tid,
+                            byte_range: (start, end),
+                            rects,
+                        });
+                    }
+                }
+            }
+            let hov = hov_allowed.then_some(state.hover_pos).flatten();
+            paint_pango_layout_with_wiki_spans(
+                cr,
+                hitboxes,
+                hov,
+                &mlay,
+                draw_x,
+                *my,
+                col,
+                &spans,
+                link_origin,
+            );
+        } else {
+            cr.move_to(draw_x, *my);
+            cr.set_source_rgba(col.0, col.1, col.2, 1.0);
+            pangocairo::functions::show_layout(cr, &mlay);
+        }
 
         if let Some(t) = tier {
+            let is_t1 = matches!(t, "P1" | "S1" | "T1");
+            let is_t2 = matches!(t, "P2" | "S2" | "T2");
             let tlay = pangocairo::functions::create_layout(cr);
-            tlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.4")));
+            tlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.2")));
             tlay.set_text(t);
-            let (ttw, _) = tlay.pixel_size();
-            cr.move_to(stats_x + stats_w - ttw as f64 - 2.0, *my + 1.5);
-            cr.set_source_rgba(pal.mod_tier.0, pal.mod_tier.1, pal.mod_tier.2, 0.95);
-            pangocairo::functions::show_layout(cr, &tlay);
+            let (ttw, tth) = tlay.pixel_size();
+            let chip_w = (ttw as f64 + 8.0).max(20.0);
+            let chip_x = stats_x + stats_w - chip_w - 1.0;
+            if is_t1 || is_t2 {
+                let (bg_c, fg_c) = if is_t1 {
+                    (pal.good_soft, pal.good)
+                } else {
+                    (pal.accent_soft, pal.accent_strong)
+                };
+                rounded_rect(cr, chip_x, *my + 0.5, chip_w, 13.5, 3.0);
+                cr.set_source_rgba(bg_c.0, bg_c.1, bg_c.2, 0.96);
+                let _ = cr.fill();
+                cr.move_to(
+                    chip_x + (chip_w - ttw as f64) / 2.0,
+                    *my + 0.5 + ((13.5 - tth as f64) / 2.0).max(0.5),
+                );
+                cr.set_source_rgba(fg_c.0, fg_c.1, fg_c.2, 1.0);
+                pangocairo::functions::show_layout(cr, &tlay);
+            } else {
+                cr.move_to(stats_x + stats_w - ttw as f64 - 3.0, *my + 1.5);
+                cr.set_source_rgba(pal.mod_tier.0, pal.mod_tier.1, pal.mod_tier.2, 0.95);
+                pangocairo::functions::show_layout(cr, &tlay);
+            }
         }
         *my += 15.5;
     };
@@ -17733,7 +19743,7 @@ fn render_tab_item_search(
         let placeholder = if state.search_subtab == SearchSubTab::Catalog {
             "Search Unique, Currency, Gem, Rune, Tablet..."
         } else {
-            "Search item name or unique (e.g. Pragmatism)..."
+            "Search item or shorthand (belt life 80 res 60 <=50ex !corrupted)..."
         };
         draw_reactive_input_text(
             cr,
@@ -18009,9 +20019,9 @@ fn render_market_filters_builder(
 
         // Calm, spacious full surface with centered Search Hero (no clutter, no History box here!)
         draw_card_surface(cr, x, y, w, h, pal.surface, pal.line, 3.0)?;
-        let hero_w = (w - 64.0).clamp(460.0, 568.0);
+        let hero_w = (w - 64.0).clamp(460.0, 580.0);
         let hx = x + ((w - hero_w) / 2.0).floor();
-        let hy = y + (((h - 204.0) * 0.36).clamp(28.0, 88.0)).floor();
+        let hy = y + (((h - 236.0) * 0.34).clamp(22.0, 76.0)).floor();
 
         // Centered clean heading + subtle league subtitle
         let tlay = pangocairo::functions::create_layout(cr);
@@ -18022,17 +20032,17 @@ fn render_market_filters_builder(
         cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 1.0);
         pangocairo::functions::show_layout(cr, &tlay);
 
-        let sub_txt = format!("{}  ·  Live Trade2 Search", state.widgets.trade_league);
+        let sub_txt = format!("{}  ·  Live Trade2 & Shorthand Search", state.widgets.trade_league);
         let slay = pangocairo::functions::create_layout(cr);
         slay.set_font_description(Some(&cached_font_desc("Cantarell 8.4")));
         slay.set_text(&sub_txt);
         let (stw, _) = slay.pixel_size();
-        cr.move_to(hx + (hero_w - stw as f64) / 2.0, hy + 25.0);
+        cr.move_to(hx + (hero_w - stw as f64) / 2.0, hy + 24.0);
         cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 1.0);
         pangocairo::functions::show_layout(cr, &slay);
 
         // Prominent spacious Search Bar + Primary `Search` button
-        let search_y = hy + 54.0;
+        let search_y = hy + 50.0;
         let search_h = 38.0;
         let btn_w = 92.0;
         let search_w = hero_w - btn_w - 8.0;
@@ -18052,8 +20062,8 @@ fn render_market_filters_builder(
             search_w - 24.0,
             search_h,
             &state.search_query,
-            "Search any item or unique (e.g. Pragmatism)...",
-            "Cantarell 9.6",
+            "Search item or shorthand (belt life 80 res 60 <=50ex !corrupted)...",
+            "Cantarell 9.4",
             focused,
             state.text_selected_all,
             state.cursor_visible,
@@ -18074,7 +20084,7 @@ fn render_market_filters_builder(
         );
 
         // Clean single row of 4 essential options: Category · Rarity · Max Price · Trade Status
-        let opt_y = search_y + search_h + 14.0;
+        let opt_y = search_y + search_h + 12.0;
         let opt_h = 28.0;
         let gap = 8.0;
         let cat_w = (hero_w * 0.27).floor();
@@ -18179,8 +20189,42 @@ fn render_market_filters_builder(
         );
         *status_anchor = Some((st_x, opt_y, status_w, opt_h));
 
+        // 1-Click Smart Weight Presets (`Best Value` score/ex sort + anonymous-safe WEIGHT query!)
+        let preset_y = opt_y + opt_h + 10.0;
+        let preset_h = 24.0;
+        let p_gap = 6.0;
+        let preset_pills: [(&str, SmartStatPreset); 5] = [
+            ("Eff. Life", SmartStatPreset::EffectiveLife),
+            ("Ele Res", SmartStatPreset::TotalElementalResistance),
+            ("All + Chaos", SmartStatPreset::AllResistancesPlusChaos),
+            ("Boots MS+Res", SmartStatPreset::MoveSpeedResBoots),
+            ("Caster Gems", SmartStatPreset::CasterGemLevelsCastSpeed),
+        ];
+        let pw = ((hero_w - p_gap * 4.0) / 5.0).floor();
+        for (i, (plbl, preset)) in preset_pills.into_iter().enumerate() {
+            let px = hx + i as f64 * (pw + p_gap);
+            let bw = if i == 4 {
+                (hx + hero_w - px).max(60.0)
+            } else {
+                pw
+            };
+            let is_act = state.market_active_smart_preset == Some(preset);
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                px,
+                preset_y,
+                bw,
+                preset_h,
+                plbl,
+                if is_act { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+                UiAction::ApplySmartStatPreset(preset),
+            );
+        }
+
         // Centered `▸ Advanced Filters` button (+ subtle `Reset` only when anything is set!)
-        let adv_y = opt_y + opt_h + 18.0;
+        let adv_y = preset_y + preset_h + 12.0;
         let adv_h = 28.0;
         let adv_lbl = if adv_count > 0 {
             format!("▸ Advanced Filters ({adv_count} active)")
@@ -18234,13 +20278,16 @@ fn render_market_filters_builder(
     } else {
         "▾ Hide Advanced Filters".to_string()
     };
+    let hide_w = (measure_single_line_width(cr, &hide_lbl, "Cantarell Bold 8.4") + 18.0)
+        .ceil()
+        .max(196.0);
     draw_toned_button(
         cr,
         hitboxes,
         state.hover_pos,
         x,
         y,
-        220.0,
+        hide_w,
         22.0,
         &hide_lbl,
         ButtonTone::AccentSoft,
@@ -18370,19 +20417,38 @@ fn render_market_filters_builder(
         }
         cy += 27.0;
 
-        // Section 2: Equipment & Requirements (PoE2 Trade joined `.filter-property` rows!)
+        // Section 2: Progressive Equipment & Equippability Filters (`Core | Offense | Defense | Reqs & Open`)
         draw_divider(cr, x + 1.0, x + left_w - 1.0, cy, &pal)?;
         draw_section_header(cr, x, cy, left_w, 22.0, &pal)?;
         draw_text_exact(
             cr,
             x + pad,
             cy + 4.5,
-            "▾ EQUIPMENT & REQUIREMENTS",
+            "▾ EQUIPMENT & EQUIPPABILITY",
             "Cantarell Bold 8.0",
             hdr_col,
             260,
         );
-        cy += 28.0;
+        cy += 26.0;
+
+        let d_gap = 4.0;
+        let dw = (cw - d_gap * 3.0) / 4.0;
+        for (di, &drawer) in MarketEquipDrawer::ALL.iter().enumerate() {
+            let active = state.market_equip_drawer == drawer;
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                x + pad + di as f64 * (dw + d_gap),
+                cy,
+                dw,
+                20.0,
+                drawer.label(),
+                if active { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                UiAction::SetMarketEquipDrawer(drawer),
+            );
+        }
+        cy += 24.0;
 
         let col2_x = x + pad + 165.0;
         let lbl_w = 82.0;
@@ -18394,144 +20460,526 @@ fn render_market_filters_builder(
             Ok(())
         };
 
-        // Row A: Min DPS | Min iLvl
-        draw_lbl(x + pad, cy, "Min DPS", 22.0)?;
-        draw_numeric_box(
-            cr,
-            hitboxes,
-            state,
-            x + pad + lbl_w + 1.0,
-            cy,
-            box_w,
-            22.0,
-            "min",
-            mq.min_dps.map(|v| format!("{v:.0}")),
-            TextFocus::MarketNumeric(MarketNumericField::MinDps),
-            UiAction::FocusMarketNumeric(MarketNumericField::MinDps),
-        );
-        draw_lbl(col2_x, cy, "Min iLvl", 22.0)?;
-        draw_numeric_box(
-            cr,
-            hitboxes,
-            state,
-            col2_x + lbl_w + 1.0,
-            cy,
-            box_w,
-            22.0,
-            "min",
-            mq.min_ilvl.map(|v| v.to_string()),
-            TextFocus::MarketNumeric(MarketNumericField::MinIlvl),
-            UiAction::FocusMarketNumeric(MarketNumericField::MinIlvl),
-        );
-        cy += 26.0;
-
-        // Row B: Min Armour | Min Evasion
-        draw_lbl(x + pad, cy, "Armour", 22.0)?;
-        draw_numeric_box(
-            cr,
-            hitboxes,
-            state,
-            x + pad + lbl_w + 1.0,
-            cy,
-            box_w,
-            22.0,
-            "min",
-            mq.min_armour.map(|v| v.to_string()),
-            TextFocus::MarketNumeric(MarketNumericField::MinArmour),
-            UiAction::FocusMarketNumeric(MarketNumericField::MinArmour),
-        );
-        draw_lbl(col2_x, cy, "Evasion", 22.0)?;
-        draw_numeric_box(
-            cr,
-            hitboxes,
-            state,
-            col2_x + lbl_w + 1.0,
-            cy,
-            box_w,
-            22.0,
-            "min",
-            mq.min_evasion.map(|v| v.to_string()),
-            TextFocus::MarketNumeric(MarketNumericField::MinEvasion),
-            UiAction::FocusMarketNumeric(MarketNumericField::MinEvasion),
-        );
-        cy += 26.0;
-
-        // Row C: Min ES | Rune Sockets
-        draw_lbl(x + pad, cy, "Energy Sh", 22.0)?;
-        draw_numeric_box(
-            cr,
-            hitboxes,
-            state,
-            x + pad + lbl_w + 1.0,
-            cy,
-            box_w,
-            22.0,
-            "min",
-            mq.min_es.map(|v| v.to_string()),
-            TextFocus::MarketNumeric(MarketNumericField::MinEs),
-            UiAction::FocusMarketNumeric(MarketNumericField::MinEs),
-        );
-        draw_lbl(col2_x, cy, "Sockets", 22.0)?;
         let sock_lbl = mq
             .min_sockets
             .map(|s| format!("{s}+"))
             .unwrap_or_else(|| "Any".to_string());
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            col2_x + lbl_w + 1.0,
-            cy,
-            box_w,
-            22.0,
-            &sock_lbl,
-            if mq.min_sockets.is_some() { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
-            UiAction::CycleMarketSockets,
-        );
-        cy += 26.0;
 
-        // Row D: Max Req Level + 1-click `My Lv` toggle!
-        draw_lbl(x + pad, cy, "Req Level", 22.0)?;
-        draw_numeric_box(
-            cr,
-            hitboxes,
-            state,
-            x + pad + lbl_w + 1.0,
-            cy,
-            box_w,
-            22.0,
-            "max",
-            mq.effective_max_req_level().map(|v| v.to_string()),
-            TextFocus::MarketNumeric(MarketNumericField::MaxReqLevel),
-            UiAction::FocusMarketNumeric(MarketNumericField::MaxReqLevel),
-        );
-        let my_lv = state.effective_level();
-        let my_lv_lbl = if mq.use_my_level {
-            format!("✓ My Lv ({my_lv})")
-        } else {
-            format!("Use My Lv ({my_lv})")
-        };
-        draw_toned_button(
-            cr,
-            hitboxes,
-            state.hover_pos,
-            col2_x,
-            cy,
-            lbl_w + box_w + 1.0,
-            22.0,
-            &my_lv_lbl,
-            if mq.use_my_level { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
-            UiAction::ToggleMarketMyLevel,
-        );
-        cy += 28.0;
+        match state.market_equip_drawer {
+            MarketEquipDrawer::Core => {
+                // Row A: Min DPS | Min iLvl
+                draw_lbl(x + pad, cy, "Min DPS", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.effective_min_total_dps().map(|v| format!("{v:.0}")),
+                    TextFocus::MarketNumeric(MarketNumericField::MinDps),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinDps),
+                );
+                draw_lbl(col2_x, cy, "Min iLvl", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_ilvl.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinIlvl),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinIlvl),
+                );
+                cy += 25.0;
 
-        // Section 3: Trade & Buyout Filters + Sort
+                // Row B: Armour | Evasion
+                draw_lbl(x + pad, cy, "Armour", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_armour.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinArmour),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinArmour),
+                );
+                draw_lbl(col2_x, cy, "Evasion", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_evasion.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinEvasion),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinEvasion),
+                );
+                cy += 25.0;
+
+                // Row C: Energy Sh | Sockets
+                draw_lbl(x + pad, cy, "Energy Sh", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_es.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinEs),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinEs),
+                );
+                draw_lbl(col2_x, cy, "Sockets", 22.0)?;
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    &sock_lbl,
+                    if mq.min_sockets.is_some() { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                    UiAction::CycleMarketSockets,
+                );
+                cy += 25.0;
+
+                // Row D: Max Req Level + `My Lv`
+                draw_lbl(x + pad, cy, "Max Lv", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "max",
+                    mq.effective_max_req_level().map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MaxReqLevel),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MaxReqLevel),
+                );
+                let my_lv = state.effective_level();
+                let my_lv_lbl = if mq.use_my_level {
+                    format!("✓ My Lv ({my_lv})")
+                } else {
+                    format!("Use My Lv ({my_lv})")
+                };
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    col2_x,
+                    cy,
+                    lbl_w + box_w + 1.0,
+                    22.0,
+                    &my_lv_lbl,
+                    if mq.use_my_level { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+                    UiAction::ToggleMarketMyLevel,
+                );
+                cy += 26.0;
+            }
+            MarketEquipDrawer::Offense => {
+                // Row A: Total DPS | Phys DPS
+                draw_lbl(x + pad, cy, "Total DPS", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.effective_min_total_dps().map(|v| format!("{v:.0}")),
+                    TextFocus::MarketNumeric(MarketNumericField::MinDps),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinDps),
+                );
+                draw_lbl(col2_x, cy, "Phys DPS", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_pdps.map(|v| format!("{v:.0}")),
+                    TextFocus::MarketNumeric(MarketNumericField::MinPdps),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinPdps),
+                );
+                cy += 25.0;
+
+                // Row B: Ele DPS | Attacks/s
+                draw_lbl(x + pad, cy, "Ele DPS", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_edps.map(|v| format!("{v:.0}")),
+                    TextFocus::MarketNumeric(MarketNumericField::MinEdps),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinEdps),
+                );
+                draw_lbl(col2_x, cy, "Attacks/s", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_aps.map(|v| format!("{v:.2}")),
+                    TextFocus::MarketNumeric(MarketNumericField::MinAps),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinAps),
+                );
+                cy += 25.0;
+
+                // Row C: Crit % | Min iLvl
+                draw_lbl(x + pad, cy, "Crit %", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_crit.map(|v| format!("{v:.1}")),
+                    TextFocus::MarketNumeric(MarketNumericField::MinCrit),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinCrit),
+                );
+                draw_lbl(col2_x, cy, "Min iLvl", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_ilvl.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinIlvl),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinIlvl),
+                );
+                cy += 25.0;
+
+                // Row D: Sockets | Open Pref
+                draw_lbl(x + pad, cy, "Sockets", 22.0)?;
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    &sock_lbl,
+                    if mq.min_sockets.is_some() { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                    UiAction::CycleMarketSockets,
+                );
+                draw_lbl(col2_x, cy, "Open P", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_open_prefixes.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinOpenPrefixes),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinOpenPrefixes),
+                );
+                cy += 26.0;
+            }
+            MarketEquipDrawer::Defense => {
+                // Row A: Armour | Evasion
+                draw_lbl(x + pad, cy, "Armour", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_armour.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinArmour),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinArmour),
+                );
+                draw_lbl(col2_x, cy, "Evasion", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_evasion.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinEvasion),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinEvasion),
+                );
+                cy += 25.0;
+
+                // Row B: Energy Sh | Block %
+                draw_lbl(x + pad, cy, "Energy Sh", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_es.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinEs),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinEs),
+                );
+                draw_lbl(col2_x, cy, "Block %", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_block.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinBlock),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinBlock),
+                );
+                cy += 25.0;
+
+                // Row C: Spirit | Min iLvl
+                draw_lbl(x + pad, cy, "Spirit", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_spirit.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinSpirit),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinSpirit),
+                );
+                draw_lbl(col2_x, cy, "Min iLvl", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_ilvl.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinIlvl),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinIlvl),
+                );
+                cy += 25.0;
+
+                // Row D: Sockets | Open Suff
+                draw_lbl(x + pad, cy, "Sockets", 22.0)?;
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    &sock_lbl,
+                    if mq.min_sockets.is_some() { ButtonTone::AccentSoft } else { ButtonTone::Neutral },
+                    UiAction::CycleMarketSockets,
+                );
+                draw_lbl(col2_x, cy, "Open S", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_open_suffixes.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinOpenSuffixes),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinOpenSuffixes),
+                );
+                cy += 26.0;
+            }
+            MarketEquipDrawer::Equippable => {
+                // Row A: Max Req Level + `My Lv`
+                draw_lbl(x + pad, cy, "Max Lv", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "max",
+                    mq.effective_max_req_level().map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MaxReqLevel),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MaxReqLevel),
+                );
+                let my_lv = state.effective_level();
+                let my_lv_lbl = if mq.use_my_level {
+                    format!("✓ My Lv ({my_lv})")
+                } else {
+                    format!("Use My Lv ({my_lv})")
+                };
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    col2_x,
+                    cy,
+                    lbl_w + box_w + 1.0,
+                    22.0,
+                    &my_lv_lbl,
+                    if mq.use_my_level { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+                    UiAction::ToggleMarketMyLevel,
+                );
+                cy += 25.0;
+
+                // Row B: Max Str | Max Dex
+                draw_lbl(x + pad, cy, "Max Str", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "max",
+                    mq.max_str.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MaxStr),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MaxStr),
+                );
+                draw_lbl(col2_x, cy, "Max Dex", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "max",
+                    mq.max_dex.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MaxDex),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MaxDex),
+                );
+                cy += 25.0;
+
+                // Row C: Max Int | Min iLvl
+                draw_lbl(x + pad, cy, "Max Int", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "max",
+                    mq.max_int.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MaxInt),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MaxInt),
+                );
+                draw_lbl(col2_x, cy, "Min iLvl", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_ilvl.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinIlvl),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinIlvl),
+                );
+                cy += 25.0;
+
+                // Row D: Open Prefixes | Open Suffixes
+                draw_lbl(x + pad, cy, "Open P", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    x + pad + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_open_prefixes.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinOpenPrefixes),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinOpenPrefixes),
+                );
+                draw_lbl(col2_x, cy, "Open S", 22.0)?;
+                draw_numeric_box(
+                    cr,
+                    hitboxes,
+                    state,
+                    col2_x + lbl_w + 1.0,
+                    cy,
+                    box_w,
+                    22.0,
+                    "min",
+                    mq.min_open_suffixes.map(|v| v.to_string()),
+                    TextFocus::MarketNumeric(MarketNumericField::MinOpenSuffixes),
+                    UiAction::FocusMarketNumeric(MarketNumericField::MinOpenSuffixes),
+                );
+                cy += 26.0;
+            }
+        }
+
+        // Section 3: Trade & Buyout Filters + Sort + Listed Age + Collapse Sellers
         draw_divider(cr, x + 1.0, x + left_w - 1.0, cy, &pal)?;
         draw_section_header(cr, x, cy, left_w, 22.0, &pal)?;
         draw_text_exact(cr, x + pad, cy + 4.5, "▾ TRADE FILTERS & SORT", "Cantarell Bold 8.0", hdr_col, 240);
-        cy += 28.0;
+        cy += 26.0;
 
-        draw_lbl(x + pad, cy, "Max Price", 23.0)?;
+        draw_lbl(x + pad, cy, "Max Price", 22.0)?;
         draw_numeric_box(
             cr,
             hitboxes,
@@ -18539,7 +20987,7 @@ fn render_market_filters_builder(
             x + pad + lbl_w + 1.0,
             cy,
             box_w,
-            23.0,
+            22.0,
             "max",
             mq.max_price.as_ref().map(|(a, _)| format!("{a:.0}")),
             TextFocus::MarketNumeric(MarketNumericField::MaxPrice),
@@ -18552,7 +21000,7 @@ fn render_market_filters_builder(
             col2_x,
             cy,
             70.0,
-            23.0,
+            22.0,
             mq.short_budget_currency(),
             if mq.max_price.is_some()
                 || (!mq.max_price_currency.is_empty() && mq.max_price_currency != "any")
@@ -18570,12 +21018,12 @@ fn render_market_filters_builder(
             col2_x + 74.0,
             cy,
             83.0,
-            23.0,
+            22.0,
             mq.corrupted.label(),
             if mq.corrupted != CorruptedFilter::Any { ButtonTone::BadSoft } else { ButtonTone::Neutral },
             UiAction::CycleMarketCorrupted,
         );
-        cy += 28.0;
+        cy += 26.0;
 
         let adv_status_lbl =
             if measure_single_line_width(cr, mq.status.button_label(), "Cantarell Bold 8.5") + 14.0
@@ -18593,12 +21041,12 @@ fn render_market_filters_builder(
             x + pad,
             cy,
             157.0,
-            24.0,
+            23.0,
             adv_status_lbl,
             trade_status_button_tone(mq.status, status_open),
             UiAction::ToggleStatusPopover(StatusPopoverTarget::Market),
         );
-        *status_anchor = Some((x + pad, cy, 157.0, 24.0));
+        *status_anchor = Some((x + pad, cy, 157.0, 23.0));
         let sort_lbl = mq.sort.short_button_label();
         draw_toned_button(
             cr,
@@ -18607,15 +21055,66 @@ fn render_market_filters_builder(
             col2_x,
             cy,
             157.0,
-            24.0,
+            23.0,
             &sort_lbl,
-            if state.market_sort_popover_open || !mq.sort.is_default() {
+            if matches!(
+                mq.sort,
+                MarketSort::ComboValueDesc { .. } | MarketSort::BestValue { .. }
+            ) && !state.market_sort_popover_open
+            {
+                ButtonTone::GoodSoft
+            } else if state.market_sort_popover_open || !mq.sort.is_default() {
                 ButtonTone::AccentSoft
             } else {
                 ButtonTone::Neutral
             },
             UiAction::ToggleMarketSortPopover,
         );
+        cy += 26.0;
+
+        if cy + 22.0 <= y + h - 4.0 {
+            let age_lbl = if mq.listed_age == ListedAgeFilter::Any {
+                "Listed: Any ▾".to_string()
+            } else {
+                format!("Listed: {} ▾", mq.listed_age.label())
+            };
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                x + pad,
+                cy,
+                157.0,
+                22.0,
+                &age_lbl,
+                if mq.listed_age != ListedAgeFilter::Any {
+                    ButtonTone::AccentSoft
+                } else {
+                    ButtonTone::Neutral
+                },
+                UiAction::CycleMarketListedAge,
+            );
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                col2_x,
+                cy,
+                157.0,
+                22.0,
+                if mq.collapse_by_account {
+                    "✓ Collapse Sellers"
+                } else {
+                    "Collapse Sellers"
+                },
+                if mq.collapse_by_account {
+                    ButtonTone::GoodSoft
+                } else {
+                    ButtonTone::Neutral
+                },
+                UiAction::ToggleMarketCollapseSellers,
+            );
+        }
     }
 
     // ══════════ RIGHT COLUMN: `+ ADD STAT FILTER` (ALL 4,053 OFFICIAL POE2 MODS!) ══════════
@@ -18637,7 +21136,7 @@ fn render_market_filters_builder(
         if pal.is_dark() { pal.warn } else { pal.ink_2 },
         280,
     );
-    if !mq.custom_stats.is_empty() {
+    if !mq.custom_stats.is_empty() || !mq.excluded_stats.is_empty() || !mq.stat_groups.is_empty() {
         draw_toned_button(
             cr,
             hitboxes,
@@ -18651,34 +21150,93 @@ fn render_market_filters_builder(
             UiAction::ClearCustomMarketStats,
         );
     }
-    let mut ry = y + 29.0;
+    let mut ry = y + 27.0;
+
+    // Stat group mode selector (`AND | NOT | COUNT | WEIGHT`) + Smart Presets strip
+    let modes = [
+        ("AND", StatGroupMode::And),
+        ("NOT", StatGroupMode::Not),
+        ("COUNT", StatGroupMode::Count),
+        ("WEIGHT", StatGroupMode::Weight),
+    ];
+    let m_gap = 4.0;
+    let mw = 64.0;
+    for (mi, (mlbl, mode)) in modes.into_iter().enumerate() {
+        let active = state.market_stat_mode == mode;
+        let tone = if active {
+            match mode {
+                StatGroupMode::Not => ButtonTone::BadSoft,
+                StatGroupMode::Weight => ButtonTone::GoodSoft,
+                _ => ButtonTone::AccentSoft,
+            }
+        } else {
+            ButtonTone::Neutral
+        };
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            right_x + pad + mi as f64 * (mw + m_gap),
+            ry,
+            mw,
+            20.0,
+            mlbl,
+            tone,
+            UiAction::SetMarketStatMode(mode),
+        );
+    }
+    let mode_hint = match state.market_stat_mode {
+        StatGroupMode::And => "All required",
+        StatGroupMode::Not => "Exclude brick mods",
+        StatGroupMode::Count => "Match min N of M",
+        StatGroupMode::Weight => "Weighted sum ≥ min",
+    };
+    let hint_x = right_x + pad + 4.0 * (mw + m_gap) + 6.0;
+    if hint_x + 70.0 <= right_x + right_w - pad {
+        draw_text_single_line(
+            cr,
+            hint_x,
+            ry + 3.0,
+            (right_x + right_w - pad - hint_x).max(60.0),
+            mode_hint,
+            "Cantarell 7.8",
+            pal.ink_3,
+        );
+    }
+    ry += 24.0;
 
     // `+ Add Stat Filter` fuzzy search input box!
     let stat_focused = state.text_focus == TextFocus::StatFilterSearch;
-    draw_input_box(cr, right_x + pad, ry, cw, 26.0, stat_focused, &pal)?;
+    draw_input_box(cr, right_x + pad, ry, cw, 25.0, stat_focused, &pal)?;
     hitboxes.push(HitBox {
         x: right_x + pad,
         y: ry,
         w: cw,
-        h: 26.0,
+        h: 25.0,
         action: UiAction::FocusStatFilterSearch,
     });
+    let add_placeholder = match state.market_stat_mode {
+        StatGroupMode::Not => "+ Add NOT Stat Filter (exclude brick modifier...)",
+        StatGroupMode::Count => "+ Add Stat to COUNT Group (match min N of M...)",
+        StatGroupMode::Weight => "+ Add Stat to WEIGHT Group (weighted sum...)",
+        StatGroupMode::And => "+ Add Stat Filter  (type any PoE2 modifier...)",
+    };
     draw_reactive_input_text(
         cr,
         right_x + pad + 9.0,
         ry,
         cw - 18.0,
-        26.0,
+        25.0,
         &state.stat_search_query,
-        "+ Add Stat Filter  (type any PoE2 modifier...)",
-        "Cantarell 8.8",
+        add_placeholder,
+        "Cantarell 8.6",
         stat_focused,
         state.text_selected_all,
         state.cursor_visible,
         pal.accent_strong,
         &pal,
     )?;
-    ry += 31.0;
+    ry += 29.0;
 
     // Live 4,053-stat autocomplete results while typing in `+ Add Stat Filter`!
     let stat_matches = if !state.stat_search_query.trim().is_empty() {
@@ -18719,6 +21277,172 @@ fn render_market_filters_builder(
             ay += 25.0;
         }
         ry += drop_h + 6.0;
+    }
+
+    // 1-Click Smart Weight Presets row inside Advanced Stat Filters (when not showing autocomplete)
+    if !has_stat_matches && ry + 24.0 <= y + h - 86.0 {
+        let preset_pills: [(&str, SmartStatPreset); 5] = [
+            ("Eff. Life", SmartStatPreset::EffectiveLife),
+            ("Ele Res", SmartStatPreset::TotalElementalResistance),
+            ("All Res", SmartStatPreset::AllResistancesPlusChaos),
+            ("MS+Res", SmartStatPreset::MoveSpeedResBoots),
+            ("Caster", SmartStatPreset::CasterGemLevelsCastSpeed),
+        ];
+        let p_gap = 4.0;
+        let pw = ((cw - p_gap * 4.0) / 5.0).floor();
+        for (pi, (plbl, preset)) in preset_pills.into_iter().enumerate() {
+            let px = right_x + pad + pi as f64 * (pw + p_gap);
+            let bw = if pi == 4 {
+                (right_x + pad + cw - px).max(46.0)
+            } else {
+                pw
+            };
+            let is_act = state.market_active_smart_preset == Some(preset);
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                px,
+                ry,
+                bw,
+                20.0,
+                plbl,
+                if is_act { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
+                UiAction::ApplySmartStatPreset(preset),
+            );
+        }
+        ry += 24.0;
+    }
+
+    // Active `COUNT` / `WEIGHT` Stat Groups (`stat_groups`)
+    if !mq.stat_groups.is_empty() {
+        for (g_idx, grp) in mq.stat_groups.iter().enumerate() {
+            if ry + 25.0 > y + h - 86.0 {
+                break;
+            }
+            let del_w = 22.0;
+            let thr_lbl = match grp.mode {
+                StatGroupMode::Count => {
+                    format!("COUNT ≥ {:.0}/{}", grp.min_threshold.unwrap_or(1.0), grp.filters.len())
+                }
+                StatGroupMode::Weight => {
+                    format!("WEIGHT ≥ {:.0}", grp.min_threshold.unwrap_or(50.0))
+                }
+                StatGroupMode::Not => "NOT".to_string(),
+                StatGroupMode::And => "AND".to_string(),
+            };
+            let thr_w = (measure_single_line_width(cr, &thr_lbl, "Cantarell Bold 7.8") + 16.0)
+                .clamp(78.0, 118.0);
+            let members: Vec<String> = grp
+                .filters
+                .iter()
+                .take(3)
+                .map(|f| {
+                    let s = shorten_stat_label(&f.label);
+                    let wt = f.weight.unwrap_or(1.0);
+                    if (wt - 1.0).abs() > 0.05 {
+                        format!("{s}×{wt:.1}")
+                    } else {
+                        s
+                    }
+                })
+                .collect();
+            let grp_desc = if members.is_empty() {
+                grp.label.clone()
+            } else {
+                format!("{} ({})", grp.label, members.join(" + "))
+            };
+            let desc_w = (cw - thr_w - del_w - 8.0).max(80.0);
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                right_x + pad,
+                ry,
+                thr_w,
+                22.0,
+                &thr_lbl,
+                if grp.mode == StatGroupMode::Weight {
+                    ButtonTone::GoodSoft
+                } else {
+                    ButtonTone::AccentSoft
+                },
+                UiAction::CycleStatGroupThreshold(g_idx),
+            );
+            if !grp.filters.is_empty() {
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    right_x + pad + thr_w + 4.0,
+                    ry,
+                    desc_w,
+                    22.0,
+                    &grp_desc,
+                    ButtonTone::Neutral,
+                    UiAction::CycleStatGroupWeight(g_idx, 0),
+                );
+            } else {
+                draw_text_single_line(
+                    cr,
+                    right_x + pad + thr_w + 6.0,
+                    ry + 3.5,
+                    desc_w,
+                    &grp_desc,
+                    "Cantarell 8.0",
+                    pal.ink_2,
+                );
+            }
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                right_x + pad + cw - del_w,
+                ry,
+                del_w,
+                22.0,
+                "×",
+                ButtonTone::BadSoft,
+                UiAction::RemoveMarketStatGroup(g_idx),
+            );
+            ry += 25.0;
+        }
+    }
+
+    // Active `NOT` Excluded Brick Mods (`excluded_stats`)
+    if !mq.excluded_stats.is_empty() {
+        for (ex_idx, ex) in mq.excluded_stats.iter().enumerate() {
+            if ry + 25.0 > y + h - 86.0 {
+                break;
+            }
+            let del_w = 22.0;
+            let lbl_w = (cw - del_w - 4.0).max(120.0);
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                right_x + pad,
+                ry,
+                lbl_w,
+                22.0,
+                &format!("[NOT] {}", ex.label),
+                ButtonTone::BadSoft,
+                UiAction::RemoveExcludedMarketStat(ex_idx),
+            );
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                right_x + pad + cw - del_w,
+                ry,
+                del_w,
+                22.0,
+                "×",
+                ButtonTone::BadSoft,
+                UiAction::RemoveExcludedMarketStat(ex_idx),
+            );
+            ry += 25.0;
+        }
     }
 
     // Active Stat Filters (each with `☑`, label, editable `Min` box, editable `Max` box, `×`!)
@@ -18923,8 +21647,10 @@ fn render_market_results_view(
         || state.market_query.sort.is_custom_or_combo()
         || !state.market_query.sort.is_default()
     {
-        if matches!(state.market_query.sort, MarketSort::ComboValueDesc { .. })
-            && !state.market_sort_popover_open
+        if matches!(
+            state.market_query.sort,
+            MarketSort::ComboValueDesc { .. } | MarketSort::BestValue { .. }
+        ) && !state.market_sort_popover_open
         {
             ButtonTone::GoodSoft
         } else {
@@ -19137,11 +21863,22 @@ fn render_market_results_view(
                 play.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 8.4")));
                 play.set_text(&pl);
                 let (ptw, _) = play.pixel_size();
-                cr.move_to(x + left_w - 12.0 - ptw as f64, ry + 5.0);
+                let price_x = x + left_w - 12.0 - ptw as f64;
+                cr.move_to(price_x, ry + 5.0);
                 cr.set_source_rgba(pal.warn.0, pal.warn.1, pal.warn.2, 1.0);
                 pangocairo::functions::show_layout(cr, &play);
 
-                let title_w = (x + left_w - 18.0 - ptw as f64 - text_x).max(60.0);
+                let outlier_reserve = if l.is_price_outlier() {
+                    let chip_txt = "Low outlier";
+                    let cw_est = (measure_single_line_width(cr, chip_txt, "Cantarell Bold 7.6") + 14.0).max(66.0);
+                    let chip_x = (price_x - 6.0 - cw_est).max(text_x + 76.0);
+                    let _ = draw_soft_chip(cr, chip_x, ry + 2.5, chip_txt, pal.warn_soft, pal.warn)?;
+                    cw_est + 8.0
+                } else {
+                    0.0
+                };
+
+                let title_w = (price_x - 6.0 - outlier_reserve - text_x).max(60.0);
                 let title_lay = pangocairo::functions::create_layout(cr);
                 title_lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 8.8")));
                 title_lay.set_width((title_w as i32) * pango::SCALE);
@@ -19735,18 +22472,26 @@ fn render_market_sort_popover(
         }],
         _ => cur_sort.combo_entries().to_vec(),
     };
+    let score_entries = best_value_entries.clone();
     let r1_w = ((inner_w - tray_pad * 2.0 - gap * 3.0) / 4.0).floor();
     let row1: [(&str, MarketSort, bool, bool); 4] = [
-        ("Price ↑", MarketSort::PriceAsc, matches!(cur_sort, MarketSort::PriceAsc), false),
+        ("Price ↑ (Ex)", MarketSort::PriceAsc, matches!(cur_sort, MarketSort::PriceAsc), false),
         ("Price ↓", MarketSort::PriceDesc, matches!(cur_sort, MarketSort::PriceDesc), false),
-        ("Newest", MarketSort::Newest, matches!(cur_sort, MarketSort::Newest), false),
         (
-            "Best value",
+            "Best Value",
             MarketSort::ComboValueDesc {
                 entries: best_value_entries,
             },
-            matches!(cur_sort, MarketSort::ComboValueDesc { .. }),
+            matches!(cur_sort, MarketSort::ComboValueDesc { .. } | MarketSort::BestValue { .. }),
             true,
+        ),
+        (
+            "Score ↓",
+            MarketSort::ScoreDesc {
+                entries: score_entries,
+            },
+            matches!(cur_sort, MarketSort::ScoreDesc { .. } | MarketSort::WeightedCombo { .. }),
+            false,
         ),
     ];
     let mut rx = ix + tray_pad;
@@ -19775,9 +22520,9 @@ fn render_market_sort_popover(
     }
 
     let row2: [(&str, MarketSort, bool); 4] = [
-        ("DPS ↓", MarketSort::DpsDesc, matches!(cur_sort, MarketSort::DpsDesc)),
+        ("Total DPS ↓", MarketSort::DpsDesc, matches!(cur_sort, MarketSort::DpsDesc)),
+        ("Defense ↓", MarketSort::DefenseDesc, matches!(cur_sort, MarketSort::DefenseDesc)),
         ("Armour ↓", MarketSort::ArmourDesc, matches!(cur_sort, MarketSort::ArmourDesc)),
-        ("Evasion ↓", MarketSort::EvasionDesc, matches!(cur_sort, MarketSort::EvasionDesc)),
         ("ES ↓", MarketSort::EsDesc, matches!(cur_sort, MarketSort::EsDesc)),
     ];
     rx = ix + tray_pad;
@@ -19805,19 +22550,23 @@ fn render_market_sort_popover(
         rx += bw + gap;
     }
 
-    let r3_w = ((inner_w - tray_pad * 2.0 - gap * 2.0) / 3.0).floor();
-    let row3: [(&str, MarketSort, bool); 3] = [
+    let row3: [(&str, MarketSort, bool); 4] = [
         ("Phys DPS ↓", MarketSort::PdpsDesc, matches!(cur_sort, MarketSort::PdpsDesc)),
         ("Ele DPS ↓", MarketSort::EdpsDesc, matches!(cur_sort, MarketSort::EdpsDesc)),
-        ("Item level ↓", MarketSort::IlvlDesc, matches!(cur_sort, MarketSort::IlvlDesc)),
+        ("iLvl ↓", MarketSort::IlvlDesc, matches!(cur_sort, MarketSort::IlvlDesc)),
+        (
+            "Newest",
+            MarketSort::Newest,
+            matches!(cur_sort, MarketSort::Newest | MarketSort::NewestFirst),
+        ),
     ];
     rx = ix + tray_pad;
     let r3_y = r2_y + pill_h + gap;
     for (i, (lbl, target, active)) in row3.into_iter().enumerate() {
-        let bw = if i == 2 {
+        let bw = if i == 3 {
             (ix + inner_w - tray_pad - rx).max(40.0)
         } else {
-            r3_w
+            r1_w
         };
         draw_sort_option_pill(
             cr,
@@ -20270,14 +23019,14 @@ fn render_market_sort_popover(
             dy += pill_h + gap;
         }
 
-        // Apply Sort + Best Value action footer
+        // Apply Score ↓ + Best Value (/ex) action footer
         cy += draft_tray_h + 8.0;
-        let val_w = 108.0;
-        let apply_w = (inner_w - val_w - 8.0).max(120.0);
+        let val_w = 118.0;
+        let apply_w = (inner_w - val_w - 8.0).max(114.0);
         let apply_lbl = if draft.len() == 1 {
-            "Apply filter".to_string()
+            "Apply Score ↓".to_string()
         } else {
-            format!("Apply filter ({})", draft.len())
+            format!("Apply Score ↓ ({})", draft.len())
         };
         draw_toned_button(
             cr,
@@ -20299,7 +23048,7 @@ fn render_market_sort_popover(
             cy,
             val_w,
             24.0,
-            "Best value",
+            "Best Value (/ex)",
             ButtonTone::GoodSoft,
             UiAction::ApplyComboDraft { value_mode: true },
         );
@@ -24437,6 +27186,388 @@ fn draw_text(
     draw_text_exact(cr, x, y, text, font, adapted, max_w)
 }
 
+#[inline]
+fn wiki_hover_allowed(state: &DashboardState) -> bool {
+    !state.market_sort_popover_open
+        && state.status_popover.is_none()
+        && !state.changelog_open
+        && !state.poe_consent_open
+        && state.slot_picker_idx.is_none()
+        && !state.category_picker_open
+}
+
+struct ResolvedWikiSpan {
+    target_id: &'static str,
+    byte_range: (usize, usize),
+    rects: Vec<(f64, f64, f64, f64)>,
+}
+
+fn measure_pango_link_rects(
+    lay: &pango::Layout,
+    text: &str,
+    byte_range: (usize, usize),
+    draw_x: f64,
+    draw_y: f64,
+    max_w: f64,
+) -> Vec<(f64, f64, f64, f64)> {
+    let (b_start, b_end) = byte_range;
+    if b_start >= b_end || b_end > text.len() {
+        return Vec::new();
+    }
+    let scale = pango::SCALE as f64;
+    let mut line_rects: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut cur_line: Option<(f64, f64, f64, f64)> = None; // (min_x, max_x, y, h)
+
+    for (rel_off, _) in text[b_start..b_end].char_indices() {
+        let pos = lay.index_to_pos((b_start + rel_off) as i32);
+        if pos.width() == 0 {
+            continue;
+        }
+        let x0 = (pos.x().min(pos.x() + pos.width()) as f64 / scale).max(0.0);
+        let x1 = (pos.x().max(pos.x() + pos.width()) as f64 / scale).min(max_w);
+        if x1 - x0 < 1.5 {
+            continue;
+        }
+        let ly = pos.y() as f64 / scale;
+        let lh = (pos.height() as f64 / scale).max(11.0);
+        match cur_line {
+            Some((ref mut min_x, ref mut max_x, prev_y, ref mut max_h))
+                if (ly - prev_y).abs() < 2.5 =>
+            {
+                if x0 < *min_x {
+                    *min_x = x0;
+                }
+                if x1 > *max_x {
+                    *max_x = x1;
+                }
+                if lh > *max_h {
+                    *max_h = lh;
+                }
+            }
+            Some((min_x, max_x, prev_y, max_h)) => {
+                if max_x - min_x >= 3.0 {
+                    line_rects.push((draw_x + min_x, draw_y + prev_y, max_x - min_x, max_h));
+                }
+                cur_line = Some((x0, x1, ly, lh));
+            }
+            None => {
+                cur_line = Some((x0, x1, ly, lh));
+            }
+        }
+    }
+    if let Some((min_x, max_x, prev_y, max_h)) = cur_line {
+        if max_x - min_x >= 3.0 {
+            line_rects.push((draw_x + min_x, draw_y + prev_y, max_x - min_x, max_h));
+        }
+    }
+    line_rects
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pango_layout_with_wiki_spans(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    hover_pos: Option<(f64, f64)>,
+    lay: &pango::Layout,
+    draw_x: f64,
+    draw_y: f64,
+    rgb: Rgb,
+    spans: &[ResolvedWikiSpan],
+    origin: WikiLinkOrigin,
+) {
+    let pal = active_palette();
+    let (hov_fg, ul_rgb, rest_alpha, hov_bg) = pal.wiki_link_style();
+    let mut any_hovered = false;
+    let mut hovered_flags = Vec::with_capacity(spans.len());
+
+    for sp in spans {
+        let is_hov = hover_pos.is_some_and(|(mx, my)| {
+            sp.rects.iter().any(|&(rx, ry, rw, rh)| {
+                mx >= rx - 1.5 && mx <= rx + rw + 1.5 && my >= ry && my <= ry + rh
+            })
+        });
+        if is_hov {
+            any_hovered = true;
+            for &(rx, ry, rw, rh) in &sp.rects {
+                rounded_rect(cr, rx - 1.5, ry + 0.5, rw + 3.0, (rh - 1.0).max(11.0), 3.0);
+                cr.set_source_rgba(hov_bg.0, hov_bg.1, hov_bg.2, 0.92);
+                let _ = cr.fill();
+            }
+        }
+        hovered_flags.push(is_hov);
+    }
+
+    if any_hovered {
+        let attrs = pango::AttrList::new();
+        let r16 = (hov_fg.0.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let g16 = (hov_fg.1.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let b16 = (hov_fg.2.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        for (sp, &is_hov) in spans.iter().zip(hovered_flags.iter()) {
+            if is_hov {
+                let mut fg_attr = pango::AttrColor::new_foreground(r16, g16, b16);
+                fg_attr.set_start_index(sp.byte_range.0 as u32);
+                fg_attr.set_end_index(sp.byte_range.1 as u32);
+                attrs.insert(fg_attr);
+            }
+        }
+        lay.set_attributes(Some(&attrs));
+    }
+
+    cr.move_to(draw_x, draw_y);
+    cr.set_source_rgba(rgb.0, rgb.1, rgb.2, 1.0);
+    pangocairo::functions::show_layout(cr, lay);
+
+    for (sp, &is_hov) in spans.iter().zip(hovered_flags.iter()) {
+        let alpha = if is_hov { 0.96 } else { rest_alpha };
+        let lw = if is_hov { 1.3 } else { 1.0 };
+        cr.set_source_rgba(ul_rgb.0, ul_rgb.1, ul_rgb.2, alpha);
+        cr.set_line_width(lw);
+        for &(rx, ry, rw, rh) in &sp.rects {
+            let uy = (ry + rh - 1.5).floor() + 0.5;
+            cr.move_to(rx, uy);
+            cr.line_to(rx + rw, uy);
+            let _ = cr.stroke();
+            hitboxes.push(HitBox {
+                x: rx - 1.0,
+                y: ry,
+                w: rw + 2.0,
+                h: rh.max(12.5),
+                action: UiAction::OpenWikiLink {
+                    target_id: sp.target_id.to_string(),
+                    origin,
+                },
+            });
+        }
+    }
+}
+
+/// Zero-jitter wrapped rich-text renderer with clickable inline PoE2 Wiki links (`WikiLinkSession`).
+#[allow(clippy::too_many_arguments)]
+fn draw_wiki_linked_text_session(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    state: &DashboardState,
+    session: &mut WikiLinkSession,
+    x: f64,
+    y: f64,
+    text: &str,
+    font: &str,
+    rgb: Rgb,
+    max_w: i32,
+    origin: WikiLinkOrigin,
+) -> (i32, i32) {
+    let mw = max_w.max(24);
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc(font)));
+    lay.set_width(mw * pango::SCALE);
+    lay.set_wrap(WrapMode::WordChar);
+    lay.set_text(text);
+    let sz = lay.pixel_size();
+
+    let segs: Vec<WikiTextSegment<'_>> = session.link_line(text);
+    let has_links = segs.iter().any(|s| s.is_link());
+    if !has_links {
+        cr.move_to(x, y);
+        cr.set_source_rgba(rgb.0, rgb.1, rgb.2, 1.0);
+        pangocairo::functions::show_layout(cr, &lay);
+        return sz;
+    }
+
+    let base_ptr = text.as_ptr() as usize;
+    let mut spans = Vec::new();
+    for seg in &segs {
+        if let Some(tid) = seg.target_id {
+            let start = (seg.text.as_ptr() as usize).saturating_sub(base_ptr);
+            let end = (start + seg.text.len()).min(text.len());
+            let rects = measure_pango_link_rects(&lay, text, (start, end), x, y, mw as f64);
+            if !rects.is_empty() {
+                spans.push(ResolvedWikiSpan {
+                    target_id: tid,
+                    byte_range: (start, end),
+                    rects,
+                });
+            }
+        }
+    }
+
+    let hov = wiki_hover_allowed(state).then_some(state.hover_pos).flatten();
+    paint_pango_layout_with_wiki_spans(cr, hitboxes, hov, &lay, x, y, rgb, &spans, origin);
+    sz
+}
+
+/// Zero-jitter wrapped rich-text renderer backed by `O(1)` `link_wiki_text_cached` (`Arc` LRU).
+#[allow(dead_code, clippy::too_many_arguments)]
+fn draw_wiki_linked_text_cached(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    state: &DashboardState,
+    exclude_id: Option<&str>,
+    x: f64,
+    y: f64,
+    text: &str,
+    font: &str,
+    rgb: Rgb,
+    max_w: i32,
+    origin: WikiLinkOrigin,
+) -> (i32, i32) {
+    let mw = max_w.max(24);
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc(font)));
+    lay.set_width(mw * pango::SCALE);
+    lay.set_wrap(WrapMode::WordChar);
+    lay.set_text(text);
+    let sz = lay.pixel_size();
+
+    let segs = link_wiki_text_cached(text, exclude_id);
+    if !segs.iter().any(|s| s.is_link()) {
+        cr.move_to(x, y);
+        cr.set_source_rgba(rgb.0, rgb.1, rgb.2, 1.0);
+        pangocairo::functions::show_layout(cr, &lay);
+        return sz;
+    }
+
+    let mut spans = Vec::new();
+    for seg in segs.iter() {
+        if let Some(tid) = seg.target_id {
+            let rects = measure_pango_link_rects(&lay, text, seg.byte_range, x, y, mw as f64);
+            if !rects.is_empty() {
+                spans.push(ResolvedWikiSpan {
+                    target_id: tid,
+                    byte_range: seg.byte_range,
+                    rects,
+                });
+            }
+        }
+    }
+
+    let hov = wiki_hover_allowed(state).then_some(state.hover_pos).flatten();
+    paint_pango_layout_with_wiki_spans(cr, hitboxes, hov, &lay, x, y, rgb, &spans, origin);
+    sz
+}
+
+/// Single-line ellipsized rich-text renderer with clickable inline PoE2 Wiki links.
+#[allow(clippy::too_many_arguments)]
+fn draw_wiki_linked_single_line_session(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    state: &DashboardState,
+    session: &mut WikiLinkSession,
+    x: f64,
+    y: f64,
+    max_w: f64,
+    text: &str,
+    font: &str,
+    rgb: Rgb,
+    origin: WikiLinkOrigin,
+) -> (i32, i32) {
+    let mw = max_w.max(20.0);
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc(font)));
+    lay.set_width((mw * pango::SCALE as f64) as i32);
+    lay.set_ellipsize(pango::EllipsizeMode::End);
+    lay.set_height(-1);
+    lay.set_text(text);
+    let sz = lay.pixel_size();
+
+    let segs = session.link_line(text);
+    if !segs.iter().any(|s| s.is_link()) {
+        cr.move_to(x, y);
+        cr.set_source_rgba(rgb.0, rgb.1, rgb.2, 1.0);
+        pangocairo::functions::show_layout(cr, &lay);
+        return sz;
+    }
+
+    let base_ptr = text.as_ptr() as usize;
+    let mut spans = Vec::new();
+    for seg in &segs {
+        if let Some(tid) = seg.target_id {
+            let start = (seg.text.as_ptr() as usize).saturating_sub(base_ptr);
+            let end = (start + seg.text.len()).min(text.len());
+            let rects = measure_pango_link_rects(&lay, text, (start, end), x, y, mw);
+            if !rects.is_empty() {
+                spans.push(ResolvedWikiSpan {
+                    target_id: tid,
+                    byte_range: (start, end),
+                    rects,
+                });
+            }
+        }
+    }
+
+    let hov = wiki_hover_allowed(state).then_some(state.hover_pos).flatten();
+    paint_pango_layout_with_wiki_spans(cr, hitboxes, hov, &lay, x, y, rgb, &spans, origin);
+    sz
+}
+
+/// Direct `resolve_wiki_link` clickable header/title renderer for Market, Price Check & Inspect item titles!
+#[allow(clippy::too_many_arguments)]
+fn draw_wiki_resolved_title_line(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    state: &DashboardState,
+    x: f64,
+    y: f64,
+    max_w: f64,
+    title: &str,
+    resolve_candidate: Option<&str>,
+    font: &str,
+    rgb: Rgb,
+    origin: WikiLinkOrigin,
+) -> f64 {
+    let mw = max_w.max(24.0);
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc(font)));
+    lay.set_width((mw * pango::SCALE as f64) as i32);
+    lay.set_ellipsize(pango::EllipsizeMode::End);
+    lay.set_height(-1);
+    lay.set_text(title);
+    let (tw_i, th_i) = lay.pixel_size();
+    let tw = (tw_i as f64).min(mw);
+    let th = (th_i as f64).max(14.0);
+
+    let resolved = resolve_wiki_link(title).or_else(|| resolve_candidate.and_then(resolve_wiki_link));
+    if let Some((target_id, _)) = resolved {
+        let pal = active_palette();
+        let (hov_fg, ul_rgb, rest_alpha, hov_bg) = pal.wiki_link_style();
+        let is_hov = wiki_hover_allowed(state)
+            && state.hover_pos.is_some_and(|(mx, my)| {
+                mx >= x - 2.0 && mx <= x + tw + 2.0 && my >= y && my <= y + th + 2.0
+            });
+        if is_hov {
+            rounded_rect(cr, x - 2.0, y + 0.5, tw + 4.0, th, 3.5);
+            cr.set_source_rgba(hov_bg.0, hov_bg.1, hov_bg.2, 0.72);
+            let _ = cr.fill();
+        }
+        let draw_col = if is_hov { hov_fg } else { rgb };
+        cr.move_to(x, y);
+        cr.set_source_rgba(draw_col.0, draw_col.1, draw_col.2, 1.0);
+        pangocairo::functions::show_layout(cr, &lay);
+
+        let uy = (y + th - 1.0).floor() + 0.5;
+        cr.set_source_rgba(ul_rgb.0, ul_rgb.1, ul_rgb.2, if is_hov { 0.96 } else { rest_alpha });
+        cr.set_line_width(if is_hov { 1.35 } else { 1.0 });
+        cr.move_to(x, uy);
+        cr.line_to(x + tw, uy);
+        let _ = cr.stroke();
+
+        hitboxes.push(HitBox {
+            x: x - 1.0,
+            y,
+            w: tw + 2.0,
+            h: th + 2.0,
+            action: UiAction::OpenWikiLink {
+                target_id: target_id.to_string(),
+                origin,
+            },
+        });
+    } else {
+        cr.move_to(x, y);
+        cr.set_source_rgba(rgb.0, rgb.1, rgb.2, 1.0);
+        pangocairo::functions::show_layout(cr, &lay);
+    }
+    tw
+}
+
 #[cfg(target_os = "linux")]
 fn find_argb_visual(conn: &RustConnection, screen_num: usize) -> Option<Visualid> {
     let screen = &conn.setup().roots[screen_num];
@@ -28086,6 +31217,9 @@ mod tests {
             sv.insert("pseudo.pseudo_total_fire_resistance".to_string(), fire_v);
             sv.insert("explicit.stat_3372524247".to_string(), fire_v);
             sv.insert("pseudo.pseudo_total_life".to_string(), life_v + str_v * 2.0);
+            if ilvl >= 76 {
+                sv.insert("pseudo.pseudo_number_of_empty_prefix_mods".to_string(), 1.0);
+            }
             TradeListing {
                 id: id.into(),
                 price_amount: price,
@@ -28120,8 +31254,16 @@ mod tests {
                     value: String::new(),
                     value_kind: 0,
                 }],
-                enchant_mods: Vec::new(),
-                rune_mods: Vec::new(),
+                enchant_mods: vec![crate::trade::ListingMod {
+                    text: "Grants Skill: Level 18 Herald of Ash".into(),
+                    tier: None,
+                    stat_id: None,
+                }],
+                rune_mods: vec![crate::trade::ListingMod {
+                    text: "Soul Core of Tacati: +11% to Chaos Resistance".into(),
+                    tier: None,
+                    stat_id: None,
+                }],
                 implicit_mods: vec![crate::trade::ListingMod {
                     text: "Charm Slots: 2".into(),
                     tier: None,
@@ -28148,7 +31290,12 @@ mod tests {
                         stat_id: Some("explicit.stat_3372524247".into()),
                     },
                     crate::trade::ListingMod {
-                        text: "+31% to Cold Resistance".into(),
+                        text: "+24 to Spirit".into(),
+                        tier: Some("P2".into()),
+                        stat_id: None,
+                    },
+                    crate::trade::ListingMod {
+                        text: "35% increased Heavy Stun Buildup".into(),
                         tier: Some("S2".into()),
                         stat_id: None,
                     },
@@ -28160,13 +31307,14 @@ mod tests {
             }
         };
 
-        let pc_listings = vec![
+        let mut pc_listings = vec![
             make_belt_listing("p1", "Bramble Bond", 12.0, "PriceFixer99", "6d", 6, 70, 24.0, 28.0, 74.0, false, true),
             make_belt_listing("p2", "Pyre Buckle", 85.0, "EmberKeep", "5d", 5, 76, 52.0, 46.0, 108.0, true, false),
             make_belt_listing("p3", "Wraeclast Coil", 92.0, "WraeclastShop", "3d", 3, 78, 48.0, 44.0, 96.0, true, true),
             make_belt_listing("p4", "Titan Clasp", 75.0, "CraftMaster", "1d", 1, 74, 44.0, 41.0, 86.0, false, true),
             make_belt_listing("p5", "Cinder Strap", 98.0, "VaalMerchant", "18m", 0, 80, 38.0, 44.0, 98.0, true, true),
         ];
+        crate::trade::annotate_price_outliers(&mut pc_listings, 300.0, 25.0);
         let pc_est = crate::trade::compute_price_estimate(&pc_listings, "exalted", 300.0, 25.0);
         let belt_clip = "Item Class: Belts\nRarity: Rare\nBramble Bond\nLinen Belt\n--------\nCharm Slots: 2\n--------\nItem Level: 78\n--------\n+94 to Maximum Life\n+42 to Strength\n+38% to Fire Resistance";
         let belt_item = parse_poe2_item(belt_clip, None);
@@ -28800,21 +31948,29 @@ mod tests {
         state.category_picker_open = false;
 
         state.search_subtab = SearchSubTab::Results;
-        state.market_result = Some(market_result_base.clone());
-        state.market_selected_idx = Some(1);
-        state.market_query.sort = MarketSort::WeightedCombo {
+        state.market_query.sort = MarketSort::ComboValueDesc {
             entries: vec![
                 SortStatWeight::new("pseudo.pseudo_total_strength", "+# total to Strength", 1.0),
                 SortStatWeight::new("pseudo.pseudo_total_fire_resistance", "+#% total to Fire Resistance", 2.0),
             ],
         };
+        let mut ranked_mkt = market_result_base.clone();
+        resort_search_result_locally(
+            &mut ranked_mkt,
+            &state.market_query.sort,
+            &state.market_query.custom_stats,
+            300.0,
+            25.0,
+        );
+        state.market_result = Some(ranked_mkt);
+        state.market_selected_idx = Some(0);
         capture_dash!(
             "market_results_inspector",
             "market",
-            "Market — Results + Weighted Score Badges & Diff",
-            "src/dashboard.rs · render_market_results",
-            "Live Trade2 results ranked by weighted stat combo with live score readouts, Hideout buttons, large item artwork, and Equipped Gear Diff.",
-            "Smart Ranked",
+            "Market — Best Value Sort + Inline Wiki Links & Outlier Warning",
+            "src/dashboard.rs · render_market_results_view",
+            "Live Trade2 results ranked by Best Value (Score/ex) with Low outlier warning chips, P1/S1 tier pills, open affix counts, and clickable inline wiki links.",
+            "Best Value",
             "good",
             "tabs"
         );
@@ -28960,6 +32116,22 @@ mod tests {
             "tabs"
         );
 
+        // Database Detail reached via inline Wiki hyperlink click from Market Inspector (`← Back to Market` pill!)
+        state.market_selected_idx = Some(1);
+        state.open_wiki_link_target("Herald of Ash", WikiLinkOrigin::Market);
+        state.open_wiki_link_target("Ignite", WikiLinkOrigin::Database);
+        capture_dash!(
+            "info_wiki_from_market",
+            "info",
+            "Database — Inline Wiki Hyperlinks + ← Back to Market Strip",
+            "src/dashboard.rs · render_info_db_entry_inspector",
+            "In-app browser-free Database detail opened from a Market listing mod, showing ← Back to Market origin pill, breadcrumb trail, inline wiki hyperlinks, Related chips, and Copy Regex.",
+            "Wiki Nav",
+            "good",
+            "tabs"
+        );
+        state.wiki_nav = WikiNavHistory::default();
+
         state.info_subtab = InfoSubTab::History;
         capture_dash!(
             "info_history_tab",
@@ -28972,19 +32144,36 @@ mod tests {
             "tabs"
         );
 
-        state.waystone_report = Some(analyze_waystone(ws_text, &state.widgets.waystone_rules));
+        state.info_db_query.clear();
+        let ws_combo = "Item Class: Waystones\nRarity: Rare\nDeadly Core\nWaystone (Tier 15)\n--------\nWaystone Tier: 15\nMonster Level: 79\nRevives Available: 0\nWaystone Drop Chance: +180%\nPack Size: +28%\nItem Rarity: +74%\n--------\nPlayers have -12% to all Maximum Player Resistances\nMonsters deal 28% of Damage as Extra Fire\nMonsters fire 2 additional Projectiles\nMonsters deal 28% of Damage as Extra Chaos Damage\nArea contains 2 additional Shrines";
+        state.waystone_archetype = WaystoneBuildArchetype::ChaosInoculation;
+        state.waystone_report = Some(analyze_waystone(ws_combo, &state.widgets.waystone_rules));
         state.info_subtab = InfoSubTab::Inspect;
         capture_dash!(
             "info_waystone_checker",
             "info",
-            "Info — Hardcore Waystone Danger Checker",
+            "Info — Archetype Waystone Safety & Lethal Combo Checker",
             "src/dashboard.rs · render_waystone_checker",
-            "Color-coded Deadly/Caution/Good mod severities, clickable rule customization, juice rating, and safe-map stash regex builder.",
-            "HC Waystone",
+            "Build-archetype Waystone safety evaluator with One-Shot Triangle lethal synergy warning, CI [FREE] immunity overrides, inline Wiki → links, and <=248-char Safe Stash Regex.",
+            "Waystone Safety",
             "bad",
             "tabs"
         );
+        state.waystone_archetype = WaystoneBuildArchetype::GeneralHardcore;
         state.waystone_report = None;
+
+        // Also export the 1-click <=248-char PoE2 Stash & Vendor Regex Builder on Inspect idle view
+        state.stash_regex_preset = StashRegexPreset::SafeHcWaystones;
+        capture_dash!(
+            "info_stash_regex_builder",
+            "info",
+            "Info — 1-Click <=248-Char PoE2 Stash & Vendor Regex Builder",
+            "src/dashboard.rs · render_waystone_inspect_empty_state",
+            "10-preset PoE2 Stash & Vendor Regex Builder with live N/248 character counter and 1-click Copy Regex CTA.",
+            "Regex <=248",
+            "info",
+            "tabs"
+        );
 
         // ==================== COL 03: DUNGEON RUNS ====================
         state.tab = DashboardTab::XpAndTimer;
@@ -29349,6 +32538,430 @@ mod tests {
             "[workbench] exported {} Exalted-UI specimens into {}",
             manifest["specimens"].as_array().map(|a| a.len()).unwrap_or(0),
             manifest_path.display()
+        );
+    }
+
+    #[test]
+    fn ui_inline_wiki_link_roundtrip_market_and_price_check() {
+        let mut state = DashboardState::new(
+            WidgetsConfig::default(),
+            vec!["Conquerors of Wraeclast".into()],
+            None,
+        );
+        state.interactive = true;
+
+        let make_linked_listing = |id: &str, name: &str, price: f64| TradeListing {
+            id: id.into(),
+            price_amount: price,
+            price_currency: "ex".into(),
+            price_div: price / 300.0,
+            seller_ign: "WraeclastShop".into(),
+            seller_account: "WraeclastShop#1001".into(),
+            indexed_ago: "4m".into(),
+            indexed_epoch_s: Some(1_766_000_000),
+            online: true,
+            afk: false,
+            instant_buyout: true,
+            gold_fee: Some(3200),
+            item_name: name.into(),
+            base_type: "Heroic Armour".into(),
+            rarity: "Unique".into(),
+            item_level: 78,
+            req_level: Some(52),
+            quality: Some(20),
+            sockets: Some(2),
+            corrupted: false,
+            fractured: false,
+            identified: true,
+            dps: None,
+            pdps: None,
+            edps: None,
+            armour: Some(257),
+            evasion: Some(234),
+            energy_shield: None,
+            properties: Vec::new(),
+            enchant_mods: vec![crate::trade::ListingMod {
+                text: "Grants Skill: Level 18 Herald of Ash".into(),
+                tier: None,
+                stat_id: None,
+            }],
+            rune_mods: Vec::new(),
+            implicit_mods: Vec::new(),
+            fractured_mods: Vec::new(),
+            explicit_mods: vec![
+                crate::trade::ListingMod {
+                    text: "+25 to Spirit".into(),
+                    tier: Some("P1".into()),
+                    stat_id: None,
+                },
+                crate::trade::ListingMod {
+                    text: "35% increased Heavy Stun Buildup".into(),
+                    tier: Some("S1".into()),
+                    stat_id: None,
+                },
+            ],
+            stat_values: HashMap::new(),
+            whisper: Some("@WraeclastShop Hi".into()),
+            hideout_token: Some("tok_1".into()),
+            icon_url: None,
+        };
+
+        // 1) Market Results Inspector emits inline clickable wiki link hitboxes
+        state.tab = DashboardTab::ItemSearch;
+        state.search_subtab = SearchSubTab::Results;
+        state.market_result = Some(TradeSearchResult {
+            league: "Conquerors of Wraeclast".into(),
+            total_matches: 2,
+            query_id: "q_wiki".into(),
+            trade_url: "https://www.pathofexile.com/trade2".into(),
+            listings: vec![
+                make_linked_listing("m0", "Pragmatism", 40.0),
+                make_linked_listing("m1", "The Coming Calamity", 65.0),
+            ],
+            all_result_ids: vec!["m0".into(), "m1".into()],
+            fetched_count: 2,
+            estimate: None,
+            cached: false,
+            elapsed_ms: 45,
+            status_note: None,
+        });
+        state.market_selected_idx = Some(1);
+
+        let (_, mkt_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        let market_wiki_targets: Vec<String> = mkt_hbs
+            .iter()
+            .filter_map(|h| match &h.action {
+                UiAction::OpenWikiLink {
+                    target_id,
+                    origin: WikiLinkOrigin::Market,
+                } => Some(target_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !market_wiki_targets.is_empty(),
+            "Market Inspector must emit inline OpenWikiLink hitboxes for item header and mod terms"
+        );
+        let herald_target = market_wiki_targets
+            .iter()
+            .find(|id| id.to_ascii_lowercase().contains("herald_of_ash") || id.eq_ignore_ascii_case("Herald of Ash"))
+            .cloned()
+            .unwrap_or_else(|| market_wiki_targets[0].clone());
+
+        // 2) Clicking inline wiki link navigates straight to in-app Database (ZERO external URL)
+        assert!(state.open_wiki_link_target(&herald_target, WikiLinkOrigin::Market));
+        assert_eq!(state.tab, DashboardTab::ItemInfo);
+        assert_eq!(state.info_subtab, InfoSubTab::Results);
+        let cur_entry = state
+            .info_db_selected_idx
+            .and_then(|i| state.info_db_result.as_ref().and_then(|r| r.entries.get(i)))
+            .expect("Selected Database entry must exist")
+            .clone();
+        let cur_cid = cur_entry.canonical_id();
+
+        let (_, db_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(
+            db_hbs
+                .iter()
+                .any(|h| matches!(h.action, UiAction::WikiReturnToOrigin)),
+            "Database view jumped from Market MUST render `← Back to Market` (WikiReturnToOrigin)"
+        );
+        // Anti-self-link contract (`exclude_id`)
+        let self_linked = db_hbs.iter().any(|h| match &h.action {
+            UiAction::OpenWikiLink { target_id, .. } => {
+                target_id.eq_ignore_ascii_case(&cur_cid)
+                    || target_id.eq_ignore_ascii_case(&cur_entry.name)
+            }
+            _ => false,
+        });
+        assert!(
+            !self_linked,
+            "Database entry '{}' ({}) must NEVER self-link inside its own detail view",
+            cur_entry.name,
+            cur_cid
+        );
+
+        // 3) Intra-wiki hop -> Back / Forward -> `← Back to Market` restores exact tab & listing index!
+        assert!(state.open_wiki_link_target("Ignite", WikiLinkOrigin::Database));
+        let (_, db_hop_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(db_hop_hbs.iter().any(|h| matches!(h.action, UiAction::WikiNavBack)));
+        assert!(state.wiki_nav_go_back());
+        assert!(state.wiki_nav_go_forward());
+
+        let marker = state
+            .wiki_return_to_origin()
+            .expect("WikiReturnToOrigin must return MarketOriginMarker");
+        assert_eq!(marker.origin_tab, "market");
+        assert_eq!(state.tab, DashboardTab::ItemSearch);
+        assert_eq!(state.search_subtab, SearchSubTab::Results);
+        assert_eq!(state.market_selected_idx, Some(1));
+
+        // 4) Price Check origin roundtrip restores Price Check tab + exact selected listing
+        let raw_item = "Item Class: Body Armours\nRarity: Unique\nThe Coming Calamity\nHeroic Armour\n--------\nItem Level: 78\n--------\n+35% to all Elemental Resistances\nEnemies in your Presence have no Elemental Resistances\n";
+        let parsed = crate::parser::parse_poe2_item(raw_item, None);
+        let mut pc = PriceCheckState::build(
+            raw_item.to_string(),
+            parsed,
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &HashMap::new(),
+        );
+        pc.trade_result = state.market_result.clone();
+        state.price_check = Some(pc);
+        state.tab = DashboardTab::PriceCheck;
+        state.price_selected_listing = Some(0);
+
+        let (_, pc_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(
+            pc_hbs.iter().any(|h| matches!(
+                h.action,
+                UiAction::OpenWikiLink {
+                    origin: WikiLinkOrigin::PriceCheck | WikiLinkOrigin::Market,
+                    ..
+                }
+            )),
+            "Price Check inspector must emit clickable inline wiki links"
+        );
+        assert!(state.open_wiki_link_target("Spirit", WikiLinkOrigin::PriceCheck));
+        assert_eq!(state.tab, DashboardTab::ItemInfo);
+        let pc_marker = state.wiki_return_to_origin().expect("PriceCheck return marker");
+        assert_eq!(pc_marker.origin_tab, "price_check");
+        assert_eq!(state.tab, DashboardTab::PriceCheck);
+        assert_eq!(state.price_selected_listing, Some(0));
+    }
+
+    #[test]
+    fn ui_database_instant_search_categories_and_anoints() {
+        let mut state = DashboardState::new(
+            WidgetsConfig::default(),
+            vec!["Conquerors of Wraeclast".into()],
+            None,
+        );
+        state.interactive = true;
+        state.tab = DashboardTab::ItemInfo;
+
+        for &pill in DbCategoryPill::ALL {
+            state.info_db_pill = pill;
+            state.info_db_query.clear();
+            state.run_instant_wiki_search();
+            let res = state.info_db_result.as_ref().expect("instant wiki result");
+            assert!(
+                !res.entries.is_empty(),
+                "Database category pill {pill:?} must populate browser-free offline entries"
+            );
+        }
+
+        // Searching Distilled Emotions / Anoint stats surfaces 3-Emotion Amulet Anoint recipes
+        state.info_db_pill = DbCategoryPill::All;
+        state.info_db_query = "Distilled Ire".into();
+        state.run_instant_wiki_search();
+        assert!(
+            !state.info_db_anoints.is_empty(),
+            "Searching Distilled Emotions must surface matching 3-Emotion Amulet Anoint recipes"
+        );
+        state.info_subtab = InfoSubTab::Results;
+        let (_, hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(hbs.iter().any(|h| matches!(h.action, UiAction::CycleWikiSortMode)));
+        assert!(hbs.iter().any(|h| matches!(h.action, UiAction::ToggleWikiTradeableOnly)));
+    }
+
+    #[test]
+    fn ui_waystone_archetype_safety_and_stash_regex_248_cap() {
+        let mut state = DashboardState::new(
+            WidgetsConfig::default(),
+            vec!["Conquerors of Wraeclast".into()],
+            None,
+        );
+        state.interactive = true;
+        state.tab = DashboardTab::ItemInfo;
+        state.info_subtab = InfoSubTab::Inspect;
+
+        // 1) Empty Inspect view renders 1-click <=248-char PoE2 Stash Regex Builder across all presets
+        for &preset in StashRegexPreset::ALL {
+            state.stash_regex_preset = preset;
+            let built = preset.regex();
+            let count = built.chars().count();
+            assert!(
+                !built.is_empty() && count <= 248,
+                "StashRegexPreset {preset:?} exceeded 248 chars: {count}"
+            );
+        }
+        let (_, empty_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(empty_hbs.iter().any(|h| matches!(h.action, UiAction::SetWaystoneArchetype(_))));
+        assert!(empty_hbs.iter().any(|h| matches!(h.action, UiAction::SetStashRegexPreset(_))));
+        assert!(empty_hbs.iter().any(|h| matches!(
+            &h.action,
+            UiAction::CopyStashRegexText(rx) if !rx.is_empty() && rx.chars().count() <= 248
+        )));
+
+        // 2) Active Waystone Checker evaluates build archetype immunities (CI) + lethal combos
+        let ws_raw = "Item Class: Waystones\nRarity: Rare\nDoomed Nexus\nWaystone (Tier 15)\n--------\nWaystone Tier: 15\n--------\nPlayers have -12% to all Maximum Player Resistances\nMonsters deal 30% of Damage as Extra Fire\nMonsters have +350% to Critical Hit Chance\nMonsters deal 28% of Damage as Extra Chaos Damage\n";
+        state.waystone_archetype = WaystoneBuildArchetype::ChaosInoculation;
+        state.waystone_report = Some(analyze_waystone(ws_raw, &state.widgets.waystone_rules));
+        let arch = analyze_waystone_for_archetype(ws_raw, state.waystone_archetype);
+        assert!(
+            arch.mods.iter().any(|m| m.is_build_free),
+            "Chaos Inoculation archetype must mark Extra Chaos waystone mod as FREE"
+        );
+        assert!(
+            !arch.lethal_combos.is_empty(),
+            "Minus Max Res + Extra Ele + Monster Crit must trigger One-Shot Triangle combo warning"
+        );
+        let (_, ws_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(ws_hbs.iter().any(|h| matches!(h.action, UiAction::SetWaystoneArchetype(_))));
+
+        // 3) Per-entry Database stash regex always respects PoE2's 248-char limit
+        let entry = get_wiki_entry_by_id("Herald of Ash").expect("Herald of Ash entry");
+        let entry_rx = build_stash_regex_for_entry(&entry);
+        assert!(!entry_rx.is_empty() && entry_rx.chars().count() <= 248);
+    }
+
+    #[test]
+    fn ui_market_shorthand_smart_presets_and_zero_http_local_resort() {
+        let mut state = DashboardState::new(
+            WidgetsConfig::default(),
+            vec!["Conquerors of Wraeclast".into()],
+            None,
+        );
+        state.interactive = true;
+        for &(k, v) in &[
+            ("pseudo:+# total maximum life", "pseudo.pseudo_total_life"),
+            ("pseudo:+#% total elemental resistance", "pseudo.pseudo_total_elemental_resistance"),
+            ("pseudo:+#% total to fire resistance", "pseudo.pseudo_total_fire_resistance"),
+            ("pseudo:+#% total to cold resistance", "pseudo.pseudo_total_cold_resistance"),
+            ("pseudo:+#% total to lightning resistance", "pseudo.pseudo_total_lightning_resistance"),
+            ("pseudo:+#% to chaos resistance", "pseudo.pseudo_total_chaos_resistance"),
+        ] {
+            state.stat_index.insert(k.into(), v.into());
+        }
+
+        // 1) Shorthand instant search populates structured MarketSearchQuery fields cleanly
+        state.search_query = "belt life 80 res 60 <=50ex !corrupted ilvl:75+ maxlvl:65".into();
+        let parsed = state.apply_market_shorthand_input();
+        assert!(
+            parsed.leftover_text.is_empty(),
+            "Expected all shorthand tokens consumed cleanly, leftover={:?}",
+            parsed.leftover_text
+        );
+        assert_eq!(state.market_query.category, MarketCategory::Belt);
+        assert_eq!(
+            state.market_query.max_price,
+            Some((50.0, "exalted".to_string()))
+        );
+        assert_eq!(state.market_query.corrupted, CorruptedFilter::No);
+        assert_eq!(state.market_query.min_ilvl, Some(75));
+        assert_eq!(state.market_query.max_req_level, Some(65));
+        assert!(
+            !state.market_query.custom_stats.is_empty() || !state.market_query.stat_groups.is_empty(),
+            "Shorthand `life 80 res 60` must populate stat filters"
+        );
+
+        // 2) Market Search Home & Progressive Advanced Drawers render cleanly at 960x620 and 680x520
+        state.tab = DashboardTab::ItemSearch;
+        state.search_subtab = SearchSubTab::Filters;
+        state.market_advanced_open = false;
+        let (_, home_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(home_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ApplySmartStatPreset(SmartStatPreset::EffectiveLife))));
+
+        state.market_advanced_open = true;
+        for &drawer in MarketEquipDrawer::ALL {
+            state.market_equip_drawer = drawer;
+            let mut compact = ImageSurface::create(Format::ARgb32, 680, 520).unwrap();
+            let adv_hbs = render_interactive_dashboard_into(&mut compact, &state, 0.94).unwrap();
+            assert!(adv_hbs.iter().any(|h| matches!(h.action, UiAction::CycleMarketListedAge)));
+            assert!(adv_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleMarketCollapseSellers)));
+            assert!(adv_hbs.iter().any(|h| matches!(h.action, UiAction::SetMarketStatMode(StatGroupMode::Not))));
+            assert!(adv_hbs.iter().any(|h| matches!(h.action, UiAction::SetMarketStatMode(StatGroupMode::Count))));
+            assert!(adv_hbs.iter().any(|h| matches!(h.action, UiAction::SetMarketStatMode(StatGroupMode::Weight))));
+        }
+
+        // 3) 0-HTTP instant local re-sort normalizes Exalt/Chaos/Divine & deprioritizes low-outlier bait
+        let mk = |id: &str, amt: f64, cur: &str, seller: &str, buyout: bool, life: f64| {
+            let mut sv = HashMap::new();
+            sv.insert("pseudo.pseudo_total_life".to_string(), life);
+            TradeListing {
+                id: id.into(),
+                price_amount: amt,
+                price_currency: cur.into(),
+                price_div: 0.0,
+                seller_ign: seller.into(),
+                seller_account: format!("{seller}#1"),
+                indexed_ago: "5m".into(),
+                indexed_epoch_s: Some(1_766_000_000),
+                online: true,
+                afk: false,
+                instant_buyout: buyout,
+                gold_fee: buyout.then_some(2000),
+                item_name: id.into(),
+                base_type: "Linen Belt".into(),
+                rarity: "Rare".into(),
+                item_level: 78,
+                req_level: Some(60),
+                quality: Some(0),
+                sockets: None,
+                corrupted: false,
+                fractured: false,
+                identified: true,
+                dps: None,
+                pdps: None,
+                edps: None,
+                armour: None,
+                evasion: None,
+                energy_shield: None,
+                properties: Vec::new(),
+                enchant_mods: Vec::new(),
+                rune_mods: Vec::new(),
+                implicit_mods: Vec::new(),
+                fractured_mods: Vec::new(),
+                explicit_mods: Vec::new(),
+                stat_values: sv,
+                whisper: Some("@s hi".into()),
+                hideout_token: buyout.then(|| format!("t_{id}")),
+                icon_url: None,
+            }
+        };
+        let mut listings = vec![
+            mk("bait_whisper", 5.0, "ex", "FixerA", false, 140.0),
+            mk("div_one", 1.0, "divine", "SellerB", true, 120.0), // 300 ex
+            mk("fair_buyout_1", 90.0, "ex", "SellerC", true, 135.0),
+            mk("fair_buyout_2", 100.0, "ex", "SellerD", true, 130.0),
+            mk("chaos_ten", 10.0, "chaos", "SellerE", true, 125.0), // 10/25 div = 120 ex
+        ];
+        crate::trade::annotate_price_outliers(&mut listings, 300.0, 25.0);
+        assert!(listings[0].is_price_outlier(), "Whisper-only 5ex bait must be flagged as low outlier");
+
+        state.market_query.divine_to_exalted = 300.0;
+        state.market_query.divine_to_chaos = 25.0;
+        state.market_query.sort = MarketSort::PriceAsc;
+        state.market_result = Some(TradeSearchResult {
+            league: "Conquerors of Wraeclast".into(),
+            total_matches: 5,
+            query_id: "q_local".into(),
+            trade_url: "https://www.pathofexile.com/trade2".into(),
+            all_result_ids: listings.iter().map(|l| l.id.clone()).collect(),
+            fetched_count: 5,
+            listings,
+            estimate: None,
+            cached: false,
+            elapsed_ms: 30,
+            status_note: None,
+        });
+
+        // Switch to BestValue locally (0 HTTP requests!)
+        let entries = vec![SortStatWeight::new(
+            "pseudo.pseudo_total_life",
+            "+# total maximum life",
+            1.0,
+        )];
+        let did_local = state.apply_market_sort_locally_if_possible(MarketSort::BestValue { entries });
+        assert!(did_local, "Full fetched result set MUST re-sort locally with 0 HTTP requests");
+        let top_id = &state.market_result.as_ref().unwrap().listings[0].id;
+        assert_ne!(
+            top_id, "bait_whisper",
+            "BestValue local re-sort must deprioritize flagged whisper-only price-fixer outliers"
         );
     }
 }

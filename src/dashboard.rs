@@ -64,7 +64,7 @@ use crate::trade::{
     current_trade_rate_limit_status, fetch_and_cache_item_icon, icon_cache_key,
     listing_icon_cache_key, load_cached_item_icon, pick_best_icon_url, resolve_sort_preset,
     resort_listings_instant, resort_search_result_locally, search_stat_index, shorten_stat_label,
-    sort_market_listings_locally, CorruptedFilter, EconomyDatabase, FilterPreset, ListedAgeFilter,
+    CorruptedFilter, EconomyDatabase, FilterPreset, ListedAgeFilter,
     ListingSortBadge, MarketCategory, MarketRarityFilter, MarketSearchQuery, MarketSort,
     MarketSortPreset, MarketStatEntry, MarketStatusFilter, PriceCheckState, PriceEstimate,
     SmartStatPreset, SortStatWeight, StatGroupMode, TradeClient, TradeListing, TradeSearchResult,
@@ -17331,10 +17331,10 @@ fn render_info_db_entry_inspector(
 
     let pad = 16.0;
     let cw = w - pad * 2.0;
-    let mut cur_y = y + 14.0;
-    let footer_y = y + h - 40.0;
-    let related_reserve = if related.is_empty() { 0.0 } else { 24.0 };
-    let max_content_y = footer_y - 10.0 - related_reserve;
+    let mut cur_y = y + 10.0;
+    let footer_y = y + h - 36.0;
+    let related_reserve = if related.is_empty() { 0.0 } else { 20.0 };
+    let max_content_y = footer_y - 8.0 - related_reserve;
 
     let draw_related_chips = |cr: &CairoCtx,
                               hitboxes: &mut Vec<HitBox>,
@@ -17881,11 +17881,11 @@ fn render_info_db_entry_inspector(
     }
 
     // Bottom pinned action buttons reserve (footer_y / max_content_y already computed above)
-    let inner_w = (cw - 20.0).max(120.0) as i32;
-    let mut measured_where_h = 24.0;
+    let inner_w = (cw - 24.0).max(120.0) as i32;
+    let mut measured_where_h = 22.0;
     for line in &entry.where_to_find {
-        let (_, lh) = measure_text(cr, &format!("• {line}"), "Cantarell Bold 8.3", inner_w);
-        measured_where_h += lh as f64 + 3.0;
+        let (_, lh) = measure_text(cr, line, "Cantarell 8.2", inner_w);
+        measured_where_h += lh as f64 + 2.5;
     }
     let extra_note_opt = entry.extra_notes.as_deref().filter(|notes| {
         let low_notes = notes.to_ascii_lowercase();
@@ -17897,19 +17897,16 @@ fn render_info_db_entry_inspector(
     let show_extra_in_where = extra_note_opt.filter(|_| entry.skill_details.is_none());
     if let Some(notes) = show_extra_in_where {
         let (_, nh) = measure_text(cr, notes, "Cantarell 7.9", inner_w);
-        measured_where_h += (nh as f64).min(54.0) + 8.0;
+        measured_where_h += (nh as f64).min(46.0) + 6.0;
     }
 
     let avail_total = (max_content_y - cur_y).max(110.0);
-    let reserved_where_h = (measured_where_h + 8.0).clamp(50.0, (avail_total * 0.35).max(60.0));
-    let upper_max_y = (max_content_y - reserved_where_h - 8.0).max(cur_y + 84.0);
+    let reserved_where_h = (measured_where_h + 6.0).clamp(44.0, (avail_total * 0.30).max(52.0));
+    let upper_max_y = (max_content_y - reserved_where_h - 6.0).max(cur_y + 84.0);
 
-    // ── Compact Portrait + Wide Spec Grid, then Full-Width Aligned Stats Below ──
+    // ── Portrait / Monogram + Wide Spec Grid, then Full-Width Aligned Stats Below ──
     let body_y = cur_y;
-    let avail_upper_h = (upper_max_y - body_y).max(72.0);
-    let art_w = (cw * 0.16).clamp(56.0, 72.0);
-    let art_h = avail_upper_h.clamp(68.0, 94.0).min(avail_upper_h);
-    let art_x = x + pad;
+    let avail_upper_h = (upper_max_y - body_y).max(68.0);
     let icon_surf = entry
         .icon_cache_key
         .as_deref()
@@ -17920,6 +17917,20 @@ fn render_info_db_entry_inspector(
                 .as_deref()
                 .and_then(|b| state.icon_surfaces.get(&base_icon_cache_key(b)))
         });
+    let (art_w, art_h) = if icon_surf.is_some() {
+        (
+            (cw * 0.16).clamp(58.0, 72.0),
+            avail_upper_h.clamp(70.0, 94.0).min(avail_upper_h),
+        )
+    } else {
+        let compact_v = avail_upper_h < 190.0;
+        if compact_v {
+            (44.0, 48.0_f64.min(avail_upper_h))
+        } else {
+            (54.0, 62.0_f64.min(avail_upper_h))
+        }
+    };
+    let art_x = x + pad;
     draw_wiki_entry_icon(cr, art_x, body_y, art_w, art_h, entry, icon_surf, &pal)?;
 
     let stats_x = art_x + art_w + 10.0;
@@ -17975,16 +17986,16 @@ fn render_info_db_entry_inspector(
         let mut lv_bits: Vec<String> = Vec::new();
         if let Some(t) = sd.gem_tier {
             if sd.kind_label.contains("Support") {
-                lv_bits.push(format!("Support Tier {t}"));
+                lv_bits.push(format!("Tier {t}"));
             } else {
-                lv_bits.push(format!("Min Gem Lv {t}"));
+                lv_bits.push(format!("Gem Lv {t}+"));
             }
         }
         if let Some(clv) = sd.min_char_level {
             lv_bits.push(format!("Char Lv {clv}+"));
         }
         if let Some(mlv) = sd.max_level {
-            lv_bits.push(format!("Max Lv {mlv}"));
+            lv_bits.push(format!("Max {mlv}"));
         }
         if !lv_bits.is_empty() {
             spec_rows.push(("Level".to_string(), lv_bits.join(" · "), pal.ink));
@@ -18020,11 +18031,11 @@ fn render_info_db_entry_inspector(
         }
 
         if !spec_rows.is_empty() {
-            let row_h = 16.5;
-            let spec_h = 8.0 + spec_rows.len() as f64 * row_h;
+            let row_h = 15.0;
+            let spec_h = 4.0 + spec_rows.len() as f64 * row_h;
             if stats_y + spec_h <= upper_max_y + 12.0 {
-                let lbl_w = 72.0;
-                let mut sy = stats_y + 2.0;
+                let lbl_w = 64.0;
+                let mut sy = stats_y + 1.0;
                 for (k, v, val_col) in &spec_rows {
                     draw_text_single_line(
                         cr,
@@ -18042,7 +18053,7 @@ fn render_info_db_entry_inspector(
                         &mut link_session,
                         stats_x + 2.0 + lbl_w,
                         sy,
-                        (stats_w - lbl_w - 6.0).max(80.0),
+                        (stats_w - lbl_w - 4.0).max(80.0),
                         v,
                         "Cantarell Bold 8.0",
                         *val_col,
@@ -18050,7 +18061,7 @@ fn render_info_db_entry_inspector(
                     );
                     sy += row_h;
                 }
-                stats_y += spec_h + 4.0;
+                stats_y += spec_h + 3.0;
             }
         }
     }
@@ -18170,9 +18181,10 @@ fn render_info_db_entry_inspector(
             stats_y += (dh as f64).min((upper_max_y - stats_y).max(16.0)) + 5.0;
         }
     }
-    if !entry.stat_lines.is_empty() && stats_y + 20.0 <= upper_max_y {
-        if stats_y < art_bottom + 4.0 && art_bottom + 44.0 <= upper_max_y {
-            stats_y = art_bottom + 8.0;
+    if !entry.stat_lines.is_empty() && stats_y + 18.0 <= upper_max_y {
+        let est_stats_h = 16.0 + entry.stat_lines.len() as f64 * 15.5;
+        if stats_y < art_bottom + 4.0 && art_bottom + 6.0 + est_stats_h <= upper_max_y {
+            stats_y = art_bottom + 6.0;
         }
         let use_full_hdr = stats_y >= art_bottom + 4.0;
         let (hx, hw) = if use_full_hdr {
@@ -18189,9 +18201,9 @@ fn render_info_db_entry_inspector(
             pal.ink_2,
             hw as i32,
         );
-        stats_y += 15.0;
+        stats_y += 14.0;
         for line in &entry.stat_lines {
-            if stats_y + 13.5 > upper_max_y {
+            if stats_y + 12.0 > upper_max_y + 2.0 {
                 break;
             }
             let use_full = stats_y >= art_bottom + 4.0;
@@ -18315,10 +18327,10 @@ fn render_info_db_entry_inspector(
         }
     }
 
-    draw_related_chips(cr, hitboxes, footer_y - 30.0)?;
+    draw_related_chips(cr, hitboxes, footer_y - 26.0)?;
 
     // ── Bottom Action Bar (`Shop Market →` + `Copy Regex (N/248)` + `Stash` + `Wiki` + `PoE2DB`) ──
-    draw_divider(cr, x + pad, x + w - pad, footer_y - 6.0, &pal)?;
+    draw_divider(cr, x + pad, x + w - pad, footer_y - 4.0, &pal)?;
     let entry_regex = build_stash_regex_for_entry(entry);
     let entry_rx_len = entry_regex.chars().count();
     let granted_shop_item: Option<String> = if entry.item_class.eq_ignore_ascii_case("Granted Skill") {
@@ -18390,19 +18402,19 @@ fn render_info_db_entry_inspector(
         }
     } else {
         let shop_target = granted_shop_item.unwrap_or_else(|| entry.name.clone());
-        let compact_foot = cw < 395.0;
-        let shop_w = if compact_foot { 98.0 } else { 114.0 };
-        let stash_w = 50.0;
-        let db_w = if compact_foot { 54.0 } else { 60.0 };
-        let wiki_w = 46.0;
+        let compact_foot = cw < 420.0;
+        let shop_lbl = if compact_foot { "Shop →" } else { "Shop Market →" };
+        let shop_w = (measure_single_line_width(cr, shop_lbl, "Cantarell Bold 8.4") + 16.0).ceil();
+        let stash_w = (measure_single_line_width(cr, "Stash", "Cantarell Bold 8.4") + 16.0).ceil();
+        let db_w = (measure_single_line_width(cr, "PoE2DB", "Cantarell Bold 8.4") + 16.0).ceil();
+        let wiki_w = (measure_single_line_width(cr, "Wiki", "Cantarell Bold 8.4") + 16.0).ceil();
         let rx_lbl = if compact_foot {
-            format!("Regex {entry_rx_len}/248")
+            format!("Rx {entry_rx_len}/248")
         } else {
             format!("Regex ({entry_rx_len}/248)")
         };
-        let rx_w = (measure_single_line_width(cr, &rx_lbl, "Cantarell Bold 8.4") + 16.0)
-            .ceil()
-            .min(118.0);
+        let rx_w = (measure_single_line_width(cr, &rx_lbl, "Cantarell Bold 8.4") + 16.0).ceil();
+        let f_gap = if compact_foot { 4.0 } else { gap };
         draw_toned_button(
             cr,
             hitboxes,
@@ -18411,7 +18423,7 @@ fn render_info_db_entry_inspector(
             footer_y + 2.0,
             shop_w,
             28.0,
-            if compact_foot { "Shop →" } else { "Shop Market →" },
+            shop_lbl,
             ButtonTone::Primary,
             UiAction::ShopCatalogItemLive(shop_target.clone()),
         );
@@ -18428,8 +18440,8 @@ fn render_info_db_entry_inspector(
             ButtonTone::Neutral,
             UiAction::StashSearch(format!("\"{shop_target}\"")),
         );
-        rx -= gap + rx_w;
-        if rx >= x + pad + shop_w + gap {
+        rx -= f_gap + rx_w;
+        if rx >= x + pad + shop_w + f_gap {
             draw_toned_button(
                 cr,
                 hitboxes,
@@ -18443,8 +18455,8 @@ fn render_info_db_entry_inspector(
                 UiAction::CopyStashRegexText(entry_regex),
             );
         }
-        rx -= gap + db_w;
-        if rx >= x + pad + shop_w + gap {
+        rx -= f_gap + db_w;
+        if rx >= x + pad + shop_w + f_gap {
             draw_toned_button(
                 cr,
                 hitboxes,
@@ -18458,8 +18470,8 @@ fn render_info_db_entry_inspector(
                 UiAction::OpenUrl(entry.poe2db_url.clone()),
             );
         }
-        rx -= gap + wiki_w;
-        if rx >= x + pad + shop_w + gap {
+        rx -= f_gap + wiki_w;
+        if rx >= x + pad + shop_w + f_gap {
             draw_toned_button(
                 cr,
                 hitboxes,
@@ -18834,9 +18846,11 @@ fn render_waystone_checker(
 
     let mut my = bar_y + 29.0;
 
-    // Unmistakable Lethal Multi-Mod Synergy Callout (e.g. One-Shot Triangle, Stunlock Blender)
+    // Unmistakable Lethal Multi-Mod Synergy Callout (wrapped cleanly — zero mid-word truncation!)
     if let Some(combo) = arch_analysis.as_ref().and_then(|a| a.lethal_combos.first()) {
-        let ch = 40.0;
+        let exp_max_w = (w - 24.0).max(160.0) as i32;
+        let (_, exp_h) = measure_text(cr, combo.explanation, "Cantarell 8.0", exp_max_w);
+        let ch = (25.0 + exp_h as f64 + 7.0).max(42.0);
         draw_card_surface(cr, x, my, w, ch, pal.bad_soft, pal.bad_line, 6.0)?;
         draw_text_single_line(
             cr,
@@ -18847,19 +18861,23 @@ fn render_waystone_checker(
             "Cantarell Bold 8.6",
             pal.bad,
         );
-        draw_text_single_line(
+        draw_wiki_linked_text_cached(
             cr,
+            hitboxes,
+            state,
+            None,
             x + 12.0,
             my + 21.5,
-            w - 24.0,
             combo.explanation,
             "Cantarell 8.0",
             pal.ink,
+            exp_max_w,
+            WikiLinkOrigin::Inspect,
         );
         my += ch + 6.0;
     }
 
-    let row_h = 29.0;
+    let row_h = 28.0;
     let skip_n = state.waystone_scroll.min(rep.mods.len().saturating_sub(1));
     for m in rep.mods.iter().skip(skip_n).take(10) {
         if my + row_h > y + h - 4.0 {
@@ -18882,17 +18900,41 @@ fn render_waystone_checker(
             crate::map_check::ModSeverity::Ignore => ButtonTone::Neutral,
         };
         let tag = if is_free { "FREE" } else { eff_sev.tag() };
-        let wiki_btn_w = if linked_wiki.is_some() { 56.0 } else { 0.0 };
+        let wiki_btn_w = if linked_wiki.is_some() { 58.0 } else { 0.0 };
         let main_w = if wiki_btn_w > 0.0 {
             (w - wiki_btn_w - 5.0).max(160.0)
         } else {
             w
         };
-        let label = match arch_eval.filter(|_e| is_free || eff_sev == crate::map_check::ModSeverity::Deadly) {
-            Some(ev) if !ev.reason.is_empty() && main_w >= 480.0 => {
-                format!("[{tag}]  {}  —  {}", m.line, ev.reason)
+        let base_lbl = format!("[{tag}]  {}", m.line);
+        let short_note: Option<&str> = if is_free {
+            Some("100% Immune (CI)")
+        } else if let Some(ev) = arch_eval {
+            if ev.reason.contains("Blood Mage") {
+                Some("Life-cost brick")
+            } else if ev.reason.contains("Mind Over Matter") {
+                Some("Mana pool brick")
+            } else if ev.reason.contains("Recharge on CI") {
+                Some("Interrupts ES recharge")
+            } else if ev.reason.contains("Melee") {
+                Some("Armour / stun risk")
+            } else if ev.reason.contains("Evasion") {
+                Some("Evasion / volley risk")
+            } else {
+                None
             }
-            _ => format!("[{tag}]  {}", m.line),
+        } else {
+            None
+        };
+        let label = if let Some(note) = short_note {
+            let cand = format!("{base_lbl}  —  {note}");
+            if measure_single_line_width(cr, &cand, "Cantarell Bold 8.4") + 16.0 <= main_w {
+                cand
+            } else {
+                base_lbl
+            }
+        } else {
+            base_lbl
         };
         draw_toned_button(
             cr,
@@ -20529,8 +20571,8 @@ fn render_market_filters_builder(
                 );
                 cy += 25.0;
 
-                // Row C: Energy Sh | Sockets
-                draw_lbl(x + pad, cy, "Energy Sh", 22.0)?;
+                // Row C: ES | Sockets
+                draw_lbl(x + pad, cy, "ES", 22.0)?;
                 draw_numeric_box(
                     cr,
                     hitboxes,
@@ -20750,8 +20792,8 @@ fn render_market_filters_builder(
                 );
                 cy += 25.0;
 
-                // Row B: Energy Sh | Block %
-                draw_lbl(x + pad, cy, "Energy Sh", 22.0)?;
+                // Row B: ES | Block %
+                draw_lbl(x + pad, cy, "ES", 22.0)?;
                 draw_numeric_box(
                     cr,
                     hitboxes,
@@ -21279,7 +21321,7 @@ fn render_market_filters_builder(
         ry += drop_h + 6.0;
     }
 
-    // 1-Click Smart Weight Presets row inside Advanced Stat Filters (when not showing autocomplete)
+    // 1-Click Smart Weight Presets row inside Advanced Stat Filters (measured wrapping — zero truncation!)
     if !has_stat_matches && ry + 24.0 <= y + h - 86.0 {
         let preset_pills: [(&str, SmartStatPreset); 5] = [
             ("Eff. Life", SmartStatPreset::EffectiveLife),
@@ -21289,14 +21331,13 @@ fn render_market_filters_builder(
             ("Caster", SmartStatPreset::CasterGemLevelsCastSpeed),
         ];
         let p_gap = 4.0;
-        let pw = ((cw - p_gap * 4.0) / 5.0).floor();
-        for (pi, (plbl, preset)) in preset_pills.into_iter().enumerate() {
-            let px = right_x + pad + pi as f64 * (pw + p_gap);
-            let bw = if pi == 4 {
-                (right_x + pad + cw - px).max(46.0)
-            } else {
-                pw
-            };
+        let mut px = right_x + pad;
+        for (plbl, preset) in preset_pills {
+            let bw = (measure_single_line_width(cr, plbl, "Cantarell Bold 8.4") + 16.0).ceil();
+            if px > right_x + pad && px + bw > right_x + pad + cw {
+                px = right_x + pad;
+                ry += 23.0;
+            }
             let is_act = state.market_active_smart_preset == Some(preset);
             draw_toned_button(
                 cr,
@@ -21310,6 +21351,7 @@ fn render_market_filters_builder(
                 if is_act { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
                 UiAction::ApplySmartStatPreset(preset),
             );
+            px += bw + p_gap;
         }
         ry += 24.0;
     }
@@ -21511,16 +21553,19 @@ fn render_market_filters_builder(
         ry += 4.0;
     }
 
-    // Bottom of Right Column (when space remains): Quick-Add Popular Mod Chips + Saved Searches!
-    let quick_area_y = (y + h - 114.0).max(ry + 4.0);
-    if quick_area_y + 52.0 <= y + h - 6.0 && !has_stat_matches {
+    // Bottom of Right Column (when space remains): Quick-add popular mod chips (responsive 3/4-col, zero ellipsis!)
+    let pop_cols = if cw < 352.0 { 3usize } else { 4usize };
+    let pop_rows = 8usize.div_ceil(pop_cols) as f64;
+    let pop_block_h = 22.0 + pop_rows * 23.0;
+    let quick_area_y = (y + h - pop_block_h - 6.0).max(ry + 4.0);
+    if quick_area_y + pop_block_h <= y + h - 4.0 && !has_stat_matches {
         draw_divider(cr, right_x + pad, right_x + right_w - pad, quick_area_y, &pal)?;
         draw_text_exact(
             cr,
             right_x + pad,
-            quick_area_y + 6.0,
-            "QUICK-ADD POPULAR MODS",
-            "Cantarell Bold 7.8",
+            quick_area_y + 5.0,
+            "Quick-add popular mods",
+            "Cantarell Bold 7.9",
             pal.ink_3,
             240,
         );
@@ -21535,12 +21580,12 @@ fn render_market_filters_builder(
             ("+Melee Lv", "level of all melee skills"),
         ];
         let p_gap = 4.0;
-        let pw = (cw - p_gap * 3.0) / 4.0;
+        let pw = ((cw - p_gap * (pop_cols as f64 - 1.0)) / pop_cols as f64).floor();
         for (i, &(lbl, needle)) in pops.iter().enumerate() {
-            let col = i % 4;
-            let row = i / 4;
+            let col = i % pop_cols;
+            let row = i / pop_cols;
             let px = right_x + pad + col as f64 * (pw + p_gap);
-            let py = quick_area_y + 22.0 + row as f64 * 24.0;
+            let py = quick_area_y + 21.0 + row as f64 * 23.0;
             draw_toned_button(
                 cr,
                 hitboxes,
@@ -23587,21 +23632,42 @@ fn render_market_catalog_view(
             cr.set_source_rgba(pal.surface_2.0, pal.surface_2.1, pal.surface_2.2, 0.72);
             cr.fill()?;
         }
-        draw_text_exact(cr, x + 14.0, ry + 2.0, &item.name, "Cantarell Bold 9.8", pal.ink, 236);
-        draw_text_exact(cr, x + 14.0, ry + 18.0, &item.category, "Cantarell 8", pal.ink_3, 200);
-        let pstr = db.format_price(item.primary_value_div, &state.widgets.core_currency);
-        draw_text_exact(cr, x + 258.0, ry + 7.0, &pstr, "JetBrains Mono Bold 9.2", pal.warn, 96);
-        let tcol = if item.sparkline_change >= 0.0 { pal.good } else { pal.bad };
-        draw_text_exact(cr, x + 360.0, ry + 7.0, &format!("{:+.1}%", item.sparkline_change), "JetBrains Mono Bold 8.6", tcol, 66);
+        let shop_w = 76.0;
+        let wiki_w = 52.0;
+        let db_w = 64.0;
+        let stash_w = 56.0;
+        let b_gap = 5.0;
+        let btns_total_w = shop_w + wiki_w + db_w + stash_w + b_gap * 3.0;
+        let mut bx = x + w - 12.0 - btns_total_w;
 
-        let mut bx = x + w - 284.0;
-        draw_toned_button(cr, hitboxes, state.hover_pos, bx, ry + 4.0, 78.0, 24.0, "Shop Live", ButtonTone::Primary, UiAction::ShopCatalogItemLive(item.name.clone()));
-        bx += 83.0;
-        draw_toned_button(cr, hitboxes, state.hover_pos, bx, ry + 4.0, 56.0, 24.0, "Wiki", ButtonTone::Neutral, UiAction::OpenUrl(poe2_wiki_url(&item.name)));
-        bx += 61.0;
-        draw_toned_button(cr, hitboxes, state.hover_pos, bx, ry + 4.0, 64.0, 24.0, "PoE2DB", ButtonTone::Neutral, UiAction::OpenUrl(poe2db_item_url(&item.name)));
-        bx += 69.0;
-        draw_toned_button(cr, hitboxes, state.hover_pos, bx, ry + 4.0, 60.0, 24.0, "Stash", ButtonTone::AccentSoft, UiAction::StashSearch(format!("\"{}\"", item.name)));
+        let delta_w = 56.0;
+        let delta_x = bx - 10.0 - delta_w;
+        let price_w = 88.0;
+        let price_x = delta_x - 8.0 - price_w;
+        let name_max_w = (price_x - (x + 14.0) - 8.0).max(96.0);
+
+        draw_text_single_line(cr, x + 14.0, ry + 2.0, name_max_w, &item.name, "Cantarell Bold 9.8", pal.ink);
+        draw_text_single_line(cr, x + 14.0, ry + 18.0, name_max_w, &item.category, "Cantarell 8.0", pal.ink_3);
+        let pstr = db.format_price(item.primary_value_div, &state.widgets.core_currency);
+        draw_text_single_line(cr, price_x, ry + 7.0, price_w, &pstr, "JetBrains Mono Bold 9.0", pal.warn);
+        let tcol = if item.sparkline_change >= 0.0 { pal.good } else { pal.bad };
+        draw_text_single_line(
+            cr,
+            delta_x,
+            ry + 7.0,
+            delta_w,
+            &format!("{:+.1}%", item.sparkline_change),
+            "JetBrains Mono Bold 8.5",
+            tcol,
+        );
+
+        draw_toned_button(cr, hitboxes, state.hover_pos, bx, ry + 4.0, shop_w, 24.0, "Shop Live", ButtonTone::Primary, UiAction::ShopCatalogItemLive(item.name.clone()));
+        bx += shop_w + b_gap;
+        draw_toned_button(cr, hitboxes, state.hover_pos, bx, ry + 4.0, wiki_w, 24.0, "Wiki", ButtonTone::Neutral, UiAction::OpenUrl(poe2_wiki_url(&item.name)));
+        bx += wiki_w + b_gap;
+        draw_toned_button(cr, hitboxes, state.hover_pos, bx, ry + 4.0, db_w, 24.0, "PoE2DB", ButtonTone::Neutral, UiAction::OpenUrl(poe2db_item_url(&item.name)));
+        bx += db_w + b_gap;
+        draw_toned_button(cr, hitboxes, state.hover_pos, bx, ry + 4.0, stash_w, 24.0, "Stash", ButtonTone::AccentSoft, UiAction::StashSearch(format!("\"{}\"", item.name)));
 
         ry += 38.0;
         if ry > y + h - 34.0 {
@@ -27683,6 +27749,7 @@ fn build_x11_keymap(conn: &RustConnection) -> HashMap<u8, (u32, u32)> {
 mod tests {
     use super::*;
     use crate::parser::parse_poe2_item;
+    use crate::trade::sort_market_listings_locally;
 
     #[test]
     fn renders_all_ee2_dashboard_tabs_and_pinned_hud_without_x11() {

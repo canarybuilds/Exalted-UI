@@ -2615,6 +2615,7 @@ pub fn resort_search_result_locally(
 /// `Load +10` pagination merges, and zero-API-call local value/weight toggles).
 /// Automatically honors live league rates stamped onto fetched listings (falling back to `300 ex / 25 c`
 /// per Divine only when constructed manually in offline tests without stamped rates).
+#[allow(dead_code)]
 pub fn sort_market_listings_locally(
     listings: &mut [TradeListing],
     sort: &MarketSort,

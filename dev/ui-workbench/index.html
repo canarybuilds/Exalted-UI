@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Exalted-UI · Live UI Workbench</title>
+  <link rel="icon" type="image/png" href="/assets/exalted-icon-64.png" />
+  <link rel="stylesheet" href="/workbench.css" />
+  <link rel="stylesheet" href="/redesign.css" />
+</head>
+<body>
+  <div id="app" class="exw exw--canvas" data-mode="redesign" data-theme-view="dark" data-size-mode="std" data-layout="canvas">
+    <!-- Pinned Top Workbench Toolbar -->
+    <header class="exw__bar">
+      <div class="exw__bar-inner">
+        <div class="exw__bar-top">
+          <div class="exw__brand">
+            <img src="/assets/exalted-icon-64.png" alt="Exalted-UI" class="exw__brand-icon" width="22" height="22" />
+            <h1 class="exw__title">Exalted-UI Workbench</h1>
+            <span class="exw__route-pill" id="versionPill">v0.0.14</span>
+
+            <div class="exw__seg" data-seg="mode" role="group" aria-label="Workbench view mode">
+              <span class="exw__seg-thumb" aria-hidden="true"></span>
+              <button type="button" class="exw__seg-btn is-on" data-mode-btn="redesign" aria-pressed="true">Redesign Mock-up</button>
+              <button type="button" class="exw__seg-btn" data-mode-btn="current" aria-pressed="false">Current v0.0.14</button>
+            </div>
+
+            <span class="exw__count-pill" id="countPill">Loading…</span>
+          </div>
+
+          <div class="exw__top-actions">
+            <div class="exw__search-wrap">
+              <svg class="exw__ico" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+              <input
+                type="text"
+                id="filterInput"
+                class="exw__search"
+                placeholder="Filter windows, modals, states"
+                aria-label="Filter windows, modals, and states"
+                autocomplete="off"
+              />
+              <button type="button" id="filterClear" class="exw__search-clear" aria-label="Clear filter" hidden>
+                <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M18 6 6 18M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+
+            <button type="button" id="annotateToggle" class="exw__toggle-btn exw__toggle-btn--annot" aria-pressed="false" title="Click any element to pin or drag to circle an area and leave a review comment">
+              <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" stroke-dasharray="4 3" />
+                <path d="M12 8v8M8 12h8" />
+              </svg>
+              <span>Comment</span>
+            </button>
+
+            <button type="button" id="commentsBtn" class="exw__action-btn" aria-pressed="false" title="View all saved review comments">
+              <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+              </svg>
+              <span>Comments</span>
+              <span id="commentsBadge" class="exw__badge-num" hidden>0</span>
+            </button>
+
+            <button type="button" id="rerenderBtn" class="exw__action-btn" title="Re-render every v0.0.14 window from Rust Cairo/Pango" hidden>
+              <svg class="exw__ico exw__ico--sm" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+              <span id="rerenderLabel">Re-render</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="exw__controls">
+          <div class="exw__ctrl-group">
+            <span class="exw__ctrl-label">Theme</span>
+            <div class="exw__seg" data-seg="theme" role="group" aria-label="Color theme">
+              <span class="exw__seg-thumb" aria-hidden="true"></span>
+              <button type="button" class="exw__seg-btn is-on" data-theme-btn="dark" aria-pressed="true">
+                <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                </svg>
+                <span>Dark</span>
+              </button>
+              <button type="button" class="exw__seg-btn" data-theme-btn="light" aria-pressed="false">
+                <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                </svg>
+                <span>Light</span>
+              </button>
+              <button type="button" class="exw__seg-btn" data-theme-btn="compare" aria-pressed="false">
+                <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="16" rx="2" />
+                  <path d="M12 4v16" />
+                </svg>
+                <span>Compare</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="exw__ctrl-group">
+            <span class="exw__ctrl-label">Size</span>
+            <div class="exw__seg" data-seg="size" role="group" aria-label="Dashboard window size">
+              <span class="exw__seg-thumb" aria-hidden="true"></span>
+              <button type="button" class="exw__seg-btn is-on" data-size-btn="std" aria-pressed="true">760×560</button>
+              <button type="button" class="exw__seg-btn" data-size-btn="compact" aria-pressed="false">680×520</button>
+            </div>
+          </div>
+
+          <!-- Redesign-only toolbar controls -->
+          <div class="exw__ctrl-group" id="redesignControls">
+            <span class="exw__ctrl-label">Sidebar</span>
+            <div class="exw__seg" data-seg="rail" role="group" aria-label="Sidebar collapse state">
+              <span class="exw__seg-thumb" aria-hidden="true"></span>
+              <button type="button" class="exw__seg-btn is-on" data-rail-btn="expanded" aria-pressed="true">Tree</button>
+              <button type="button" class="exw__seg-btn" data-rail-btn="rail" aria-pressed="false">Icons only</button>
+            </div>
+
+            <span class="exw__ctrl-label">Accent</span>
+            <div class="exw__accent-dots" id="accentDots" role="group" aria-label="Accent color"></div>
+          </div>
+
+          <!-- Current v0.0.14 toolbar controls -->
+          <div class="exw__ctrl-group" id="currentControls" hidden>
+            <span class="exw__ctrl-label">Scope</span>
+            <div class="exw__seg" data-seg="scope" role="group" aria-label="Specimen scope">
+              <span class="exw__seg-thumb" aria-hidden="true"></span>
+              <button type="button" class="exw__seg-btn is-on" data-scope-btn="all" aria-pressed="true">All</button>
+              <button type="button" class="exw__seg-btn" data-scope-btn="tabs" aria-pressed="false">Tabs</button>
+              <button type="button" class="exw__seg-btn" data-scope-btn="modals" aria-pressed="false">Modals &amp; Popovers</button>
+              <button type="button" class="exw__seg-btn" data-scope-btn="overlays" aria-pressed="false">HUD &amp; Overlays</button>
+              <button type="button" class="exw__seg-btn" data-scope-btn="states" aria-pressed="false">Loading &amp; Errors</button>
+            </div>
+
+            <button type="button" id="hitboxToggle" class="exw__toggle-btn" aria-pressed="false" title="Show interactive Rust Cairo hitboxes over every window">
+              <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3 2" />
+                <path d="M9 9h6v6H9z" />
+              </svg>
+              <span>Hitboxes</span>
+            </button>
+          </div>
+
+          <div class="exw__ctrl-group">
+            <div class="exw__seg" data-seg="layout" role="group" aria-label="Display layout">
+              <span class="exw__seg-thumb" aria-hidden="true"></span>
+              <button type="button" class="exw__seg-btn is-on" data-layout-btn="canvas" aria-pressed="true">Canvas</button>
+              <button type="button" class="exw__seg-btn" data-layout-btn="list" aria-pressed="false">List</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Annotate Mode Status Bar (shown only while Comment mode is ON) -->
+        <div id="annotateBar" class="exw__annot-bar" hidden>
+          <span class="exw__annot-bar-title">Review mode active</span>
+          <div class="exw__seg exw__seg--compact" role="group" aria-label="Annotation tool">
+            <button type="button" class="exw__seg-btn is-on" data-annot-tool="auto">Click Pin or Drag Circle</button>
+            <button type="button" class="exw__seg-btn" data-annot-tool="pin">Pin only</button>
+            <button type="button" class="exw__seg-btn" data-annot-tool="circle">Circle only</button>
+          </div>
+          <span class="exw__annot-bar-hint">Click any control to pin it, or drag around any area to draw a circle. Comments save to your server automatically.</span>
+          <button type="button" id="annotateDoneBtn" class="exw__mini-btn">Done</button>
+        </div>
+
+        <nav class="exw__nav" id="columnNav" aria-label="Workbench artboards"></nav>
+      </div>
+    </header>
+
+    <!-- Infinite 2D Canvas / Single-Column List Viewport -->
+    <div id="canvasViewport" class="exw__canvas-viewport">
+      <div id="canvasSizer" class="exw__canvas-sizer">
+        <div id="canvasTransform" class="exw__canvas-transform">
+          <main id="board" class="exw__board"></main>
+        </div>
+      </div>
+    </div>
+
+    <!-- Floating Bottom-Right Infinite Canvas Zoom & Pan HUD -->
+    <div id="canvasHud" class="exw__hud" role="toolbar" aria-label="Canvas zoom controls">
+      <button type="button" id="zoomOutBtn" class="exw__hud-btn" aria-label="Zoom out">−</button>
+      <button type="button" id="zoomResetBtn" class="exw__hud-pct" title="Reset zoom to 100%">100%</button>
+      <button type="button" id="zoomInBtn" class="exw__hud-btn" aria-label="Zoom in">+</button>
+      <span class="exw__hud-sep" aria-hidden="true"></span>
+      <button type="button" id="zoomFitBtn" class="exw__hud-btn exw__hud-btn--text">Fit all</button>
+      <button type="button" id="originBtn" class="exw__hud-btn exw__hud-btn--text">Origin</button>
+      <span class="exw__hud-hint">Drag canvas · Space+drag · Shift+wheel · Ctrl+wheel zoom</span>
+    </div>
+
+    <!-- Right-Side Review Comments Drawer -->
+    <aside id="commentsDrawer" class="exw__drawer" aria-label="Design review comments" hidden>
+      <div class="exw__drawer-head">
+        <div>
+          <h2 class="exw__drawer-title">Review comments</h2>
+          <span id="commentsDrawerCount" class="exw__count-pill">0 open</span>
+        </div>
+        <button type="button" id="commentsDrawerClose" class="exw__lb-btn exw__lb-btn--close" aria-label="Close comments drawer">
+          <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+        </button>
+      </div>
+      <div class="exw__drawer-bar">
+        <div class="exw__seg exw__seg--compact" role="group" aria-label="Filter comments">
+          <button type="button" class="exw__seg-btn is-on" data-drawer-filter="open">Open</button>
+          <button type="button" class="exw__seg-btn" data-drawer-filter="resolved">Resolved</button>
+          <button type="button" class="exw__seg-btn" data-drawer-filter="all">All</button>
+        </div>
+        <div class="exw__drawer-bar-right">
+          <button type="button" id="copyCommentsBtn" class="exw__mini-btn">Copy all</button>
+          <button type="button" id="clearResolvedBtn" class="exw__mini-btn">Clear resolved</button>
+        </div>
+      </div>
+      <div id="commentsList" class="exw__drawer-list"></div>
+    </aside>
+
+    <!-- Floating Comment Composer Popover (for newly dropped Pin or Circle) -->
+    <div id="commentComposer" class="exw__composer" role="dialog" aria-label="Add design comment" hidden>
+      <div class="exw__composer-head">
+        <span id="composerKind" class="exw__tag exw__tag--orange">Circled area</span>
+        <span id="composerTarget" class="exw__composer-target"></span>
+      </div>
+      <textarea
+        id="composerInput"
+        class="exw__composer-input"
+        rows="3"
+        placeholder="Describe what to change on this element or circled area…"
+        aria-label="Modification comment"
+      ></textarea>
+      <div class="exw__composer-foot">
+        <span class="exw__composer-hint">Enter to save · Esc to cancel</span>
+        <div class="exw__composer-btns">
+          <button type="button" id="composerCancel" class="exw__mini-btn">Cancel</button>
+          <button type="button" id="composerSave" class="exw__mini-btn exw__mini-btn--primary">Save comment</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 1:1 Pixel Lightbox Inspector Modal -->
+    <div id="lightbox" class="exw__lightbox" role="dialog" aria-modal="true" aria-labelledby="lbTitle" hidden>
+      <div class="exw__lb-panel">
+        <div class="exw__lb-head">
+          <div class="exw__lb-meta">
+            <h2 id="lbTitle" class="exw__lb-title"></h2>
+            <code id="lbPath" class="exw__file-path"></code>
+            <span id="lbDims" class="exw__count-pill"></span>
+          </div>
+          <div class="exw__lb-controls">
+            <button type="button" id="lbPrev" class="exw__lb-btn" aria-label="Previous specimen" title="Previous (Left arrow)">
+              <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
+            </button>
+            <button type="button" id="lbNext" class="exw__lb-btn" aria-label="Next specimen" title="Next (Right arrow)">
+              <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
+            </button>
+            <button type="button" id="lbThemeBtn" class="exw__lb-btn">Dark</button>
+            <button type="button" id="lbSizeBtn" class="exw__lb-btn">760×560</button>
+            <button type="button" id="lbHitboxBtn" class="exw__lb-btn">Hitboxes</button>
+            <button type="button" id="lbClose" class="exw__lb-btn exw__lb-btn--close" aria-label="Close inspector">
+              <svg class="exw__ico exw__ico--xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+            </button>
+          </div>
+        </div>
+        <div class="exw__lb-body" id="lbBody"></div>
+        <div class="exw__lb-foot" id="lbFoot">
+          <span id="lbDesc" class="exw__lb-desc"></span>
+          <span id="lbHitInfo" class="exw__lb-hit-info">Hover a hitbox to inspect action coordinates</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Hitbox Hover Tooltip -->
+    <div id="hitboxTip" class="exw__hitbox-tip" role="tooltip" hidden></div>
+
+    <!-- Subtle Feedback Toast -->
+    <div id="toast" class="exw__toast" role="status" aria-live="polite" hidden>
+      <span class="exw__toast-badge">DEV</span>
+      <span id="toastText"></span>
+    </div>
+  </div>
+
+  <script src="/redesign.js" defer></script>
+  <script src="/annotations.js" defer></script>
+  <script src="/workbench.js" defer></script>
+</body>
+</html>

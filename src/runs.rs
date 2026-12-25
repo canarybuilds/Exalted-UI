@@ -683,6 +683,7 @@ pub fn pretty_zone_fallback(zone_code: &str) -> String {
 pub struct DungeonRunTracker {
     pub store: RunHistoryStore,
     pub active: Option<ActiveDungeonRun>,
+    pub last_discarded: Option<ActiveDungeonRun>,
     pub current_zone_code: String,
     pub current_zone_name: String,
     pub current_area_level: u32,
@@ -698,6 +699,7 @@ impl DungeonRunTracker {
         Self {
             store,
             active: None,
+            last_discarded: None,
             current_zone_code: String::new(),
             current_zone_name: "Unknown".to_string(),
             current_area_level: 1,
@@ -1017,6 +1019,7 @@ impl DungeonRunTracker {
     /// Manually finish and save the active run to permanent history. Returns the saved run if any.
     pub fn end_and_save_run(&mut self) -> Option<CompletedDungeonRun> {
         let mut run = self.active.take()?;
+        self.last_discarded = None;
         run.pause(RunStatus::PausedManual);
         let done = run.to_completed();
         self.archive_completed(done.clone());
@@ -1024,7 +1027,21 @@ impl DungeonRunTracker {
     }
 
     pub fn discard_active_run(&mut self) {
-        self.active = None;
+        if let Some(mut run) = self.active.take() {
+            run.pause(RunStatus::PausedManual);
+            self.last_discarded = Some(run);
+        }
+    }
+
+    /// Restore the most recently discarded run (optimistic Undo per AS-W04).
+    pub fn undo_discard_run(&mut self) -> bool {
+        if let Some(mut prev) = self.last_discarded.take() {
+            prev.resume();
+            self.active = Some(prev);
+            true
+        } else {
+            false
+        }
     }
 
     fn archive_completed(&mut self, done: CompletedDungeonRun) {

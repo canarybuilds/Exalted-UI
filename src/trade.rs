@@ -2508,6 +2508,7 @@ pub struct PriceCheckState {
     pub corrupted_filter: CorruptedFilter,
     pub price_currency: String,
     pub status: MarketStatusFilter,
+    pub active_preset: Option<FilterPreset>,
     pub stat_filters: Vec<TradeStatFilter>,
     pub trade_result: Option<TradeSearchResult>,
     pub is_searching: bool,
@@ -2782,6 +2783,7 @@ impl PriceCheckState {
             corrupted_filter: default_corrupted,
             price_currency: "any".to_string(),
             status: MarketStatusFilter::Available,
+            active_preset: Some(FilterPreset::Smart),
             item,
             league,
             core_currency,
@@ -2902,6 +2904,7 @@ impl PriceCheckState {
 
     /// 1-click filter presets: Smart (-20% top stats, -10% on Uniques), Strict (-10% / exact on Uniques), Base Only, or Clear.
     pub fn apply_preset(&mut self, preset: FilterPreset) {
+        self.active_preset = Some(preset);
         let is_unique = self.item.rarity.eq_ignore_ascii_case("unique");
         match preset {
             FilterPreset::Smart => {

@@ -1569,8 +1569,11 @@ pub enum TradeOverlayCommand {
     },
     /// Enable or disable the floating trade deal popup.
     SetEnabled(bool),
-    /// Switch Dark / Light appearance mode live.
-    SetDarkMode(bool),
+    /// Switch Dark / Light appearance mode and Aperture accent preset live.
+    SetTheme {
+        dark: bool,
+        accent: crate::theme::ThemeAccent,
+    },
     /// Show realistic sample deals (for `exalted-ui test-trade-alert` and Settings `Test Trade`).
     ShowDemo {
         anchor: Option<GameWindowInfo>,
@@ -1592,6 +1595,7 @@ impl TradeOverlayHandle {
         opacity: f64,
         enabled: bool,
         dark_mode: bool,
+        accent: crate::theme::ThemeAccent,
         effect_tx: mpsc::Sender<TradeOverlayEffect>,
     ) -> Result<Self> {
         let mut pipe_fds = [0i32; 2];
@@ -1618,6 +1622,7 @@ impl TradeOverlayHandle {
                     opacity,
                     enabled,
                     dark_mode,
+                    accent,
                     effect_tx,
                 ) {
                     Ok(mut rt) => {
@@ -1746,6 +1751,7 @@ struct TradeOverlayRuntime {
     opacity: f64,
     enabled: bool,
     dark_mode: bool,
+    accent: crate::theme::ThemeAccent,
     effect_tx: mpsc::Sender<TradeOverlayEffect>,
 
     book: TradeDealBook,
@@ -1761,6 +1767,7 @@ impl TradeOverlayRuntime {
         opacity: f64,
         enabled: bool,
         dark_mode: bool,
+        accent: crate::theme::ThemeAccent,
         effect_tx: mpsc::Sender<TradeOverlayEffect>,
     ) -> Result<Self> {
         let (conn, screen_num) = RustConnection::connect(None)
@@ -1792,6 +1799,7 @@ impl TradeOverlayRuntime {
             opacity,
             enabled,
             dark_mode,
+            accent,
             effect_tx,
             book: TradeDealBook::new(),
             windows: HashMap::new(),
@@ -2119,7 +2127,7 @@ impl TradeOverlayRuntime {
 
         let mut hits = Vec::with_capacity(20);
         let mut max_scroll = 0.0f64;
-        let render_ok = render_trade_surface(
+        let render_ok = render_trade_surface_themed(
             &surface,
             &deal,
             &dw.reply_draft,
@@ -2131,6 +2139,7 @@ impl TradeOverlayRuntime {
             dw.win_h,
             self.opacity,
             self.dark_mode,
+            self.accent,
             dw.hover_pos,
             &mut hits,
             &mut max_scroll,
@@ -2499,9 +2508,10 @@ impl TradeOverlayRuntime {
                             need_redraw = true;
                         }
                     }
-                    TradeOverlayCommand::SetDarkMode(dark) => {
-                        if self.dark_mode != dark {
+                    TradeOverlayCommand::SetTheme { dark, accent } => {
+                        if self.dark_mode != dark || self.accent != accent {
                             self.dark_mode = dark;
+                            self.accent = accent;
                             if !self.windows.is_empty() {
                                 need_redraw = true;
                             }
@@ -2970,7 +2980,7 @@ fn measure_trade_window_size(deal: &TradeDeal) -> (i32, i32) {
     (DIALOG_W, (h.ceil() as i32).clamp(210, 410))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn render_trade_surface(
     surface: &ImageSurface,
     deal: &TradeDeal,
@@ -2987,8 +2997,45 @@ fn render_trade_surface(
     hits: &mut Vec<HitRect>,
     out_max_scroll: &mut f64,
 ) -> Result<()> {
+    render_trade_surface_themed(
+        surface,
+        deal,
+        reply_draft,
+        reply_focused,
+        reply_selected_all,
+        cursor_visible,
+        scroll_from_bottom,
+        width,
+        height,
+        opacity,
+        dark_mode,
+        crate::theme::ThemeAccent::Blue,
+        hover,
+        hits,
+        out_max_scroll,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_trade_surface_themed(
+    surface: &ImageSurface,
+    deal: &TradeDeal,
+    reply_draft: &str,
+    reply_focused: bool,
+    reply_selected_all: bool,
+    cursor_visible: bool,
+    scroll_from_bottom: f64,
+    width: i32,
+    height: i32,
+    opacity: f64,
+    dark_mode: bool,
+    accent: crate::theme::ThemeAccent,
+    hover: (f64, f64),
+    hits: &mut Vec<HitRect>,
+    out_max_scroll: &mut f64,
+) -> Result<()> {
     *out_max_scroll = 0.0;
-    let pal = ThemePalette::for_dark(dark_mode);
+    let pal = ThemePalette::for_theme(dark_mode, accent);
     let cr = CairoCtx::new(surface)?;
     cr.set_operator(cairo::Operator::Source);
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
@@ -4324,6 +4371,7 @@ mod windows_trade_overlay {
             opacity: f64,
             enabled: bool,
             dark_mode: bool,
+            accent: crate::theme::ThemeAccent,
             effect_tx: mpsc::Sender<TradeOverlayEffect>,
         ) -> Result<Self> {
             let (tx, rx) = mpsc::channel::<TradeOverlayCommand>();
@@ -4337,6 +4385,7 @@ mod windows_trade_overlay {
                         opacity,
                         enabled,
                         dark_mode,
+                        accent,
                         effect_tx,
                         book: TradeDealBook::new(),
                         windows: HashMap::new(),
@@ -4398,6 +4447,7 @@ mod windows_trade_overlay {
         opacity: f64,
         enabled: bool,
         dark_mode: bool,
+        accent: crate::theme::ThemeAccent,
         effect_tx: mpsc::Sender<TradeOverlayEffect>,
         book: TradeDealBook,
         windows: HashMap<u64, Win32DealWindow>,
@@ -4547,7 +4597,7 @@ mod windows_trade_overlay {
                 };
                 let mut hits = Vec::with_capacity(20);
                 let mut max_scroll = 0.0f64;
-                if render_trade_surface(
+                if render_trade_surface_themed(
                     &surface,
                     &deal,
                     &dw.reply_draft,
@@ -4559,6 +4609,7 @@ mod windows_trade_overlay {
                     desired_h,
                     self.opacity,
                     self.dark_mode,
+                    self.accent,
                     dw.hover_pos,
                     &mut hits,
                     &mut max_scroll,
@@ -4871,9 +4922,10 @@ mod windows_trade_overlay {
                                 need_redraw = true;
                             }
                         }
-                        TradeOverlayCommand::SetDarkMode(dark) => {
-                            if self.dark_mode != dark {
+                        TradeOverlayCommand::SetTheme { dark, accent } => {
+                            if self.dark_mode != dark || self.accent != accent {
                                 self.dark_mode = dark;
+                                self.accent = accent;
                                 if !self.windows.is_empty() {
                                     need_redraw = true;
                                 }
@@ -5684,4 +5736,415 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn export_workbench_trade_specimens(
+    out_dir: &std::path::Path,
+) -> Vec<serde_json::Value> {
+    fn hits_to_json(hits: &[HitRect]) -> Vec<serde_json::Value> {
+        hits.iter()
+            .map(|h| {
+                serde_json::json!({
+                    "x": (h.x * 10.0).round() / 10.0,
+                    "y": (h.y * 10.0).round() / 10.0,
+                    "w": (h.w * 10.0).round() / 10.0,
+                    "h": (h.h * 10.0).round() / 10.0,
+                    "action": format!("{:?}", h.action),
+                })
+            })
+            .collect()
+    }
+
+    fn render_deal_to_png(
+        out_dir: &std::path::Path,
+        filename: &str,
+        deal: &TradeDeal,
+        reply: &str,
+        reply_focused: bool,
+        scroll_y: f64,
+        dark: bool,
+    ) -> serde_json::Value {
+        let (w, h) = measure_trade_window_size(deal);
+        let surf = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+        let mut hits = Vec::new();
+        let mut max_scroll = 0.0;
+        render_trade_surface(
+            &surf,
+            deal,
+            reply,
+            reply_focused,
+            false,
+            true,
+            scroll_y,
+            w,
+            h,
+            0.96,
+            dark,
+            (-1.0, -1.0),
+            &mut hits,
+            &mut max_scroll,
+        )
+        .unwrap();
+        let mut f = std::fs::File::create(out_dir.join(filename)).unwrap();
+        surf.write_to_png(&mut f).unwrap();
+        serde_json::json!({
+            "src": filename,
+            "width": w,
+            "height": h,
+            "hitboxes": hits_to_json(&hits),
+        })
+    }
+
+    let make_stacked_book = || {
+        let mut stacked = TradeDealBook::new();
+        stacked.load_demo_deals();
+        stacked.open_direct_deal(DirectTradeDeal {
+            direction: TradeDirection::Buying,
+            player: "OnlineVendor".to_string(),
+            item_name: "Astramentis".to_string(),
+            price: Some("25 div".to_string()),
+            stash_tab: None,
+            stash_pos: None,
+            raw_whisper: Some("@OnlineVendor Hi".to_string()),
+            presence: PlayerPresence::Online,
+        });
+        stacked.open_direct_deal(DirectTradeDeal {
+            direction: TradeDirection::Buying,
+            player: "PartyHost".to_string(),
+            item_name: "Cloak of Flame".to_string(),
+            price: Some("10 ex".to_string()),
+            stash_tab: None,
+            stash_pos: None,
+            raw_whisper: Some("@PartyHost Hi".to_string()),
+            presence: PlayerPresence::Online,
+        });
+        stacked.deals[4].status = DealStatus::PartyInvite;
+        stacked.deals[4].unread_count = 1;
+        stacked.open_direct_deal(DirectTradeDeal {
+            direction: TradeDirection::Buying,
+            player: "FriendCrafter".to_string(),
+            item_name: "Ingenuity".to_string(),
+            price: Some("12 div".to_string()),
+            stash_tab: None,
+            stash_pos: None,
+            raw_whisper: Some("@FriendCrafter Hi".to_string()),
+            presence: PlayerPresence::Online,
+        });
+        stacked.deals[5].status = DealStatus::FriendRequest;
+        stacked.deals[5].unread_count = 1;
+        for d in &mut stacked.deals {
+            d.minimized = true;
+        }
+        stacked
+    };
+
+    let render_showcase_variant = |dark: bool, tag: &str| -> serde_json::Value {
+        let mut book = TradeDealBook::new();
+        book.load_demo_deals();
+        book.deals[0].minimized = false;
+        let (w1, h1) = measure_trade_window_size(&book.deals[0]);
+        let s1 = ImageSurface::create(Format::ARgb32, w1, h1).unwrap();
+        let mut h1_hits = Vec::new();
+        let mut ms1 = 0.0;
+        render_trade_surface(
+            &s1,
+            &book.deals[0],
+            "",
+            false,
+            false,
+            true,
+            0.0,
+            w1,
+            h1,
+            0.96,
+            dark,
+            (-1.0, -1.0),
+            &mut h1_hits,
+            &mut ms1,
+        )
+        .unwrap();
+
+        let stacked = make_stacked_book();
+        let sc_w = 760;
+        let sc_h = 420;
+        let sc_surf = ImageSurface::create(Format::ARgb32, sc_w, sc_h).unwrap();
+        let sc_cr = CairoCtx::new(&sc_surf).unwrap();
+        let pal = ThemePalette::for_dark(dark);
+        let bg = if dark {
+            (0.06, 0.065, 0.075)
+        } else {
+            (0.94, 0.95, 0.97)
+        };
+        sc_cr.set_source_rgba(bg.0, bg.1, bg.2, 1.0);
+        sc_cr.paint().unwrap();
+
+        let lx = 26.0;
+        let ly = ((sc_h - h1) as f64 / 2.0).max(28.0);
+        sc_cr.set_source_surface(&s1, lx, ly).unwrap();
+        sc_cr.paint().unwrap();
+
+        let right_edge = sc_w as f64 - 28.0;
+        let stack_bottom = sc_h as f64 - 36.0;
+        let lbl_x = lx + w1 as f64 + 34.0;
+        draw_text_ellipsized(
+            &sc_cr,
+            lbl_x,
+            ly + 8.0,
+            right_edge - lbl_x,
+            "STACKED MINIMIZED PILLS (UP TO 24)",
+            "Cantarell Bold 8.0",
+            pal.ink_3,
+        );
+        draw_text_ellipsized(
+            &sc_cr,
+            lbl_x,
+            ly + 24.0,
+            right_edge - lbl_x,
+            "Starts open · Orange trade theme · Multi-column wrap",
+            "Cantarell 7.8",
+            pal.ink_2,
+        );
+        draw_text_ellipsized(
+            &sc_cr,
+            lbl_x,
+            ly + 39.0,
+            right_edge - lbl_x,
+            "Cyan = Friend · Purple = Party · Orange = Unread · Gray = Off",
+            "Cantarell 7.8",
+            pal.ink_2,
+        );
+
+        let mut all_hits: Vec<HitRect> = h1_hits
+            .into_iter()
+            .map(|mut h| {
+                h.x += lx;
+                h.y += ly;
+                h
+            })
+            .collect();
+
+        for (idx, deal) in stacked.deals.iter().enumerate() {
+            let (pw, ph) = measure_trade_window_size(deal);
+            let ps = ImageSurface::create(Format::ARgb32, pw, ph).unwrap();
+            let mut phits = Vec::new();
+            let mut pmax = 0.0;
+            render_trade_surface(
+                &ps,
+                deal,
+                "",
+                false,
+                false,
+                true,
+                0.0,
+                pw,
+                ph,
+                0.97,
+                dark,
+                (-1.0, -1.0),
+                &mut phits,
+                &mut pmax,
+            )
+            .unwrap();
+            let px = right_edge - pw as f64;
+            let py = stack_bottom - ph as f64 - (idx as f64) * ((MINI_PILL_H + MINI_STACK_GAP) as f64);
+            sc_cr.set_source_surface(&ps, px, py).unwrap();
+            sc_cr.paint().unwrap();
+            for mut h in phits {
+                h.x += px;
+                h.y += py;
+                all_hits.push(h);
+            }
+        }
+
+        let filename = format!("trade_showcase_{tag}.png");
+        let mut f = std::fs::File::create(out_dir.join(&filename)).unwrap();
+        sc_surf.write_to_png(&mut f).unwrap();
+        serde_json::json!({
+            "src": filename,
+            "width": sc_w,
+            "height": sc_h,
+            "hitboxes": hits_to_json(&all_hits),
+        })
+    };
+
+    let render_pills_variant = |dark: bool, tag: &str| -> serde_json::Value {
+        let stacked = make_stacked_book();
+        let canvas_w = MINI_PILL_MAX_W + 24;
+        let canvas_h = (stacked.deals.len() as i32) * (MINI_PILL_H + MINI_STACK_GAP) + 24;
+        let stack_surf = ImageSurface::create(Format::ARgb32, canvas_w, canvas_h).unwrap();
+        let stack_cr = CairoCtx::new(&stack_surf).unwrap();
+        if dark {
+            stack_cr.set_source_rgba(0.06, 0.06, 0.07, 1.0);
+        } else {
+            stack_cr.set_source_rgba(0.92, 0.93, 0.95, 1.0);
+        }
+        stack_cr.paint().unwrap();
+
+        let mut all_hits = Vec::new();
+        for (idx, deal) in stacked.deals.iter().enumerate() {
+            let (pw, ph) = measure_trade_window_size(deal);
+            let ps = ImageSurface::create(Format::ARgb32, pw, ph).unwrap();
+            let mut phits = Vec::new();
+            let mut pmax = 0.0;
+            render_trade_surface(
+                &ps,
+                deal,
+                "",
+                false,
+                false,
+                true,
+                0.0,
+                pw,
+                ph,
+                0.96,
+                dark,
+                (-1.0, -1.0),
+                &mut phits,
+                &mut pmax,
+            )
+            .unwrap();
+            let px = (canvas_w - pw - 12) as f64;
+            let py = (canvas_h - ph - 12 - (idx as i32) * (MINI_PILL_H + MINI_STACK_GAP)) as f64;
+            stack_cr.set_source_surface(&ps, px, py).unwrap();
+            stack_cr.paint().unwrap();
+            for mut h in phits {
+                h.x += px;
+                h.y += py;
+                all_hits.push(h);
+            }
+        }
+        let filename = format!("trade_pills_6state_{tag}.png");
+        let mut f = std::fs::File::create(out_dir.join(&filename)).unwrap();
+        stack_surf.write_to_png(&mut f).unwrap();
+        serde_json::json!({
+            "src": filename,
+            "width": canvas_w,
+            "height": canvas_h,
+            "hitboxes": hits_to_json(&all_hits),
+        })
+    };
+
+    let mut book = TradeDealBook::new();
+    book.load_demo_deals();
+    let mut selling_deal = book.deals[0].clone();
+    selling_deal.minimized = false;
+
+    let now = Instant::now();
+    let mut alerts_deal = book.deals[1].clone();
+    alerts_deal.minimized = false;
+    alerts_deal.status = DealStatus::PartyInvite;
+    alerts_deal.unread_count = 2;
+    alerts_deal.messages.push(DealMessage {
+        kind: MessageKind::PartyEvent,
+        text: "SovereignTrade invited you to a party.".to_string(),
+        timestamp: "16:12".to_string(),
+        at: now,
+    });
+    alerts_deal.messages.push(DealMessage {
+        kind: MessageKind::FriendEvent,
+        text: "SovereignTrade sent you a friend request.".to_string(),
+        timestamp: "16:13".to_string(),
+        at: now,
+    });
+
+    let mut scrolled_deal = book.deals[1].clone();
+    scrolled_deal.minimized = false;
+    scrolled_deal.messages.push(DealMessage {
+        kind: MessageKind::Incoming,
+        text: "invited you to party! my hideout is open whenever you are ready".to_string(),
+        timestamp: "16:13".to_string(),
+        at: now,
+    });
+    scrolled_deal.messages.push(DealMessage {
+        kind: MessageKind::Outgoing,
+        text: "omw loading in now".to_string(),
+        timestamp: "16:13".to_string(),
+        at: now,
+    });
+    scrolled_deal.messages.push(DealMessage {
+        kind: MessageKind::System,
+        text: "Trade accepted".to_string(),
+        timestamp: "16:14".to_string(),
+        at: now,
+    });
+    scrolled_deal.messages.push(DealMessage {
+        kind: MessageKind::Outgoing,
+        text: "Thanks, glhf!".to_string(),
+        timestamp: "16:14".to_string(),
+        at: now,
+    });
+
+    vec![
+        serde_json::json!({
+            "id": "trade_showcase",
+            "column": "trade-chat",
+            "name": "Trade Chat Composite (Window + 6-State Stack)",
+            "filePath": "src/trade_alerts.rs · render_trade_surface",
+            "description": "Independent Trade Orange window alongside the bottom-right stacked minimized pills supporting up to 24 active trades.",
+            "tag": "Trade Orange",
+            "tagTone": "orange",
+            "scope": "overlays",
+            "variants": {
+                "dark": { "std": render_showcase_variant(true, "dark") },
+                "light": { "std": render_showcase_variant(false, "light") },
+            }
+        }),
+        serde_json::json!({
+            "id": "trade_selling",
+            "column": "trade-chat",
+            "name": "Selling Deal Window (Incoming Buyer)",
+            "filePath": "src/trade_alerts.rs · render_trade_surface",
+            "description": "Per-player selling window with Stash highlight, Invite, Wait, Trade, Thanks, Kick, and inline reply input.",
+            "tag": "Selling",
+            "tagTone": "orange",
+            "scope": "overlays",
+            "variants": {
+                "dark": { "std": render_deal_to_png(out_dir, "trade_selling_dark.png", &selling_deal, "One sec, finishing boss", false, 0.0, true) },
+                "light": { "std": render_deal_to_png(out_dir, "trade_selling_light.png", &selling_deal, "One sec, finishing boss", false, 0.0, false) },
+            }
+        }),
+        serde_json::json!({
+            "id": "trade_buying_alerts",
+            "column": "trade-chat",
+            "name": "Buying Window with Party & Friend Banners",
+            "filePath": "src/trade_alerts.rs · render_trade_surface",
+            "description": "Highlighted Purple Party Invite and Cyan Friend Request banner cards inside an active trade contact window.",
+            "tag": "Party & Friend",
+            "tagTone": "info",
+            "scope": "overlays",
+            "variants": {
+                "dark": { "std": render_deal_to_png(out_dir, "trade_buying_alerts_dark.png", &alerts_deal, "", true, 0.0, true) },
+                "light": { "std": render_deal_to_png(out_dir, "trade_buying_alerts_light.png", &alerts_deal, "", true, 0.0, false) },
+            }
+        }),
+        serde_json::json!({
+            "id": "trade_scrolled",
+            "column": "trade-chat",
+            "name": "Scrolled Trade History + Latest Jump Pill",
+            "filePath": "src/trade_alerts.rs · render_trade_surface",
+            "description": "Long trade conversation showing thin scrollbar thumb and floating ↓ Latest jump control.",
+            "tag": "Scrollable",
+            "tagTone": "neutral",
+            "scope": "overlays",
+            "variants": {
+                "dark": { "std": render_deal_to_png(out_dir, "trade_scrolled_dark.png", &scrolled_deal, "", false, 40.0, true) },
+                "light": { "std": render_deal_to_png(out_dir, "trade_scrolled_light.png", &scrolled_deal, "", false, 40.0, false) },
+            }
+        }),
+        serde_json::json!({
+            "id": "trade_pills_6state",
+            "column": "trade-chat",
+            "name": "6-State Minimized Pill Stack",
+            "filePath": "src/trade_alerts.rs · measure_trade_window_size",
+            "description": "All 6 distinct pill states: Emerald HO, Purple PARTY, Cyan FRIEND, Bright Orange Unread, Warm Orange Online, and Grayish Offline with direct × close.",
+            "tag": "Up to 24 pills",
+            "tagTone": "good",
+            "scope": "overlays",
+            "variants": {
+                "dark": { "std": render_pills_variant(true, "dark") },
+                "light": { "std": render_pills_variant(false, "light") },
+            }
+        }),
+    ]
 }

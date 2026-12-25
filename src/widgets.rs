@@ -261,6 +261,10 @@ pub struct InfoDbHistoryEntry {
     pub label: String,
     pub summary: String,
     pub timestamp: String,
+    /// Optional exact entry kind (`"Unique"`, `"Skill"`, `"Quest"`, `"Boss"`, `"Reward"`, `"Item"`).
+    pub entry_kind: String,
+    /// Optional exact page / entry identifier for 1-click reopening.
+    pub entry_id: String,
 }
 
 pub type SavedCustomStat = (String, String, String, Option<f64>, Option<f64>);
@@ -412,6 +416,12 @@ pub struct WidgetsConfig {
     pub trade_whisper_enabled: bool,
     /// Appearance mode: `true` = Dark mode (default), `false` = Light mode
     pub dark_mode: bool,
+    /// Selected Aperture accent preset (Blue, Champagne, Violet, Rose, Amber/Orange, Emerald, Graphite/Slate)
+    #[serde(default)]
+    pub accent: crate::theme::ThemeAccent,
+    /// When true, left navigation sidebar collapses into a slim icon-only rail
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
     /// Automatically check and install verified updates on startup (toggleable in Settings -> About)
     pub auto_update_enabled: bool,
     /// When true, hiding Exalted-UI minimizes it into the system tray instead of keeping a taskbar entry
@@ -486,15 +496,17 @@ impl Default for WidgetsConfig {
             stash_scroll_enabled: true,
             trade_whisper_enabled: true,
             dark_mode: true,
+            accent: crate::theme::ThemeAccent::Blue,
+            sidebar_collapsed: false,
             auto_update_enabled: true,
             minimize_to_tray: false,
             show_in_taskbar_always: false,
             hotkeys: CustomHotkeys::default(),
-            floating_tab_enabled: true,
+            floating_tab_enabled: false,
             floating_bar_hidden: false,
             pinned_hud_collapsed: false,
-            window_width: 760,
-            window_height: 560,
+            window_width: 960,
+            window_height: 620,
             window_pos_x: None,
             window_pos_y: None,
             hud_pos_x: None,
@@ -506,7 +518,7 @@ impl Default for WidgetsConfig {
             hud_custom_height: None,
             hud_buttons: HudBarButtons::default(),
             sheet_act_filter: 0,
-            xp_pinned: true,
+            xp_pinned: false,
             stopwatch_pinned: false,
             notepad_pinned: false,
             stash_search_pinned: false,
@@ -1135,5 +1147,29 @@ mod tests {
         let decoded_avail: SavedMarketSearch =
             serde_json::from_str(&serde_json::to_string(&explicit_avail).unwrap()).unwrap();
         assert_eq!(decoded_avail.resolved_status(), MarketStatusFilter::Available);
+    }
+
+    #[test]
+    fn widgets_config_accent_roundtrip_and_aperture_palettes() {
+        use crate::theme::{ThemeAccent, ThemePalette};
+
+        assert_eq!(ThemeAccent::ALL.len(), 7);
+        for &acc in ThemeAccent::ALL {
+            let cfg = WidgetsConfig {
+                accent: acc,
+                ..Default::default()
+            };
+            let raw = serde_json::to_string(&cfg).unwrap();
+            let parsed: WidgetsConfig = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed.accent, acc);
+
+            let dark = ThemePalette::for_theme(true, acc);
+            let light = ThemePalette::for_theme(false, acc);
+            assert!(dark.is_dark());
+            assert!(!light.is_dark());
+        }
+        // Legacy JSON missing `accent` defaults cleanly to Blue
+        let legacy: WidgetsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.accent, ThemeAccent::Blue);
     }
 }

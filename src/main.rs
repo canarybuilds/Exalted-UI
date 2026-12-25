@@ -297,7 +297,7 @@ fn cmd_test_overlay(
     let anchor = find_game_window(&conn, &cfg.game_window_title)?;
 
     let wcfg = load_widgets_config();
-    let overlay = OverlayHandle::spawn(cfg.clone(), wcfg.dark_mode)?;
+    let overlay = OverlayHandle::spawn(cfg.clone(), wcfg.dark_mode, wcfg.accent)?;
     let sample = ItemVerdict {
         item_category: "EQUIPMENT".to_string(),
         verdict: "UPGRADE".to_string(),
@@ -339,6 +339,7 @@ fn cmd_test_trade_alert(cfg: AppConfig, seconds: u64) -> Result<()> {
         cfg.overlay_opacity,
         true,
         wcfg.dark_mode,
+        wcfg.accent,
         eff_tx,
     )?;
     println!("Displaying floating trade-only deal tracker preview for {seconds}s...");
@@ -548,7 +549,7 @@ fn cmd_check_item(
         let conn = DisplayConn::connect()?;
         let anchor = find_game_window(&conn, &cfg.game_window_title)?;
         let wcfg = load_widgets_config();
-        let overlay = OverlayHandle::spawn(cfg.clone(), wcfg.dark_mode)?;
+        let overlay = OverlayHandle::spawn(cfg.clone(), wcfg.dark_mode, wcfg.accent)?;
         let footer = format_footer(&snap, &profile, verdict.latency_ms, "manual");
         overlay.send(OverlayCommand::ShowVerdict {
             verdict: Box::new(verdict),
@@ -731,7 +732,7 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
         println!("  AI advisor: offline mode (deterministic gear comparison active; run `exalted-ui set-key` to enable optional AI advice)");
     }
 
-    let overlay = OverlayHandle::spawn(cfg.clone(), wcfg_init.dark_mode)?;
+    let overlay = OverlayHandle::spawn(cfg.clone(), wcfg_init.dark_mode, wcfg_init.accent)?;
     let clipboard = ClipboardHandle::spawn()?;
     let mut stash_scroll_enabled = wcfg_init.stash_scroll_enabled;
     let mut trade_whisper_enabled = wcfg_init.trade_whisper_enabled;
@@ -753,6 +754,7 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
         cfg.overlay_opacity,
         trade_whisper_enabled,
         wcfg_init.dark_mode,
+        wcfg_init.accent,
         trade_eff_tx,
     )?;
 
@@ -923,9 +925,9 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                             trade_whisper_enabled = enabled;
                             trade_overlay.send(TradeOverlayCommand::SetEnabled(enabled));
                         }
-                        DashboardEffect::ThemeModeChanged(dark) => {
-                            overlay.send(OverlayCommand::SetDarkMode(dark));
-                            trade_overlay.send(TradeOverlayCommand::SetDarkMode(dark));
+                        DashboardEffect::ThemeChanged { dark, accent } => {
+                            overlay.send(OverlayCommand::SetTheme { dark, accent });
+                            trade_overlay.send(TradeOverlayCommand::SetTheme { dark, accent });
                         }
                         DashboardEffect::HotkeysChanged(hk) => {
                             if let Ok(mut guard) = live_hotkeys.write() {

@@ -9,3 +9,5 @@
 !docs/images/light/*.png
 .DS_Store
 debug/
+dev/ui-workbench/renders/
+dev/ui-workbench/annotations.json

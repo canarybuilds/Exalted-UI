@@ -55,7 +55,10 @@ pub enum OverlayCommand {
         tooltip_rect: Option<Rect>,
         ttl: Option<Duration>,
     },
-    SetDarkMode(bool),
+    SetTheme {
+        dark: bool,
+        accent: crate::theme::ThemeAccent,
+    },
     Hide,
     Shutdown,
 }
@@ -68,14 +71,18 @@ pub struct OverlayHandle {
 }
 
 impl OverlayHandle {
-    pub fn spawn(cfg: AppConfig, dark_mode: bool) -> Result<Self> {
+    pub fn spawn(
+        cfg: AppConfig,
+        dark_mode: bool,
+        accent: crate::theme::ThemeAccent,
+    ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         {
             let (tx, rx) = mpsc::channel();
             let join = thread::Builder::new()
                 .name("exalted-ui-overlay".to_string())
                 .spawn(move || {
-                    if let Err(err) = run_overlay_thread(cfg, dark_mode, rx) {
+                    if let Err(err) = run_overlay_thread(cfg, dark_mode, accent, rx) {
                         eprintln!("[overlay] X11 overlay thread exited with error: {err:#}");
                     }
                 })?;
@@ -91,7 +98,7 @@ impl OverlayHandle {
             let join = thread::Builder::new()
                 .name("exalted-ui-win-overlay".to_string())
                 .spawn(move || {
-                    run_overlay_thread(cfg, dark_mode, rx, ready_tx);
+                    run_overlay_thread(cfg, dark_mode, accent, rx, ready_tx);
                 })?;
             let thread_id = ready_rx
                 .recv_timeout(Duration::from_secs(3))
@@ -391,6 +398,7 @@ fn handle_overlay_command(
     cmd: OverlayCommand,
     cfg: &AppConfig,
     dark_mode: &mut bool,
+    accent: &mut crate::theme::ThemeAccent,
     win: &mut NativeOverlayWindow,
     hide_at: &mut Option<Instant>,
 ) -> bool {
@@ -403,8 +411,9 @@ fn handle_overlay_command(
             win.hide();
             *hide_at = None;
         }
-        OverlayCommand::SetDarkMode(dark) => {
+        OverlayCommand::SetTheme { dark, accent: acc } => {
             *dark_mode = dark;
+            *accent = acc;
         }
         OverlayCommand::ShowStatus {
             title,
@@ -413,7 +422,7 @@ fn handle_overlay_command(
             tooltip_rect,
             ttl,
         } => {
-            let pal = ThemePalette::for_dark(*dark_mode);
+            let pal = ThemePalette::for_theme(*dark_mode, *accent);
             if let Ok(mut surf) = render_status_card(
                 cfg.overlay_width as i32,
                 cfg.overlay_opacity,
@@ -433,7 +442,7 @@ fn handle_overlay_command(
             tooltip_rect,
             ttl,
         } => {
-            let pal = ThemePalette::for_dark(*dark_mode);
+            let pal = ThemePalette::for_theme(*dark_mode, *accent);
             if let Ok(mut surf) = render_status_card(
                 cfg.overlay_width as i32,
                 cfg.overlay_opacity,
@@ -453,12 +462,13 @@ fn handle_overlay_command(
             tooltip_rect,
             ttl,
         } => {
-            if let Ok(mut surf) = render_verdict_card(
+            if let Ok(mut surf) = render_verdict_card_themed(
                 cfg.overlay_width as i32,
                 cfg.overlay_opacity,
                 &verdict,
                 &footer,
                 *dark_mode,
+                *accent,
             ) {
                 let _ = win.show_surface(cfg, &mut surf, anchor, tooltip_rect);
                 *hide_at = ttl.map(|d| Instant::now() + d);
@@ -472,6 +482,7 @@ fn handle_overlay_command(
 fn run_overlay_thread(
     cfg: AppConfig,
     mut dark_mode: bool,
+    mut accent: crate::theme::ThemeAccent,
     rx: Receiver<OverlayCommand>,
 ) -> Result<()> {
     let mut win = NativeOverlayWindow::create(cfg.overlay_width, 140)?;
@@ -505,7 +516,7 @@ fn run_overlay_thread(
         let Some(cmd) = next_cmd else {
             continue;
         };
-        if !handle_overlay_command(cmd, &cfg, &mut dark_mode, &mut win, &mut hide_at) {
+        if !handle_overlay_command(cmd, &cfg, &mut dark_mode, &mut accent, &mut win, &mut hide_at) {
             break;
         }
     }
@@ -516,6 +527,7 @@ fn run_overlay_thread(
 fn run_overlay_thread(
     cfg: AppConfig,
     mut dark_mode: bool,
+    mut accent: crate::theme::ThemeAccent,
     rx: Receiver<OverlayCommand>,
     ready_tx: Sender<Result<u32>>,
 ) {
@@ -541,7 +553,7 @@ fn run_overlay_thread(
         loop {
             match rx.try_recv() {
                 Ok(cmd) => {
-                    if !handle_overlay_command(cmd, &cfg, &mut dark_mode, &mut win, &mut hide_at) {
+                    if !handle_overlay_command(cmd, &cfg, &mut dark_mode, &mut accent, &mut win, &mut hide_at) {
                         should_exit = true;
                         break;
                     }
@@ -668,6 +680,7 @@ fn render_status_card(
     Ok(surface)
 }
 
+#[allow(dead_code)]
 pub fn render_verdict_card(
     base_width: i32,
     opacity: f64,
@@ -675,7 +688,25 @@ pub fn render_verdict_card(
     footer: &str,
     dark_mode: bool,
 ) -> Result<ImageSurface> {
-    let pal = ThemePalette::for_dark(dark_mode);
+    render_verdict_card_themed(
+        base_width,
+        opacity,
+        verdict,
+        footer,
+        dark_mode,
+        crate::theme::ThemeAccent::Blue,
+    )
+}
+
+pub fn render_verdict_card_themed(
+    base_width: i32,
+    opacity: f64,
+    verdict: &ItemVerdict,
+    footer: &str,
+    dark_mode: bool,
+    accent: crate::theme::ThemeAccent,
+) -> Result<ImageSurface> {
+    let pal = ThemePalette::for_theme(dark_mode, accent);
     if let Some(ref cmp) = verdict.comparison {
         let cmp_width = base_width.max(650);
         return render_comparison_card(cmp_width, opacity, verdict, cmp, footer, &pal);
@@ -1420,4 +1451,201 @@ mod tests {
             surf2.write_to_png(&mut f3).unwrap();
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn export_workbench_overlay_specimens(
+    out_dir: &std::path::Path,
+) -> Vec<serde_json::Value> {
+    let mut specs = Vec::new();
+    let sample_upgrade = ItemVerdict {
+        item_category: "EQUIPMENT".to_string(),
+        verdict: "UPGRADE".to_string(),
+        score: 9,
+        slot: "Two-Handed Sword".to_string(),
+        headline: "Strong Endgame Upgrade Sword (+28% DPS)".to_string(),
+        reasons: vec![
+            "+14 STR (= +28 Max Life) plus +35 flat Life = +63 eff. Life".to_string(),
+            "+24% Fire Resistance helps cap endgame resistances".to_string(),
+            "High local physical DPS with faster attack speed".to_string(),
+        ],
+        tip: "Socket 2x Iron Rune before equipping.".to_string(),
+        comparison: Some(ItemComparison {
+            equipped_name: "Corroded Longsword".to_string(),
+            equipped_stats: vec![
+                "~42 Phys DPS".to_string(),
+                "+8 Strength (+16 Life)".to_string(),
+            ],
+            candidate_name: "Ember Edge Greatsword".to_string(),
+            candidate_stats: vec![
+                "~68 Phys+Fire DPS".to_string(),
+                "+14 STR (+28 Life) + 35 Life".to_string(),
+            ],
+            gaining: vec![
+                "+62% Weapon DPS".to_string(),
+                "+47 Effective Life".to_string(),
+            ],
+            losing: vec!["-8% Lightning Resistance".to_string()],
+            diffs: vec![
+                crate::llm::ComparisonStatDiff {
+                    stat: "Eff. Life (Life+2×STR)".to_string(),
+                    equipped: "+11".to_string(),
+                    candidate: "+18".to_string(),
+                    delta: "+7 Life".to_string(),
+                    direction: "better".to_string(),
+                },
+                crate::llm::ComparisonStatDiff {
+                    stat: "Lightning Resist".to_string(),
+                    equipped: "8%".to_string(),
+                    candidate: "0".to_string(),
+                    delta: "−8% (LOST)".to_string(),
+                    direction: "worse".to_string(),
+                },
+                crate::llm::ComparisonStatDiff {
+                    stat: "Charm Slots".to_string(),
+                    equipped: "1".to_string(),
+                    candidate: "1".to_string(),
+                    delta: "Same".to_string(),
+                    direction: "neutral".to_string(),
+                },
+            ],
+        }),
+        latency_ms: 420,
+    };
+
+    let sample_nfb = ItemVerdict {
+        item_category: "EQUIPMENT".to_string(),
+        verdict: "NOT_FOR_BUILD".to_string(),
+        score: 0,
+        slot: "Weapon".to_string(),
+        headline: "Not for your build — Shortbow".to_string(),
+        reasons: vec![
+            "Weapon class is Bow, but active build expects Two-Handed Swords".to_string(),
+            "No upgrade value — disenchant or salvage if socketed".to_string(),
+        ],
+        tip: "Disenchant or salvage for crafting materials.".to_string(),
+        comparison: None,
+        latency_ms: 140,
+    };
+
+    let save_pair = |id: &str,
+                     name: &str,
+                     file_path: &str,
+                     desc: &str,
+                     tag: &str,
+                     tag_tone: &str,
+                     scope: &str,
+                     dark_surf: ImageSurface,
+                     light_surf: ImageSurface|
+     -> serde_json::Value {
+        let dark_name = format!("{id}_dark.png");
+        let light_name = format!("{id}_light.png");
+        let mut f_d = std::fs::File::create(out_dir.join(&dark_name)).unwrap();
+        dark_surf.write_to_png(&mut f_d).unwrap();
+        let mut f_l = std::fs::File::create(out_dir.join(&light_name)).unwrap();
+        light_surf.write_to_png(&mut f_l).unwrap();
+        serde_json::json!({
+            "id": id,
+            "column": "verdicts",
+            "name": name,
+            "filePath": file_path,
+            "description": desc,
+            "tag": tag,
+            "tagTone": tag_tone,
+            "scope": scope,
+            "variants": {
+                "dark": {
+                    "std": { "src": dark_name, "width": dark_surf.width(), "height": dark_surf.height(), "hitboxes": [] }
+                },
+                "light": {
+                    "std": { "src": light_name, "width": light_surf.width(), "height": light_surf.height(), "hitboxes": [] }
+                }
+            }
+        })
+    };
+
+    let footer = "Lv 78 · Savannah · Client.txt/ee2-clipboard · 420ms · [Esc / B hide]";
+    specs.push(save_pair(
+        "verdict_upgrade",
+        "Gear Comparison Verdict Card (UPGRADE)",
+        "src/overlay.rs · render_verdict_card",
+        "Click-through hover overlay comparing a hovered drop against saved equipped gear with segregated Gains & Losses.",
+        "F9 / Hold L3",
+        "good",
+        "overlays",
+        render_verdict_card(470, 0.94, &sample_upgrade, footer, true).unwrap(),
+        render_verdict_card(470, 0.94, &sample_upgrade, footer, false).unwrap(),
+    ));
+
+    specs.push(save_pair(
+        "verdict_not_for_build",
+        "Incompatible Build Verdict Card (NOT_FOR_BUILD)",
+        "src/overlay.rs · render_verdict_card",
+        "Compact 470px hover card warning when a weapon class or slot does not match the active build profile.",
+        "Build gate",
+        "bad",
+        "overlays",
+        render_verdict_card(470, 0.94, &sample_nfb, "Lv 78 · Client.txt · 140ms", true).unwrap(),
+        render_verdict_card(470, 0.94, &sample_nfb, "Lv 78 · Client.txt · 140ms", false).unwrap(),
+    ));
+
+    let pal_d = ThemePalette::dark();
+    let pal_l = ThemePalette::light();
+    specs.push(save_pair(
+        "verdict_analyzing",
+        "Status Overlay Card (Analyzing Item)",
+        "src/overlay.rs · render_status_card",
+        "Immediate click-through feedback pill shown beside the cursor while capturing or evaluating an item.",
+        "Loading card",
+        "info",
+        "states",
+        render_status_card(
+            420,
+            0.94,
+            "Analyzing hovered item…",
+            "Reading clipboard item data & comparing against equipped gear.",
+            pal_d.accent_strong,
+            &pal_d,
+        )
+        .unwrap(),
+        render_status_card(
+            420,
+            0.94,
+            "Analyzing hovered item…",
+            "Reading clipboard item data & comparing against equipped gear.",
+            pal_l.accent_strong,
+            &pal_l,
+        )
+        .unwrap(),
+    ));
+
+    specs.push(save_pair(
+        "verdict_admin_error",
+        "Elevation / Error Overlay Card",
+        "src/overlay.rs · render_status_card",
+        "Diagnostic hover card surfaced on Windows when Path of Exile 2 runs elevated as Administrator (UIPI block).",
+        "Error notice",
+        "bad",
+        "states",
+        render_status_card(
+            470,
+            0.94,
+            "Path of Exile 2 is running as Administrator",
+            "Windows blocks hotkeys from reaching elevated games. Launch Exalted-UI as Administrator or run PoE2 normally.",
+            pal_d.bad,
+            &pal_d,
+        )
+        .unwrap(),
+        render_status_card(
+            470,
+            0.94,
+            "Path of Exile 2 is running as Administrator",
+            "Windows blocks hotkeys from reaching elevated games. Launch Exalted-UI as Administrator or run PoE2 normally.",
+            pal_l.bad,
+            &pal_l,
+        )
+        .unwrap(),
+    ));
+
+    specs
 }

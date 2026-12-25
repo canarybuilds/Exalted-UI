@@ -7,8 +7,7 @@
 //!   when verifying sign-in against `https://www.pathofexile.com/my-account` (with redirects
 //!   disabled) or when the player explicitly clicks `Hideout` on an Instant Buyout listing.
 //! - Passwords never touch Exalted-UI (login runs on official `https://www.pathofexile.com/login`
-//!   inside a temporary isolated window that exits immediately after server-verified sign-in,
-//!   with an optional masked manual paste fallback for minimal setups).
+//!   inside a temporary isolated window that exits immediately after server-verified sign-in).
 //! - Stored locally only: Windows DPAPI (`CryptProtectData`, tied to the current Windows user)
 //!   or Linux Secret Service keyring / owner-only `0600` local file.
 //! - Hard domain lock: cookies are ONLY attached to `https://www.pathofexile.com/api/trade2/...`
@@ -125,39 +124,6 @@ impl PoeSession {
 
     pub fn account_name(&self) -> Option<&str> {
         self.account_name.as_deref()
-    }
-
-    /// Construct a `PoeSession` from a manual user paste (accepts raw value or `POESESSID=...`
-    /// or a full `Cookie:` string containing `POESESSID=...` and optional `cf_clearance=...`).
-    pub fn from_manual_input(raw: &str) -> std::result::Result<Self, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("Paste your POESESSID value first.".to_string());
-        }
-        let body = trimmed
-            .strip_prefix("Cookie:")
-            .or_else(|| trimmed.strip_prefix("cookie:"))
-            .unwrap_or(trimmed)
-            .trim();
-
-        let mut found_sess: Option<String> = None;
-        let mut found_cf: Option<String> = None;
-        if body.contains('=') || body.contains(';') {
-            for part in body.split(';') {
-                let p = part.trim();
-                if let Some((k, v)) = p.split_once('=') {
-                    let key = k.trim();
-                    let val = v.trim().trim_matches('"');
-                    if key.eq_ignore_ascii_case("POESESSID") {
-                        found_sess = Some(val.to_string());
-                    } else if key.eq_ignore_ascii_case("cf_clearance") {
-                        found_cf = Some(val.to_string());
-                    }
-                }
-            }
-        }
-        let candidate = found_sess.unwrap_or_else(|| body.trim_matches('"').to_string());
-        Self::new(candidate, found_cf, None)
     }
 
     /// Build the `Cookie` header ONLY if `url` passes the strict `pathofexile.com/api/trade2/`
@@ -331,20 +297,6 @@ fn verify_and_build_session(
             }
             Err(err)
         }
-    }
-}
-
-/// Verify a manually pasted session string live against `pathofexile.com/my-account`.
-pub fn verify_manual_poe_session(raw: &str) -> std::result::Result<PoeSession, String> {
-    let parsed = PoeSession::from_manual_input(raw)?;
-    match verify_poe_session_live(&parsed)? {
-        AccountVerifyResult::SignedIn { account_name } => {
-            Ok(parsed.with_account_name(account_name))
-        }
-        AccountVerifyResult::SignedOut => Err(
-            "That POESESSID is not signed in or has expired — sign in on pathofexile.com and copy a fresh POESESSID."
-                .to_string(),
-        ),
     }
 }
 
@@ -1078,7 +1030,7 @@ fn try_ephemeral_browser_cdp_login(
     cancel_flag: &Arc<AtomicBool>,
 ) -> std::result::Result<PoeSession, String> {
     let browser = find_ephemeral_login_browser().ok_or_else(|| {
-        "No local browser found for temporary sign-in — open Connect PoE2 Account and use Manual Session Paste."
+        "No supported local browser found for temporary sign-in — install Chrome, Edge, Brave, Chromium, or Firefox to connect your PoE2 account."
             .to_string()
     })?;
 
@@ -1472,7 +1424,7 @@ mod tests {
     }
 
     #[test]
-    fn redacts_debug_preserves_long_cloudflare_tokens_and_parses_manual_paste() {
+    fn redacts_debug_and_preserves_long_cloudflare_tokens() {
         let secret = "0123456789abcdef0123456789abcdef";
         // Real Cloudflare cf_clearance tokens on pathofexile.com routinely exceed 1,000 bytes!
         let real_cf = format!(
@@ -1509,21 +1461,6 @@ mod tests {
         let clean = PoeSession::new(secret.to_string(), None, Some("Mozilla/5.0".to_string()))
             .expect("clean session");
         assert_eq!(clean.user_agent(), None);
-
-        // Manual input supports raw token, `POESESSID=...`, and full `Cookie:` strings
-        let manual_1 = PoeSession::from_manual_input(secret).expect("raw manual token");
-        assert!(manual_1
-            .cookie_header_for_url("https://www.pathofexile.com/api/trade2/whisper")
-            .unwrap()
-            .contains(secret));
-        let manual_2 = PoeSession::from_manual_input(&format!(
-            "Cookie: cf_clearance={real_cf}; POESESSID={secret}"
-        ))
-        .expect("cookie header manual paste");
-        let hdr_2 = manual_2
-            .cookie_header_for_url("https://www.pathofexile.com/api/trade2/whisper")
-            .unwrap();
-        assert!(hdr_2.contains(secret) && hdr_2.contains(&real_cf));
 
         // Header-injection, semicolons, & short tokens must be rejected
         assert!(PoeSession::new("short".into(), None, None).is_err());

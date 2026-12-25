@@ -1,5 +1,6 @@
 use anyhow::Result;
 use cairo::{Context as CairoCtx, ImageSurface};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::io::Cursor;
 
@@ -22,6 +23,69 @@ pub enum ThemeMode {
 impl ThemeMode {
     pub fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
+    }
+}
+
+/// Seven WCAG-AA-verified Aperture accent presets persisted in `WidgetsConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeAccent {
+    #[default]
+    Blue,
+    Champagne,
+    Violet,
+    Rose,
+    Orange,
+    Emerald,
+    Slate,
+}
+
+impl ThemeAccent {
+    pub const ALL: &'static [ThemeAccent] = &[
+        ThemeAccent::Blue,
+        ThemeAccent::Champagne,
+        ThemeAccent::Violet,
+        ThemeAccent::Rose,
+        ThemeAccent::Orange,
+        ThemeAccent::Emerald,
+        ThemeAccent::Slate,
+    ];
+
+    #[allow(dead_code)]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Champagne => "champagne",
+            Self::Violet => "violet",
+            Self::Rose => "rose",
+            Self::Orange => "orange",
+            Self::Emerald => "emerald",
+            Self::Slate => "slate",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Blue => "Blue",
+            Self::Champagne => "Champagne",
+            Self::Violet => "Violet",
+            Self::Rose => "Rose",
+            Self::Orange => "Amber",
+            Self::Emerald => "Emerald",
+            Self::Slate => "Graphite",
+        }
+    }
+
+    pub const fn swatch_rgb(self) -> Rgb {
+        match self {
+            Self::Blue => (0.173, 0.435, 0.839),      // #2c6fd6
+            Self::Champagne => (0.780, 0.733, 0.682), // #c7bbae
+            Self::Violet => (0.478, 0.267, 0.902),    // #7a44e6
+            Self::Rose => (0.851, 0.149, 0.306),      // #d9264e
+            Self::Orange => (0.773, 0.282, 0.078),    // #c54814
+            Self::Emerald => (0.094, 0.663, 0.475),   // #18a979
+            Self::Slate => (0.278, 0.333, 0.412),     // #475569
+        }
     }
 }
 
@@ -102,123 +166,229 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Authentic Path of Exile 2 Trade site (`pathofexile2.com/trade`) search & results box theme:
-    /// pure-black item boxes (`#060709`), deep obsidian panels (`#0e1013`), sharp 1px slate borders
-    /// (`#262a31`), crisp `#8888ff` modifiers, `#ffff77` rares, `#0f304d` Search CTA, `#144a32` Whisper CTA.
+    /// Aperture Obsidian Dark theme (`#101113` canvas, `#181a1e` surface, `#21242a` raised)
+    /// paired with WCAG-AA-verified neutral inks and authentic Path of Exile 2 rarity & mod accents.
     pub const fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
 
-            // Authentic Path of Exile 2 Trade pure-black & deep obsidian surfaces
-            bg: (0.016, 0.018, 0.022),             // #040506 (pitch-black outer canvas)
-            surface: (0.035, 0.039, 0.047),        // #090a0c (pure-black search & results box)
-            surface_2: (0.082, 0.090, 0.106),      // #15171b (PoE2 Trade .filter-group-header & buttons)
-            surface_subtle: (0.020, 0.022, 0.027), // #050607 (pitch-black item box & input wells)
-            seg_bg: (0.024, 0.027, 0.031),         // #060708 (flat black nav bar)
-            seg_on: (0.086, 0.094, 0.110),         // #16181c (active tab)
-            hover: (0.118, 0.129, 0.153),          // #1e2127 (button / row hover)
+            // Aperture Obsidian progressive-lightness dark surfaces
+            bg: (0.063, 0.067, 0.075),             // #101113 (obsidian outer canvas)
+            surface: (0.094, 0.102, 0.118),        // #181a1e (elevated surface step)
+            surface_2: (0.129, 0.141, 0.165),      // #21242a (raised controls / hover)
+            surface_subtle: (0.047, 0.051, 0.059), // #0c0d0f (recessed input / artwork well)
+            seg_bg: (0.094, 0.102, 0.118),         // #181a1e (segmented track)
+            seg_on: (0.153, 0.169, 0.200),         // #272b33 (active tab thumb)
+            hover: (0.129, 0.141, 0.165),          // #21242a (button / row hover)
 
-            // Crisp PoE2 Trade inks (bright readable white & warm parchment-grey)
-            ink: (0.918, 0.918, 0.918),   // #eaeaea
-            ink_2: (0.710, 0.722, 0.745), // #b5b8be
-            ink_3: (0.498, 0.518, 0.549), // #7f848c
-            ink_4: (0.345, 0.365, 0.396), // #585d65
+            // 4 WCAG-AA-verified text roles on #101113 & #181a1e
+            ink: (0.933, 0.941, 0.953),   // #eef0f3
+            ink_2: (0.710, 0.729, 0.769), // #b5bac4
+            ink_3: (0.584, 0.608, 0.659), // #959ba8
+            ink_4: (0.518, 0.545, 0.600), // #848b99
 
-            // Crisp 1px dark steel borders (identical to PoE2 Trade gridlines)
-            line: (0.141, 0.153, 0.176),       // #24272d
-            line_2: (0.196, 0.212, 0.243),     // #32363e
-            line_hover: (0.333, 0.459, 0.616), // #55759d
+            // Quiet 7% structural hairline + >= 3:1 input edge
+            line: (0.153, 0.165, 0.188),       // subtle obsidian hairline
+            line_2: (0.220, 0.235, 0.271),     // interactive / frame divider
+            line_hover: (0.427, 0.451, 0.506), // #6d7381 (>= 3:1 input border)
 
-            // PoE2 Trade navy-steel blue search/whisper accent
-            accent: (0.067, 0.196, 0.329),        // #113254 (authentic PoE2 Trade .search-btn)
-            accent_hover: (0.102, 0.271, 0.439),  // #1a4570
-            accent_strong: (0.529, 0.737, 0.969), // #87bcf7
-            accent_soft: (0.055, 0.125, 0.204),   // #0e2034
-            accent_line: (0.243, 0.420, 0.612),   // #3e6b9c
-            cta_ink: (0.965, 0.976, 0.992),       // #f6f9fd
+            // Aperture Brand Blue (slightly desaturated for low-glare dark mode)
+            accent: (0.173, 0.435, 0.839),        // #2c6fd6
+            accent_hover: (0.239, 0.498, 0.894),  // #3d7fe4
+            accent_strong: (0.455, 0.690, 1.000), // #74b0ff (7.8:1 AA on #181a1e)
+            accent_soft: (0.086, 0.141, 0.227),   // #16243a
+            accent_line: (0.192, 0.314, 0.490),   // #31507d
+            cta_ink: (0.973, 0.980, 0.988),       // #f8fafc
 
-            // Semantic Status (classic PoE2 Trade colors)
-            good: (0.314, 0.847, 0.549),        // #50d88c (online & gains)
-            good_soft: (0.043, 0.129, 0.086),   // #0b2116
-            good_line: (0.157, 0.443, 0.286),   // #287149
-            warn: (0.878, 0.745, 0.467),        // #e0be77 (PoE2 Trade sand-gold titles & prices)
-            warn_icon: (0.910, 0.722, 0.314),   // #e8b850
-            warn_soft: (0.114, 0.086, 0.039),   // #1d160a
-            warn_line: (0.431, 0.349, 0.180),   // #6e592e
-            bad: (0.945, 0.412, 0.376),         // #f16960 (losses & deadly)
-            bad_soft: (0.153, 0.055, 0.055),    // #270e0e
-            bad_line: (0.490, 0.176, 0.169),    // #7d2d2b
+            // Semantic Status & PoE2 Domain Colors
+            good: (0.306, 0.784, 0.565),        // #4ec890
+            good_soft: (0.075, 0.157, 0.122),   // #13281f
+            good_line: (0.165, 0.455, 0.318),   // #2a7451
+            warn: (0.886, 0.678, 0.259),        // #e2ad42
+            warn_icon: (0.937, 0.839, 0.451),   // #efd673
+            warn_soft: (0.153, 0.125, 0.067),   // #272011
+            warn_line: (0.455, 0.357, 0.165),   // #745b2a
+            bad: (1.000, 0.549, 0.471),         // #ff8c78
+            bad_soft: (0.192, 0.098, 0.086),    // #311916
+            bad_line: (0.522, 0.235, 0.200),    // #853c33
             teal: (0.392, 0.824, 0.855),        // #64d2da
-            teal_soft: (0.047, 0.133, 0.145),   // #0c2225
-            violet: (0.710, 0.651, 1.000),      // #b5a6ff
-            orange: (0.875, 0.506, 0.220),      // #df8138 (unique orange)
+            teal_soft: (0.063, 0.157, 0.173),   // #10282c
+            violet: (0.773, 0.714, 0.988),      // #c5b6fc
+            orange: (0.953, 0.608, 0.310),      // #f39b4f
 
-            // Exact official PoE2 Trade item-box modifier colors on pure #000000 black!
-            mod_blue: (0.533, 0.533, 1.000),      // #8888ff (exact PoE explicit/implicit blue!)
-            mod_fractured: (0.769, 0.667, 0.427), // #c4aa6d (fractured gold)
-            mod_enchant: (0.706, 0.745, 1.000),   // #b4beff (rune / enchant)
-            mod_corrupted: (0.898, 0.224, 0.200), // #e53933 (Corrupted)
-            mod_tier: (0.451, 0.478, 0.525),      // #737a86 (P1 / S2 tier tags)
+            // Official PoE2 Trade item-box modifier colors
+            mod_blue: (0.549, 0.729, 0.973),      // #8cbaf8
+            mod_fractured: (0.808, 0.706, 0.451), // #ceb473
+            mod_enchant: (0.725, 0.765, 1.000),   // #b9c3ff
+            mod_corrupted: (0.945, 0.353, 0.322), // #f15a52
+            mod_tier: (0.584, 0.608, 0.659),      // #959ba8
         }
     }
 
+    /// Aperture Alabaster Light theme (`#f4f6f9` canvas, `#fcfcfd` surface, `#eceff4` raised)
+    /// with zero pure `#ffffff`/`#000000` glare and 4 WCAG-AA-verified neutral text roles.
     pub const fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
 
             bg: (0.957, 0.965, 0.976),             // #f4f6f9
-            surface: (1.000, 1.000, 1.000),        // #ffffff
-            surface_2: (0.937, 0.949, 0.969),      // #eff2f7
-            surface_subtle: (0.969, 0.976, 0.988), // #f7f9fc
-            seg_bg: (0.922, 0.933, 0.953),         // #ebeff3
-            seg_on: (1.000, 1.000, 1.000),         // #ffffff
-            hover: (0.933, 0.949, 0.973),          // #eef2f8
+            surface: (0.988, 0.988, 0.992),        // #fcfcfd
+            surface_2: (0.925, 0.937, 0.957),      // #eceff4
+            surface_subtle: (0.988, 0.988, 0.992), // #fcfcfd
+            seg_bg: (0.906, 0.922, 0.949),         // #e7ebf2
+            seg_on: (0.988, 0.988, 0.992),         // #fcfcfd
+            hover: (0.918, 0.929, 0.953),          // #eaedf3
 
-            ink: (0.078, 0.106, 0.149),   // #141b26
-            ink_2: (0.345, 0.384, 0.447), // #586272
-            ink_3: (0.478, 0.518, 0.576), // #7a8493
-            ink_4: (0.627, 0.663, 0.718), // #a0a9b7
+            ink: (0.078, 0.098, 0.137),   // #141923
+            ink_2: (0.251, 0.286, 0.349), // #404959
+            ink_3: (0.333, 0.376, 0.451), // #556073
+            ink_4: (0.373, 0.416, 0.490), // #5f6a7d
 
-            line: (0.859, 0.882, 0.918),       // #dbe1ea
-            line_2: (0.808, 0.843, 0.894),     // #ced7e4
-            line_hover: (0.580, 0.706, 0.863), // #94b4dc
+            line: (0.875, 0.894, 0.925),       // #dfe4ec
+            line_2: (0.800, 0.831, 0.882),     // #ccd4e1
+            line_hover: (0.467, 0.506, 0.576), // #778193 (>= 3:1 input border)
 
-            accent: (0.106, 0.369, 0.678),        // #1b5ead
-            accent_hover: (0.078, 0.306, 0.588),  // #144e96
-            accent_strong: (0.078, 0.314, 0.608), // #14509b
-            accent_soft: (0.914, 0.949, 0.992),   // #e9f2fd
-            accent_line: (0.757, 0.831, 0.925),   // #c1d4ec
-            cta_ink: (1.000, 1.000, 1.000),       // #ffffff
+            accent: (0.114, 0.408, 0.863),        // #1d68dc
+            accent_hover: (0.082, 0.345, 0.769),  // #1558c4
+            accent_strong: (0.082, 0.345, 0.769), // #1558c4
+            accent_soft: (0.910, 0.945, 1.000),   // #e8f1ff
+            accent_line: (0.706, 0.804, 0.957),   // #b4cdf4
+            cta_ink: (0.988, 0.988, 0.992),       // #fcfcfd
 
-            good: (0.086, 0.478, 0.306),        // #167a4e
-            good_soft: (0.902, 0.961, 0.933),   // #e6f5ee
-            good_line: (0.690, 0.867, 0.788),   // #b0ddc9
-            warn: (0.549, 0.345, 0.000),        // #8c5800
-            warn_icon: (0.765, 0.525, 0.071),   // #c38612
-            warn_soft: (0.996, 0.969, 0.902),   // #fef7e6
-            warn_line: (0.918, 0.843, 0.659),   // #ead7a8
-            bad: (0.745, 0.216, 0.133),         // #be3722
-            bad_soft: (0.992, 0.925, 0.918),    // #fdecea
-            bad_line: (0.937, 0.753, 0.729),    // #efc0ba
+            good: (0.082, 0.467, 0.294),        // #15774b
+            good_soft: (0.902, 0.957, 0.929),   // #e6f4ed
+            good_line: (0.678, 0.859, 0.776),   // #addbc6
+            warn: (0.541, 0.329, 0.000),        // #8a5400
+            warn_icon: (0.529, 0.353, 0.000),   // #875a00
+            warn_soft: (0.988, 0.953, 0.882),   // #fcf3e1
+            warn_line: (0.902, 0.824, 0.635),   // #e6d2a2
+            bad: (0.741, 0.216, 0.125),         // #bd3720
+            bad_soft: (0.988, 0.918, 0.906),    // #fceae7
+            bad_line: (0.929, 0.741, 0.714),    // #edbdb6
             teal: (0.055, 0.478, 0.518),        // #0e7a84
             teal_soft: (0.890, 0.961, 0.965),   // #e3f5f6
-            violet: (0.412, 0.302, 0.827),      // #694dd3
-            orange: (0.729, 0.322, 0.047),      // #ba520c
+            violet: (0.412, 0.157, 0.812),      // #6928cf
+            orange: (0.659, 0.267, 0.027),      // #a84407
 
-            mod_blue: (0.141, 0.302, 0.761),      // #244dc2
-            mod_fractured: (0.549, 0.345, 0.000), // #8c5800
+            mod_blue: (0.082, 0.345, 0.769),      // #1558c4
+            mod_fractured: (0.541, 0.329, 0.000), // #8a5400
             mod_enchant: (0.055, 0.478, 0.518),   // #0e7a84
-            mod_corrupted: (0.745, 0.216, 0.133), // #be3722
-            mod_tier: (0.478, 0.518, 0.576),      // #7a8493
+            mod_corrupted: (0.741, 0.216, 0.125), // #bd3720
+            mod_tier: (0.333, 0.376, 0.451),      // #556073
         }
     }
 
     pub const fn for_dark(dark_mode: bool) -> Self {
-        if dark_mode {
+        Self::for_theme(dark_mode, ThemeAccent::Blue)
+    }
+
+    /// Build an Aperture Dark or Light palette customized with any of the 7 accent presets.
+    pub const fn for_theme(dark_mode: bool, accent: ThemeAccent) -> Self {
+        let mut p = if dark_mode {
             Self::dark()
         } else {
             Self::light()
+        };
+        match (dark_mode, accent) {
+            (_, ThemeAccent::Blue) => {}
+            (true, ThemeAccent::Champagne) => {
+                p.accent = (0.898, 0.875, 0.835);        // #e5dfd5
+                p.accent_hover = (0.812, 0.776, 0.725);  // #cfc6b9
+                p.accent_strong = (0.922, 0.902, 0.871); // #ebe6de
+                p.accent_soft = (0.141, 0.145, 0.141);   // #242524
+                p.accent_line = (0.561, 0.518, 0.463);   // #8f8476
+                p.cta_ink = (0.082, 0.090, 0.086);       // #151716
+            }
+            (false, ThemeAccent::Champagne) => {
+                p.accent = (0.184, 0.192, 0.188);        // #2f3130
+                p.accent_hover = (0.278, 0.286, 0.282);  // #474948
+                p.accent_strong = (0.184, 0.192, 0.188); // #2f3130
+                p.accent_soft = (0.914, 0.894, 0.871);   // #e9e4de
+                p.accent_line = (0.624, 0.576, 0.522);   // #9f9385
+                p.cta_ink = (0.980, 0.969, 0.949);       // #faf7f2
+            }
+            (true, ThemeAccent::Violet) => {
+                p.accent = (0.478, 0.267, 0.902);        // #7a44e6
+                p.accent_hover = (0.553, 0.361, 0.941);  // #8d5cf0
+                p.accent_strong = (0.776, 0.714, 0.996); // #c6b6fe
+                p.accent_soft = (0.137, 0.098, 0.259);   // #231942
+                p.accent_line = (0.357, 0.173, 0.702);   // #5b2cb3
+                p.cta_ink = (0.973, 0.980, 0.988);
+            }
+            (false, ThemeAccent::Violet) => {
+                p.accent = (0.455, 0.227, 0.878);        // #743ae0
+                p.accent_hover = (0.384, 0.169, 0.788);  // #622bc9
+                p.accent_strong = (0.384, 0.169, 0.788); // #622bc9
+                p.accent_soft = (0.949, 0.933, 0.996);   // #f2eefe
+                p.accent_line = (0.831, 0.776, 0.984);   // #d4c6fb
+                p.cta_ink = (0.988, 0.988, 0.992);
+            }
+            (true, ThemeAccent::Rose) => {
+                p.accent = (0.851, 0.149, 0.306);        // #d9264e
+                p.accent_hover = (0.922, 0.235, 0.388);  // #eb3c63
+                p.accent_strong = (0.992, 0.643, 0.702); // #fda4b3
+                p.accent_soft = (0.212, 0.082, 0.125);   // #361520
+                p.accent_line = (0.541, 0.125, 0.239);   // #8a203d
+                p.cta_ink = (0.973, 0.980, 0.988);
+            }
+            (false, ThemeAccent::Rose) => {
+                p.accent = (0.831, 0.110, 0.275);        // #d41c46
+                p.accent_hover = (0.702, 0.078, 0.220);  // #b31438
+                p.accent_strong = (0.702, 0.078, 0.220); // #b31438
+                p.accent_soft = (0.996, 0.941, 0.949);   // #fef0f2
+                p.accent_line = (0.984, 0.780, 0.816);   // #fbc7d0
+                p.cta_ink = (0.988, 0.988, 0.992);
+            }
+            (true, ThemeAccent::Orange) => {
+                p.accent = (0.773, 0.282, 0.078);        // #c54814
+                p.accent_hover = (0.867, 0.353, 0.125);  // #dd5a20
+                p.accent_strong = (0.992, 0.725, 0.451); // #fdb973
+                p.accent_soft = (0.200, 0.110, 0.055);   // #331c0e
+                p.accent_line = (0.494, 0.200, 0.082);   // #7e3315
+                p.cta_ink = (0.973, 0.980, 0.988);
+            }
+            (false, ThemeAccent::Orange) => {
+                p.accent = (0.737, 0.251, 0.055);        // #bc400e
+                p.accent_hover = (0.604, 0.200, 0.039);  // #9a330a
+                p.accent_strong = (0.659, 0.216, 0.039); // #a8370a
+                p.accent_soft = (0.996, 0.961, 0.925);   // #fef5ec
+                p.accent_line = (0.973, 0.812, 0.659);   // #f8cfa8
+                p.cta_ink = (0.988, 0.988, 0.992);
+            }
+            (true, ThemeAccent::Emerald) => {
+                p.accent = (0.094, 0.663, 0.475);        // #18a979
+                p.accent_hover = (0.161, 0.745, 0.549);  // #29be8c
+                p.accent_strong = (0.424, 0.894, 0.718); // #6ce4b7
+                p.accent_soft = (0.059, 0.165, 0.129);   // #0f2a21
+                p.accent_line = (0.090, 0.400, 0.298);   // #17664c
+                p.cta_ink = (0.024, 0.106, 0.067);       // #061b11
+            }
+            (false, ThemeAccent::Emerald) => {
+                p.accent = (0.035, 0.459, 0.329);        // #097554
+                p.accent_hover = (0.027, 0.373, 0.267);  // #075f44
+                p.accent_strong = (0.027, 0.400, 0.286); // #076649
+                p.accent_soft = (0.918, 0.976, 0.953);   // #eaf9f3
+                p.accent_line = (0.655, 0.910, 0.808);   // #a7e8ce
+                p.cta_ink = (0.988, 0.988, 0.992);
+            }
+            (true, ThemeAccent::Slate) => {
+                p.accent = (0.369, 0.439, 0.529);        // #5e7087
+                p.accent_hover = (0.447, 0.522, 0.616);  // #72859d
+                p.accent_strong = (0.796, 0.835, 0.882); // #cbd5e1
+                p.accent_soft = (0.114, 0.137, 0.173);   // #1d232c
+                p.accent_line = (0.282, 0.337, 0.416);   // #48566a
+                p.cta_ink = (0.973, 0.980, 0.988);
+            }
+            (false, ThemeAccent::Slate) => {
+                p.accent = (0.200, 0.255, 0.333);        // #334155
+                p.accent_hover = (0.118, 0.161, 0.231);  // #1e293b
+                p.accent_strong = (0.118, 0.161, 0.231); // #1e293b
+                p.accent_soft = (0.933, 0.949, 0.969);   // #eef2f7
+                p.accent_line = (0.780, 0.824, 0.878);   // #c7d2e0
+                p.cta_ink = (0.988, 0.988, 0.992);
+            }
         }
+        p
     }
 
     pub fn is_dark(&self) -> bool {

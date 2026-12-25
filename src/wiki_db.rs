@@ -18,30 +18,30 @@ use crate::actions::url_encode;
 pub enum InfoDbFilter {
     All,
     Unique,
+    Gems,
     Quest,
     BossOrMob,
-    Gems,
-    Currency,
+    Reward,
 }
 
 impl InfoDbFilter {
     pub const ALL: &'static [InfoDbFilter] = &[
         InfoDbFilter::All,
         InfoDbFilter::Unique,
+        InfoDbFilter::Gems,
         InfoDbFilter::Quest,
         InfoDbFilter::BossOrMob,
-        InfoDbFilter::Gems,
-        InfoDbFilter::Currency,
+        InfoDbFilter::Reward,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             InfoDbFilter::All => "All",
-            InfoDbFilter::Unique => "Unique",
-            InfoDbFilter::Quest => "Quest",
-            InfoDbFilter::BossOrMob => "Boss / Mob",
-            InfoDbFilter::Gems => "Gems / Skills",
-            InfoDbFilter::Currency => "Currency",
+            InfoDbFilter::Unique => "Uniques",
+            InfoDbFilter::Gems => "Gems & Skills",
+            InfoDbFilter::Quest => "Quests",
+            InfoDbFilter::BossOrMob => "Bosses",
+            InfoDbFilter::Reward => "Rewards",
         }
     }
 
@@ -49,23 +49,91 @@ impl InfoDbFilter {
         match self {
             InfoDbFilter::All => "all",
             InfoDbFilter::Unique => "unique",
+            InfoDbFilter::Gems => "gems",
             InfoDbFilter::Quest => "quest",
             InfoDbFilter::BossOrMob => "boss_mob",
-            InfoDbFilter::Gems => "gems",
-            InfoDbFilter::Currency => "currency",
+            InfoDbFilter::Reward => "reward",
         }
     }
 
     pub fn from_id(id: &str) -> Self {
         match id {
-            "unique" => InfoDbFilter::Unique,
-            "quest" => InfoDbFilter::Quest,
-            "boss_mob" => InfoDbFilter::BossOrMob,
-            "gems" => InfoDbFilter::Gems,
-            "currency" => InfoDbFilter::Currency,
+            "unique" | "uniques" => InfoDbFilter::Unique,
+            "gems" | "gem" => InfoDbFilter::Gems,
+            "quest" | "quests" => InfoDbFilter::Quest,
+            "boss_mob" | "boss" | "bosses" => InfoDbFilter::BossOrMob,
+            "reward" | "rewards" => InfoDbFilter::Reward,
             _ => InfoDbFilter::All,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DbEntryKind {
+    Unique,
+    Gem,
+    GrantedSkill,
+    Quest,
+    Boss,
+    Reward,
+    Item,
+}
+
+impl DbEntryKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            DbEntryKind::Unique => "unique",
+            DbEntryKind::Gem => "gem",
+            DbEntryKind::GrantedSkill => "skill",
+            DbEntryKind::Quest => "quest",
+            DbEntryKind::Boss => "boss",
+            DbEntryKind::Reward => "reward",
+            DbEntryKind::Item => "item",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DbEntryKind::Unique => "Unique",
+            DbEntryKind::Gem => "Gem",
+            DbEntryKind::GrantedSkill => "Skill",
+            DbEntryKind::Quest => "Quest",
+            DbEntryKind::Boss => "Boss",
+            DbEntryKind::Reward => "Reward",
+            DbEntryKind::Item => "Item",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QuestDetails {
+    pub act_label: String,
+    pub act_id: u8,
+    pub optional: bool,
+    pub quest_giver: String,
+    pub zone: String,
+    pub quest_item: Option<String>,
+    pub reward_title: String,
+    pub reward_lines: Vec<String>,
+    pub is_irreversible_choice: bool,
+    pub walkthrough_steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BossDropEntry {
+    pub name: String,
+    pub base_type: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BossDetails {
+    pub category: String,
+    pub arena: String,
+    pub access_key: String,
+    pub damage_types: String,
+    pub mechanics: String,
+    pub campaign_encounter_note: Option<String>,
+    pub signature_drops: Vec<BossDropEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +144,7 @@ pub enum SourceCategory {
     GlobalDrop,
     Gemcutting,
     GrantedSkill,
+    Reward,
     VendorOrSpecial,
 }
 
@@ -83,11 +152,12 @@ impl SourceCategory {
     pub fn badge(self) -> &'static str {
         match self {
             SourceCategory::Quest => "QUEST",
-            SourceCategory::MobOrBoss => "MOB / BOSS",
+            SourceCategory::MobOrBoss => "BOSS / MOB",
             SourceCategory::Mechanic => "ACTIVITY",
             SourceCategory::GlobalDrop => "WORLD DROP",
             SourceCategory::Gemcutting => "GEMCUTTING",
             SourceCategory::GrantedSkill => "GRANTED SKILL",
+            SourceCategory::Reward => "REWARD",
             SourceCategory::VendorOrSpecial => "SPECIAL",
         }
     }
@@ -164,6 +234,8 @@ pub struct WikiDbEntry {
     pub name: String,
     pub item_class: String,
     pub rarity: String,
+    pub entry_kind: DbEntryKind,
+    pub buyable: bool,
     pub base_item: Option<String>,
     pub required_level: Option<u32>,
     pub drop_level: Option<u32>,
@@ -180,14 +252,21 @@ pub struct WikiDbEntry {
     pub poe2db_url: String,
     pub extra_notes: Option<String>,
     pub skill_details: Option<GemSkillDetails>,
+    pub quest_details: Option<QuestDetails>,
+    pub boss_details: Option<BossDetails>,
     pub match_reason: Option<String>,
 }
 
 impl WikiDbEntry {
     pub fn is_gem_or_skill(&self) -> bool {
-        self.skill_details.is_some()
+        matches!(self.entry_kind, DbEntryKind::Gem | DbEntryKind::GrantedSkill)
+            || self.skill_details.is_some()
             || self.item_class.contains("Gem")
             || self.item_class.contains("Skill")
+    }
+
+    pub fn is_local_world_entry(&self) -> bool {
+        self.quest_details.is_some() || self.boss_details.is_some()
     }
 
     /// Merge resolved Jewel / Unique / Weapon / Ascendancy / Passive sources into this skill entry.
@@ -217,7 +296,11 @@ impl WikiDbEntry {
         } else {
             // Standalone / granted skill (not cut from an uncut gem): show exact sources prominently!
             self.source_category = SourceCategory::GrantedSkill;
+            self.entry_kind = DbEntryKind::GrantedSkill;
             self.item_class = "Granted Skill".to_string();
+            self.buyable = sources
+                .iter()
+                .any(|s| s.starts_with("Unique ") || s.starts_with("Jewel: ") || s.starts_with("Base "));
             if let Some(ref mut det) = self.skill_details {
                 det.kind_label = if det.kind_label.contains("Meta") {
                     "Granted Meta Skill".to_string()
@@ -325,6 +408,30 @@ impl WikiDbClient {
 
         let t0 = Instant::now();
         let tokens = tokenize_search_query(q);
+        let local_hits = search_local_catalog(q, filter);
+
+        // Rewards are 100% local (all 27 permanent POE2_ACT_REWARDS entries), and browsing
+        // Quests or Bosses with an empty query returns the complete curated catalog instantly!
+        if filter == InfoDbFilter::Reward
+            || (tokens.is_empty() && matches!(filter, InfoDbFilter::Quest | InfoDbFilter::BossOrMob))
+        {
+            let mut entries = local_hits;
+            rank_and_annotate_entries(&mut entries, q, &tokens);
+            let result = WikiDbSearchResult {
+                query: q.to_string(),
+                filter,
+                entries,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                from_cache: false,
+            };
+            if self.search_cache.len() >= 48 {
+                self.search_cache.clear();
+            }
+            self.search_cache
+                .insert(cache_key, (Instant::now(), result.clone()));
+            return Ok(result);
+        }
+
         let fields = "_pageName=page,name,class,rarity,base_item,drop_enabled,is_drop_restricted,drop_level,required_level,required_strength,required_dexterity,required_intelligence,drop_text,help_text,stat_text,flavour_text,inventory_icon";
 
         let mut all_item_rows: Vec<Value> = Vec::new();
@@ -332,7 +439,11 @@ impl WikiDbClient {
 
         if tokens.is_empty() {
             let where_clause = build_cargo_where(q, filter);
-            all_item_rows = self.cargo_query("items", None, fields, &where_clause, 45)?;
+            match self.cargo_query("items", None, fields, &where_clause, 45) {
+                Ok(rows) => all_item_rows = rows,
+                Err(e) if local_hits.is_empty() => return Err(e),
+                Err(_) => {}
+            }
         } else {
             // Lean 2-query parallel burst (keeps poe2wiki.net happy with zero 429 rate limits!):
             // 1) Full-text discovery across names, classes, bases, stats, effects, drops, help text
@@ -372,7 +483,7 @@ impl WikiDbClient {
                     ceiling
                 }
                 Err(e) => {
-                    if res_sk.is_err() {
+                    if res_sk.is_err() && local_hits.is_empty() {
                         return Err(e);
                     }
                     false
@@ -455,6 +566,14 @@ impl WikiDbClient {
         let mut entries = parse_and_merge_cargo_rows(&all_item_rows);
         if !skill_rows.is_empty() {
             merge_standalone_skill_rows(&mut entries, &skill_rows);
+        }
+        // Merge curated first-class Quests, Bosses & Campaign Rewards without duplicating names
+        for local in local_hits {
+            if !entries.iter().any(|e| {
+                e.name.eq_ignore_ascii_case(&local.name) && e.entry_kind == local.entry_kind
+            }) {
+                entries.push(local);
+            }
         }
 
         rank_and_annotate_entries(&mut entries, q, &tokens);
@@ -639,7 +758,7 @@ impl WikiDbClient {
     fn enrich_equipment_entries(&mut self, entries: &mut [WikiDbEntry]) {
         let equip_pages: Vec<String> = entries
             .iter()
-            .filter(|e| !e.is_gem_or_skill() && is_equipment_item_class(&e.item_class))
+            .filter(|e| !e.is_gem_or_skill() && !e.is_local_world_entry() && is_equipment_item_class(&e.item_class))
             .take(16)
             .map(|e| e.page_name.clone())
             .collect();
@@ -1443,10 +1562,7 @@ fn build_cargo_where_tiered(
             "(class='Skill Gem' OR class='Support Gem' OR class='Meta Skill Gem' OR class='Uncut Skill Gem' OR class='Uncut Spirit Gem' OR class='Uncut Support Gem')"
                 .to_string(),
         ),
-        InfoDbFilter::Currency => parts.push(
-            "(class='Currency Item' OR class='Augment' OR class='Omen' OR class='Socketable')"
-                .to_string(),
-        ),
+        InfoDbFilter::Reward => parts.push("class='Quest Item'".to_string()),
     }
 
     let tokens = tokenize_search_query(query);
@@ -1938,6 +2054,17 @@ fn parse_and_merge_cargo_rows(rows: &[Value]) -> Vec<WikiDbEntry> {
         let poe2db_slug = name.replace(' ', "_");
         let poe2db_url = format!("https://poe2db.tw/us/{}", url_encode(&poe2db_slug));
 
+        let entry_kind = if rarity.eq_ignore_ascii_case("unique") {
+            DbEntryKind::Unique
+        } else if item_class.contains("Gem") {
+            DbEntryKind::Gem
+        } else if item_class.eq_ignore_ascii_case("Quest Item") {
+            DbEntryKind::Quest
+        } else {
+            DbEntryKind::Item
+        };
+        let buyable = !item_class.eq_ignore_ascii_case("Quest Item");
+
         let idx = out.len();
         by_key.insert(merge_key, idx);
         out.push(WikiDbEntry {
@@ -1945,6 +2072,8 @@ fn parse_and_merge_cargo_rows(rows: &[Value]) -> Vec<WikiDbEntry> {
             name,
             item_class,
             rarity,
+            entry_kind,
+            buyable,
             base_item,
             required_level,
             drop_level,
@@ -1961,6 +2090,8 @@ fn parse_and_merge_cargo_rows(rows: &[Value]) -> Vec<WikiDbEntry> {
             poe2db_url,
             extra_notes: None,
             skill_details: None,
+            quest_details: None,
+            boss_details: None,
             match_reason: None,
         });
     }
@@ -2102,6 +2233,8 @@ fn merge_standalone_skill_rows(entries: &mut Vec<WikiDbEntry>, skill_rows: &[Val
             name,
             item_class: "Granted Skill".to_string(),
             rarity: "Gem".to_string(),
+            entry_kind: DbEntryKind::GrantedSkill,
+            buyable: false,
             base_item: None,
             required_level: None,
             drop_level: None,
@@ -2136,6 +2269,8 @@ fn merge_standalone_skill_rows(entries: &mut Vec<WikiDbEntry>, skill_rows: &[Val
                 skill_id: if skill_id.is_empty() { None } else { Some(skill_id) },
                 granted_by: Vec::new(),
             }),
+            quest_details: None,
+            boss_details: None,
             match_reason: None,
         });
     }
@@ -2677,7 +2812,47 @@ fn build_match_reason_snippet(e: &WikiDbEntry, tokens: &[SearchTokenGroup]) -> O
         }
     }
 
-    // 4) Matching help text
+    // 4) Matching Quest / Campaign Reward / Boss details
+    if let Some(ref qd) = e.quest_details {
+        let fields = [
+            qd.reward_title.as_str(),
+            qd.zone.as_str(),
+            qd.quest_giver.as_str(),
+            qd.act_label.as_str(),
+        ];
+        for f in fields {
+            let low = f.to_ascii_lowercase();
+            if tokens.iter().any(|g| token_hits_text(g, &low)) {
+                return Some(truncate_snippet(
+                    &format!("{} — {}", qd.act_label, qd.reward_title),
+                    56,
+                ));
+            }
+        }
+        for step in &qd.walkthrough_steps {
+            let low = step.to_ascii_lowercase();
+            if tokens.iter().any(|g| token_hits_text(g, &low)) {
+                return Some(truncate_snippet(step, 56));
+            }
+        }
+    }
+    if let Some(ref bd) = e.boss_details {
+        for drop in &bd.signature_drops {
+            let low = format!("{} {}", drop.name, drop.base_type).to_ascii_lowercase();
+            if tokens.iter().any(|g| token_hits_text(g, &low)) {
+                return Some(truncate_snippet(
+                    &format!("{} — drops {}", bd.category, drop.name),
+                    56,
+                ));
+            }
+        }
+        let meta = format!("{} {} {}", bd.arena, bd.access_key, bd.mechanics).to_ascii_lowercase();
+        if tokens.iter().any(|g| token_hits_text(g, &meta)) {
+            return Some(truncate_snippet(&format!("{} — {}", bd.category, bd.arena), 56));
+        }
+    }
+
+    // 5) Matching help text
     if let Some(ref help) = e.help_text {
         let low = help.to_ascii_lowercase();
         if tokens.iter().any(|g| token_hits_text(g, &low)) {
@@ -2697,7 +2872,38 @@ fn score_search_entry(e: &WikiDbEntry, ql: &str, tokens: &[SearchTokenGroup]) ->
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let rar_low = e.rarity.to_ascii_lowercase();
-    let drop_low = e.where_to_find.join(" ").to_ascii_lowercase();
+    let mut extra_world_blob = String::new();
+    if let Some(ref qd) = e.quest_details {
+        extra_world_blob.push_str(&format!(
+            " {} {} {} {} {} {} {}",
+            qd.act_label,
+            qd.quest_giver,
+            qd.zone,
+            qd.quest_item.as_deref().unwrap_or(""),
+            qd.reward_title,
+            qd.reward_lines.join(" "),
+            qd.walkthrough_steps.join(" ")
+        ));
+    }
+    if let Some(ref bd) = e.boss_details {
+        let drop_names = bd
+            .signature_drops
+            .iter()
+            .map(|d| format!("{} {}", d.name, d.base_type))
+            .collect::<Vec<_>>()
+            .join(" ");
+        extra_world_blob.push_str(&format!(
+            " {} {} {} {} {} {} {}",
+            bd.category,
+            bd.arena,
+            bd.access_key,
+            bd.damage_types,
+            bd.mechanics,
+            bd.campaign_encounter_note.as_deref().unwrap_or(""),
+            drop_names
+        ));
+    }
+    let drop_low = format!("{} {}", e.where_to_find.join(" "), extra_world_blob).to_ascii_lowercase();
     let granted_low = e
         .granted_skills
         .iter()
@@ -2788,9 +2994,11 @@ fn score_search_entry(e: &WikiDbEntry, ql: &str, tokens: &[SearchTokenGroup]) ->
         score += 280;
     }
 
-    // Quality / player-utility tiebreaker: build-defining Uniques, Gems, Jewels, Currency & Boss drops
+    // Quality / player-utility tiebreaker: build-defining Uniques, Gems, Quests, Bosses & Rewards
     // naturally float above generic white base items!
-    if e.rarity.eq_ignore_ascii_case("unique") {
+    if matches!(e.entry_kind, DbEntryKind::Quest | DbEntryKind::Boss | DbEntryKind::Reward) {
+        score += 62;
+    } else if e.rarity.eq_ignore_ascii_case("unique") {
         score += 65;
     } else if e.is_gem_or_skill() {
         score += 55;
@@ -2801,12 +3009,743 @@ fn score_search_entry(e: &WikiDbEntry, ql: &str, tokens: &[SearchTokenGroup]) ->
         score += 42;
     } else if matches!(
         e.source_category,
-        SourceCategory::MobOrBoss | SourceCategory::Quest | SourceCategory::Mechanic
+        SourceCategory::MobOrBoss | SourceCategory::Quest | SourceCategory::Mechanic | SourceCategory::Reward
     ) {
         score += 36;
     }
 
     score
+}
+
+fn world_entry_wiki_urls(wiki_title: &str, poe2db_title: &str) -> (String, String) {
+    let wiki_slug = wiki_title.replace(' ', "_");
+    let poe2db_slug = poe2db_title.replace(' ', "_");
+    (
+        format!("https://www.poe2wiki.net/wiki/{}", url_encode(&wiki_slug)),
+        format!("https://poe2db.tw/us/{}", url_encode(&poe2db_slug)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_quest_entry(
+    name: &str,
+    act_label: &str,
+    act_id: u8,
+    optional: bool,
+    quest_giver: &str,
+    zone: &str,
+    quest_item: Option<&str>,
+    reward_title: &str,
+    reward_lines: &[&str],
+    is_irreversible_choice: bool,
+    walkthrough_steps: &[&str],
+    wiki_title: &str,
+) -> WikiDbEntry {
+    let (wiki_url, poe2db_url) = world_entry_wiki_urls(wiki_title, wiki_title);
+    let source_short = format!("{act_label} {zone} — {reward_title}");
+    let mut where_to_find = vec![format!("Quest giver: {quest_giver} · Zone: {zone} ({act_label})")];
+    if let Some(qi) = quest_item {
+        where_to_find.push(format!("Quest item: {qi}"));
+    }
+    for rl in reward_lines {
+        where_to_find.push((*rl).to_string());
+    }
+    WikiDbEntry {
+        page_name: wiki_title.to_string(),
+        name: name.to_string(),
+        item_class: if optional {
+            format!("{act_label} Optional Quest")
+        } else {
+            format!("{act_label} Story Quest")
+        },
+        rarity: "Quest".to_string(),
+        entry_kind: DbEntryKind::Quest,
+        buyable: false,
+        base_item: Some(zone.to_string()),
+        required_level: None,
+        drop_level: None,
+        source_category: SourceCategory::Quest,
+        source_short,
+        where_to_find,
+        equipment_props: Vec::new(),
+        granted_skills: Vec::new(),
+        stat_lines: reward_lines.iter().map(|s| (*s).to_string()).collect(),
+        help_text: None,
+        icon_url: None,
+        icon_cache_key: None,
+        wiki_url,
+        poe2db_url,
+        extra_notes: None,
+        skill_details: None,
+        quest_details: Some(QuestDetails {
+            act_label: act_label.to_string(),
+            act_id,
+            optional,
+            quest_giver: quest_giver.to_string(),
+            zone: zone.to_string(),
+            quest_item: quest_item.map(str::to_string),
+            reward_title: reward_title.to_string(),
+            reward_lines: reward_lines.iter().map(|s| (*s).to_string()).collect(),
+            is_irreversible_choice,
+            walkthrough_steps: walkthrough_steps.iter().map(|s| (*s).to_string()).collect(),
+        }),
+        boss_details: None,
+        match_reason: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_boss_entry(
+    name: &str,
+    category: &str,
+    arena: &str,
+    access_key: &str,
+    damage_types: &str,
+    mechanics: &str,
+    campaign_encounter_note: Option<&str>,
+    signature_drops: &[(&str, &str)],
+    wiki_title: &str,
+) -> WikiDbEntry {
+    let (wiki_url, poe2db_url) = world_entry_wiki_urls(wiki_title, wiki_title);
+    let drop_summary = signature_drops
+        .first()
+        .map(|(n, _)| format!("{category} — drops {n}"))
+        .unwrap_or_else(|| format!("{category} — {arena}"));
+    let mut where_to_find = vec![
+        format!("Arena: {arena} ({category})"),
+        format!("Access key: {access_key}"),
+    ];
+    if let Some(note) = campaign_encounter_note {
+        where_to_find.push(note.to_string());
+    }
+    WikiDbEntry {
+        page_name: wiki_title.to_string(),
+        name: name.to_string(),
+        item_class: category.to_string(),
+        rarity: "Boss".to_string(),
+        entry_kind: DbEntryKind::Boss,
+        buyable: false,
+        base_item: Some(arena.to_string()),
+        required_level: None,
+        drop_level: None,
+        source_category: SourceCategory::MobOrBoss,
+        source_short: drop_summary,
+        where_to_find,
+        equipment_props: Vec::new(),
+        granted_skills: Vec::new(),
+        stat_lines: vec![
+            format!("Damage types: {damage_types}"),
+            format!("Mechanics: {mechanics}"),
+        ],
+        help_text: None,
+        icon_url: None,
+        icon_cache_key: None,
+        wiki_url,
+        poe2db_url,
+        extra_notes: None,
+        skill_details: None,
+        quest_details: None,
+        boss_details: Some(BossDetails {
+            category: category.to_string(),
+            arena: arena.to_string(),
+            access_key: access_key.to_string(),
+            damage_types: damage_types.to_string(),
+            mechanics: mechanics.to_string(),
+            campaign_encounter_note: campaign_encounter_note.map(str::to_string),
+            signature_drops: signature_drops
+                .iter()
+                .map(|(n, b)| BossDropEntry {
+                    name: (*n).to_string(),
+                    base_type: (*b).to_string(),
+                })
+                .collect(),
+        }),
+        match_reason: None,
+    }
+}
+
+/// Complete curated Path of Exile 2 World Catalog covering first-class Quests, Pinnacle &
+/// Campaign Bosses, and all 27 permanent Campaign Rewards from `POE2_ACT_REWARDS`.
+pub fn local_world_catalog() -> Vec<WikiDbEntry> {
+    let mut out = vec![
+        // ── FIRST-CLASS POE2 QUESTS (ACTS 1–4 & INTERLUDES) ──
+        make_quest_entry(
+            "Ominous Altars",
+            "Act 1",
+            1,
+            true,
+            "Finn (Clearfell Encampment)",
+            "Freythorn via Hunting Grounds",
+            Some("Gembloom Skull"),
+            "Permanent reward — +30 Maximum Spirit",
+            &["Consume the Gembloom Skull from your inventory for permanent +30 Maximum Spirit."],
+            false,
+            &[
+                "Enter Freythorn from the Hunting Grounds and speak with Finn",
+                "Activate and clear all three Ritual Altars across the forest",
+                "Defeat The King in the Mists at the final altar to loot Gembloom Skull",
+                "Consume Gembloom Skull from inventory for permanent +30 Spirit",
+            ],
+            "Ominous Altars",
+        ),
+        make_quest_entry(
+            "The Mysterious Shade — Beira of the Rotten Pack",
+            "Act 1",
+            1,
+            true,
+            "Clearfell Optional Boss",
+            "Clearfell",
+            None,
+            "Permanent reward — +10% Cold Resistance",
+            &["Defeating Beira of the Rotten Pack permanently grants +10% to Cold Resistance."],
+            false,
+            &[
+                "Explore the northern edge of Clearfell outside Clearfell Encampment",
+                "Find the frozen clearing guarded by Beira of the Rotten Pack",
+                "Defeat Beira to receive permanent +10% Cold Resistance immediately",
+            ],
+            "Beira of the Rotten Pack",
+        ),
+        make_quest_entry(
+            "The Crowbell (Hunting Grounds)",
+            "Act 1",
+            1,
+            true,
+            "Hunting Grounds Pit Arena",
+            "Hunting Grounds",
+            Some("Book of Specialisation"),
+            "Permanent reward — +2 Weapon Set Passive Points",
+            &["Consume the Book of Specialisation dropped by The Crowbell for +2 Weapon Set Passive Points."],
+            false,
+            &[
+                "Search the Hunting Grounds for the sunken Pit Arena",
+                "Chase The Crowbell across the three arena gates and defeat it",
+                "Loot and use Book of Specialisation for +2 Weapon Set Passives",
+            ],
+            "The Crowbell",
+        ),
+        make_quest_entry(
+            "The Lost Lute (Una's Lute)",
+            "Act 1",
+            1,
+            true,
+            "Una (Clearfell Encampment)",
+            "Ogham Farmlands",
+            Some("Una's Lute"),
+            "Permanent reward — +2 Weapon Set Passive Points",
+            &["Return Una's Lute to Una in Clearfell Encampment for a Book of Specialisation (+2 Weapon Set Passives)."],
+            false,
+            &[
+                "Enter Ogham Farmlands and locate the ruined hut containing Una's Lute",
+                "Loot Una's Lute from the lute box inside the hut",
+                "Return to Una in Clearfell Encampment and consume Book of Specialisation",
+            ],
+            "The Lost Lute",
+        ),
+        make_quest_entry(
+            "Finding the Forge (Renly's Tools)",
+            "Act 1",
+            1,
+            true,
+            "Renly (Clearfell Encampment)",
+            "Ogham Village",
+            Some("Renly's Smithing Tools"),
+            "Permanent unlock — Salvaging Bench",
+            &["Unlocks the Salvaging Bench in towns and hideouts to salvage socketed and quality gear."],
+            false,
+            &[
+                "Enter Ogham Village and locate Renly's Workshop",
+                "Loot Renly's Smithing Tools from the workbench",
+                "Return to Renly in Clearfell Encampment to unlock the Salvaging Bench",
+            ],
+            "Finding the Forge",
+        ),
+        make_quest_entry(
+            "Candlemass, The Living Rite",
+            "Act 1",
+            1,
+            true,
+            "Ogham Manor Chapel",
+            "Ogham Manor",
+            Some("Candlemass' Essence"),
+            "Permanent reward — +20 Maximum Life",
+            &["Consume Candlemass' Essence for permanent +20 to Maximum Life."],
+            false,
+            &[
+                "Explore Ogham Manor First Floor to find the candlelit altar room",
+                "Interact with the altar to summon Candlemass, The Living Rite",
+                "Defeat Candlemass and consume Candlemass' Essence for +20 Maximum Life",
+            ],
+            "Candlemass, The Living Rite",
+        ),
+        make_quest_entry(
+            "Ancient Vows (Clan Relics)",
+            "Act 2",
+            2,
+            true,
+            "Valley of the Titans Medallion",
+            "Valley of the Titans",
+            Some("Sun Clan Relic & Kabala Clan Relic"),
+            "Permanent reward — +1 Charm Slot + Swappable Relic Buff",
+            &[
+                "Socket both relics into the Valley of the Titans altar for +1 Charm Slot.",
+                "Choose +30% Charm Charges gained OR +15% Mana Recovery from Flasks (swappable later).",
+            ],
+            false,
+            &[
+                "Loot Sun Clan Relic in The Bone Pits and Kabala Clan Relic in Keth",
+                "Travel to Valley of the Titans and locate the Ancient Altar near the waypoint",
+                "Insert both relics and choose your Charm or Mana Flask buff",
+            ],
+            "Ancient Vows",
+        ),
+        make_quest_entry(
+            "The Final Letter",
+            "Act 2",
+            2,
+            true,
+            "Shambrin (Ardura Caravan)",
+            "Deshar",
+            Some("Final Letter"),
+            "Permanent reward — +2 Weapon Set Passive Points",
+            &["Deliver the Final Letter from a Fallen Dekhara in Deshar to Shambrin for +2 Weapon Set Passives."],
+            false,
+            &[
+                "Explore Deshar and loot the Final Letter from a Fallen Dekhara corpse",
+                "Return to the Ardura Caravan and speak with Shambrin",
+                "Consume the Book of Specialisation reward for +2 Weapon Set Passives",
+            ],
+            "The Final Letter",
+        ),
+        make_quest_entry(
+            "Sisters of Garukhan",
+            "Act 2",
+            2,
+            true,
+            "Spires of Deshar Shrine",
+            "Spires of Deshar",
+            None,
+            "Permanent reward — +10% Lightning Resistance",
+            &["Interact with the Sisters of Garukhan Shrine in Spires of Deshar for permanent +10% Lightning Resistance."],
+            false,
+            &[
+                "Enter Spires of Deshar from Path of Mourning",
+                "Find the Sisters of Garukhan Shrine along the spire walkways",
+                "Interact with the shrine for permanent +10% Lightning Resistance",
+            ],
+            "Sisters of Garukhan",
+        ),
+        make_quest_entry(
+            "The Slithering Dead",
+            "Act 3",
+            3,
+            true,
+            "Servi (Ziggurat Encampment)",
+            "The Venom Crypts via Jungle Ruins",
+            Some("Corpse-Snake Venom"),
+            "Permanent campaign choice (irreversible)",
+            &["Turn in Corpse-Snake Venom to Servi and pick 1 permanent draught: +25% Stun Threshold, +30% Elemental Ailment Threshold, or +25% Mana Regeneration."],
+            true,
+            &[
+                "Enter The Venom Crypts from Jungle Ruins in Act 3",
+                "Locate the venomous corpse chamber and loot Corpse-Snake Venom",
+                "Return to Servi in Ziggurat Encampment and select your permanent draught carefully",
+            ],
+            "The Slithering Dead",
+        ),
+        make_quest_entry(
+            "Ignagduk, The Bog Witch",
+            "Act 3",
+            3,
+            true,
+            "The Azak Bog",
+            "The Azak Bog",
+            Some("Gemcrust Skull"),
+            "Permanent reward — +30 Maximum Spirit",
+            &["Defeat Ignagduk, The Bog Witch and consume the Gemcrust Skull for permanent +30 Maximum Spirit."],
+            false,
+            &[
+                "Enter The Azak Bog from Infested Barrens in Act 3",
+                "Follow the lit torches to Ignagduk's ritual arena",
+                "Defeat Ignagduk and consume Gemcrust Skull for +30 Maximum Spirit",
+            ],
+            "Ignagduk, The Bog Witch",
+        ),
+        make_quest_entry(
+            "Blackjaw, The Remnant",
+            "Act 3",
+            3,
+            true,
+            "Jiquani's Machinarium",
+            "Jiquani's Machinarium",
+            Some("Flame Core"),
+            "Permanent reward — +10% Fire Resistance",
+            &["Defeat Blackjaw, The Remnant in Jiquani's Machinarium to claim permanent +10% Fire Resistance."],
+            false,
+            &[
+                "Collect Small Soul Cores inside Jiquani's Machinarium to power the side vault",
+                "Open Blackjaw's chamber and defeat Blackjaw, The Remnant",
+                "Consume the Flame Core drop for permanent +10% Fire Resistance",
+            ],
+            "Blackjaw, The Remnant",
+        ),
+        make_quest_entry(
+            "Sacrificial Heart",
+            "Act 3",
+            3,
+            true,
+            "Aggorat Blood Altar",
+            "Utzaal & Aggorat",
+            Some("Sacrificial Heart"),
+            "Permanent reward — +2 Weapon Set Passive Points",
+            &["Stab the Sacrificial Heart on the Aggorat altar with the Sacrificial Dagger for +2 Weapon Set Passives."],
+            false,
+            &[
+                "Slay Vaal enemies in Utzaal or Aggorat until Sacrificial Heart drops",
+                "Locate the Blood Altar and Sacrificial Dagger in Aggorat",
+                "Place and stab the heart on the altar for +2 Weapon Set Passive Points",
+            ],
+            "Sacrificial Heart",
+        ),
+        make_quest_entry(
+            "Halls of the Dead — Ancestral Trials",
+            "Act 4",
+            4,
+            true,
+            "Karui Ancestors (Halls of the Dead)",
+            "Halls of the Dead (Karui Islands)",
+            None,
+            "Permanent campaign choices (3× irreversible)",
+            &["Complete all three Ancestral Trials and pick 3 permanent tattoos (+5 Attribute OR +5% Fire / Cold / Lightning Resistance each)."],
+            true,
+            &[
+                "Sail to the Halls of the Dead from Kingsmarch in Act 4",
+                "Complete all three Ancestral Trials across the island tombs",
+                "Select each permanent Karui tattoo carefully — choices cannot be changed",
+            ],
+            "Halls of the Dead",
+        ),
+        make_quest_entry(
+            "Molten One's Gift",
+            "Interludes",
+            5,
+            true,
+            "Khari Crossing Seals",
+            "Khari Crossing (Interlude 2)",
+            None,
+            "Permanent reward — +5% Increased Maximum Life",
+            &["Break the Molten One seals in Khari Crossing to claim permanent +5% Increased Maximum Life."],
+            false,
+            &[
+                "Enter Khari Crossing during Interlude 2",
+                "Locate and unlock the Molten One's Gift vault seals",
+                "Claim the Molten One's Gift for permanent +5% Increased Maximum Life",
+            ],
+            "Molten One's Gift",
+        ),
+        // ── FIRST-CLASS POE2 BOSSES (PINNACLE & CAMPAIGN) ──
+        make_boss_entry(
+            "The King in the Mists",
+            "Ritual Pinnacle",
+            "Crux of Nothingness",
+            "An Audience with the King",
+            "Physical, Cold, Chaos",
+            "Follow Wisp maze; stop moving on purple debuff, keep moving on red debuff",
+            Some("Also encountered in Freythorn during Act 1 Ominous Altars (+30 Permanent Spirit)."),
+            &[
+                ("Ingenuity", "Utility Belt"),
+                ("From Nothing", "Diamond Jewel"),
+                ("The Burden of Shadows", "Chiming Staff"),
+            ],
+            "The King in the Mists",
+        ),
+        make_boss_entry(
+            "Xesht, We That Are One",
+            "Breach Pinnacle",
+            "Twisted Domain",
+            "Breachstone (300 Breach Splinters)",
+            "Physical, Cold, Lightning, Chaos",
+            "Dodge expanding hand slams and clear Breach lane timer before reaching arena",
+            None,
+            &[
+                ("Hand of Wisdom and Action", "Furtive Wraps"),
+                ("Controlled Metamorphosis", "Diamond Jewel"),
+                ("Beyond Reach", "Visceral Quiver"),
+            ],
+            "Xesht, We That Are One",
+        ),
+        make_boss_entry(
+            "Olroth, Origin of the Fall",
+            "Expedition Pinnacle",
+            "Expedition Logbook Boss Arena",
+            "Expedition Logbook (Area Level 79+)",
+            "Physical, Cold",
+            "Destroy Ward sword totems during immune shield phase and dodge sweeping frost crescents",
+            None,
+            &[
+                ("Olroth's Resolve", "Ultimate Life Flask"),
+                ("Svalinn", "Crucible Tower Shield"),
+                ("Heroic Tragedy", "Timeless Jewel"),
+            ],
+            "Olroth, Origin of the Fall",
+        ),
+        make_boss_entry(
+            "The Arbiter of Ash",
+            "Atlas Pinnacle",
+            "The Burning Monolith",
+            "3 Crisis Fragments (Iron, Copper, Faded)",
+            "Fire, Physical",
+            "Stand inside falling flame circles to survive corridor blasts; dodge-roll delayed meteor slams",
+            None,
+            &[
+                ("Morior Invictus", "Grand Regalia"),
+                ("Ab Aeterno", "Grand Cuisses"),
+                ("Sine Aequo", "Grand Visage"),
+            ],
+            "The Arbiter of Ash",
+        ),
+        make_boss_entry(
+            "Zarokh, the Temporal",
+            "Sekhemas Pinnacle",
+            "Trial of the Sekhemas (Floor 4)",
+            "Djinn Barya (4 Trials, Area Lv 75+)",
+            "Lightning, Physical",
+            "Collect all hourglass orbs during the time-stop phase before the arena detonates",
+            None,
+            &[
+                ("Temporalis", "Silk Robe"),
+                ("Sandstorm Visage", "Lace Hood"),
+                ("The Last Flame", "Incense Relic"),
+            ],
+            "Zarokh, the Temporal",
+        ),
+        make_boss_entry(
+            "The Trialmaster",
+            "Chaos Pinnacle",
+            "Temple of Chaos",
+            "3 Fate Fragments (Cowardly, Deadly, Victorious)",
+            "Physical, Chaos",
+            "Avoid red time-freeze rings and break tether distance before blood slam detonation",
+            None,
+            &[
+                ("Mahuxotl's Machination", "Omen Crest Shield"),
+                ("The Adorned", "Diamond Jewel"),
+                ("Hateforge", "Moulded Mitts"),
+            ],
+            "The Trialmaster",
+        ),
+        make_boss_entry(
+            "Count Geonor",
+            "Act 1 Boss",
+            "Ogham Manor (Roof)",
+            "Act 1 Campaign Story",
+            "Physical, Cold, Bleed",
+            "In wolf mist phase listen for the end of each verse and dodge-roll the lunging dash",
+            Some("Final boss of Act 1 — unlocks Act 2 Vastiri Desert."),
+            &[("The Hammer of Faith", "Giant Maul")],
+            "Count Geonor",
+        ),
+        make_boss_entry(
+            "Jamanra, the Abomination",
+            "Act 2 Boss",
+            "The Dreadnought Vanguard",
+            "Act 2 Campaign Story",
+            "Lightning, Physical",
+            "Stand strictly behind Asala's golden shield during the sandstorm phase; kite lightning pylons",
+            Some("Final boss of Act 2 — unlocks Act 3 Ziggurat Encampment."),
+            &[],
+            "Jamanra, the Abomination",
+        ),
+        make_boss_entry(
+            "Doryani, Royal Thaumaturge",
+            "Act 3 Boss",
+            "The Black Chambers",
+            "Act 3 Campaign Story",
+            "Fire, Cold, Lightning, Chaos",
+            "Rotate behind Doryani's Triumph mech during sweeping laser beams and step out of slam rings",
+            Some("Final boss of Act 3 — unlocks Act 4 Kingsmarch."),
+            &[],
+            "Doryani, Royal Thaumaturge",
+        ),
+    ];
+
+    // ── ALL 27 PERMANENT CAMPAIGN REWARDS FROM `crate::widgets::POE2_ACT_REWARDS` ──
+    for sec in crate::widgets::POE2_ACT_REWARDS {
+        for rew in sec.entries {
+            let is_venom = rew.zone.eq_ignore_ascii_case("The Venom Crypts");
+            let name = if is_venom {
+                "Venom Crypts Draught".to_string()
+            } else {
+                format!("{} — {}", rew.zone, rew.reward)
+            };
+            let quest_giver = if is_venom {
+                "Servi (Ziggurat Encampment)".to_string()
+            } else {
+                format!("{} ({})", rew.zone, sec.short_tab)
+            };
+            let quest_item = if is_venom {
+                Some("Corpse-Snake Venom".to_string())
+            } else if rew.reward.contains("Gembloom Skull") {
+                Some("Gembloom Skull".to_string())
+            } else if rew.objective.contains("Gemcrust Skull") || rew.reward.contains("Gemcrust Skull") {
+                Some("Gemcrust Skull".to_string())
+            } else if rew.objective.contains("Una's Lute") {
+                Some("Una's Lute".to_string())
+            } else if rew.objective.contains("Renly's Smithing Tools") {
+                Some("Renly's Smithing Tools".to_string())
+            } else if rew.objective.contains("Final Letter") {
+                Some("Final Letter".to_string())
+            } else if rew.objective.contains("Clan Relics") {
+                Some("Sun & Kabala Clan Relics".to_string())
+            } else if rew.objective.contains("Sacrificial Heart") {
+                Some("Sacrificial Heart".to_string())
+            } else {
+                None
+            };
+            let reward_title = if rew.is_choice {
+                format!("Permanent campaign choice — {}", rew.reward)
+            } else {
+                format!("Permanent reward — {}", rew.reward)
+            };
+            let reward_lines = if is_venom {
+                vec![
+                    "Select one permanent bonus from Servi: +25% Stun Threshold, +30% Elemental Ailment Threshold, or +25% Mana Regeneration (irreversible).".to_string(),
+                ]
+            } else if rew.is_choice {
+                vec![format!("{} · Choice bonus: {}.", rew.objective, rew.reward)]
+            } else {
+                vec![format!("{} in {} permanently grants {}.", rew.objective, rew.zone, rew.reward)]
+            };
+            let walkthrough_steps = if is_venom {
+                vec![
+                    "Enter The Venom Crypts inside Jungle Ruins in Act 3".to_string(),
+                    "Loot the Corpse-Snake Venom phial from the crypt chamber".to_string(),
+                    "Return to Servi in Ziggurat Encampment and select your permanent draught".to_string(),
+                ]
+            } else {
+                vec![
+                    format!("Travel to {} ({})", rew.zone, sec.short_tab),
+                    format!("Complete objective: {}", rew.objective),
+                    format!("Claim permanent reward: {}", rew.reward),
+                ]
+            };
+            let (wiki_url, poe2db_url) = world_entry_wiki_urls(rew.zone, rew.zone);
+            let source_short = if is_venom {
+                "Act 3 permanent choice — Stun, Ailment, or Mana".to_string()
+            } else {
+                format!("{} {} — {}", sec.short_tab, rew.zone, rew.reward)
+            };
+            out.push(WikiDbEntry {
+                page_name: name.clone(),
+                name,
+                item_class: format!("{} Campaign Reward", sec.short_tab),
+                rarity: "Reward".to_string(),
+                entry_kind: DbEntryKind::Reward,
+                buyable: false,
+                base_item: Some(rew.zone.to_string()),
+                required_level: None,
+                drop_level: None,
+                source_category: SourceCategory::Reward,
+                source_short,
+                where_to_find: vec![
+                    format!("{} · Zone: {}", sec.short_tab, rew.zone),
+                    format!("Objective: {}", rew.objective),
+                    format!("Reward: {}", rew.reward),
+                ],
+                equipment_props: Vec::new(),
+                granted_skills: Vec::new(),
+                stat_lines: reward_lines.clone(),
+                help_text: None,
+                icon_url: None,
+                icon_cache_key: None,
+                wiki_url,
+                poe2db_url,
+                extra_notes: None,
+                skill_details: None,
+                quest_details: Some(QuestDetails {
+                    act_label: sec.short_tab.to_string(),
+                    act_id: sec.id,
+                    optional: true,
+                    quest_giver,
+                    zone: rew.zone.to_string(),
+                    quest_item,
+                    reward_title,
+                    reward_lines,
+                    is_irreversible_choice: rew.is_choice,
+                    walkthrough_steps,
+                }),
+                boss_details: None,
+                match_reason: None,
+            });
+        }
+    }
+
+    out
+}
+
+/// Instant offline search across the curated PoE2 Quests, Bosses, and Campaign Rewards catalog.
+pub fn search_local_catalog(raw_query: &str, filter: InfoDbFilter) -> Vec<WikiDbEntry> {
+    let q = raw_query.trim();
+    let tokens = tokenize_search_query(q);
+    let catalog = local_world_catalog();
+
+    catalog
+        .into_iter()
+        .filter(|e| {
+            let kind_ok = match filter {
+                InfoDbFilter::All => true,
+                InfoDbFilter::Quest => e.entry_kind == DbEntryKind::Quest,
+                InfoDbFilter::BossOrMob => e.entry_kind == DbEntryKind::Boss,
+                InfoDbFilter::Reward => e.entry_kind == DbEntryKind::Reward,
+                InfoDbFilter::Unique | InfoDbFilter::Gems => false,
+            };
+            if !kind_ok {
+                return false;
+            }
+            if tokens.is_empty() {
+                return true;
+            }
+            let mut hay = format!(
+                "{} {} {} {} {}",
+                e.name,
+                e.item_class,
+                e.source_short,
+                e.where_to_find.join(" "),
+                e.stat_lines.join(" ")
+            );
+            if let Some(ref qd) = e.quest_details {
+                hay.push_str(&format!(
+                    " {} {} {} {} {} {}",
+                    qd.act_label,
+                    qd.quest_giver,
+                    qd.zone,
+                    qd.quest_item.as_deref().unwrap_or(""),
+                    qd.reward_title,
+                    qd.walkthrough_steps.join(" ")
+                ));
+            }
+            if let Some(ref bd) = e.boss_details {
+                let drops = bd
+                    .signature_drops
+                    .iter()
+                    .map(|d| format!("{} {}", d.name, d.base_type))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                hay.push_str(&format!(
+                    " {} {} {} {} {} {} {}",
+                    bd.category,
+                    bd.arena,
+                    bd.access_key,
+                    bd.damage_types,
+                    bd.mechanics,
+                    bd.campaign_encounter_note.as_deref().unwrap_or(""),
+                    drops
+                ));
+            }
+            let hay_low = hay.to_ascii_lowercase();
+            tokens.iter().all(|g| token_hits_text(g, &hay_low))
+        })
+        .collect()
 }
 
 fn rank_and_annotate_entries(
@@ -3262,6 +4201,45 @@ mod tests {
             build_match_reason_snippet(cm, &toks).as_deref(),
             Some("Grants Skill: Level (1-20) Candlemaker's Incinerate")
         );
+    }
+
+    #[test]
+    fn local_world_catalog_covers_quests_bosses_and_all_27_campaign_rewards() {
+        let quests = search_local_catalog("", InfoDbFilter::Quest);
+        assert!(quests.len() >= 15, "expected >=15 curated quests, got {}", quests.len());
+        let ominous = search_local_catalog("ominous altars", InfoDbFilter::Quest);
+        assert_eq!(ominous.len(), 1);
+        assert_eq!(ominous[0].entry_kind, DbEntryKind::Quest);
+        assert_eq!(ominous[0].entry_kind.label(), "Quest");
+        assert!(!ominous[0].buyable);
+        let qd = ominous[0].quest_details.as_ref().expect("quest details");
+        assert_eq!(qd.act_id, 1);
+        assert!(qd.quest_giver.contains("Finn"));
+        assert_eq!(qd.quest_item.as_deref(), Some("Gembloom Skull"));
+        assert_eq!(qd.walkthrough_steps.len(), 4);
+
+        let bosses = search_local_catalog("", InfoDbFilter::BossOrMob);
+        assert!(bosses.len() >= 9, "expected >=9 curated bosses, got {}", bosses.len());
+        let king = search_local_catalog("ingenuity", InfoDbFilter::BossOrMob);
+        assert_eq!(king.len(), 1);
+        assert_eq!(king[0].name, "The King in the Mists");
+        assert_eq!(king[0].entry_kind, DbEntryKind::Boss);
+        assert!(!king[0].buyable);
+        let bd = king[0].boss_details.as_ref().expect("boss details");
+        assert_eq!(bd.arena, "Crux of Nothingness");
+        assert!(bd.signature_drops.iter().any(|d| d.name == "Ingenuity"));
+
+        let rewards = search_local_catalog("", InfoDbFilter::Reward);
+        let expected_rewards: usize = crate::widgets::POE2_ACT_REWARDS
+            .iter()
+            .map(|s| s.entries.len())
+            .sum();
+        assert_eq!(rewards.len(), expected_rewards, "all POE2_ACT_REWARDS must be searchable");
+        assert!(rewards.iter().all(|r| r.entry_kind == DbEntryKind::Reward && !r.buyable));
+        let venom = search_local_catalog("venom", InfoDbFilter::Reward);
+        assert_eq!(venom.len(), 1);
+        assert_eq!(venom[0].name, "Venom Crypts Draught");
+        assert!(venom[0].quest_details.as_ref().unwrap().is_irreversible_choice);
     }
 
     #[test]

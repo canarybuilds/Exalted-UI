@@ -83,6 +83,7 @@ html[data-theme='dark'] {
   --bad-soft: #331916;
   --orange: #f59a4b;
   --orange-soft: #2d1e12;
+  --on-solid: #f8fafc;
 
   --hitbox-stroke: #6aa8ff;
   --hitbox-fill: color-mix(in srgb, var(--hitbox-stroke) 16%, transparent);
@@ -159,6 +160,7 @@ html[data-theme='light'] {
   --bad-soft: #fdecea;
   --orange: #ae4707;
   --orange-soft: #fff1e6;
+  --on-solid: #fcfcfd;
 
   --hitbox-stroke: #1e6fe8;
   --hitbox-fill: color-mix(in srgb, var(--hitbox-stroke) 14%, transparent);
@@ -1354,7 +1356,7 @@ body {
   align-items: center;
   background: var(--orange);
   border-radius: var(--radius-full);
-  color: #ffffff;
+  color: var(--on-solid);
   display: inline-flex;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -1478,7 +1480,7 @@ body {
   border: 2px solid var(--surface);
   border-radius: var(--radius-full);
   box-shadow: var(--shadow-pill);
-  color: #ffffff;
+  color: var(--on-solid);
   cursor: pointer;
   display: inline-flex;
   font-family: var(--font-mono);
@@ -1579,7 +1581,7 @@ body {
 
 .exw__mini-btn--primary {
   background: var(--accent-fill);
-  color: #ffffff;
+  color: var(--on-solid);
 }
 
 .exw__mini-btn--primary:hover {

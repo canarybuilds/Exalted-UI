@@ -2,14 +2,24 @@
   'use strict';
 
   /* =========================================================================
-   * Exalted-UI Redesign Mock-up Engine (Workbench-Only)
+   * Exalted-UI Redesign Workbench Engine (dev/ui-workbench/redesign.js)
    * Standard: ui-anti-slop v1.2.0 (Operate Mode — Wraeclast Appraisal Bench)
-   *   - Flush single-canvas shell, zero breadcrumbs, pinned bar hidden by default
-   *   - Zero card-in-card nesting (24px group space + 1 surface step max)
-   *   - Zero uppercase eyebrows, zero raw Unicode glyph chrome, zero middle-dot chains
-   *   - Genuine live interactivity: Price Check stat filters & steppers, Trade2
-   *     popovers, Database real no-match empty state, Dungeons drop logger & Undo,
-   *     silent in-place Copied/Saved feedback, live Settings switches & Consent modal
+   *   - Client-side word-boundary longest-match Inline Wiki Hyperlink Engine
+   *     across Database AND Market Results Inspector / Price Check (first-
+   *     occurrence-per-block cap, anti-self-link, native <button> links)
+   *   - Sleek In-App WikiNavHistory strip (<- Back, ->, breadcrumbs, and
+   *     1-click <- Back to Market / <- Back to Price Check origin restore)
+   *   - Expanded 10-Category PoE2 1.0 Database (Uniques, Gems, Mechanics,
+   *     Socketables [Weapon vs Wand/Staff vs Armour], Crafting & 3-Emotion
+   *     Anoints, Passives [Keystones & Ascendancies], Quests & Rewards,
+   *     Bosses & Trials, Bases) + Sort + Tradeable filter
+   *   - Upgraded Database Inspect: Build-Archetype Waystone Safety (Life, CI,
+   *     MoM, HC, Crit + Lethal Combo cards) & <=248-Char Stash Regex Presets
+   *   - Better-Than-PoE2-Trade Market Search & Price Check: Shorthand parser,
+   *     Smart Weight Presets, AND/COUNT/WEIGHT/NOT modes, progressive
+   *     Equippability/Offense/Defense filters, 0-HTTP Best Value (Score/ex) +
+   *     Exalt-normalized currency sort, P1/S1 tiers, Open P/S, & Low outlier
+   *     price-fixer detection
    * ========================================================================= */
 
   const ICONS = {
@@ -43,12 +53,20 @@
     timer: '<line x1="10" y1="2" x2="14" y2="2"/><line x1="12" y1="14" x2="15" y2="11"/><circle cx="12" cy="14" r="8"/>',
     trophy:
       '<path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/>',
+    gem: '<path d="M6 3h12l4 6-10 13L2 9Z"/><path d="M11 3 8 9l4 13 4-13-3-6"/><path d="M2 9h20"/>',
+    flask:
+      '<path d="M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/>',
+    bookOpen:
+      '<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>',
+    copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
 
     chevRight: '<path d="m9 18 6-6-6-6"/>',
     chevLeft: '<path d="m15 18-6-6 6-6"/>',
     chevDown: '<path d="m6 9 6 6 6-6"/>',
+    arrowLeft: '<path d="M19 12H5"/><path d="m12 19-7-7 7-7"/>',
     arrowRight: '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
     arrowUp: '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>',
+    arrowDown: '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
     plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
     minus: '<path d="M5 12h14"/>',
@@ -64,11 +82,11 @@
   }
 
   function escapeAttr(s) {
-    return String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
   }
 
   function escapeHtml(s) {
-    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
   const NAV_TREE = [
@@ -147,12 +165,93 @@
   ];
 
   const TRADE_MODES = [
-    { id: 'both', label: 'Instant Buyout & In Person', short: 'Buyout + In Person', desc: 'Merchant tabs plus live whispers' },
+    { id: 'both', label: 'Instant Buyout & In Person', short: 'Buyout + Live', desc: 'Merchant tabs plus live whispers' },
     { id: 'buyout', label: 'Instant Buyout only', short: 'Instant Buyout', desc: 'Direct hideout purchase without waiting' },
-    { id: 'league', label: 'In Person (Online in League)', short: 'Online in League', desc: 'Active sellers currently in league' },
-    { id: 'online', label: 'In Person (Online)', short: 'In Person Online', desc: 'Any online seller across realms' },
+    { id: 'league', label: 'In Person (Online in League)', short: 'Online League', desc: 'Active sellers currently in league' },
+    { id: 'online', label: 'In Person (Online)', short: 'Online Any', desc: 'Any online seller across realms' },
     { id: 'any', label: 'Any (include offline)', short: 'Any listing', desc: 'Historical and offline listings' },
   ];
+
+  /* ---------- Economy Normalization & 0-HTTP Multi-Sort ---------- */
+  // Verified PoE2 1.0 Economy Rates: 1 div ≈ 24.4 chaos ≈ 327 ex (1 chaos ≈ 13.4 ex)
+  const DIV_TO_EX = 327;
+  const CHAOS_TO_EX = 13.4;
+
+  const MARKET_SORT_MODES = [
+    { id: 'Best Value', label: 'Best Value (Score/ex)', short: 'Best Value (/ex)' },
+    { id: 'Score', label: 'Score (High to low)', short: 'Score' },
+    { id: 'PriceAsc', label: 'Price (Ex-equiv low)', short: 'Price (Ex-equiv)' },
+    { id: 'PriceDesc', label: 'Price (Ex-equiv high)', short: 'Price (High)' },
+    { id: 'DPS', label: 'Total DPS', short: 'Total DPS' },
+    { id: 'Defense', label: 'Defense (EHP)', short: 'Defense' },
+    { id: 'Newest', label: 'Newest listed', short: 'Newest' },
+  ];
+
+  const SMART_WEIGHT_PRESETS = [
+    {
+      id: 'effective_life',
+      label: 'Eff. Life',
+      minSum: 110,
+      category: 'Belt',
+      weights: [
+        { name: '+# to maximum Life', weight: '1.0×', min: 80 },
+        { name: '+# to Strength (2 Life / 1 Str)', weight: '2.0×', min: 35 },
+        { name: '+# to maximum Energy Shield', weight: '0.6×', min: 0 },
+      ],
+    },
+    {
+      id: 'total_ele_res',
+      label: 'Ele Res',
+      minSum: 75,
+      category: 'Belt',
+      weights: [
+        { name: '+#% to Fire Resistance', weight: '1.0×', min: 25 },
+        { name: '+#% to Cold Resistance', weight: '1.0×', min: 25 },
+        { name: '+#% to Lightning Resistance', weight: '1.0×', min: 25 },
+      ],
+    },
+    {
+      id: 'all_res_plus_chaos',
+      label: 'All + Chaos',
+      minSum: 90,
+      category: 'Belt',
+      weights: [
+        { name: '+#% Total Elemental Resistance', weight: '1.0×', min: 45 },
+        { name: '+#% to Chaos Resistance', weight: '1.8×', min: 19 },
+      ],
+    },
+    {
+      id: 'move_speed_res_boots',
+      label: 'Boots MS+Res',
+      minSum: 120,
+      category: 'Boots',
+      weights: [
+        { name: '#% increased Movement Speed', weight: '2.5×', min: 25 },
+        { name: '+#% Total Elemental Resistance', weight: '1.0×', min: 40 },
+        { name: '+# to maximum Life', weight: '0.8×', min: 65 },
+      ],
+    },
+    {
+      id: 'caster_gem_levels_cast_speed',
+      label: 'Caster Gems',
+      minSum: 85,
+      category: 'Focus / Wand',
+      weights: [
+        { name: '+# to Level of all Spell Skills', weight: '35×', min: 2 },
+        { name: '#% increased Cast Speed', weight: '1.6×', min: 14 },
+        { name: '+# to Spirit', weight: '1.2×', min: 25 },
+      ],
+    },
+  ];
+
+  const STAT_GROUP_MODES = [
+    { id: 'AND', label: 'AND', desc: 'All modifiers required' },
+    { id: 'COUNT', label: 'COUNT', desc: 'Min 2 of 3 matching modifiers' },
+    { id: 'WEIGHT', label: 'WEIGHT', desc: 'Anonymous-safe COUNT wire + <0.1ms local weighted sum' },
+    { id: 'NOT', label: 'NOT', desc: 'Exclude brick or corrupted modifiers' },
+  ];
+
+  const LISTED_AGES = ['Any', '1h', '1d', '3d', '7d'];
 
   const MARKET_RESULTS_DATA = [
     {
@@ -160,303 +259,1940 @@
       name: 'Pyre Buckle',
       base: 'Linen Belt',
       price: '85 ex',
-      score: 144,
+      amount: 85,
+      currency: 'ex',
+      score: 156,
+      dps: 0,
+      defense: 248,
+      ageMinutes: 18,
       seller: 'EmberKeep',
-      age: '5d',
-      ilvl: 76,
+      age: '18m',
+      ilvl: 78,
       reqLv: 62,
+      reqStr: 34,
       quality: 'Q+20%',
+      openPrefixes: 1,
+      openSuffixes: 0,
+      socketable: null,
       buyout: 'Instant buyout',
+      isOutlier: false,
       mods: [
         ['Charm Slots: 2', 'Implicit'],
+        ['Allocates Open Mind', 'Anoint'],
         ['+108 to maximum Life', 'P1'],
-        ['+52 to Strength', 'S1'],
+        ['+34 to Spirit', 'P1'],
         ['+46% to Fire Resistance', 'S1'],
-        ['+31% to Cold Resistance', 'S2'],
+        ['26% increased Ignite Magnitude', 'S2'],
       ],
-      gains: '+90 Eff. Life, +26% Fire Res, +1 Charm Slot',
+      gains: '+90 Eff. Life, +34 Spirit, Open Mind anoint',
       losses: 'No stat losses',
     },
     {
       id: 'wraeclast_coil',
       name: 'Wraeclast Coil',
-      base: 'Linen Belt',
-      price: '92 ex',
-      score: 136,
+      base: 'Utility Belt',
+      price: '7 chaos',
+      amount: 7,
+      currency: 'chaos',
+      score: 164,
+      dps: 0,
+      defense: 310,
+      ageMinutes: 120,
       seller: 'WraeclastShop',
-      age: '3d',
-      ilvl: 78,
+      age: '2h',
+      ilvl: 79,
       reqLv: 64,
+      reqStr: 40,
       quality: 'Q+16%',
+      openPrefixes: 1,
+      openSuffixes: 1,
+      socketable: 'Soul Core of Azcapa',
       buyout: 'Instant buyout',
+      isOutlier: false,
       mods: [
-        ['Charm Slots: 2', 'Implicit'],
-        ['+101 to maximum Life', 'P1'],
-        ['+48 to Strength', 'S1'],
-        ['+42% to Fire Resistance', 'S2'],
-        ['+24% to Chaos Resistance', 'S2'],
+        ['20% of Flask Recovery applied Instantly', 'Implicit'],
+        ['+104 to maximum Life', 'P1'],
+        ['Allies in your Presence have +18% to Elemental Resistances', 'S1'],
+        ['+27% to Chaos Resistance', 'S1'],
+        ['28% increased Stun Threshold against Heavy Stun', 'S2'],
       ],
-      gains: '+82 Eff. Life, +24% Chaos Res, +1 Charm Slot',
-      losses: '-6% Cold Res',
+      gains: '+86 Eff. Life, +27% Chaos Res, Soul Core of Azcapa',
+      losses: '-10% Fire Res',
     },
     {
-      id: 'titan_clasp',
-      name: 'Titan Clasp',
+      id: 'azcapa_girdle',
+      name: 'Solstice Harness',
+      base: 'Heroic Armour',
+      price: '0.35 div',
+      amount: 0.35,
+      currency: 'div',
+      score: 178,
+      dps: 0,
+      defense: 492,
+      ageMinutes: 300,
+      seller: 'VaalArmoury',
+      age: '5h',
+      ilvl: 80,
+      reqLv: 65,
+      reqStr: 95,
+      quality: 'Q+20%',
+      openPrefixes: 0,
+      openSuffixes: 1,
+      socketable: 'Greater Iron Rune',
+      buyout: 'Instant buyout',
+      isOutlier: false,
+      mods: [
+        ['Grants Level 16 Herald of Ash', 'Corrupted'],
+        ['+118 to maximum Life', 'P1'],
+        ['+42 to Spirit', 'P1'],
+        ['Inflicts Armour Break on Heavy Stun', 'S1'],
+        ['+44% to Fire Resistance', 'S1'],
+      ],
+      gains: '+492 AR/EV, Lv 16 Herald of Ash, +42 Spirit',
+      losses: 'Corrupted (no further Omen of Whittling crafts)',
+    },
+    {
+      id: 'dusk_tether',
+      name: 'Dusk Tether',
       base: 'Linen Belt',
-      price: '75 ex',
-      score: 126,
-      seller: 'CraftMaster',
-      age: '1d',
-      ilvl: 74,
+      price: '20 ex',
+      amount: 20,
+      currency: 'ex',
+      score: 148,
+      dps: 0,
+      defense: 195,
+      ageMinutes: 5760,
+      seller: 'FixerVault',
+      age: '4d',
+      ilvl: 75,
       reqLv: 60,
+      reqStr: 30,
       quality: 'Q+0%',
+      openPrefixes: 0,
+      openSuffixes: 0,
+      socketable: null,
       buyout: 'In person',
+      isOutlier: true,
+      outlierReason:
+        'Listed 76% below the 85 ex Instant-Buyout floor and sitting whisper-only for 4 days without selling. Deprioritized in Best Value ranking and excluded from fair-value estimate.',
       mods: [
         ['Charm Slots: 1', 'Implicit'],
-        ['+96 to maximum Life', 'P2'],
-        ['+54 to Strength', 'S1'],
-        ['+38% to Fire Resistance', 'S2'],
-        ['+112 to Armour', 'P3'],
+        ['+98 to maximum Life', 'P2'],
+        ['+52 to Strength', 'S1'],
+        ['+39% to Fire Resistance', 'S2'],
+        ['18% increased Poison Duration on Enemies', 'S3'],
       ],
-      gains: '+68 Eff. Life, +18% Fire Res',
-      losses: '1 fewer Charm Slot',
+      gains: '+68 Eff. Life, +19% Fire Res',
+      losses: '1 fewer Charm Slot, whisper-only stale listing',
     },
   ];
+
+  function normalizedExaltPrice(item) {
+    if (item.currency === 'div') return Math.round(item.amount * DIV_TO_EX);
+    if (item.currency === 'chaos') return Math.round(item.amount * CHAOS_TO_EX);
+    return Math.round(item.amount);
+  }
+
+  function sortMarketListings(items, sortMode) {
+    const copy = items.map((it) => {
+      const normEx = normalizedExaltPrice(it);
+      const valuePerEx = it.score / Math.max(normEx, 1);
+      return Object.assign({}, it, { normEx, valuePerEx });
+    });
+
+    copy.sort((a, b) => {
+      if (sortMode === 'Best Value') {
+        // Prevent whisper-bait outliers from hijacking #1 in Best Value
+        if (a.isOutlier !== b.isOutlier) return a.isOutlier ? 1 : -1;
+        return b.valuePerEx - a.valuePerEx;
+      }
+      if (sortMode === 'Score') return b.score - a.score;
+      if (sortMode === 'PriceAsc') return a.normEx - b.normEx;
+      if (sortMode === 'PriceDesc') return b.normEx - a.normEx;
+      if (sortMode === 'DPS') return b.dps - a.dps || b.score - a.score;
+      if (sortMode === 'Defense') return b.defense - a.defense || b.score - a.score;
+      if (sortMode === 'Newest') return a.ageMinutes - b.ageMinutes;
+      return b.valuePerEx - a.valuePerEx;
+    });
+
+    return copy;
+  }
+
+  /* ---------- Shorthand Search Parser ---------- */
+
+  function parseMarketShorthand(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return [];
+    const low = text.toLowerCase();
+    const chips = [];
+
+    if (/\bbelt\b/.test(low)) chips.push({ label: 'Category: Belt', tone: 'accent' });
+    else if (/\bboots\b/.test(low)) chips.push({ label: 'Category: Boots', tone: 'accent' });
+    else if (/\b(armour|body)\b/.test(low)) chips.push({ label: 'Category: Body Armour', tone: 'accent' });
+    else if (/\bbow\b/.test(low)) chips.push({ label: 'Category: Bow', tone: 'accent' });
+    else if (/\bamulet\b/.test(low)) chips.push({ label: 'Category: Amulet', tone: 'accent' });
+
+    const lifeM = low.match(/\blife\s*:?\s*(\d+)/);
+    if (lifeM) chips.push({ label: `Max Life >= ${lifeM[1]}`, tone: 'good' });
+
+    const resM = low.match(/\bres\s*:?\s*(\d+)/);
+    if (resM) chips.push({ label: `Total Ele Res >= ${resM[1]}%`, tone: 'good' });
+
+    const spiritM = low.match(/\bspirit\s*:?\s*(\d+)/);
+    if (spiritM) chips.push({ label: `Spirit >= ${spiritM[1]}`, tone: 'good' });
+
+    const msM = low.match(/\bms\s*:?\s*(\d+)/);
+    if (msM) chips.push({ label: `Move Speed >= ${msM[1]}%`, tone: 'good' });
+
+    const pdpsM = low.match(/\bpdps\s*:?\s*(\d+)/);
+    if (pdpsM) chips.push({ label: `pDPS >= ${pdpsM[1]}`, tone: 'good' });
+
+    const priceM = low.match(/<=\s*(\d+(?:\.\d+)?)\s*(ex|div|chaos|c)\b/);
+    if (priceM) {
+      const unit = priceM[2] === 'c' ? 'chaos' : priceM[2];
+      chips.push({ label: `Max <= ${priceM[1]} ${unit}`, tone: 'warn' });
+    }
+
+    if (/!corrupted\b/.test(low)) {
+      chips.push({ label: 'NOT Corrupted', tone: 'bad' });
+    }
+
+    const ilvlM = low.match(/\bilvl\s*:?\s*(\d+)\+?/);
+    if (ilvlM) chips.push({ label: `iLvl ${ilvlM[1]}+`, tone: 'neutral' });
+
+    const maxLvM = low.match(/\bmaxlvl\s*:?\s*(\d+)/);
+    if (maxLvM) chips.push({ label: `Max Req Lv ${maxLvM[1]}`, tone: 'neutral' });
+
+    return chips;
+  }
+
+  /* ---------- 10-Category PoE2 1.0 Self-Contained Database ---------- */
 
   const DB_FILTERS = [
     { id: 'all', label: 'All' },
     { id: 'unique', label: 'Uniques' },
-    { id: 'gem', label: 'Gems & Skills' },
-    { id: 'quest', label: 'Quests' },
-    { id: 'boss', label: 'Bosses' },
-    { id: 'reward', label: 'Rewards' },
+    { id: 'gem', label: 'Gems' },
+    { id: 'mechanic', label: 'Mechanics' },
+    { id: 'socketable', label: 'Socketables' },
+    { id: 'crafting', label: 'Crafting' },
+    { id: 'passive', label: 'Passives' },
+    { id: 'quest', label: 'Quests & Rewards' },
+    { id: 'boss', label: 'Bosses & Trials' },
+    { id: 'base', label: 'Bases' },
+  ];
+
+  const DB_SORT_MODES = [
+    { id: 'relevance', label: 'Relevance' },
+    { id: 'level', label: 'Level' },
+    { id: 'tier', label: 'Tier' },
+    { id: 'name', label: 'Name' },
+  ];
+
+  const ANOINT_RECIPES = [
+    {
+      id: 'open_mind',
+      notable: 'Open Mind',
+      emotions: ['Distilled Greed', 'Distilled Paranoia', 'Distilled Paranoia'],
+      stat: '25% increased Mana Regeneration Rate',
+      archetype: 'Archmage / Mind Over Matter',
+    },
+    {
+      id: 'stormcharged',
+      notable: 'Stormcharged',
+      emotions: ['Distilled Fear', 'Distilled Fear', 'Distilled Paranoia'],
+      stat: '40% increased Elemental Damage if Critical Hit Recently, +20% Crit Chance',
+      archetype: 'Elemental Crit / Stormweaver',
+    },
+    {
+      id: 'acceleration',
+      notable: 'Acceleration',
+      emotions: ['Distilled Greed', 'Distilled Guilt', 'Distilled Paranoia'],
+      stat: '10% increased Skill Speed, 4% increased Movement Speed',
+      archetype: 'Attack & Caster Speed',
+    },
+    {
+      id: 'patient_barrier',
+      notable: 'Patient Barrier',
+      emotions: ['Distilled Paranoia', 'Distilled Fear', 'Distilled Greed'],
+      stat: '60% increased Maximum Energy Shield, 20% slower start of ES Recharge',
+      archetype: 'Chaos Inoculation / ES Tank',
+    },
   ];
 
   const DB_CATALOG = [
+    /* 1. UNIQUES */
     {
       id: 'coming_calamity',
       kind: 'item',
       filterKey: 'unique',
+      catBadge: 'Unique',
       tag: 'World drop',
       tagTone: 'good',
       tone: 'orange',
       txtTone: 'unique',
       name: 'The Coming Calamity',
-      reason: 'Grants Level (14-20) Herald of Ash',
+      baseItem: 'Heroic Armour',
+      level: 52,
+      tier: 2,
+      buyable: true,
+      aliases: ['calamity'],
+      reason: 'Heroic Armour — Grants Lv 14–20 Herald of Ash, Ice & Thunder',
       specsInline: ['Body Armour', 'Heroic Armour', 'Req Lv 52', 'Drop Lv 52+'],
       art: '/renders/icons/wiki_coming_calamity.png',
-      defences: 'Armour 257, Evasion 234, Movement -4%',
-      buyable: true,
+      defences: 'Armour 257, Evasion 234, Movement -4% (Heroic Armour)',
       grants: [
-        'Level (14–20) Herald of Ash',
-        'Level (14–20) Herald of Ice',
-        'Level (14–20) Herald of Thunder',
+        'Grants Skill: Level (14–20) Herald of Ash (zero Spirit reservation)',
+        'Grants Skill: Level (14–20) Herald of Ice',
+        'Grants Skill: Level (14–20) Herald of Thunder',
       ],
       mods: [
-        '+(30-40)% to all Elemental Resistances',
-        'Herald Skills deal (50-100)% increased Damage',
+        '+(30–40)% to all Elemental Resistances',
+        'Enemies in your Presence have no Elemental Resistance against Herald hits',
+        'Herald Skills deal (50–100)% increased Damage and Ignite or Electrocute more reliably',
       ],
-      whereTitle: 'Where to find — World drop',
+      whereTitle: 'Where to find — World drop (Area Lv 52+)',
       whereTone: 'good',
       whereLines: [
-        'Drops globally from monsters, chests, and bosses in Area Level 52+.',
-        'Can also be chanced on a Heroic Armour base.',
+        'Drops globally from monsters and bosses in Area Level 52+, or via Orb of Chance on a Heroic Armour base.',
       ],
-    },
-    {
-      id: 'hammer_gods',
-      kind: 'gem',
-      filterKey: 'gem',
-      tag: 'Gemcutting',
-      tagTone: 'accent',
-      tone: 'good',
-      txtTone: 'good',
-      name: 'Hammer of the Gods',
-      reason: 'Uncut Skill Gem Lv 13+',
-      specsInline: ['Skill Gem', 'Strength', 'Req Lv 52'],
-      art: '/renders/icons/wiki_hotg.png',
-      buyable: true,
-      specs: [
-        ['Cut gem', 'Uncut Skill Gem — Level 13+'],
-        ['Level', 'Min Gem Lv 13, Char Lv 52+, Max Lv 20'],
-        ['Mechanics', 'Cast 1.0s, Strength, 24s cooldown'],
-        ['Requires', 'One Hand Mace or Two Hand Mace'],
-        ['Tags', 'Attack, AoE, Melee, Slam, Payoff'],
-      ],
-      desc: 'Manifest a massive hammer that slams the ground after a short delay, dealing immense weapon damage.',
-      mods: [
-        'Attack Damage: 580% of base',
-        'Requires Maximum Glory built via Heavy Stuns',
-      ],
-      whereTitle: 'Where to find — Gemcutting',
-      whereTone: 'accent',
-      whereLines: [
-        'Cut from an Uncut Skill Gem Level 13+ (requires Character Level 52, scales to Gem Lv 20).',
-      ],
-    },
-    {
-      id: 'decompose',
-      kind: 'gem',
-      filterKey: 'gem',
-      tag: 'Granted',
-      tagTone: 'warn',
-      tone: 'violet',
-      txtTone: 'violet',
-      name: 'Decompose',
-      reason: 'Unique Boots: Corpsewade',
-      specsInline: ['Granted Skill', 'Chaos', 'Triggered on step'],
-      art: '/renders/icons/wiki_decompose.png',
-      buyable: true,
-      specs: [
-        ['Source', 'Granted by Corpsewade (Unique Boots)'],
-        ['Mechanics', 'Triggers automatically while walking'],
-        ['Damage', 'Chaos Poison cloud scaling with Corpse Life'],
-        ['Tags', 'Spell, Chaos, AoE, Poison, Corpse'],
-      ],
-      desc: 'Detonates nearby corpses underfoot into lingering toxic gas clouds that poison enemies.',
-      mods: [
-        'Deals Chaos Damage equal to 10% of Corpse Maximum Life',
-        'Clouds explode if ignited by Fire skills',
-      ],
-      whereTitle: 'Where to find — Granted by item',
-      whereTone: 'warn',
-      whereLines: [
-        'Cannot be cut from an Uncut Gem. Equip Corpsewade Unique Boots to unlock Decompose.',
-      ],
-    },
-    {
-      id: 'ominous_altars',
-      kind: 'quest',
-      filterKey: 'quest',
-      tag: 'Quest',
-      tagTone: 'accent',
-      tone: 'accent',
-      txtTone: 'accent',
-      name: 'Ominous Altars',
-      reason: 'Act 1 Freythorn — +30 Permanent Spirit',
-      specsInline: ['Act 1', 'Optional Quest', 'Freythorn'],
-      icon: 'scrollText',
-      buyable: false,
-      specs: [
-        ['Quest giver', 'Finn (Clearfell Encampment)'],
-        ['Location', 'Freythorn via Hunting Grounds'],
-        ['Quest item', 'Gembloom Skull'],
-      ],
-      rewardTitle: 'Permanent reward — +30 Maximum Spirit',
-      rewardLines: [
-        'Consume the Gembloom Skull from your inventory for permanent +30 Maximum Spirit.',
-      ],
-      steps: [
-        'Enter Freythorn from the Hunting Grounds and speak with Finn',
-        'Activate and clear all three Ritual Altars across the forest',
-        'Defeat The King in the Mists at the final altar to loot Gembloom Skull',
-        'Consume Gembloom Skull from inventory for permanent +30 Spirit',
-      ],
-    },
-    {
-      id: 'king_mists',
-      kind: 'boss',
-      filterKey: 'boss',
-      tag: 'Boss',
-      tagTone: 'bad',
-      tone: 'bad',
-      txtTone: 'bad',
-      name: 'The King in the Mists',
-      reason: 'Ritual Pinnacle — drops Ingenuity',
-      specsInline: ['Crux of Nothingness', 'Ritual Pinnacle'],
-      icon: 'skull',
-      buyable: false,
-      specs: [
-        ['Arena', 'Crux of Nothingness (Ritual Pinnacle)'],
-        ['Access key', 'An Audience with the King'],
-        ['Damage', 'Physical, Cold, Chaos'],
-        ['Mechanic', 'Follow Wisp maze; stop moving on purple debuff'],
-      ],
-      drops: [
-        { id: 'ingenuity', label: 'Ingenuity (Utility Belt)', price: '12.5 div' },
-        { id: 'coming_calamity', label: 'From Nothing (Diamond Jewel)', price: '6.8 div' },
-      ],
-      whereTitle: 'Campaign encounter — Act 1',
-      whereTone: 'good',
-      whereLines: [
-        'Also encountered in Freythorn during Ominous Altars (+30 Permanent Spirit).',
-      ],
+      related: ['herald_of_ash', 'heroic_armour', 'spirit', 'presence'],
     },
     {
       id: 'ingenuity',
       kind: 'item',
       filterKey: 'unique',
+      catBadge: 'Unique',
       tag: 'Boss drop',
       tagTone: 'orange',
       tone: 'orange',
       txtTone: 'unique',
       name: 'Ingenuity',
-      reason: 'Utility Belt — King in the Mists (12.5 div)',
+      baseItem: 'Utility Belt',
+      level: 64,
+      tier: 1,
+      buyable: true,
+      aliases: ['ring belt'],
+      reason: 'Utility Belt — (20–30)% Ring bonuses (The King in the Mists)',
       specsInline: ['Belt', 'Utility Belt', '2 Charm Slots', 'Req Lv 64'],
       art: '/renders/icons/wiki_ingenuity.png',
-      defences: '2 Charm Slots, Market approx. 12.5 div',
-      buyable: true,
+      defences: 'Utility Belt — 2 Charm Slots, Market approx. 12.5 div',
       grants: [
-        '(20-30)% increased bonuses gained from Left Equipped Ring',
-        '(20-30)% increased bonuses gained from Right Equipped Ring',
+        '(20–30)% increased bonuses gained from Left Equipped Ring',
+        '(20–30)% increased bonuses gained from Right Equipped Ring',
       ],
       mods: [
         '20% of Flask Recovery applied Instantly',
-        '(-20 to +20)% increased Charm Charges gained',
+        '(-20 to +20)% increased Charm Charges gained (pairs with Adaptive Catalyst rings)',
       ],
-      whereTitle: 'Where to find — Ritual Pinnacle boss',
+      whereTitle: 'Where to find — Ritual Pinnacle Boss',
       whereTone: 'good',
       whereLines: [
-        'Exclusive drop from The King in the Mists in Crux of Nothingness.',
+        'Exclusive drop from The King in the Mists inside Crux of Nothingness.',
       ],
+      related: ['king_mists', 'utility_belt', 'adaptive_catalyst'],
+    },
+    {
+      id: 'temporalis',
+      kind: 'item',
+      filterKey: 'unique',
+      catBadge: 'Unique',
+      tag: 'No-Hit Relic',
+      tagTone: 'orange',
+      tone: 'orange',
+      txtTone: 'unique',
+      name: 'Temporalis',
+      baseItem: 'Silk Robe',
+      level: 64,
+      tier: 1,
+      buyable: true,
+      aliases: ['cooldown robe'],
+      reason: 'Silk Robe — -(2–1)s Skill Cooldowns (Trial of the Sekhemas)',
+      specsInline: ['Body Armour', 'Silk Robe', 'Energy Shield 184', 'Req Lv 64'],
+      icon: 'shield',
+      defences: 'Energy Shield 184, 2 Augment Sockets',
+      grants: [
+        'Skills have -(2–1) seconds to Cooldown (1.0 Conquerors of Wraeclast balance)',
+      ],
+      mods: [
+        '+(100–150) to maximum Energy Shield (premier for Chaos Inoculation)',
+        '+(10–20)% to all Elemental Resistances',
+        '(15–25)% of Damage taken Recouped as Life and Mana',
+      ],
+      whereTitle: 'Where to find — Trial of the Sekhemas (1 Honour)',
+      whereTone: 'warn',
+      whereLines: [
+        'Guaranteed drop from Zarokh in Trial of the Sekhemas when completed with The Last Flame Unique Relic (sets Maximum Honour to 1).',
+      ],
+      related: ['trial_sekhemas', 'honour', 'chaos_inoculation'],
+    },
+    {
+      id: 'megalomaniac',
+      kind: 'item',
+      filterKey: 'unique',
+      catBadge: 'Unique',
+      tag: 'Simulacrum',
+      tagTone: 'violet',
+      tone: 'violet',
+      txtTone: 'violet',
+      name: 'Megalomaniac',
+      baseItem: 'Diamond Jewel',
+      level: 60,
+      tier: 1,
+      buyable: true,
+      aliases: ['diamond jewel'],
+      reason: 'Diamond Jewel — Allocates 2–3 random Notables (Simulacrum)',
+      specsInline: ['Jewel', 'Diamond Jewel', 'Corrupted', 'Wave 15 Drop'],
+      icon: 'gem',
+      defences: 'Radius: Passives Allocated Without Tree Connection',
+      grants: [
+        'Allocates 2 to 3 random Notable Passive Skills (such as Open Mind or Patient Barrier)',
+      ],
+      mods: [
+        'Corrupted (cannot be modified with Omen of Whittling or Vaal Orbs)',
+      ],
+      whereTitle: 'Where to find — Simulacrum Wave 15',
+      whereTone: 'good',
+      whereLines: [
+        'Exclusive pinnacle drop from Kosis & Omniphobia in Simulacrum.',
+      ],
+      related: ['simulacrum', 'open_mind', 'distilled_greed'],
+    },
+
+    /* 2. GEMS & SKILLS */
+    {
+      id: 'herald_of_ash',
+      kind: 'gem',
+      filterKey: 'gem',
+      catBadge: 'Spirit Gem',
+      tag: '30 Spirit',
+      tagTone: 'accent',
+      tone: 'orange',
+      txtTone: 'unique',
+      name: 'Herald of Ash',
+      level: 26,
+      tier: 8,
+      buyable: true,
+      aliases: ['hoa'],
+      reason: 'Uncut Spirit Gem Lv 8+ — Overkill Fire explosion & Ignite',
+      specsInline: ['Persistent Buff', '30 Spirit', 'Req Lv 26', 'Attack / Fire'],
+      icon: 'gem',
+      specs: [
+        ['Cut gem', 'Uncut Spirit Gem — Level 8+ (Char Lv 26+)'],
+        ['Reservation', '30 Spirit (0 Spirit when granted by The Coming Calamity)'],
+        ['Mechanics', 'Overkill ≥ 20% monster threshold triggers AoE Fire blast'],
+        ['Tags', 'Persistent, Buff, Attack, AoE, Fire, Herald'],
+      ],
+      desc: 'While active, Melee or Projectile Attack kills with sufficient Overkill damage detonate the corpse in a fiery burst that inflicts Ignite on nearby enemies.',
+      mods: [
+        'Explosion inflicts Ignite based on 100% of Overkill Physical and Fire damage',
+        'Scales with Presence radius and Fire / Ailment Magnitude modifiers',
+      ],
+      whereTitle: 'Where to find — Uncut Spirit Gem Lv 8+',
+      whereTone: 'accent',
+      whereLines: [
+        'Engrave from any Uncut Spirit Gem Level 8+, or equip The Coming Calamity on Heroic Armour.',
+      ],
+      related: ['spirit', 'ignite', 'coming_calamity', 'herald_of_ice', 'herald_of_thunder'],
+    },
+    {
+      id: 'herald_of_ice',
+      kind: 'gem',
+      filterKey: 'gem',
+      catBadge: 'Spirit Gem',
+      tag: '30 Spirit',
+      tagTone: 'accent',
+      tone: 'accent',
+      txtTone: 'accent',
+      name: 'Herald of Ice',
+      level: 26,
+      tier: 8,
+      buyable: true,
+      aliases: ['hoi'],
+      reason: 'Uncut Spirit Gem Lv 8+ — Shatter Cold AoE explosion',
+      specsInline: ['Persistent Buff', '30 Spirit', 'Req Lv 26', 'Attack / Cold'],
+      icon: 'gem',
+      specs: [
+        ['Cut gem', 'Uncut Spirit Gem — Level 8+ (Char Lv 26+)'],
+        ['Reservation', '30 Spirit'],
+        ['Trigger', 'Shattering a Frozen enemy with an Attack hit'],
+        ['Tags', 'Persistent, Buff, Attack, AoE, Cold, Herald'],
+      ],
+      desc: 'Shattering Frozen enemies unleashes an icy blast dealing Attack Cold damage to surrounding packs.',
+      mods: [
+        'Deals Cold Attack explosion damage around shattered monsters',
+        'Granted free of Spirit cost by The Coming Calamity',
+      ],
+      whereTitle: 'Where to find — Uncut Spirit Gem Lv 8+',
+      whereTone: 'accent',
+      whereLines: ['Engrave from an Uncut Spirit Gem Level 8+ or equip The Coming Calamity.'],
+      related: ['spirit', 'coming_calamity', 'herald_of_ash', 'herald_of_thunder'],
+    },
+    {
+      id: 'herald_of_thunder',
+      kind: 'gem',
+      filterKey: 'gem',
+      catBadge: 'Spirit Gem',
+      tag: '30 Spirit',
+      tagTone: 'accent',
+      tone: 'violet',
+      txtTone: 'violet',
+      name: 'Herald of Thunder',
+      level: 26,
+      tier: 8,
+      buyable: true,
+      aliases: ['hot'],
+      reason: 'Uncut Spirit Gem Lv 8+ — Lightning bolts after Shock/Electrocute kills',
+      specsInline: ['Persistent Buff', '30 Spirit', 'Req Lv 26', 'Attack / Lightning'],
+      icon: 'gem',
+      specs: [
+        ['Cut gem', 'Uncut Spirit Gem — Level 8+ (Char Lv 26+)'],
+        ['Reservation', '30 Spirit'],
+        ['Trigger', 'Killing a Shocked or Electrocute-afflicted enemy'],
+        ['Tags', 'Persistent, Buff, Attack, Lightning, Herald'],
+      ],
+      desc: 'Killing a Shocked or Electrocuted monster charges you with storm energy, causing subsequent Attack hits to call down Lightning bolts.',
+      mods: [
+        'Bolts strike targets hit by your Attacks for 6 seconds after kill',
+        'Synergizes with Electrocute buildup and Critical Weakness',
+      ],
+      whereTitle: 'Where to find — Uncut Spirit Gem Lv 8+',
+      whereTone: 'accent',
+      whereLines: ['Engrave from an Uncut Spirit Gem Level 8+ or equip The Coming Calamity.'],
+      related: ['spirit', 'electrocute', 'coming_calamity', 'herald_of_ash'],
+    },
+    {
+      id: 'hammer_gods',
+      kind: 'gem',
+      filterKey: 'gem',
+      catBadge: 'Skill Gem',
+      tag: 'Gemcutting',
+      tagTone: 'good',
+      tone: 'good',
+      txtTone: 'good',
+      name: 'Hammer of the Gods',
+      level: 52,
+      tier: 13,
+      buyable: true,
+      aliases: ['hotg'],
+      reason: 'Uncut Skill Gem Lv 13+ — 580% Slam consuming Max Glory',
+      specsInline: ['Skill Gem', 'Strength', 'Req Lv 52', 'Payoff / Slam'],
+      art: '/renders/icons/wiki_hotg.png',
+      specs: [
+        ['Cut gem', 'Uncut Skill Gem — Level 13+'],
+        ['Level', 'Min Gem Lv 13, Char Lv 52+, Max Lv 20'],
+        ['Mechanics', 'Consumes 100% Glory built via Heavy Stun'],
+        ['Requires', 'One Hand Mace or Two Hand Mace'],
+      ],
+      desc: 'Manifest a massive celestial hammer that slams the ground after a short delay, dealing immense Physical Attack damage and massive Ignite potential.',
+      mods: [
+        'Attack Damage: 580% of base weapon damage',
+        'Requires Maximum Glory accumulated by inflicting Heavy Stun on bosses and rares',
+        '+200% damage against enemies with Fully Broken Armour from Armour Break',
+      ],
+      whereTitle: 'Where to find — Gemcutting',
+      whereTone: 'accent',
+      whereLines: [
+        'Cut from an Uncut Skill Gem Level 13+ (Character Level 52+).',
+      ],
+      related: ['glory', 'heavy_stun', 'armour_break', 'ignite'],
+    },
+    {
+      id: 'decompose',
+      kind: 'gem',
+      filterKey: 'gem',
+      catBadge: 'Granted',
+      tag: 'Granted',
+      tagTone: 'warn',
+      tone: 'violet',
+      txtTone: 'violet',
+      name: 'Decompose',
+      level: 22,
+      tier: 7,
+      buyable: true,
+      aliases: ['corpsewade'],
+      reason: 'Corpsewade Unique Boots — Corpse Poison gas clouds on step',
+      specsInline: ['Granted Skill', 'Chaos', 'Triggered on step'],
+      art: '/renders/icons/wiki_decompose.png',
+      specs: [
+        ['Source', 'Granted by Corpsewade (Unique Boots)'],
+        ['Mechanics', 'Triggers automatically while walking over corpses'],
+        ['Damage', 'Chaos Poison cloud scaling with Corpse Maximum Life'],
+      ],
+      desc: 'Detonates nearby corpses underfoot into lingering toxic gas clouds that inflict Poison on enemies.',
+      mods: [
+        'Inflicts Poison dealing Chaos Damage based on 10% of Corpse Maximum Life',
+        'Toxic clouds detonate in a fiery blast when hit by Ignite skills',
+      ],
+      whereTitle: 'Where to find — Granted by item',
+      whereTone: 'warn',
+      whereLines: [
+        'Cannot be cut from an Uncut Gem. Equip Corpsewade Unique Boots to gain Decompose.',
+      ],
+      related: ['poison', 'ignite'],
+    },
+
+    /* 3. MECHANICS GLOSSARY (PoE2 1.0 Verified — Zero PoE1 Rules) */
+    {
+      id: 'heavy_stun',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: 'PoE2 Core',
+      tagTone: 'accent',
+      tone: 'accent',
+      txtTone: 'accent',
+      name: 'Heavy Stun',
+      level: 1,
+      tier: 1,
+      buyable: false,
+      aliases: ['Heavy Stuns', 'Heavy Stunned', 'Crushing Blow'],
+      reason: '100% Stun Bar -> 3s incapacitation, Crushing Blow & Glory',
+      specsInline: ['Mechanic', 'Stun Bar 100%', '3s Incapacitate', 'Builds Glory'],
+      icon: 'bookOpen',
+      specs: [
+        ['Buildup', 'Every Hit adds Stun buildup; Physical & Melee gain +50% bonus'],
+        ['Threshold', 'Reaching 100% triggers Heavy Stun for 3s (2s on Pinnacle Bosses)'],
+        ['Crushing Blow', 'Instantly triggers Heavy Stun on primed enemies (>=40–80% bar)'],
+      ],
+      desc: 'In Path of Exile 2, monsters accumulate a visible Stun Bar below their life bar. Filling it triggers Heavy Stun, completely interrupting boss actions and opening payoff windows.',
+      mods: [
+        'Heavy Stunned enemies cannot act and count as Immobilized',
+        'Inflicting Heavy Stun generates Glory for payoff skills like Hammer of the Gods',
+        'Many Warbringer and Mace passives trigger Armour Break upon Heavy Stun',
+      ],
+      whereTitle: 'Player defense against Heavy Stun',
+      whereTone: 'warn',
+      whereLines: [
+        'Scale Stun Threshold from Maximum Life, Energy Shield passives, Linen Belt mods, or Venom Crypts Draught (+25% Stun Threshold).',
+      ],
+      related: ['glory', 'armour_break', 'hammer_gods', 'venom_reward'],
+    },
+    {
+      id: 'spirit',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: 'Resource',
+      tagTone: 'good',
+      tone: 'good',
+      txtTone: 'good',
+      name: 'Spirit',
+      level: 1,
+      tier: 1,
+      buyable: false,
+      aliases: ['Maximum Spirit'],
+      reason: 'Persistent reservation pool (+100 permanent from campaign)',
+      specsInline: ['Mechanic', '0 Base + 100 Campaign', 'Heralds & Minions'],
+      icon: 'bookOpen',
+      specs: [
+        ['Campaign total', '+100 permanent Spirit (Act 1 +30, Act 3 +30, Cruel/Act 6 +40)'],
+        ['Reserved by', 'Herald of Ash (30), Meta Gems (60), Persistent Minions, Auras'],
+        ['Gear sources', 'Sceptres (100 base), Solar Amulets, Body Armours, Soul Core of Azcapa'],
+      ],
+      desc: 'Spirit replaces PoE1 Mana reservation for persistent buffs, Heralds, Meta triggers, and permanent Minions, leaving your Mana globe dedicated to active skill costs and Mind Over Matter.',
+      mods: [
+        'Act 1 Ominous Altars (The King in the Mists): +30 Maximum Spirit',
+        'Act 3 Azak Bog (Ignagduk, the Bog Witch): +30 Maximum Spirit',
+        'Golden Tomb / Interlude Boss: +40 Maximum Spirit (100 total permanent)',
+      ],
+      whereTitle: 'Equipment & Socketable Spirit scaling',
+      whereTone: 'good',
+      whereLines: [
+        'Socket Soul Core of Azcapa in Martial Weapons (+15 Spirit) or wear The Coming Calamity for 0-Spirit Heralds.',
+      ],
+      related: ['ominous_altars', 'herald_of_ash', 'soul_core_azcapa', 'coming_calamity'],
+    },
+    {
+      id: 'armour_break',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: 'Debuff',
+      tagTone: 'warn',
+      tone: 'warn',
+      txtTone: 'warn',
+      name: 'Armour Break',
+      level: 1,
+      tier: 1,
+      buyable: false,
+      aliases: ['Fully Broken Armour', 'Broken Armour'],
+      reason: '12s Armour shred; Fully Broken Armour adds +20% Phys Damage taken',
+      specsInline: ['Mechanic', '12s Duration', 'Fully Broken: +20% Phys Taken'],
+      icon: 'bookOpen',
+      specs: [
+        ['Duration', '12 seconds, refreshed each time additional Armour is broken'],
+        ['Fully Broken', 'Enemy Armour hits 0 AND enemy takes 20% increased Physical Hit Damage'],
+        ['Payoffs', 'Consumed by Sunder, High Velocity Rounds, or Hammer of the Gods'],
+      ],
+      desc: 'Armour Break strips flat Armour from monsters per hit. Once stripped to zero, the monster enters Fully Broken Armour, multiplying Physical hit damage across your entire party.',
+      mods: [
+        'Fully Broken Armour grants 20% increased Physical Damage taken from all Hits',
+        'Stacks multiplicatively with Heavy Stun payoff multipliers',
+      ],
+      whereTitle: 'Waystone hazard note',
+      whereTone: 'bad',
+      whereLines: [
+        'Monsters Break Armour on Hit waystone mods strip player physical mitigation rapidly on Melee builds.',
+      ],
+      related: ['heavy_stun', 'hammer_gods', 'iron_rune'],
+    },
+    {
+      id: 'presence',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: '4m Radius',
+      tagTone: 'accent',
+      tone: 'accent',
+      txtTone: 'accent',
+      name: 'Presence',
+      level: 1,
+      tier: 2,
+      buyable: false,
+      aliases: ['In your Presence'],
+      reason: '4-metre base radius governing Sceptre auras, allies & debuffs',
+      specsInline: ['Mechanic', '4.0m Base Radius', 'Scales with Presence Area'],
+      icon: 'bookOpen',
+      specs: [
+        ['Base radius', '4 metres around character (tighter than PoE1 6m "Nearby")'],
+        ['Applies to', 'Sceptre Ally buffs, Minion command auras, The Coming Calamity res ignore'],
+        ['Scaling', 'Increased Presence Area of Effect on Sceptres, Jewels & Passives'],
+      ],
+      desc: 'Presence is Path of Exile 2’s unified radius keyword (4m base). Any modifier stating "Allies in your Presence" or "Enemies in your Presence" uses your exact Presence circle.',
+      mods: [
+        'Allies in your Presence modifiers do not affect yourself unless explicitly stated',
+        'Increased Area of Effect of Skills does not scale Presence unless it specifies Presence Area',
+      ],
+      whereTitle: 'Trade search tip',
+      whereTone: 'accent',
+      whereLines: [
+        'Filter Sceptres and Utility Belt mods by Presence resist or Spirit to buff minions and co-op allies.',
+      ],
+      related: ['spirit', 'coming_calamity', 'utility_belt'],
+    },
+    {
+      id: 'ignite',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: 'Ailment',
+      tagTone: 'orange',
+      tone: 'orange',
+      txtTone: 'unique',
+      name: 'Ignite',
+      level: 1,
+      tier: 1,
+      buyable: false,
+      aliases: ['Ignited', 'Flammability'],
+      reason: 'Flammability buildup -> 4s Fire DoT (20% base hit Fire dmg/sec)',
+      specsInline: ['Elemental Ailment', '4s Base Duration', '20% Hit Fire/sec'],
+      icon: 'bookOpen',
+      specs: [
+        ['Application', 'Flammability buildup proportional to Fire Hit vs Ailment Threshold'],
+        ['Base damage', '20% of the inflicting Hit’s Fire damage per second for 4 seconds'],
+        ['Scaling', 'Ignite Magnitude (replaces PoE1 DoT Multiplier), Enemy Fire Res'],
+      ],
+      desc: 'PoE2 replaces flat PoE1 Ignite chance with Flammability buildup: larger single Fire hits (like Hammer of the Gods or Herald of Ash overkill blasts) reliably cross the monster Ailment Threshold.',
+      mods: [
+        'Ignite Magnitude directly multiplies the 20%/sec burn rate',
+        'Burning Ground on Waystones inflicts continuous Ignite that blocks Energy Shield Recharge on Chaos Inoculation',
+      ],
+      whereTitle: 'Key synergies',
+      whereTone: 'good',
+      whereLines: [
+        'Herald of Ash, Hammer of the Gods, and Decompose gas cloud detonations.',
+      ],
+      related: ['herald_of_ash', 'hammer_gods', 'decompose', 'chaos_inoculation'],
+    },
+    {
+      id: 'glory',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: 'Payoff',
+      tagTone: 'warn',
+      tone: 'warn',
+      txtTone: 'warn',
+      name: 'Glory',
+      level: 1,
+      tier: 2,
+      buyable: false,
+      aliases: ['Maximum Glory'],
+      reason: 'Ultimate skill charge earned via Heavy Stun, Freeze & Electrocute',
+      specsInline: ['Mechanic', '0–100% Charge', 'Payoff Resource'],
+      icon: 'bookOpen',
+      specs: [
+        ['Generated by', 'Inflicting Heavy Stun, Freeze, Pin, or Electrocute on monsters'],
+        ['Consumed by', 'Hammer of the Gods, Ancestral Cry, Spear of Solaris'],
+      ],
+      desc: 'Glory replaces flat cooldown timers on PoE2 signature ultimate skills: you fill your Glory ring through active combat crowd-control and spend 100% Glory for massive burst payoffs.',
+      mods: ['Bosses yield bonus Glory when Heavy Stunned or Electrocuted'],
+      whereTitle: 'Related skills',
+      whereTone: 'accent',
+      whereLines: ['Required to unleash Hammer of the Gods.'],
+      related: ['heavy_stun', 'electrocute', 'hammer_gods'],
+    },
+    {
+      id: 'honour',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: 'Sekhemas',
+      tagTone: 'warn',
+      tone: 'warn',
+      txtTone: 'warn',
+      name: 'Honour',
+      level: 22,
+      tier: 2,
+      buyable: false,
+      aliases: ['Honour Resistance'],
+      reason: 'Trial of the Sekhemas Life + ES buffer (75% Honour Res cap)',
+      specsInline: ['Mechanic', 'Pool = Max Life + ES', 'Cap 75% Honour Res'],
+      icon: 'shield',
+      specs: [
+        ['Max Honour', 'Scales 1:1 with Maximum Life + Maximum Energy Shield'],
+        ['Mitigation', 'Armour, Evasion/Deflection, Resists + up to 75% Honour Resistance'],
+        ['Chaos Inoculation', 'CI builds have 1 Life + full ES pool; cap Honour Res via Relics'],
+      ],
+      desc: 'In Trial of the Sekhemas, every hit taken also subtracts from your Honour bar. Reaching 0 Honour ends the Trial immediately even if your Life or Energy Shield remains full.',
+      mods: [
+        'Stack Honour Resistance on Sekhemas Relics to reach the 75% mitigation cap',
+        'The Last Flame Unique Relic sets Max Honour to 1 to unlock Temporalis',
+      ],
+      whereTitle: 'Stash regex tip',
+      whereTone: 'good',
+      whereLines: ['Use Database › Inspect › Sekhemas Relics regex to filter 75% Honour Res relics.'],
+      related: ['trial_sekhemas', 'temporalis', 'chaos_inoculation'],
+    },
+    {
+      id: 'deflection',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: 'Defense',
+      tagTone: 'good',
+      tone: 'good',
+      txtTone: 'good',
+      name: 'Deflection',
+      level: 1,
+      tier: 2,
+      buyable: false,
+      aliases: ['Deflect'],
+      reason: '40% base hit damage mitigation derived from Evasion (works on AoE)',
+      specsInline: ['Mechanic', '40% Base Mitigation', 'Derived from Evasion'],
+      icon: 'shield',
+      specs: [
+        ['Base mitigation', 'Deflected Hits deal 40% less Damage (works against Attacks, Spells & AoE)'],
+        ['Scaling', 'Deflection Rating scales directly from Evasion Rating & Dexterity gear'],
+      ],
+      desc: 'Deflection smooths Evasion entropy in Path of Exile 2 (replacing legacy Acrobatics penalties), mitigating 40% of hit damage even on unavoidable area slams.',
+      mods: ['Pairs with Heroic Armour or Expert Dualstring Bow Evasion/Crit builds'],
+      whereTitle: 'Build synergy',
+      whereTone: 'good',
+      whereLines: ['Core defensive layer for Amazon and Evasion/ES rangers.'],
+      related: ['amazon', 'heroic_armour', 'expert_dualstring_bow'],
+    },
+    {
+      id: 'electrocute',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: 'Ailment',
+      tagTone: 'violet',
+      tone: 'violet',
+      txtTone: 'violet',
+      name: 'Electrocute',
+      level: 1,
+      tier: 2,
+      buyable: false,
+      aliases: ['Electrocuted'],
+      reason: '5s Lightning immobilization interrupting bosses & building Glory',
+      specsInline: ['Lightning Ailment', '5s Immobilize', 'Builds Glory'],
+      icon: 'bookOpen',
+      specs: [
+        ['Duration', '5 seconds full action lock (counts as Immobilized)'],
+        ['Triggers', 'Lightning skills with Electrocute Support, Kitoko’s Current, Herald chains'],
+      ],
+      desc: 'Electrocute builds separately from Shock: at 100% buildup the target is stunned in electric arcs for 5 seconds, triggering Herald of Thunder and generating Glory.',
+      mods: ['Counts as Immobilized for +50% Heavy Stun buildup and Frenzy generation'],
+      whereTitle: 'Related entries',
+      whereTone: 'accent',
+      whereLines: ['Triggers Herald of Thunder storm bolts on kill.'],
+      related: ['herald_of_thunder', 'glory', 'heavy_stun'],
+    },
+    {
+      id: 'poison',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: 'Ailment',
+      tagTone: 'good',
+      tone: 'good',
+      txtTone: 'good',
+      name: 'Poison',
+      level: 1,
+      tier: 2,
+      buyable: false,
+      aliases: ['Poisons', 'Poisoned'],
+      reason: '2s Chaos DoT (20% Phys+Chaos hit/sec, 1-stack base cap in PoE2)',
+      specsInline: ['Chaos Ailment', '2s Base Duration', '1-Stack Base Cap'],
+      icon: 'flask',
+      specs: [
+        ['Base damage', '20% of combined Physical + Chaos Hit damage per second for 2s'],
+        ['Stack cap', '1 active Poison stack by default (raise via Passives & Comorbidity)'],
+        ['Immunity', 'Chaos Inoculation grants 100% immunity to Poison and Chaos Damage'],
+      ],
+      desc: 'Unlike PoE1 infinite stacking, PoE2 Poison defaults to 1 potent stack (up to 4–8 with investment), rewarding large single hits or Decompose corpse clouds.',
+      mods: ['Bypassed Energy Shield on players unless using Chaos Inoculation'],
+      whereTitle: 'Waystone interaction',
+      whereTone: 'good',
+      whereLines: ['Monsters Poison on Hit waystones are 100% free on Chaos Inoculation builds.'],
+      related: ['chaos_inoculation', 'decompose'],
+    },
+    {
+      id: 'critical_weakness',
+      kind: 'mechanic',
+      filterKey: 'mechanic',
+      catBadge: 'Mechanic',
+      tag: 'Crit Debuff',
+      tagTone: 'bad',
+      tone: 'bad',
+      txtTone: 'bad',
+      name: 'Critical Weakness',
+      level: 1,
+      tier: 2,
+      buyable: false,
+      aliases: [],
+      reason: '+0.5% flat base Critical Hit Chance per stack against target',
+      specsInline: ['Mechanic', '+0.5% Base Crit / Stack', 'Up to 10 Stacks'],
+      icon: 'bookOpen',
+      specs: [
+        ['Per stack', '+0.5% added directly to base weapon/spell Critical Hit Chance'],
+        ['Danger', 'Monster Critical Weakness + Waystone Crit creates One-Shot Triangle'],
+      ],
+      desc: 'Critical Weakness adds flat base Critical Hit Chance before all increased Critical Chance multipliers, dramatically amplifying Amazon and Stormcharged crit scaling — and making Monster Crit Waystones lethal.',
+      mods: ['Up to +5.0% flat base Critical Hit Chance at 10 stacks'],
+      whereTitle: 'Waystone safety check',
+      whereTone: 'bad',
+      whereLines: ['Inspect Waystones in Database › Inspect for One-Shot Triangle crit combos.'],
+      related: ['amazon', 'open_mind'],
+    },
+
+    /* 4. SOCKETABLES (Runes & Vaal Soul Cores — Weapon vs Wand/Staff vs Armour) */
+    {
+      id: 'soul_core_azcapa',
+      kind: 'socketable',
+      filterKey: 'socketable',
+      catBadge: 'Soul Core',
+      tag: '+15 Spirit / +10% IIR',
+      tagTone: 'good',
+      tone: 'good',
+      txtTone: 'good',
+      name: 'Soul Core of Azcapa',
+      level: 45,
+      tier: 1,
+      buyable: true,
+      aliases: ['Azcapa'],
+      reason: 'Martial Weapon: +15 to Spirit | Armour: +10% Item Rarity',
+      specsInline: ['Socketable Augment', 'Vaal Soul Core', 'Req Lv 45', 'Replaceable'],
+      icon: 'gem',
+      slotStats: [
+        ['Martial Weapon', '+15 to Spirit'],
+        ['Armour / Shield', '10% increased Rarity of Items found'],
+      ],
+      mods: [
+        'Can be replaced in equipment sockets in PoE2 1.0+ without destroying the base item',
+        '3-to-1 upgradeable at the Molten Vault Reforging Bench',
+      ],
+      whereTitle: 'Where to find — Trial of Chaos (Temple of Chaos)',
+      whereTone: 'good',
+      whereLines: [
+        'Drops from Ultimatum encounters and Trialmaster rewards in the Temple of Chaos.',
+      ],
+      related: ['spirit', 'molten_vault_bench', 'iron_rune'],
+    },
+    {
+      id: 'iron_rune',
+      kind: 'socketable',
+      filterKey: 'socketable',
+      catBadge: 'Rune',
+      tag: 'Phys / Spell / Def',
+      tagTone: 'accent',
+      tone: 'accent',
+      txtTone: 'accent',
+      name: 'Greater Iron Rune',
+      level: 45,
+      tier: 2,
+      buyable: true,
+      aliases: ['Iron Rune', 'Perfect Iron Rune'],
+      reason: 'Weapon: 18% Phys | Wand/Staff: 25% Spell | Armour: 18% AR/EV/ES',
+      specsInline: ['Socketable Rune', 'Req Lv 45', 'Lesser / Normal / Greater / Perfect'],
+      icon: 'gem',
+      slotStats: [
+        ['Martial Weapon', '18% increased Physical Damage (local weapon multiplier)'],
+        ['Wand or Staff', '25% increased Spell Damage'],
+        ['Armour', '18% increased Armour, Evasion and Energy Shield (local defense)'],
+      ],
+      mods: [
+        'Multiplies local weapon pDPS on Expert Dualstring Bow or local defenses on Heroic Armour',
+        'Reforge 3 Greater Runes at the Reforging Bench via Treasures of Utzaal',
+      ],
+      whereTitle: 'Where to find — Global Drop (Area Lv 45+)',
+      whereTone: 'accent',
+      whereLines: ['World drop across late campaign and Endgame Waystones; tradeable on Currency Exchange.'],
+      related: ['expert_dualstring_bow', 'heroic_armour', 'molten_vault_bench'],
+    },
+
+    /* 5. CRAFTING (Distilled/Liquid Emotions, 3-Emotion Anoints, Omens, Catalysts) */
+    {
+      id: 'distilled_greed',
+      kind: 'crafting',
+      filterKey: 'crafting',
+      catBadge: 'Emotion',
+      tag: 'Anoint & Delirium',
+      tagTone: 'warn',
+      tone: 'warn',
+      txtTone: 'warn',
+      name: 'Distilled Greed',
+      level: 65,
+      tier: 3,
+      buyable: true,
+      aliases: ['Liquid Greed'],
+      reason: 'Tier 3 Delirium Emotion — Waystone +8% Rarity & Open Mind Anoint',
+      specsInline: ['Delirium Crafting', 'Tier 3 Emotion', 'Stack 10', 'Currency Exchange'],
+      icon: 'flask',
+      specs: [
+        ['Waystone Instil', '+8% increased Rarity of Items found (+Delirium fog reward layer)'],
+        ['Amulet Anoint', 'Combine 3 ordered Emotions (e.g. Greed + Paranoia + Paranoia -> Open Mind)'],
+        ['Reforging', '3× Distilled Greed -> 1× Distilled Paranoia at Reforging Bench'],
+      ],
+      mods: [
+        'Used in Open Mind, Acceleration, and Patient Barrier 3-Emotion Amulet Anoints',
+        'Drops from Delirium Mirrors and Simulacrum waves',
+      ],
+      whereTitle: 'Where to find — Delirium & Simulacrum',
+      whereTone: 'good',
+      whereLines: ['Farm Delirium Precursor Tablets or Simulacrum (Kosis & Omniphobia).'],
+      related: ['open_mind', 'distilled_paranoia', 'simulacrum', 'molten_vault_bench'],
+    },
+    {
+      id: 'distilled_paranoia',
+      kind: 'crafting',
+      filterKey: 'crafting',
+      catBadge: 'Emotion',
+      tag: 'Anoint & Delirium',
+      tagTone: 'warn',
+      tone: 'warn',
+      txtTone: 'warn',
+      name: 'Distilled Paranoia',
+      level: 68,
+      tier: 5,
+      buyable: true,
+      aliases: ['Distilled Fear', 'Distilled Guilt'],
+      reason: 'Tier 5 Delirium Emotion — Waystone +Rare Monsters & Top Anoints',
+      specsInline: ['Delirium Crafting', 'Tier 5 Emotion', 'Currency Exchange'],
+      icon: 'flask',
+      specs: [
+        ['Waystone Instil', '+12% increased number of Rare Monsters (+Delirium density)'],
+        ['Amulet Anoint', 'Core ingredient in Open Mind, Stormcharged, and Patient Barrier'],
+      ],
+      mods: ['Strict Decanter order determines the allocated Notable Passive on Amulets'],
+      whereTitle: 'Where to find — Delirium & Simulacrum',
+      whereTone: 'good',
+      whereLines: ['Drops in T10+ Delirium maps and Simulacrum; upgradeable 3:1 from Distilled Greed.'],
+      related: ['distilled_greed', 'open_mind', 'simulacrum'],
+    },
+    {
+      id: 'open_mind',
+      kind: 'crafting',
+      filterKey: 'crafting',
+      catBadge: 'Anoint',
+      tag: '3-Emotion Recipe',
+      tagTone: 'violet',
+      tone: 'violet',
+      txtTone: 'violet',
+      name: 'Open Mind',
+      level: 65,
+      tier: 2,
+      buyable: false,
+      aliases: ['Stormcharged', 'Patient Barrier', 'Acceleration'],
+      reason: 'Amulet Anoint: Greed -> Paranoia -> Paranoia (+25% Mana Regen)',
+      specsInline: ['Amulet Instilment', 'Strict 3-Emotion Order', 'Mana & MoM'],
+      icon: 'award',
+      anointOrder: ['Distilled Greed', 'Distilled Paranoia', 'Distilled Paranoia'],
+      specs: [
+        ['Allocated stat', '25% increased Mana Regeneration Rate'],
+        ['Best builds', 'Mind Over Matter, Archmage casters, high-cost Attack builds'],
+      ],
+      mods: [
+        'Place Amulet + [1] Distilled Greed, [2] Distilled Paranoia, [3] Distilled Paranoia into the Instilling window',
+        'Can also roll randomly on Megalomaniac Diamond Jewels from Simulacrum',
+      ],
+      whereTitle: 'Ingredient shopping',
+      whereTone: 'accent',
+      whereLines: ['Click Distilled Greed or Distilled Paranoia above to inspect or buy on Currency Exchange.'],
+      related: ['distilled_greed', 'distilled_paranoia', 'mind_over_matter', 'megalomaniac'],
+    },
+    {
+      id: 'omen_whittling',
+      kind: 'crafting',
+      filterKey: 'crafting',
+      catBadge: 'Omen',
+      tag: 'Deterministic',
+      tagTone: 'orange',
+      tone: 'orange',
+      txtTone: 'unique',
+      name: 'Omen of Whittling',
+      level: 70,
+      tier: 1,
+      buyable: true,
+      aliases: ['Whittling'],
+      reason: 'Ritual Omen — Next Chaos Orb removes the lowest-level modifier',
+      specsInline: ['Ritual Omen', 'Right-Click Activate', 'Endgame Crafting'],
+      icon: 'scrollText',
+      specs: [
+        ['Trigger', 'Consumed automatically on your next Chaos Orb while active in inventory'],
+        ['Effect', 'Deterministically rerolls the lowest-iLvl affix while protecting P1/S1 T1 mods'],
+      ],
+      mods: [
+        'Safely cleans low-tier dead rolls off P1/S1 Linen Belt, Utility Belt, or Expert Dualstring Bow crafts',
+        'Max 1 Omen consumed per currency action',
+      ],
+      whereTitle: 'Where to find — High-Tier Ritual Favours',
+      whereTone: 'good',
+      whereLines: ['Appears in T14+ Ritual Tribute windows alongside The King in the Mists invitations.'],
+      related: ['king_mists', 'linen_belt', 'expert_dualstring_bow'],
+    },
+    {
+      id: 'adaptive_catalyst',
+      kind: 'crafting',
+      filterKey: 'crafting',
+      catBadge: 'Catalyst',
+      tag: 'Breach Quality',
+      tagTone: 'accent',
+      tone: 'accent',
+      txtTone: 'accent',
+      name: 'Adaptive Catalyst',
+      level: 60,
+      tier: 2,
+      buyable: true,
+      aliases: ['Attribute Catalyst'],
+      reason: 'Breach Catalyst — +20% Attribute Quality on Rings & Amulets',
+      specsInline: ['Breach Crafting', 'Max +20% Quality', 'Rings & Amulets'],
+      icon: 'flask',
+      specs: [
+        ['Effect', 'Adds Attribute Quality magnifying Strength, Dexterity, and Intelligence modifiers'],
+        ['Synergy', 'Multiplied further by Ingenuity (20–30)% Ring bonus scaling'],
+      ],
+      mods: ['Replaces PoE1 Intrinsic Catalyst naming in Path of Exile 2'],
+      whereTitle: 'Where to find — Endgame Breach Encounters',
+      whereTone: 'good',
+      whereLines: ['Drops from Breach hands, Breachstones, and Xesht pinnacle domain.'],
+      related: ['ingenuity', 'open_mind'],
+    },
+
+    /* 6. PASSIVES (Keystones & Ascendancies) */
+    {
+      id: 'chaos_inoculation',
+      kind: 'mechanic',
+      filterKey: 'passive',
+      catBadge: 'Keystone',
+      tag: 'Passive Keystone',
+      tagTone: 'violet',
+      tone: 'violet',
+      txtTone: 'violet',
+      name: 'Chaos Inoculation',
+      level: 1,
+      tier: 1,
+      buyable: false,
+      aliases: ['ci'],
+      reason: 'Max Life becomes 1; Immune to Chaos Damage, Bleed & Poison',
+      specsInline: ['Keystone Passive', 'Acronym: CI', 'Top-Right Tree'],
+      icon: 'shield',
+      specs: [
+        ['Upside', '100% Immune to Chaos Damage, Poison, and Bleed (ES blocks Physical Bleed too)'],
+        ['Downside', 'Maximum Life becomes 1; Eternal Youth / Life Flasks cannot heal ES directly'],
+        ['Anoint pair', 'Patient Barrier (+60% Max ES via Distilled Paranoia + Fear + Greed)'],
+      ],
+      desc: 'Chaos Inoculation turns Pure Energy Shield into your sole hit pool while completely nullifying Chaos, Poison, and Bleed threats across Endgame maps and Simulacrum.',
+      mods: [
+        'Extra Chaos Damage and Monsters Poison on Hit Waystones become 100% free juice mods',
+        'Watch out for Burning Ground (Ignite) interrupting Energy Shield Recharge',
+      ],
+      whereTitle: 'Waystone safety integration',
+      whereTone: 'good',
+      whereLines: ['Select the CI archetype in Database › Inspect to re-grade Chaos Waystones as Free.'],
+      related: ['poison', 'ignite', 'honour', 'temporalis', 'open_mind'],
+    },
+    {
+      id: 'mind_over_matter',
+      kind: 'mechanic',
+      filterKey: 'passive',
+      catBadge: 'Keystone',
+      tag: 'Passive Keystone',
+      tagTone: 'accent',
+      tone: 'accent',
+      txtTone: 'accent',
+      name: 'Mind Over Matter',
+      level: 1,
+      tier: 1,
+      buyable: false,
+      aliases: ['mom'],
+      reason: 'All Damage taken from Mana before Life; 50% less Mana Recovery Rate',
+      specsInline: ['Keystone Passive', 'Acronym: MoM', '100% Mana Buffer in PoE2'],
+      icon: 'shield',
+      specs: [
+        ['PoE2 1.0 rule', '100% of Damage is taken from Mana before Life (not PoE1 30–40%)'],
+        ['Penalty', '50% less Mana Recovery Rate — offset with Open Mind & Linen Belt'],
+      ],
+      desc: 'In Path of Exile 2, Mind Over Matter routes 100% of incoming damage to your Mana pool before Life while imposing 50% less Mana Recovery Rate, making Spirit vital so reservations never shrink your Mana EHP.',
+      mods: [
+        'Keep Spirit skills on your separate Spirit pool so 100% of Mana remains unreserved',
+        'Avoid "50% less Recovery Rate" Waystones — they trigger Sustain Collapse on MoM',
+      ],
+      whereTitle: 'Recommended gear & anoint',
+      whereTone: 'accent',
+      whereLines: ['Pair Linen Belt (Mana Flask Recovery) with Open Mind 3-Emotion Anoint.'],
+      related: ['open_mind', 'linen_belt', 'spirit'],
+    },
+    {
+      id: 'amazon',
+      kind: 'mechanic',
+      filterKey: 'passive',
+      catBadge: 'Ascendancy',
+      tag: 'Huntress Class',
+      tagTone: 'good',
+      tone: 'good',
+      txtTone: 'good',
+      name: 'Amazon',
+      level: 22,
+      tier: 1,
+      buyable: false,
+      aliases: ['Huntress', 'Critical Strike'],
+      reason: 'Huntress Ascendancy — Excess Accuracy -> Crit Chance & Open Weakness',
+      specsInline: ['Ascendancy', 'Base: Huntress', 'Sekhemas / Chaos Trial'],
+      icon: 'award',
+      specs: [
+        ['Critical Strike', '25% of Accuracy Rating above 100% Hit Chance added to Base Crit'],
+        ['Predatory Instinct', 'Reveals Open Weakness on Rare & Unique Bosses for +50% More Damage'],
+        ['Defense', 'Stalking Panther doubles Evasion & Deflection scaling from body/gloves/boots'],
+      ],
+      desc: 'Amazon specializes in pinpoint Projectile & Spear/Bow precision, turning Accuracy Rating and Critical Weakness into near-100% Critical Hit Chance with Expert Dualstring Bow.',
+      mods: ['Unlocked via Trial of the Sekhemas or Trial of Chaos (8 Ascendancy Points)'],
+      whereTitle: 'Ascendancy unlock',
+      whereTone: 'good',
+      whereLines: ['Complete Trial of the Sekhemas (Act 2) or Temple of Chaos (Act 3).'],
+      related: ['expert_dualstring_bow', 'deflection', 'critical_weakness', 'trial_sekhemas'],
+    },
+
+    /* 7. QUESTS & PERMANENT REWARDS */
+    {
+      id: 'ominous_altars',
+      kind: 'quest',
+      filterKey: 'quest',
+      catBadge: 'Quest',
+      tag: '+30 Spirit',
+      tagTone: 'good',
+      tone: 'accent',
+      txtTone: 'accent',
+      name: 'Ominous Altars',
+      level: 11,
+      tier: 1,
+      buyable: false,
+      aliases: ['Freythorn Spirit', 'Gembloom Skull'],
+      reason: 'Act 1 Freythorn — Permanent +30 Maximum Spirit',
+      specsInline: ['Act 1', 'Permanent Reward', 'Freythorn'],
+      icon: 'scrollText',
+      specs: [
+        ['Quest giver', 'Finn (Clearfell Encampment / Freythorn)'],
+        ['Location', 'Freythorn via Hunting Grounds'],
+        ['Quest item', 'Gembloom Skull (+30 permanent Spirit)'],
+      ],
+      rewardTitle: 'Permanent reward — +30 Maximum Spirit',
+      rewardLines: [
+        'Consume the Gembloom Skull from your inventory for permanent +30 Spirit (unlocks your first Herald of Ash immediately).',
+      ],
+      steps: [
+        'Enter Freythorn from Hunting Grounds and speak with Finn',
+        'Activate and clear all three Ritual Altars across the forest',
+        'Defeat The King in the Mists (campaign encounter) at the final altar',
+        'Consume Gembloom Skull in inventory for permanent +30 Spirit',
+      ],
+      related: ['spirit', 'herald_of_ash', 'king_mists'],
     },
     {
       id: 'venom_reward',
       kind: 'reward',
-      filterKey: 'reward',
-      tag: 'Reward',
+      filterKey: 'quest',
+      catBadge: 'Reward',
+      tag: 'Irreversible',
       tagTone: 'warn',
       tone: 'warn',
       txtTone: 'warn',
       name: 'Venom Crypts Draught',
-      reason: 'Act 3 permanent choice — +5% Life, Stun, or Mana',
-      specsInline: ['Act 3', 'Venom Crypts', 'NPC: Servi'],
-      icon: 'award',
+      level: 35,
+      tier: 1,
       buyable: false,
+      aliases: ['Servi', 'Venom Draught'],
+      reason: 'Act 3 permanent choice — Stun Threshold, Elemental Ailment, or Chaos Res / Mana',
+      specsInline: ['Act 3', 'Venom Crypts', 'NPC: Servi (Irreversible)'],
+      icon: 'award',
       specs: [
         ['Turn-in NPC', 'Servi (Ziggurat Encampment)'],
         ['Zone', 'Venom Crypts via Jungle Ruins'],
-        ['Quest item', 'Corpse-Snake Venom'],
+        ['Warning', 'Irreversible permanent character choice — cannot be swapped later'],
       ],
-      rewardTitle: 'Permanent campaign choice (irreversible)',
+      rewardTitle: 'Permanent campaign choice (pick 1)',
       rewardLines: [
-        'Select one permanent bonus: +5% Maximum Life, +25% Stun Threshold, or +25% Mana Regeneration.',
+        '25% increased Stun Threshold (mitigates Heavy Stun), 30% Elemental Ailment Threshold (mitigates Ignite & Electrocute), or 25% Mana Regeneration Rate (strong for Mind Over Matter).',
       ],
       steps: [
         'Enter Venom Crypts inside Jungle Ruins in Act 3',
         'Loot the Corpse-Snake Venom phial from the crypt chamber',
-        'Return to Servi in the Ziggurat Encampment and select your permanent draught',
+        'Return to Servi in Ziggurat Encampment and select your permanent draught',
       ],
+      related: ['heavy_stun', 'ignite', 'mind_over_matter'],
+    },
+    {
+      id: 'molten_vault_bench',
+      kind: 'quest',
+      filterKey: 'quest',
+      catBadge: 'Bench',
+      tag: 'Reforging Bench',
+      tagTone: 'accent',
+      tone: 'accent',
+      txtTone: 'accent',
+      name: 'Treasures of Utzaal',
+      level: 41,
+      tier: 2,
+      buyable: false,
+      aliases: ['Reforging Bench', 'Molten Vault', 'Mektul'],
+      reason: 'Act 3 Molten Vault — Unlocks 3-to-1 Reforging Bench',
+      specsInline: ['Act 3', 'Molten Vault', 'Boss: Mektul'],
+      icon: 'scrollText',
+      specs: [
+        ['Quest giver', 'Oswald (Ziggurat Encampment)'],
+        ['Zone', 'The Molten Vault via Drowned City'],
+        ['DPS check', 'Defeat Mektul the Forgemaster before molten gold fills the hall'],
+      ],
+      rewardTitle: 'Account unlock — 3-to-1 Reforging Bench',
+      rewardLines: [
+        'Reforge 3× Greater Iron Rune, Soul Core of Azcapa, Distilled Greed, Waystones, or same-base Rares (Linen Belt / Utility Belt) into a fresh roll or next tier.',
+      ],
+      steps: [
+        'Locate The Molten Vault entrance inside Drowned City (Act 3)',
+        'Drain the gold locks and defeat Mektul, the Forgemaster before the lava river reaches the end',
+        'Return Hammer of Kamasa to Oswald to unlock the Hideout Reforging Bench',
+      ],
+      related: ['iron_rune', 'soul_core_azcapa', 'distilled_greed', 'linen_belt'],
+    },
+
+    /* 8. BOSSES & TRIALS */
+    {
+      id: 'king_mists',
+      kind: 'boss',
+      filterKey: 'boss',
+      catBadge: 'Boss',
+      tag: 'Ritual Pinnacle',
+      tagTone: 'bad',
+      tone: 'bad',
+      txtTone: 'bad',
+      name: 'The King in the Mists',
+      level: 79,
+      tier: 1,
+      buyable: false,
+      aliases: ['Audience with the King'],
+      reason: 'Ritual Pinnacle — Drops Ingenuity (12.5 div) & Ritual Omens',
+      specsInline: ['Crux of Nothingness', 'Key: Audience with the King'],
+      icon: 'skull',
+      specs: [
+        ['Arena', 'Crux of Nothingness (Realmgate Pinnacle)'],
+        ['Access key', 'An Audience with the King (Ritual Tribute)'],
+        ['Damage', 'Physical, Cold, Chaos & Poison'],
+        ['Mechanic', 'Follow glowing Wisp out of dark maze; freeze on purple Ritual curse, keep moving on red'],
+      ],
+      drops: [
+        { id: 'ingenuity', label: 'Ingenuity (Utility Belt)', price: '12.5 div' },
+        { id: 'omen_whittling', label: 'Omen of Whittling (Ritual Pool)', price: '4.8 div' },
+      ],
+      whereTitle: 'Campaign encounter — Act 1',
+      whereTone: 'good',
+      whereLines: [
+        'First fought in Freythorn during Ominous Altars (+30 permanent Spirit).',
+      ],
+      related: ['ingenuity', 'omen_whittling', 'ominous_altars', 'chaos_inoculation'],
+    },
+    {
+      id: 'simulacrum',
+      kind: 'boss',
+      filterKey: 'boss',
+      catBadge: 'Pinnacle',
+      tag: '15 Waves',
+      tagTone: 'violet',
+      tone: 'violet',
+      txtTone: 'violet',
+      name: 'Simulacrum (Kosis & Omniphobia)',
+      level: 80,
+      tier: 1,
+      buyable: true,
+      aliases: ['Simulacrum', 'Kosis', 'Omniphobia'],
+      reason: 'Delirium Wave 15 Pinnacle — Drops Megalomaniac & High Emotions',
+      specsInline: ['Realmgate', '300 Simulacrum Splinters', '15 Waves'],
+      icon: 'skull',
+      specs: [
+        ['Access key', 'Simulacrum (assembled from 300 Simulacrum Splinters)'],
+        ['Damage', 'Heavy Physical, Chaos, Lightning & Heavy Stun crowd pressure'],
+        ['Mechanic', 'No ground loot mid-wave — rewards bank at Stash podium; Kosis & Omniphobia spawn Waves 10–15'],
+      ],
+      drops: [
+        { id: 'megalomaniac', label: 'Megalomaniac (Diamond Jewel)', price: '9.5 div' },
+        { id: 'distilled_paranoia', label: 'Distilled Paranoia & High Emotions', price: '48 ex' },
+      ],
+      whereTitle: 'Archetype prep tip',
+      whereTone: 'warn',
+      whereLines: [
+        'Chaos Inoculation + Stun Threshold prevents wave 13–15 Chaos + Heavy Stun combos.',
+      ],
+      related: ['megalomaniac', 'distilled_greed', 'distilled_paranoia', 'chaos_inoculation', 'heavy_stun'],
+    },
+    {
+      id: 'trial_sekhemas',
+      kind: 'boss',
+      filterKey: 'boss',
+      catBadge: 'Trial',
+      tag: 'Honour & Relics',
+      tagTone: 'warn',
+      tone: 'warn',
+      txtTone: 'warn',
+      name: 'Trial of the Sekhemas (Zarokh)',
+      level: 75,
+      tier: 1,
+      buyable: false,
+      aliases: ['Trial of the Sekhemas', 'Zarokh', 'Sekhemas'],
+      reason: '4-Floor Honour Trial — 8th Ascendancy pts & Temporalis No-Hit',
+      specsInline: ['4 Floors', 'Djinn Barya (Lv 75+)', 'Boss: Zarokh, the Temporal'],
+      icon: 'shield',
+      specs: [
+        ['Defense rule', 'Cap 75% Honour Resistance + +Maximum Honour on Relics before Floor 4'],
+        ['Zarokh wipe', 'Collect all hourglass Time Orbs during freeze phase or die instantly'],
+        ['Ascendancy', 'Completing Floor 4 awards your 7th & 8th Ascendancy points (e.g. Amazon)'],
+      ],
+      drops: [
+        { id: 'temporalis', label: 'Temporalis (via The Last Flame 1-Honour Relic)', price: '165 div' },
+      ],
+      whereTitle: 'Relic Altar stash regex',
+      whereTone: 'good',
+      whereLines: [
+        'Copy the Sekhemas Relics <=248-char regex in Database › Inspect to highlight Honour Res & Merchant Relics.',
+      ],
+      related: ['honour', 'temporalis', 'amazon'],
+    },
+
+    /* 9. ITEM BASES */
+    {
+      id: 'heroic_armour',
+      kind: 'item',
+      filterKey: 'base',
+      catBadge: 'Base',
+      tag: 'Str / Dex Base',
+      tagTone: 'neutral',
+      tone: 'accent',
+      txtTone: 'accent',
+      name: 'Heroic Armour',
+      level: 52,
+      tier: 2,
+      buyable: true,
+      aliases: [],
+      reason: 'Body Armour Base — 257 AR / 234 EV, chancing base for The Coming Calamity',
+      specsInline: ['Body Armour', 'Req Lv 52', 'Str 63 / Dex 63', 'Up to 2 Sockets'],
+      art: '/renders/icons/b_chain_mail.png',
+      defences: 'Armour 257, Evasion 234 (scales Deflection), Movement -4%',
+      grants: [
+        'Accepts up to 2 Greater Iron Rune (+36% local AR/EV) or Soul Core of Azcapa (+20% Item Rarity)',
+      ],
+      mods: [
+        'Can roll up to +60 Spirit as a native Prefix alongside P1 Maximum Life',
+        'Orb of Chance target for The Coming Calamity',
+      ],
+      whereTitle: 'Where to find — World Drop (Area Lv 52+)',
+      whereTone: 'accent',
+      whereLines: ['Drops across Cruel/Act 4+ and Endgame Waystones; salvage socketed drops for Artificer shards.'],
+      related: ['coming_calamity', 'iron_rune', 'soul_core_azcapa', 'deflection'],
+    },
+    {
+      id: 'linen_belt',
+      kind: 'item',
+      filterKey: 'base',
+      catBadge: 'Base',
+      tag: 'Belt Base',
+      tagTone: 'neutral',
+      tone: 'accent',
+      txtTone: 'accent',
+      name: 'Linen Belt',
+      level: 48,
+      tier: 2,
+      buyable: true,
+      aliases: [],
+      reason: 'Belt Base — (15–25)% Mana Recovery from Flasks, up to 2 Charm Slots',
+      specsInline: ['Belt', 'Req Lv 48', '1–2 Charm Slots', 'Mana Flask Implicit'],
+      art: '/renders/icons/b_linen_belt.png',
+      defences: 'Implicit: (15–25)% increased Mana Recovery from Flasks',
+      grants: [
+        'Rolls 1 to 2 Charm Slots (iLvl 75+ unlocks 2-Charm implicit/explicit tier)',
+      ],
+      mods: [
+        'Top rare belt base for Mind Over Matter and Open Mind caster builds',
+        'Target with Omen of Whittling to finish triple-resistance + P1 Life belts',
+      ],
+      whereTitle: 'Where to find — World Drop & Reforging Bench',
+      whereTone: 'good',
+      whereLines: ['3-to-1 failed rare Linen Belts at the Treasures of Utzaal Reforging Bench.'],
+      related: ['mind_over_matter', 'open_mind', 'omen_whittling', 'molten_vault_bench'],
+    },
+    {
+      id: 'utility_belt',
+      kind: 'item',
+      filterKey: 'base',
+      catBadge: 'Base',
+      tag: 'Belt Base',
+      tagTone: 'neutral',
+      tone: 'warn',
+      txtTone: 'warn',
+      name: 'Utility Belt',
+      level: 55,
+      tier: 1,
+      buyable: true,
+      aliases: [],
+      reason: 'Belt Base — 20% Flask Recovery applied Instantly (Ingenuity base)',
+      specsInline: ['Belt', 'Req Lv 55', '1–2 Charm Slots', 'Instant Flask Implicit'],
+      art: '/renders/icons/b_linen_belt.png',
+      defences: 'Implicit: 20% of Flask Recovery applied Instantly',
+      grants: [
+        'Instant Flask portion bypasses Less Recovery Rate Waystone modifiers in emergencies',
+      ],
+      mods: [
+        'Base item type for Ingenuity (dropped by The King in the Mists)',
+      ],
+      whereTitle: 'Where to find — World Drop (Area Lv 55+)',
+      whereTone: 'good',
+      whereLines: ['High-demand endgame rare belt base on Trade2 Market.'],
+      related: ['ingenuity', 'king_mists', 'linen_belt'],
+    },
+    {
+      id: 'expert_dualstring_bow',
+      kind: 'item',
+      filterKey: 'base',
+      catBadge: 'Base',
+      tag: 'Dex Bow Base',
+      tagTone: 'good',
+      tone: 'good',
+      txtTone: 'good',
+      name: 'Expert Dualstring Bow',
+      level: 78,
+      tier: 1,
+      buyable: true,
+      aliases: ['Dualstring Bow'],
+      reason: 'Endgame Bow Base — Implicit: Bow Attacks fire an additional Arrow',
+      specsInline: ['Two-Hand Bow', 'Req Lv 78', 'Dex 212', '+1 Arrow Implicit'],
+      art: '/renders/icons/b_expert_greatsword.png',
+      defences: 'Physical Damage: 46–85, Crit: 5.0%, APS: 1.15',
+      grants: [
+        'Implicit: Bow Attacks fire an additional Arrow (huge clear & single-target barrage multiplier)',
+      ],
+      mods: [
+        'Socket 2× Greater Iron Rune (+36% local Physical) or Soul Core of Azcapa',
+        'Top craft target for Amazon Crit builds using Omen of Whittling',
+      ],
+      whereTitle: 'Where to find — Area Lv 78+ Endgame Waystones',
+      whereTone: 'good',
+      whereLines: ['Drops in T14–T16 Waystones; filter white/magic iLvl 78+ bases for crafting.'],
+      related: ['amazon', 'iron_rune', 'omen_whittling', 'critical_weakness'],
     },
   ];
 
+  const DB_BY_ID = new Map(DB_CATALOG.map((e) => [e.id, e]));
+
+  /* ---------- Client-Side Word-Boundary Longest-Match Wiki Linker ---------- */
+
+  const NOISY_SINGLE_WORDS = new Set([
+    'hit', 'hits', 'item', 'items', 'skill', 'skills', 'gem', 'gems', 'quest', 'quests',
+    'boss', 'bosses', 'reward', 'rewards', 'damage', 'attack', 'attacks', 'spell', 'spells',
+    'life', 'mana', 'level', 'area', 'speed', 'rare', 'magic', 'normal', 'unique', 'passive',
+    'support', 'allies', 'enemy', 'enemies', 'fire', 'cold', 'lightning', 'chaos', 'armour',
+    'belt', 'ring', 'bow', 'rune', 'omen', 'catalyst', 'keystone', 'ci', 'mom', 'hoa', 'hoi', 'hot', 'hotg',
+  ]);
+
+  const WIKI_PHRASES = (() => {
+    const map = new Map(); // lowPhrase -> { phrase, id, name, badge }
+    const register = (phrase, entry) => {
+      const clean = String(phrase || '').trim();
+      if (clean.length < 4) return;
+      const low = clean.toLowerCase();
+      if (!low.includes(' ') && NOISY_SINGLE_WORDS.has(low)) return;
+      if (!map.has(low)) {
+        map.set(low, { low, len: clean.length, id: entry.id, name: entry.name, badge: entry.catBadge });
+      }
+    };
+
+    for (const e of DB_CATALOG) {
+      register(e.name, e);
+      const baseTitle = e.name.split('(')[0].trim();
+      if (baseTitle && baseTitle !== e.name) register(baseTitle, e);
+    }
+    for (const e of DB_CATALOG) {
+      for (const al of e.aliases || []) {
+        register(al, e);
+      }
+    }
+    // Sort longest phrase first so longest-match wins deterministically
+    return Array.from(map.values()).sort((a, b) => b.len - a.len);
+  })();
+
+  function isWordChar(ch) {
+    if (!ch) return false;
+    const code = ch.charCodeAt(0);
+    return (
+      (code >= 48 && code <= 57) || // 0-9
+      (code >= 65 && code <= 90) || // A-Z
+      (code >= 97 && code <= 122) || // a-z
+      ch === '_'
+    );
+  }
+
+  /**
+   * Tokenizes plain text and emits safe HTML with restrained inline `<button class="rd-wiki-link">`
+   * links, enforcing word boundaries, anti-self-link (`excludeId`), and first-occurrence-per-block (`seen`).
+   */
+  function linkWikiHtml(rawText, opts = {}) {
+    const str = String(rawText ?? '');
+    if (!str) return '';
+    const excludeId = opts.excludeId || null;
+    const seen = opts.seen || new Set();
+    const low = str.toLowerCase();
+    const n = str.length;
+
+    let out = '';
+    let cursor = 0;
+    let i = 0;
+
+    while (i < n) {
+      if (i > 0 && isWordChar(str[i - 1])) {
+        i += 1;
+        continue;
+      }
+      let matched = null;
+      for (let p = 0; p < WIKI_PHRASES.length; p += 1) {
+        const cand = WIKI_PHRASES[p];
+        if (i + cand.len > n) continue;
+        if (low.startsWith(cand.low, i)) {
+          const after = i + cand.len < n ? str[i + cand.len] : '';
+          if (!isWordChar(after)) {
+            matched = cand;
+            break;
+          }
+        }
+      }
+
+      if (matched) {
+        if (i > cursor) {
+          out += escapeHtml(str.slice(cursor, i));
+        }
+        const slice = str.slice(i, i + matched.len);
+        if (matched.id !== excludeId && !seen.has(matched.id)) {
+          seen.add(matched.id);
+          out += `<button type="button" class="rd-wiki-link" data-rd-wiki-link="${escapeAttr(matched.id)}" title="Inspect ${escapeAttr(matched.name)} in Database (${escapeAttr(matched.badge)})">${escapeHtml(slice)}</button>`;
+        } else {
+          out += escapeHtml(slice);
+        }
+        i += matched.len;
+        cursor = i;
+      } else {
+        i += 1;
+      }
+    }
+
+    if (cursor < n) {
+      out += escapeHtml(str.slice(cursor));
+    }
+    return out;
+  }
+
+  function resolveExactWikiId(phrase) {
+    const low = String(phrase || '').trim().toLowerCase();
+    if (!low) return null;
+    const hit = WIKI_PHRASES.find((p) => p.low === low);
+    return hit ? hit.id : null;
+  }
+
+  function linkExactOrText(phrase, excludeId = null) {
+    const id = resolveExactWikiId(phrase);
+    if (id && id !== excludeId) {
+      const entry = DB_BY_ID.get(id);
+      return `<button type="button" class="rd-wiki-link" data-rd-wiki-link="${escapeAttr(id)}" title="Inspect ${escapeAttr(entry?.name || phrase)} in Database">${escapeHtml(phrase)}</button>`;
+    }
+    return linkWikiHtml(phrase, { excludeId });
+  }
+
+  function buildEntryStashRegex(entry) {
+    const baseName = entry.name.split('(')[0].trim().toLowerCase().replace(/"/g, '');
+    const parts = [baseName];
+    if (entry.baseItem) {
+      const b = entry.baseItem.toLowerCase().replace(/"/g, '');
+      if (b && b !== baseName && baseName.length + b.length + 3 <= 248) {
+        parts.push(b);
+      }
+    }
+    const regex = `"${parts.join('|')}"`;
+    return { regex, len: regex.length };
+  }
+
+  /* ---------- <=248-Char Stash Regex Presets & Archetype Waystone Safety ---------- */
+
+  const STASH_REGEX_PRESETS = [
+    {
+      id: 'hc_waystones',
+      label: 'HC Safe Waystones',
+      desc: 'Blocks -Max Res, Penetration, Extra Chaos, No Regen/Leech & Crit spikes',
+      regex: '!"max.*res|penetr|recov|regen|leech|extra ch|crit.*hit"',
+    },
+    {
+      id: 'juiced_waystones',
+      label: 'Safe + Juiced T15',
+      desc: 'Tier 15–16 with +Pack Size or +100% Waystone Drop and zero lethal rip mods',
+      regex: '"tier: 1[56]" "pack size: \\+[2-9]\\d|waystone drop.*\\+[1-9]\\d\\d" !"max.*res|penetr|recov|extra ch"',
+    },
+    {
+      id: 'boots_ms20',
+      label: 'Boots 20%+ MS',
+      desc: 'Vendor & stash filter for 20–35% Movement Speed boots',
+      regex: '"(2[05]|3[05])% i.*mov.*spe"',
+    },
+    {
+      id: 'skill_levels',
+      label: '+Skill Levels',
+      desc: 'Wands, Staves, Bows, Amulets & Focuses with +Level of all Skills',
+      regex: '"\\+\\d to level of all"',
+    },
+    {
+      id: 'spirit_gear',
+      label: '+Spirit Gear',
+      desc: 'Sceptres, Solar Amulets & Body Armours rolling flat Spirit',
+      regex: '"\\+\\d+ to spirit"',
+    },
+    {
+      id: 'salvage_fuel',
+      label: 'Salvage Bench',
+      desc: 'Socketed or Superior drops to salvage into Artificer & Armourer currency',
+      regex: '"sockets: s|quality: \\+"',
+    },
+    {
+      id: 'sekhemas_relics',
+      label: 'Sekhemas Relics',
+      desc: 'Cap 75% Honour Resistance, Maximum Honour & Merchant Choices',
+      regex: '"honour res|maximum honour|merchant|sacred water"',
+    },
+  ];
+
+  const WAYSTONE_ARCHETYPES = [
+    { id: 'Life', label: 'Life' },
+    { id: 'CI', label: 'CI' },
+    { id: 'MoM', label: 'MoM' },
+    { id: 'HC', label: 'HC' },
+    { id: 'Crit', label: 'Crit' },
+  ];
+
+  function evaluateWaystoneForArchetype(archetype) {
+    const isCI = archetype === 'CI';
+    const isMoM = archetype === 'MoM';
+    const isHC = archetype === 'HC';
+    const isCrit = archetype === 'Crit';
+
+    const mods = [
+      {
+        badge: 'Deadly',
+        tone: 'bad',
+        text: '-12% Maximum Player Resistances (+48% Ele & Ignite taken)',
+      },
+      isCI
+        ? {
+            badge: 'Free (CI)',
+            tone: 'good',
+            text: '28% Extra Chaos & Poison on Hit — immune via Chaos Inoculation',
+          }
+        : {
+            badge: 'Deadly',
+            tone: 'bad',
+            text: '28% Extra Chaos & Poison on Hit (bypasses ES without Chaos Inoculation)',
+          },
+      isMoM
+        ? {
+            badge: 'Brick (MoM)',
+            tone: 'bad',
+            text: '50% less Recovery Rate — bricks Mind Over Matter Mana pool',
+          }
+        : isCI
+          ? {
+              badge: 'Deadly (CI)',
+              tone: 'bad',
+              text: 'Burning Ground — continuous Ignite blocks ES Recharge',
+            }
+          : {
+              badge: isHC || isCrit ? 'Deadly' : 'Caution',
+              tone: isHC || isCrit ? 'bad' : 'warn',
+              text: '+340% Monster Crit & Critical Weakness (+42% Crit Bonus)',
+            },
+      {
+        badge: 'Caution',
+        tone: 'warn',
+        text: '+65% Monster Heavy Stun buildup & Armour Break on Hit',
+      },
+      {
+        badge: 'Good',
+        tone: 'good',
+        text: '+2 Ritual Altars & +180% Waystone Drop Chance',
+      },
+    ];
+
+    const combo = isMoM
+      ? {
+          title: 'Lethal Synergy — Sustain Collapse (MoM Mana Lock)',
+          copy: '50% less Recovery Rate compounds Mind Over Matter’s native 50% Mana recovery penalty, draining both your EHP and casting pool under multi-hit Heavy Stun pressure.',
+        }
+      : isCI
+        ? {
+            title: 'Lethal Synergy — One-Shot Triangle (Chaos Leg Neutralized by CI)',
+            copy: 'Chaos Inoculation neutralizes the Extra Chaos & Poison leg for free pack size, but -12% Max Resistances + Burning Ground Ignite still threatens ES Recharge.',
+          }
+        : {
+            title: 'Lethal Synergy — One-Shot Triangle (-Max Res + Extra Chaos + Crit)',
+            copy: '-12% Maximum Resistances, 28% Extra Chaos, and Critical Weakness multiply together into 2.6× peak spike damage capable of one-shotting 5,000+ EHP builds.',
+          };
+
+    const deadlyCount = mods.filter((m) => m.tone === 'bad').length;
+    return { mods, combo, deadlyCount };
+  }
+
+  /* ---------- Database Search & Sort Engine ---------- */
+
+  function searchDbCatalog(rawQuery, filterKey, tradeableOnly, sortMode) {
+    const q = String(rawQuery || '').trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+
+    let list = DB_CATALOG.filter((e) => {
+      if (filterKey && filterKey !== 'all' && e.filterKey !== filterKey) return false;
+      if (tradeableOnly && !e.buyable) return false;
+      return true;
+    });
+
+    const scored = [];
+    for (const e of list) {
+      if (!tokens.length) {
+        scored.push({ entry: e, score: 1 });
+        continue;
+      }
+      const nameLow = e.name.toLowerCase();
+      const aliasBlob = (e.aliases || []).join(' ').toLowerCase();
+      const hay = [
+        nameLow,
+        aliasBlob,
+        e.catBadge,
+        e.tag,
+        e.reason,
+        (e.specsInline || []).join(' '),
+        e.desc || '',
+        (e.grants || []).join(' '),
+        (e.mods || []).join(' '),
+        (e.slotStats || []).map((x) => x.join(' ')).join(' '),
+        (e.specs || []).map((x) => x.join(' ')).join(' '),
+      ]
+        .join(' ')
+        .toLowerCase();
+
+      if (!tokens.every((tok) => hay.includes(tok))) continue;
+
+      let score = 10;
+      if (nameLow === q || (e.aliases || []).some((a) => a.toLowerCase() === q)) score += 120;
+      else if (nameLow.startsWith(q)) score += 70;
+      else if (nameLow.includes(q)) score += 45;
+      if (aliasBlob.includes(q)) score += 50;
+      scored.push({ entry: e, score });
+    }
+
+    scored.sort((a, b) => {
+      if (sortMode === 'level') return (b.entry.level || 0) - (a.entry.level || 0) || a.entry.name.localeCompare(b.entry.name);
+      if (sortMode === 'tier') return (a.entry.tier || 99) - (b.entry.tier || 99) || a.entry.name.localeCompare(b.entry.name);
+      if (sortMode === 'name') return a.entry.name.localeCompare(b.entry.name);
+      return b.score - a.score;
+    });
+
+    const matchingAnoints = ANOINT_RECIPES.filter((ar) => {
+      if (tradeableOnly) return false;
+      if (filterKey !== 'all' && filterKey !== 'crafting' && filterKey !== 'passive') return false;
+      if (!tokens.length) return filterKey === 'crafting';
+      const hay = `${ar.notable} ${ar.emotions.join(' ')} ${ar.stat} ${ar.archetype} anoint emotion`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
+
+    return {
+      entries: scored.map((s) => s.entry),
+      matchingAnoints,
+    };
+  }
+
+  /* ---------- Prototype State & Specimen Initialization ---------- */
+
   const DEFAULT_PROTO = {
     pricePreset: 'smart',
+    priceGroupMode: 'AND',
     tradeMode: 'both',
     sortMode: 'Best Value',
     stats: [
-      { id: 'life', label: 'Maximum Life: +94', min: 75, step: 5, on: true },
-      { id: 'fire', label: 'Fire Resistance: +38%', min: 30, step: 2, on: true },
-      { id: 'str', label: 'Strength: +42', min: 33, step: 3, on: false },
-      { id: 'charms', label: 'Has 2 Charm Slots', min: 2, step: 1, on: false },
+      { id: 'life', label: '+# to maximum Life (94)', min: 80, step: 5, on: true },
+      { id: 'eleres', label: '+#% Total Elemental Resistance (Pseudo, 68%)', min: 55, step: 5, on: true },
+      { id: 'spirit', label: '+# to Spirit (34)', min: 28, step: 2, on: true },
+      { id: 'stun', label: '#% increased Stun Threshold against Heavy Stun (28%)', min: 22, step: 2, on: false },
     ],
+    // Market Search state
+    marketQuery: 'belt life 80 res 60 <=50ex !corrupted ilvl:75+ maxlvl:65',
+    smartPreset: 'effective_life',
+    statGroupMode: 'WEIGHT',
+    showEquipFilters: true,
+    listedAge: '3d',
+    collapseSellers: true,
+    eqFilters: {
+      pdps: '',
+      totalDps: '',
+      ar: '',
+      ev: '',
+      es: '',
+      block: '',
+      spirit: '25',
+      maxLv: '65',
+      maxStr: '120',
+      maxDex: '',
+      maxInt: '',
+      openP: '1',
+      openS: '',
+    },
     marketResultId: 'pyre_buckle',
+    // Database state
+    dbSort: 'relevance',
+    dbTradeable: false,
+    wikiNav: {
+      stack: [],
+      index: -1,
+      origin: null,
+    },
+    // Database Inspect state
+    waystoneArchetype: 'HC',
+    stashRegexPreset: 'hc_waystones',
+    // Dungeons, Notebook, Settings
     runPaused: false,
     runDiscarded: false,
     runDrops: [
       { kind: 'Currency', tone: 'warn', name: 'Exalted Orb', qty: 4, each: 1.0 },
-      { kind: 'Currency', tone: 'warn', name: 'Chaos Orb', qty: 3, each: 2.0 },
-      { kind: 'Currency', tone: 'warn', name: 'Orb of Annulment', qty: 1, each: 8.0 },
+      { kind: 'Currency', tone: 'warn', name: 'Chaos Orb', qty: 3, each: 13.4 },
+      { kind: 'Currency', tone: 'warn', name: 'Distilled Greed', qty: 2, each: 12.0 },
     ],
     rankingsSort: 'value',
     noteSize: 'md',
@@ -468,30 +2204,54 @@
   };
 
   function getProto(ctx) {
-    return Object.assign({}, DEFAULT_PROTO, ctx.proto || {});
+    const merged = Object.assign({}, DEFAULT_PROTO, ctx.proto || {});
+    merged.eqFilters = Object.assign({}, DEFAULT_PROTO.eqFilters, ctx.proto?.eqFilters || {});
+    merged.wikiNav = Object.assign(
+      { stack: [], index: -1, origin: null },
+      ctx.proto?.wikiNav || {},
+    );
+    return merged;
   }
+
+  function createSpecimenState(specimen) {
+    const proto = JSON.parse(JSON.stringify(DEFAULT_PROTO));
+    if (specimen.protoInit) {
+      Object.assign(proto, JSON.parse(JSON.stringify(specimen.protoInit)));
+    }
+    return {
+      section: specimen.section || 'market',
+      subtab: specimen.subtab || 'price',
+      activeDbEntry: specimen.dbEntry || 'coming_calamity',
+      dbQuery: specimen.dbQuery || '',
+      dbFilter: specimen.dbFilter || 'all',
+      overlay: specimen.overlay || null,
+      proto,
+    };
+  }
+
+  /* ---------- Gallery Columns & Specimens ---------- */
 
   const REDESIGN_COLUMNS = [
     {
       id: 'rd-proto',
       num: 'R0',
       short: 'Interactive Prototype',
-      title: 'Live Interactive Prototype (v1.2.0)',
-      description: 'Flush obsidian/alabaster shell with live Price Check stat filters & popovers, real Database empty state, Dungeons drop logger with Undo, and silent in-place feedback',
+      title: 'Live Interactive Workbench (Wiki Links + Trade2)',
+      description: 'Click any dotted game term in Market or Database to jump straight into the PoE2 Wiki with <- Back to Market history, or test shorthand queries, 0-HTTP sorting, and Waystone archetypes',
     },
     {
       id: 'rd-market',
       num: 'R1',
-      short: 'Market',
-      title: 'Market (Price Check & Live Search)',
-      description: 'Unboxed Appraisal Masthead, direct-labeled 7-day price curve, horizontal-only Trade2 listings, open Stat Filters, Search form, Results inspector, History & Catalog',
+      short: 'Market & Trade2',
+      title: 'Market (Shorthand Search, Best Value & Outlier Guard)',
+      description: 'Inline clickable Wiki links on items/mods, Smart Weight Presets, AND/COUNT/WEIGHT/NOT groups, Equippability caps, 0-HTTP Best Value (Score/ex) Exalt-normalized sort, P1/S1 tiers & Low outlier price-fixer protection',
     },
     {
       id: 'rd-database',
       num: 'R2',
-      short: 'Database',
-      title: 'Database (Automatic Search & Inspect)',
-      description: 'Open canvas match column beside a single elevated inspector sheet (zero card-in-card), real PoE2 artwork, borderless semantic callouts, and conditional Shop Market',
+      short: 'PoE2 Database',
+      title: 'Self-Contained 10-Category PoE2 Wiki & Inspect',
+      description: 'Offline <0.3ms search across 10 categories, Weapon vs Armour Runes/Soul Cores, 3-Emotion Amulet Anoints, inline Wiki links + <- Back to Market nav strip, Archetype Waystone Safety & <=248-char Stash Regex',
     },
     {
       id: 'rd-dungeons-notes',
@@ -511,8 +2271,8 @@
       id: 'rd-overlays',
       num: 'R5',
       short: 'Overlays & States',
-      title: 'Popovers, Security Gate & Data States',
-      description: 'Grounded solid Trade Status & Smart Sort popovers (Apply filter), high-contrast PoE2 Privacy Consent modal, and v1.2.0 Loading Skeleton / Empty / Error states',
+      title: 'Popovers, Security Gate & Rate-Limit States',
+      description: 'Grounded solid Trade Status & 7-Mode 0-HTTP Smart Sort popovers, high-contrast PoE2 Privacy Consent modal, and 4-tier rate-limit / Skeleton / Empty recovery states',
     },
   ];
 
@@ -520,22 +2280,22 @@
     {
       id: 'rd_interactive_live',
       column: 'rd-proto',
-      name: 'Interactive Exalted-UI Window',
-      filePath: 'Operate Mode / v1.2.0 Craft / Live Prototype',
-      description: 'Try everything live: toggle Price Check stat filters & steppers, click Trade Status or Smart Sort popovers, search Database (type gibberish to test the typed Empty State), log drops or Discard + Undo in Dungeons, and switch themes/accents.',
-      tag: 'Interactive',
+      name: 'Interactive Exalted-UI Window (Full Round-Trip)',
+      filePath: 'Operate Mode / Inline Wiki Links + Next-Gen Trade2',
+      description: 'Click any underlined game term (Linen Belt, Open Mind, Spirit, Ignite, Heavy Stun, Soul Core of Azcapa, Herald of Ash) to navigate live to Database and restore Market via <- Back to Market.',
+      tag: 'Live Prototype',
       tagTone: 'good',
       scope: 'tabs',
       interactive: true,
       section: 'market',
-      subtab: 'price',
+      subtab: 'results',
     },
     {
       id: 'rd_market_price',
       column: 'rd-market',
-      name: 'Market › Price Check (1-Column Appraisal)',
+      name: 'Market › Price Check (Pseudo-Stats, Wiki Links & Outlier Guard)',
       filePath: 'Market / Price Check',
-      description: 'Open Appraisal Masthead (20px standout title, zero gradient box), focal 24px estimate + direct-labeled 7-day trend, inset-divider Trade2 table, and open Stat Filters separated by 24px space.',
+      description: 'Clickable Linen Belt & Soul Core of Azcapa links, fair-value cluster (1 outlier excluded), Low outlier seller badge, and Smart pseudo-stat resistance grouping.',
       tag: 'Ctrl + D',
       tagTone: 'info',
       scope: 'tabs',
@@ -545,7 +2305,7 @@
     {
       id: 'rd_market_price_rail',
       column: 'rd-market',
-      name: 'Market › Price Check (Collapsed Icon Rail)',
+      name: 'Market › Price Check (Collapsed 52px Icon Rail)',
       filePath: 'Collapsed 52px Rail / Hover logo to expand',
       description: 'Flush 52px icon rail with smaller sub-item icons directly under active category and logo hover-to-expand chevron.',
       tag: 'Icon Rail',
@@ -558,9 +2318,9 @@
     {
       id: 'rd_market_search',
       column: 'rd-market',
-      name: 'Market › Search Home',
+      name: 'Market › Search (Shorthand, Smart Presets & Equippability)',
       filePath: 'Market / Search',
-      description: 'Single-column search form with visible label, >= 3:1 input border, open 4-column selector strip, and Advanced Filters.',
+      description: 'Shorthand syntax parser (belt life 80 res 60 <=50ex !corrupted), 1-click Smart Weight Presets, AND/COUNT/WEIGHT/NOT pills, and progressive Offense/Defense/Equippability caps.',
       tag: 'Ctrl + S',
       tagTone: 'info',
       scope: 'tabs',
@@ -570,21 +2330,34 @@
     {
       id: 'rd_market_results',
       column: 'rd-market',
-      name: 'Market › Results & Equipped Comparison',
+      name: 'Market › Results (Best Value Score/ex, P1/S1 Tiers & Wiki Links)',
       filePath: 'Market / Results',
-      description: 'Open match list (42%) beside single elevated listing inspector (58%), tier-annotated PoE2 mods, Equipped Gains/Tradeoffs bands, and Travel/Whisper actions.',
-      tag: 'Smart Sort',
+      description: '0-HTTP Exalt-normalized Best Value (Score/ex) ranking across ex/chaos/div listings, P1/S1 mod tiers, Open P/S badges, and clickable inline Wiki links.',
+      tag: 'Best Value',
       tagTone: 'good',
       scope: 'tabs',
       section: 'market',
       subtab: 'results',
     },
     {
+      id: 'rd_market_results_outlier',
+      column: 'rd-market',
+      name: 'Market › Results (Price-Fixer Low Outlier Warning)',
+      filePath: 'Market / Results / Outlier Guard',
+      description: 'Subtle Low outlier badge deprioritizing stale whisper-only bait below the Instant-Buyout floor, with clear explanation inside the Inspector.',
+      tag: 'Outlier Guard',
+      tagTone: 'warn',
+      scope: 'tabs',
+      section: 'market',
+      subtab: 'results',
+      protoInit: { marketResultId: 'dusk_tether' },
+    },
+    {
       id: 'rd_market_history',
       column: 'rd-market',
       name: 'Market › History & Saved Searches',
       filePath: 'Market / History',
-      description: 'Full 1-column Saved Searches and Recent Searches separated by 24px whitespace with zero nested boxes.',
+      description: 'Full 1-column Saved Searches and Recent Searches with inline Wiki links and 24px section gaps.',
       tag: 'History',
       tagTone: 'neutral',
       scope: 'tabs',
@@ -594,9 +2367,9 @@
     {
       id: 'rd_market_catalog',
       column: 'rd-market',
-      name: 'Market › Economy Catalog',
+      name: 'Market › Economy Catalog (Exalt & Chaos Rates)',
       filePath: 'Market / Catalog',
-      description: 'Horizontal-only economy table with right-aligned tabular currency values and contextual 7d deltas.',
+      description: 'Horizontal-only PoE2 economy table (1 div ≈ 327 ex, 1 chaos ≈ 13.4 ex) with clickable item Wiki links and 7d deltas.',
       tag: 'Economy',
       tagTone: 'neutral',
       scope: 'tabs',
@@ -606,64 +2379,91 @@
     {
       id: 'rd_db_search_item',
       column: 'rd-database',
-      name: 'Database › Search (Unique Item — Buyable)',
-      filePath: 'Database / Search / Unique',
-      description: 'Open canvas match list with inset dividers beside rich single-sheet inspector, authentic PoE2 artwork, Grants Skill & Where to Find tonal bands, and Shop Market CTA.',
-      tag: 'Buyable',
+      name: 'Database › Unique & Wiki Nav Strip (← Back to Market)',
+      filePath: 'Database / Search / WikiNavHistory',
+      description: 'Top Wiki navigation strip (<- Back to Market, Back/Forward, breadcrumb trail), all 10 category pills, Sort & Tradeable controls, inline Wiki links, and Copy Regex (37/248).',
+      tag: 'Back to Market',
       tagTone: 'good',
       scope: 'tabs',
       section: 'database',
       subtab: 'search',
       dbEntry: 'coming_calamity',
-      dbQuery: 'herald',
+      protoInit: {
+        wikiNav: {
+          stack: ['herald_of_ash', 'coming_calamity'],
+          index: 1,
+          origin: {
+            section: 'market',
+            subtab: 'results',
+            label: 'Back to Market',
+            marketResultId: 'azcapa_girdle',
+          },
+        },
+      },
     },
     {
-      id: 'rd_db_search_gem',
+      id: 'rd_db_search_socketables',
       column: 'rd-database',
-      name: 'Database › Search (Skill Gem — Buyable)',
-      filePath: 'Database / Search / Skill Gem',
-      description: 'Gemcutting specification table, real gem art, Stats & Effects, Where to Find band, and Shop Market CTA.',
-      tag: 'Skill Gem',
+      name: 'Database › Socketables (Weapon vs Armour Soul Cores & Runes)',
+      filePath: 'Database / Search / Socketables',
+      description: 'Soul Core of Azcapa and Greater Iron Rune showing exact Martial Weapon vs Wand/Staff vs Armour slot lines with clickable Spirit and Trial of Chaos links.',
+      tag: 'Socketables',
       tagTone: 'good',
       scope: 'tabs',
       section: 'database',
       subtab: 'search',
-      dbEntry: 'hammer_gods',
-      dbQuery: 'herald',
+      dbFilter: 'socketable',
+      dbEntry: 'soul_core_azcapa',
     },
     {
-      id: 'rd_db_search_quest',
+      id: 'rd_db_search_mechanics',
       column: 'rd-database',
-      name: 'Database › Search (Quest — Walkthrough)',
-      filePath: 'Database / Search / Quest',
-      description: 'Quest inspector showing NPC giver, permanent +30 Spirit reward band, and numbered walkthrough steps (no Shop Market button).',
-      tag: 'Quest',
+      name: 'Database › PoE2 Mechanics Glossary (Zero PoE1 Rules)',
+      filePath: 'Database / Search / Mechanics',
+      description: 'Verified PoE2 1.0 mechanics (Heavy Stun, Spirit, Armour Break, Presence 4m, Flammability Ignite, Honour, Deflection) with anti-self-link inline cross-references.',
+      tag: 'Mechanics',
       tagTone: 'info',
       scope: 'tabs',
       section: 'database',
       subtab: 'search',
-      dbEntry: 'ominous_altars',
+      dbFilter: 'mechanic',
+      dbEntry: 'heavy_stun',
     },
     {
-      id: 'rd_db_search_boss',
+      id: 'rd_db_search_crafting',
       column: 'rd-database',
-      name: 'Database › Search (Boss — Drops & Mechanics)',
-      filePath: 'Database / Search / Boss',
-      description: 'Crimson boss inspector with arena, access key, mechanics, and clickable signature drops.',
-      tag: 'Boss',
+      name: 'Database › Crafting & 3-Emotion Amulet Anoints',
+      filePath: 'Database / Search / Crafting & Anoints',
+      description: 'Ordered 3-Emotion Amulet Anoint Recipes (Distilled Greed -> Distilled Paranoia -> Distilled Paranoia = Open Mind) alongside Omens and Breach Catalysts.',
+      tag: '3-Emotion Anoint',
       tagTone: 'warn',
       scope: 'tabs',
       section: 'database',
       subtab: 'search',
-      dbEntry: 'king_mists',
+      dbFilter: 'crafting',
+      dbEntry: 'open_mind',
+    },
+    {
+      id: 'rd_db_search_boss',
+      column: 'rd-database',
+      name: 'Database › Bosses & Trials (Simulacrum & Pinnacle Drops)',
+      filePath: 'Database / Search / Bosses & Trials',
+      description: 'Simulacrum (Kosis & Omniphobia), The King in the Mists, and Trial of the Sekhemas with clickable signature drops (Megalomaniac, Ingenuity, Temporalis).',
+      tag: 'Pinnacle',
+      tagTone: 'bad',
+      scope: 'tabs',
+      section: 'database',
+      subtab: 'search',
+      dbFilter: 'boss',
+      dbEntry: 'simulacrum',
     },
     {
       id: 'rd_db_inspect',
       column: 'rd-database',
-      name: 'Database › Inspect & Hardcore Waystone Checker',
+      name: 'Database › Inspect (Archetype Waystone Safety & <=248 Regex)',
       filePath: 'Database / Inspect',
-      description: 'High-contrast Hardcore Waystone masthead with Deadly / Caution / Good breakdown and safe-map regex copy.',
-      tag: 'HC Waystone',
+      description: 'Interactive Life / CI / MoM / HC / Crit Waystone evaluator with One-Shot Triangle lethal combo card and 1-click <=248-char Stash Regex presets.',
+      tag: 'Waystone + Regex',
       tagTone: 'bad',
       scope: 'tabs',
       section: 'database',
@@ -734,7 +2534,7 @@
       column: 'rd-settings',
       name: 'Settings › Customisations',
       filePath: 'Settings / Customisations',
-      description: 'Dark/Light appearance tiles (zero legacy style clutter), 7 accents, Floating Top Bar off by default, and About & Updates.',
+      description: 'Dark/Light appearance tiles, 7 accents, Floating Top Bar off by default, and About & Updates.',
       tag: 'Customisations',
       tagTone: 'good',
       scope: 'tabs',
@@ -744,9 +2544,9 @@
     {
       id: 'rd_popovers',
       column: 'rd-overlays',
-      name: 'Market › Trade Status & Smart Sort Popovers',
-      filePath: 'Solid Floating Popovers / Apply filter',
-      description: 'Grounded opaque popovers using single-strategy depth shadow, header/footer tonal steps, radio options, weight steppers, and Apply filter CTA.',
+      name: 'Market › Trade Status & 7-Mode 0-HTTP Smart Sort Popovers',
+      filePath: 'Solid Floating Popovers / 0-HTTP Sort',
+      description: 'Grounded opaque popovers with 5 Trade Status modes, 7 instant 0-HTTP ranking modes (Best Value Score/ex, Score, Price Ex-equiv, DPS, Defense, Newest), and weighted stat steppers.',
       tag: 'Popovers',
       tagTone: 'info',
       scope: 'modals',
@@ -770,9 +2570,9 @@
     {
       id: 'rd_data_states',
       column: 'rd-overlays',
-      name: 'Data States › Skeleton, Empty & 3-Part Error',
+      name: 'Data States › Skeleton, Empty & 4-Tier Rate-Limit Pacing',
       filePath: 'v1.2.0 State Contract (AS-W02)',
-      description: 'Layout-matched loading skeleton, typed No-Match empty state with Clear filters CTA, and persistent 3-part Trade2 rate-limit recovery error.',
+      description: 'Layout-matched loading skeleton, typed No-Match empty state with Clear filters CTA, and 4-tier GGG X-Rate-Limit soft-ramp pacing & recovery banner.',
       tag: '4-State Contract',
       tagTone: 'accent',
       scope: 'states',
@@ -781,6 +2581,8 @@
     },
   ];
 
+  /* ---------- Database Rendering Helpers ---------- */
+
   function renderDbMatchThumb(e) {
     if (e.art) {
       return `<span class="rd-match-thumb rd-match-thumb--${e.tone}"><img src="${e.art}" alt="" width="28" height="28" /></span>`;
@@ -788,15 +2590,108 @@
     return `<span class="rd-match-thumb rd-match-thumb--${e.tone} rd-txt-${e.txtTone}">${svg(e.icon || 'shield', 'rd-svg')}</span>`;
   }
 
+  function renderWikiNavStrip(wikiNav) {
+    const hasOrigin = Boolean(wikiNav?.origin);
+    const stack = wikiNav?.stack || [];
+    const idx = typeof wikiNav?.index === 'number' ? wikiNav.index : -1;
+    if (!hasOrigin && stack.length <= 1) return '';
+
+    const canBack = idx > 0;
+    const canFwd = idx >= 0 && idx < stack.length - 1;
+    const start = Math.max(0, stack.length - 4);
+    const visibleCrumbs = stack.slice(start);
+
+    return `
+      <nav class="rd-wiki-nav" aria-label="Wiki navigation history" data-el="Database › Wiki Navigation Strip">
+        <div class="rd-wiki-nav__left">
+          ${hasOrigin ? `
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-wiki-origin title="Restore previous screen">
+              ${svg('arrowLeft', 'rd-svg rd-svg--xs')}
+              <span>${escapeHtml(wikiNav.origin.label)}</span>
+            </button>
+          ` : ''}
+          <button type="button" class="rd-wiki-nav__step" data-rd-wiki-back ${canBack ? '' : 'disabled'} aria-label="Back in wiki history" title="Back">
+            ${svg('chevLeft', 'rd-svg rd-svg--xs')}
+          </button>
+          <button type="button" class="rd-wiki-nav__step" data-rd-wiki-fwd ${canFwd ? '' : 'disabled'} aria-label="Forward in wiki history" title="Forward">
+            ${svg('chevRight', 'rd-svg rd-svg--xs')}
+          </button>
+          <div class="rd-wiki-crumbs">
+            ${visibleCrumbs
+              .map((entryId, offset) => {
+                const realIdx = start + offset;
+                const entry = DB_BY_ID.get(entryId);
+                const label = entry ? entry.name.split('(')[0].trim() : entryId;
+                const isCur = realIdx === idx;
+                return `
+                  ${offset > 0 ? `<span class="rd-wiki-crumb-sep" aria-hidden="true">${svg('chevRight', 'rd-svg rd-svg--xs')}</span>` : ''}
+                  <button type="button" class="rd-wiki-crumb${isCur ? ' is-current' : ''}" data-rd-wiki-crumb="${realIdx}" ${isCur ? 'aria-current="page"' : ''}>${escapeHtml(label)}</button>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      </nav>
+    `;
+  }
+
+  function renderRelatedRow(e) {
+    const rel = (e.related || []).map((id) => DB_BY_ID.get(id)).filter(Boolean);
+    if (!rel.length) return '';
+    return `
+      <div class="rd-col">
+        <span class="rd-caption">Related entries</span>
+        <div class="rd-related-row">
+          ${rel
+            .map(
+              (r) => `
+                <button type="button" class="rd-filter-chip rd-filter-chip--sm" data-rd-wiki-link="${escapeAttr(r.id)}">
+                  <span>${escapeHtml(r.name.split('(')[0].trim())}</span>
+                </button>
+              `,
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderDbActionFooter(e) {
+    const rx = buildEntryStashRegex(e);
+    return `
+      <div class="rd-row rd-row--push" data-el="Database Inspector › Action Bar">
+        <div class="rd-row rd-row--tight">
+          ${e.buyable ? `
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--primary" data-rd-shop-entry="${escapeAttr(e.name.split('(')[0].trim())}">
+              <span>Shop Market</span>
+              ${svg('arrowRight', 'rd-svg rd-svg--xs')}
+            </button>
+          ` : `
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-nav="database:inspect">
+              <span>Waystone &amp; Regex</span>
+            </button>
+          `}
+          <button type="button" class="rd-btn rd-btn--xs" data-rd-copy-btn="Copied (${rx.len}/248)" title="${escapeAttr(rx.regex)}">
+            ${svg('copy', 'rd-svg rd-svg--xs')}
+            <span>Copy Regex (${rx.len}/248)</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
   function renderDbInspector(e) {
+    const seen = new Set();
+    const link = (txt) => linkWikiHtml(txt, { excludeId: e.id, seen });
+
     const header = `
       <div class="rd-detail-head">
         <div class="rd-row">
-          <h4 class="rd-detail-title rd-txt-${e.txtTone}">${e.name}</h4>
-          <span class="rd-chip rd-chip--${e.tagTone}">${e.tag}</span>
+          <h4 class="rd-detail-title rd-txt-${e.txtTone}">${escapeHtml(e.name)}</h4>
+          <span class="rd-chip rd-chip--${e.tagTone}">${escapeHtml(e.catBadge)} · ${escapeHtml(e.tag)}</span>
         </div>
         <div class="rd-spec-strip">
-          ${e.specsInline.map((s) => `<span>${s}</span>`).join('')}
+          ${(e.specsInline || []).map((s) => `<span>${link(s)}</span>`).join('')}
         </div>
       </div>
     `;
@@ -805,82 +2700,157 @@
       return `
         ${header}
         <div class="rd-scroll-pane">
-          <div class="rd-art-detail">
-            <div class="rd-art-frame rd-art-frame--${e.tone}" data-el="Database Inspector › Large Artwork">
-              <img src="${e.art}" alt="${escapeAttr(e.name)}" width="64" height="80" />
-            </div>
+          <div class="${e.art ? 'rd-art-detail' : 'rd-col'}">
+            ${e.art ? `
+              <div class="rd-art-frame rd-art-frame--${e.tone}" data-el="Database Inspector › Large Artwork">
+                <img src="${e.art}" alt="${escapeAttr(e.name)}" width="64" height="80" />
+              </div>
+            ` : ''}
             <div class="rd-col">
-              <div class="rd-detail-sub rd-txt-strong">${e.defences}</div>
+              <div class="rd-detail-sub rd-txt-strong">${link(e.defences)}</div>
               <div class="rd-band rd-band--warn" data-el="Database Inspector › Grants Skill Box">
-                <span class="rd-band__title rd-txt-warn">Grants skill</span>
-                ${e.grants.map((g) => `<div class="rd-band__line">${g}</div>`).join('')}
+                <span class="rd-band__title rd-txt-warn">Implicit &amp; granted effects</span>
+                ${(e.grants || []).map((g) => `<div class="rd-band__line">${link(g)}</div>`).join('')}
               </div>
             </div>
           </div>
           <div class="rd-col">
-            <span class="rd-caption">Stats and effects</span>
+            <span class="rd-caption">Stats and interactions</span>
             <ul class="rd-mod-list">
-              ${e.mods.map((m) => `<li class="rd-mod-line"><span>${m}</span></li>`).join('')}
+              ${(e.mods || []).map((m) => `<li class="rd-mod-line"><span>${link(m)}</span></li>`).join('')}
             </ul>
           </div>
           <div class="rd-band rd-band--${e.whereTone}" data-el="Database Inspector › Where to Find">
-            <span class="rd-band__title rd-txt-${e.whereTone}">${e.whereTitle}</span>
-            ${e.whereLines.map((l) => `<div class="rd-band__line">${l}</div>`).join('')}
+            <span class="rd-band__title rd-txt-${e.whereTone}">${escapeHtml(e.whereTitle)}</span>
+            ${(e.whereLines || []).map((l) => `<div class="rd-band__line">${link(l)}</div>`).join('')}
           </div>
+          ${renderRelatedRow(e)}
         </div>
-        <div class="rd-row rd-row--push" data-el="Database Inspector › Action Bar">
-          <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-nav="market:results">
-            <span>Shop Market</span>
-            ${svg('arrowRight', 'rd-svg rd-svg--xs')}
-          </button>
-          <div class="rd-row rd-row--tight">
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">Wiki</button>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">PoE2DB</button>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">Stash</button>
-          </div>
-        </div>
+        ${renderDbActionFooter(e)}
       `;
     }
 
-    if (e.kind === 'gem') {
+    if (e.kind === 'socketable') {
       return `
         ${header}
         <div class="rd-scroll-pane">
-          <div class="rd-art-detail">
-            <div class="rd-art-frame rd-art-frame--${e.tone}" data-el="Database Inspector › Gem Artwork">
-              <img src="${e.art}" alt="${escapeAttr(e.name)}" width="64" height="64" />
-            </div>
+          <div class="rd-band rd-band--accent" data-el="Database Inspector › Socketable Slot Breakdown">
+            <span class="rd-band__title rd-txt-accent">Socketed effect by equipment slot</span>
             <div class="rd-spec-table">
-              ${e.specs.map(([k, v]) => `
-                <div class="rd-spec-row">
-                  <span class="rd-spec-k">${k}</span>
-                  <span class="rd-spec-v">${v}</span>
-                </div>
-              `).join('')}
+              ${(e.slotStats || [])
+                .map(
+                  ([slot, effect]) => `
+                    <div class="rd-spec-row">
+                      <span class="rd-spec-k">${escapeHtml(slot)}</span>
+                      <span class="rd-spec-v">${link(effect)}</span>
+                    </div>
+                  `,
+                )
+                .join('')}
             </div>
           </div>
-          <p class="rd-subtext">${e.desc}</p>
           <div class="rd-col">
-            <span class="rd-caption">Stats and effects</span>
+            <span class="rd-caption">Rules and reforging</span>
             <ul class="rd-mod-list">
-              ${e.mods.map((m) => `<li class="rd-mod-line"><span>${m}</span></li>`).join('')}
+              ${(e.mods || []).map((m) => `<li class="rd-mod-line"><span>${link(m)}</span></li>`).join('')}
             </ul>
           </div>
           <div class="rd-band rd-band--${e.whereTone}">
-            <span class="rd-band__title rd-txt-${e.whereTone === 'accent' ? 'accent' : e.whereTone}">${e.whereTitle}</span>
-            ${e.whereLines.map((l) => `<div class="rd-band__line">${l}</div>`).join('')}
+            <span class="rd-band__title rd-txt-${e.whereTone}">${escapeHtml(e.whereTitle)}</span>
+            ${(e.whereLines || []).map((l) => `<div class="rd-band__line">${link(l)}</div>`).join('')}
           </div>
+          ${renderRelatedRow(e)}
         </div>
-        <div class="rd-row rd-row--push" data-el="Database Inspector › Action Bar">
-          <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-nav="market:search">
-            <span>Shop Market</span>
-            ${svg('arrowRight', 'rd-svg rd-svg--xs')}
-          </button>
-          <div class="rd-row rd-row--tight">
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">PoE2 Wiki</button>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">PoE2DB</button>
+        ${renderDbActionFooter(e)}
+      `;
+    }
+
+    if (e.kind === 'crafting') {
+      return `
+        ${header}
+        <div class="rd-scroll-pane">
+          ${e.anointOrder ? `
+            <div class="rd-band rd-band--warn" data-el="Database Inspector › Ordered 3-Emotion Recipe">
+              <span class="rd-band__title rd-txt-warn">Ordered 3-Emotion Decanter recipe</span>
+              <div class="rd-anoint-steps">
+                ${e.anointOrder
+                  .map(
+                    (em, idx) => `
+                      <span class="rd-anoint-pill">
+                        <span class="rd-anoint-idx">${idx + 1}.</span>
+                        <span>${linkExactOrText(em, e.id)}</span>
+                      </span>
+                    `,
+                  )
+                  .join('')}
+              </div>
+            </div>
+          ` : ''}
+          <div class="rd-spec-table">
+            ${(e.specs || [])
+              .map(
+                ([k, v]) => `
+                  <div class="rd-spec-row">
+                    <span class="rd-spec-k">${escapeHtml(k)}</span>
+                    <span class="rd-spec-v">${link(v)}</span>
+                  </div>
+                `,
+              )
+              .join('')}
           </div>
+          <div class="rd-col">
+            <span class="rd-caption">Crafting behavior</span>
+            <ul class="rd-mod-list">
+              ${(e.mods || []).map((m) => `<li class="rd-mod-line"><span>${link(m)}</span></li>`).join('')}
+            </ul>
+          </div>
+          <div class="rd-band rd-band--${e.whereTone}">
+            <span class="rd-band__title rd-txt-${e.whereTone}">${escapeHtml(e.whereTitle)}</span>
+            ${(e.whereLines || []).map((l) => `<div class="rd-band__line">${link(l)}</div>`).join('')}
+          </div>
+          ${renderRelatedRow(e)}
         </div>
+        ${renderDbActionFooter(e)}
+      `;
+    }
+
+    if (e.kind === 'gem' || e.kind === 'mechanic') {
+      return `
+        ${header}
+        <div class="rd-scroll-pane">
+          <div class="${e.art ? 'rd-art-detail' : 'rd-col'}">
+            ${e.art ? `
+              <div class="rd-art-frame rd-art-frame--${e.tone}" data-el="Database Inspector › Gem Artwork">
+                <img src="${e.art}" alt="${escapeAttr(e.name)}" width="64" height="64" />
+              </div>
+            ` : ''}
+            <div class="rd-spec-table">
+              ${(e.specs || [])
+                .map(
+                  ([k, v]) => `
+                    <div class="rd-spec-row">
+                      <span class="rd-spec-k">${escapeHtml(k)}</span>
+                      <span class="rd-spec-v">${link(v)}</span>
+                    </div>
+                  `,
+                )
+                .join('')}
+            </div>
+          </div>
+          ${e.desc ? `<p class="rd-subtext">${link(e.desc)}</p>` : ''}
+          <div class="rd-col">
+            <span class="rd-caption">PoE2 1.0 interactions</span>
+            <ul class="rd-mod-list">
+              ${(e.mods || []).map((m) => `<li class="rd-mod-line"><span>${link(m)}</span></li>`).join('')}
+            </ul>
+          </div>
+          <div class="rd-band rd-band--${e.whereTone}">
+            <span class="rd-band__title rd-txt-${e.whereTone}">${escapeHtml(e.whereTitle)}</span>
+            ${(e.whereLines || []).map((l) => `<div class="rd-band__line">${link(l)}</div>`).join('')}
+          </div>
+          ${renderRelatedRow(e)}
+        </div>
+        ${renderDbActionFooter(e)}
       `;
     }
 
@@ -889,78 +2859,85 @@
         ${header}
         <div class="rd-scroll-pane">
           <div class="rd-spec-table">
-            ${e.specs.map(([k, v]) => `
-              <div class="rd-spec-row">
-                <span class="rd-spec-k">${k}</span>
-                <span class="rd-spec-v">${v}</span>
-              </div>
-            `).join('')}
+            ${(e.specs || [])
+              .map(
+                ([k, v]) => `
+                  <div class="rd-spec-row">
+                    <span class="rd-spec-k">${escapeHtml(k)}</span>
+                    <span class="rd-spec-v">${link(v)}</span>
+                  </div>
+                `,
+              )
+              .join('')}
           </div>
           <div class="rd-band rd-band--good">
-            <span class="rd-band__title rd-txt-good">${e.rewardTitle}</span>
-            ${e.rewardLines.map((l) => `<div class="rd-band__line">${l}</div>`).join('')}
+            <span class="rd-band__title rd-txt-good">${escapeHtml(e.rewardTitle)}</span>
+            ${(e.rewardLines || []).map((l) => `<div class="rd-band__line">${link(l)}</div>`).join('')}
           </div>
           <div class="rd-col">
             <span class="rd-caption">Walkthrough steps</span>
             <ol class="rd-step-list">
-              ${e.steps.map((st, idx) => `<li class="rd-step-item"><span class="rd-step-num">${idx + 1}.</span><span>${st}</span></li>`).join('')}
+              ${(e.steps || []).map((st, idx) => `<li class="rd-step-item"><span class="rd-step-num">${idx + 1}.</span><span>${link(st)}</span></li>`).join('')}
             </ol>
           </div>
+          ${renderRelatedRow(e)}
         </div>
-        <div class="rd-row rd-row--push" data-el="Database Inspector › Action Bar">
-          <button type="button" class="rd-btn rd-btn--sm" data-rd-copy-btn="Pinned">${e.kind === 'quest' ? 'Pin Quest HUD' : 'Pin Rewards HUD'}</button>
-          <div class="rd-row rd-row--tight">
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">PoE2 Wiki</button>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">PoE2DB</button>
-          </div>
-        </div>
+        ${renderDbActionFooter(e)}
       `;
     }
 
+    // Boss & Trial entries
     return `
       ${header}
       <div class="rd-scroll-pane">
         <div class="rd-spec-table">
-          ${e.specs.map(([k, v]) => `
-            <div class="rd-spec-row">
-              <span class="rd-spec-k">${k}</span>
-              <span class="rd-spec-v">${v}</span>
-            </div>
-          `).join('')}
+          ${(e.specs || [])
+            .map(
+              ([k, v]) => `
+                <div class="rd-spec-row">
+                  <span class="rd-spec-k">${escapeHtml(k)}</span>
+                  <span class="rd-spec-v">${link(v)}</span>
+                </div>
+              `,
+            )
+            .join('')}
         </div>
         <div class="rd-col">
-          <span class="rd-caption">Signature drops (click to inspect and shop)</span>
+          <span class="rd-caption">Signature drops (click to inspect in Database)</span>
           <div class="rd-list-rows">
-            ${e.drops.map((d) => `
-              <button type="button" class="rd-listing-row" data-rd-db-entry="${d.id}">
-                <span class="rd-seller-col rd-txt-unique rd-txt-strong">${d.label}</span>
-                <span class="rd-price-col rd-price-col--end">${d.price}</span>
-              </button>
-            `).join('')}
+            ${(e.drops || [])
+              .map(
+                (d) => `
+                  <button type="button" class="rd-listing-row" data-rd-wiki-link="${escapeAttr(d.id)}">
+                    <span class="rd-seller-col rd-txt-unique rd-txt-strong">${escapeHtml(d.label)}</span>
+                    <span class="rd-price-col rd-price-col--end">${escapeHtml(d.price)}</span>
+                  </button>
+                `,
+              )
+              .join('')}
           </div>
         </div>
         <div class="rd-band rd-band--${e.whereTone}">
-          <span class="rd-band__title rd-txt-good">${e.whereTitle}</span>
-          ${e.whereLines.map((l) => `<div class="rd-band__line">${l}</div>`).join('')}
+          <span class="rd-band__title rd-txt-${e.whereTone}">${escapeHtml(e.whereTitle)}</span>
+          ${(e.whereLines || []).map((l) => `<div class="rd-band__line">${link(l)}</div>`).join('')}
         </div>
+        ${renderRelatedRow(e)}
       </div>
-      <div class="rd-row rd-row--push" data-el="Database Inspector › Action Bar">
-        <div class="rd-row rd-row--tight">
-          <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">PoE2 Wiki</button>
-          <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">PoE2DB</button>
-        </div>
-      </div>
+      ${renderDbActionFooter(e)}
     `;
   }
+
+  /* ---------- Main Screen Body Renderer ---------- */
 
   function renderBodyContent(section, subtab, ctx) {
     const proto = getProto(ctx);
 
-    /* ---------- MARKET › PRICE CHECK (Full 1-Column Appraisal — #26, #27, #28) ---------- */
+    /* ---------- 1. MARKET › PRICE CHECK ---------- */
     if (section === 'market' && subtab === 'price') {
+      const pcSeen = new Set();
       const enabledCount = proto.stats.filter((s) => s.on).length;
-      const matchCount = Math.max(8, 64 - (enabledCount - 2) * 19);
-      const estLow = 85 + (enabledCount - 2) * 14;
+      const matchCount = Math.max(8, 64 - (enabledCount - 2) * 16);
+      const estLow = 85 + (enabledCount - 2) * 11;
       const estHigh = estLow + 10;
       const tradeObj = TRADE_MODES.find((m) => m.id === proto.tradeMode) || TRADE_MODES[0];
 
@@ -973,15 +2950,14 @@
             <div class="rd-masthead__main">
               <div class="rd-masthead__top">
                 <h2 class="rd-masthead__title rd-txt-rare">Bramble Bond</h2>
-                <span class="rd-masthead__base">Linen Belt</span>
-                <span class="rd-chip rd-chip--rare">RARE</span>
+                <span class="rd-masthead__base">${linkExactOrText('Linen Belt')}</span>
+                <span class="rd-chip rd-chip--rare">Rare</span>
+                <span class="rd-chip rd-chip--good">${linkExactOrText('Soul Core of Azcapa')}</span>
               </div>
               <div class="rd-spec-strip">
                 <span>iLvl <strong>78</strong></span>
-                <span>Q <strong>0%</strong></span>
-                <span>Eff. Life <strong>178</strong></span>
-                <span>EleRes <strong>38%</strong></span>
-                <span><strong>3</strong> open affixes</span>
+                <span>Anoint <strong>${linkExactOrText('Open Mind')}</strong></span>
+                <span><strong>1</strong> Open P · <strong>1</strong> Open S</span>
               </div>
             </div>
             <div class="rd-row rd-row--tight" data-el="Price Check › Quick Links">
@@ -989,18 +2965,16 @@
                 ${svg('plus', 'rd-svg rd-svg--xs')}
                 <span>Log drop</span>
               </button>
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">Wiki</button>
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">PoE2DB</button>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-wiki-link="linen_belt">Wiki</button>
             </div>
           </div>
 
           <div class="rd-masthead__constraints" data-el="Price Check › Item Constraints">
             <span class="rd-masthead__filters-lbl rd-txt-rare">Filters</span>
             <button type="button" class="rd-btn rd-btn--xs rd-btn--good">iLvl 78+</button>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--bad">Corr: No</button>
-            <button type="button" class="rd-btn rd-btn--xs">Currency: Any ▾</button>
-            <button type="button" class="rd-btn rd-btn--xs">Q20%</button>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--accent">+ Add Slots</button>
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--bad">NOT Corrupted</button>
+            <button type="button" class="rd-btn rd-btn--xs">Open P: 1+</button>
+            <button type="button" class="rd-btn rd-btn--xs">Collapse Sellers</button>
           </div>
         </header>
 
@@ -1008,8 +2982,9 @@
           <div class="rd-val-header">
             <div class="rd-val-primary">
               <div class="rd-row rd-row--start rd-row--nowrap">
-                <span class="rd-caption">Estimate</span>
+                <span class="rd-caption">Fair-value cluster</span>
                 <span class="rd-delta">+14.2% vs 7d</span>
+                <span class="rd-chip rd-chip--warn">1 outlier excluded</span>
               </div>
               <span class="rd-kpi-figure">${estLow}–${estHigh} ex</span>
             </div>
@@ -1024,88 +2999,90 @@
               <span class="rd-trend__end rd-trend__end--now">92 ex</span>
             </div>
             <button type="button" class="rd-btn rd-btn--sm" data-rd-open-overlay="popovers" data-el="Price Check › Trade Status Selector">
-              <span>${tradeObj.short}</span>
+              <span>${escapeHtml(tradeObj.short)}</span>
               ${svg('chevDown', 'rd-svg rd-svg--xs')}
             </button>
           </div>
 
           <div class="rd-list-rows rd-list-rows--inset-dot" data-el="Price Check › Full-Width Seller Listings">
             <div class="rd-listing-row">
-              <span class="rd-leading-dot"><span class="rd-dot rd-dot--muted" title="Offline / Merchant tab"></span></span>
-              <span class="rd-price-col">${estLow} ex</span>
-              <span class="rd-seller-col rd-txt-strong">EmberKeep</span>
-              <span class="rd-age-col">iLvl 76</span>
-              <span class="rd-age-col">5d</span>
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
-            </div>
-            <div class="rd-listing-row">
-              <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Online"></span></span>
-              <span class="rd-price-col">${estLow + 7} ex</span>
-              <span class="rd-seller-col rd-txt-strong">WraeclastShop</span>
-              <span class="rd-age-col">iLvl 78</span>
-              <span class="rd-age-col">3d</span>
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
-            </div>
-            <div class="rd-listing-row">
-              <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Online"></span></span>
-              <span class="rd-price-col">${estLow + 11} ex</span>
-              <span class="rd-seller-col rd-txt-strong">CraftMaster</span>
-              <span class="rd-age-col">iLvl 74</span>
-              <span class="rd-age-col">1d</span>
+              <span class="rd-leading-dot"><span class="rd-dot rd-dot--warn" title="Whisper-only price outlier"></span></span>
+              <span class="rd-price-col">22 ex</span>
+              <span class="rd-seller-col"><span class="rd-txt-strong">FixerVault</span> <span class="rd-chip rd-chip--warn">Low outlier</span></span>
+              <span class="rd-age-col">Whisper · 4d</span>
               <button type="button" class="rd-btn rd-btn--xs" data-rd-copy-btn="Whisper sent">Whisper</button>
             </div>
             <div class="rd-listing-row">
-              <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Online"></span></span>
-              <span class="rd-price-col">${estLow + 13} ex</span>
+              <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Instant Buyout"></span></span>
+              <span class="rd-price-col">${estLow} ex</span>
+              <span class="rd-seller-col rd-txt-strong">EmberKeep</span>
+              <span class="rd-age-col">Buyout · 18m</span>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
+            </div>
+            <div class="rd-listing-row">
+              <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Instant Buyout"></span></span>
+              <span class="rd-price-col">7 chaos</span>
+              <span class="rd-seller-col"><span class="rd-txt-strong">WraeclastShop</span> <span class="rd-age-col">(≈94 ex)</span></span>
+              <span class="rd-age-col">Buyout · 2h</span>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
+            </div>
+            <div class="rd-listing-row">
+              <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Instant Buyout"></span></span>
+              <span class="rd-price-col">${estLow + 12} ex</span>
               <span class="rd-seller-col rd-txt-strong">VaalMerchant</span>
-              <span class="rd-age-col">iLvl 80</span>
-              <span class="rd-age-col">18m</span>
+              <span class="rd-age-col">Buyout · 3h</span>
               <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
             </div>
           </div>
 
           <div class="rd-row">
-            <span class="rd-age-col">Showing 4 of ${matchCount} live matches</span>
-            <div class="rd-row rd-row--tight">
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">Load 10 more</button>
-              <button type="button" class="rd-btn rd-btn--xs" data-rd-nav="market:results">
-                <span>Shop Market</span>
-                ${svg('arrowRight', 'rd-svg rd-svg--xs')}
-              </button>
-            </div>
+            <span class="rd-age-col">Showing 4 of ${matchCount} collapsed sellers (1 div ≈ 327 ex)</span>
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-nav="market:results">
+              <span>Inspect in Market</span>
+              ${svg('arrowRight', 'rd-svg rd-svg--xs')}
+            </button>
           </div>
         </section>
 
         <section class="rd-section" data-el="Price Check › Structured Stat Filters">
           <div class="rd-row">
-            <h3 class="rd-sec-title">Stat filters</h3>
             <div class="rd-row rd-row--tight">
-              <div class="rd-tabs" role="tablist" aria-label="Filter preset">
-                <button type="button" role="tab" aria-selected="${proto.pricePreset === 'smart'}" class="rd-tab-btn${proto.pricePreset === 'smart' ? ' is-on' : ''}" data-rd-preset="smart">Smart</button>
-                <button type="button" role="tab" aria-selected="${proto.pricePreset === 'strict'}" class="rd-tab-btn${proto.pricePreset === 'strict' ? ' is-on' : ''}" data-rd-preset="strict">Strict</button>
-                <button type="button" role="tab" aria-selected="${proto.pricePreset === 'base'}" class="rd-tab-btn${proto.pricePreset === 'base' ? ' is-on' : ''}" data-rd-preset="base">Base</button>
+              <h3 class="rd-sec-title">Stat filters</h3>
+              <div class="rd-tabs" role="group" aria-label="Stat group mode">
+                ${STAT_GROUP_MODES.map(
+                  (gm) => `
+                    <button type="button" class="rd-tab-btn${proto.priceGroupMode === gm.id ? ' is-on' : ''}" data-rd-pc-group="${gm.id}">${gm.label}</button>
+                  `,
+                ).join('')}
               </div>
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">
-                ${svg('plus', 'rd-svg rd-svg--xs')}
-                <span>Add stat</span>
-              </button>
+            </div>
+            <div class="rd-tabs" role="tablist" aria-label="Filter preset">
+              <button type="button" role="tab" aria-selected="${proto.pricePreset === 'smart'}" class="rd-tab-btn${proto.pricePreset === 'smart' ? ' is-on' : ''}" data-rd-preset="smart">Smart</button>
+              <button type="button" role="tab" aria-selected="${proto.pricePreset === 'strict'}" class="rd-tab-btn${proto.pricePreset === 'strict' ? ' is-on' : ''}" data-rd-preset="strict">Strict</button>
+              <button type="button" role="tab" aria-selected="${proto.pricePreset === 'base'}" class="rd-tab-btn${proto.pricePreset === 'base' ? ' is-on' : ''}" data-rd-preset="base">Base</button>
             </div>
           </div>
 
           <div class="rd-stat-list" data-el="Price Check › Stat Filter Rows">
-            ${proto.stats.map((st) => `
-              <div class="rd-stat-row${st.on ? ' is-on' : ''}">
-                <button type="button" class="rd-stat-toggle" role="checkbox" aria-checked="${st.on}" data-rd-stat-toggle="${st.id}">
-                  <span class="rd-chk">${st.on ? svg('check', 'rd-svg rd-svg--xs') : ''}</span>
-                  <span class="rd-stat-txt">${st.label}</span>
-                </button>
-                <span class="rd-stepper">
-                  <button type="button" class="rd-stepper__btn" data-rd-stat-step="${st.id}:-1" aria-label="Decrease minimum for ${escapeAttr(st.label)}">${svg('minus', 'rd-svg rd-svg--xs')}</button>
-                  <input type="text" inputmode="numeric" class="rd-stepper__input" data-rd-stat-input="${st.id}" value="${st.min}" aria-label="Minimum value for ${escapeAttr(st.label)}" />
-                  <button type="button" class="rd-stepper__btn" data-rd-stat-step="${st.id}:1" aria-label="Increase minimum for ${escapeAttr(st.label)}">${svg('plus', 'rd-svg rd-svg--xs')}</button>
-                </span>
-              </div>
-            `).join('')}
+            ${proto.stats
+              .map(
+                (st) => `
+                  <div class="rd-stat-row${st.on ? ' is-on' : ''}">
+                    <div class="rd-stat-toggle">
+                      <button type="button" class="rd-chk" role="checkbox" aria-checked="${st.on}" data-rd-stat-toggle="${st.id}" aria-label="Toggle ${escapeAttr(st.label)}">
+                        ${st.on ? svg('check', 'rd-svg rd-svg--xs') : ''}
+                      </button>
+                      <span class="rd-stat-txt">${linkWikiHtml(st.label, { seen: pcSeen })}</span>
+                    </div>
+                    <span class="rd-stepper">
+                      <button type="button" class="rd-stepper__btn" data-rd-stat-step="${st.id}:-1" aria-label="Decrease minimum for ${escapeAttr(st.label)}">${svg('minus', 'rd-svg rd-svg--xs')}</button>
+                      <input type="text" inputmode="numeric" class="rd-stepper__input" data-rd-stat-input="${st.id}" value="${st.min}" aria-label="Minimum value for ${escapeAttr(st.label)}" />
+                      <button type="button" class="rd-stepper__btn" data-rd-stat-step="${st.id}:1" aria-label="Increase minimum for ${escapeAttr(st.label)}">${svg('plus', 'rd-svg rd-svg--xs')}</button>
+                    </span>
+                  </div>
+                `,
+              )
+              .join('')}
           </div>
 
           <div class="rd-row rd-row--end">
@@ -1115,67 +3092,174 @@
       `;
     }
 
-    /* ---------- MARKET › SEARCH HOME ---------- */
+    /* ---------- 2. MARKET › SEARCH (Shorthand, Smart Presets, AND/COUNT/WEIGHT/NOT & Equippability) ---------- */
     if (section === 'market' && subtab === 'search') {
       const tradeObj = TRADE_MODES.find((m) => m.id === proto.tradeMode) || TRADE_MODES[0];
-      return `
-        <header class="rd-col">
-          <h2 class="rd-heading">Search Path of Exile 2 Market</h2>
-          <p class="rd-subtext--muted">Query official Trade2 listings in-game with weighted stat ranking and live buyout availability.</p>
-        </header>
+      const activeSmart = SMART_WEIGHT_PRESETS.find((p) => p.id === proto.smartPreset) || SMART_WEIGHT_PRESETS[0];
+      const activeGroupMode = STAT_GROUP_MODES.find((g) => g.id === proto.statGroupMode) || STAT_GROUP_MODES[2];
+      const parsedTokens = parseMarketShorthand(proto.marketQuery);
+      const eq = proto.eqFilters;
 
-        <section class="rd-sheet" data-el="Market Search › Hero Form">
+      return `
+        <section class="rd-sheet rd-sheet--compact" data-el="Market Search › Shorthand & Smart Presets">
           <div class="rd-field">
-            <label class="rd-label" for="rdMarketQuery">Item name, base type, or unique</label>
-            <input id="rdMarketQuery" type="text" class="rd-input" value="Ingenuity" placeholder="Example: Ingenuity or Linen Belt" data-el="Market Search › Query Input" />
+            <div class="rd-row">
+              <label class="rd-label" for="rdMarketQuery">Shorthand query, item name, or base type</label>
+              <span class="rd-sec-meta">Instant parser</span>
+            </div>
+            <input
+              id="rdMarketQuery"
+              type="text"
+              class="rd-input rd-market-shorthand-input"
+              value="${escapeAttr(proto.marketQuery)}"
+              placeholder="belt life 80 res 60 <=50ex !corrupted ilvl:75+ maxlvl:65"
+              data-el="Market Search › Query Input"
+            />
+            <div class="rd-shorthand-hint">
+              <span>Syntax:</span>
+              <button type="button" class="rd-code-btn" data-rd-shorthand="belt life 80 res 60 <=50ex !corrupted ilvl:75+ maxlvl:65">belt life 80 res 60 &lt;=50ex !corrupted</button>
+              <button type="button" class="rd-code-btn" data-rd-shorthand="boots ms 25 res 50 spirit 20 <=1div">boots ms 25 res 50 &lt;=1div</button>
+            </div>
+          </div>
+
+          ${parsedTokens.length ? `
+            <div class="rd-cat-strip" data-el="Market Search › Parsed Shorthand Tokens">
+              ${parsedTokens.map((t) => `<span class="rd-chip rd-chip--${t.tone}">${escapeHtml(t.label)}</span>`).join('')}
+            </div>
+          ` : ''}
+
+          <div class="rd-col">
+            <div class="rd-row">
+              <span class="rd-caption">1-click smart weight presets (auto-sorts by Best Value Score/ex)</span>
+            </div>
+            <div class="rd-cat-strip" data-el="Market Search › Smart Weight Presets">
+              ${SMART_WEIGHT_PRESETS.map(
+                (p) => `
+                  <button type="button" class="rd-filter-chip rd-filter-chip--sm${proto.smartPreset === p.id ? ' is-on' : ''}" aria-pressed="${proto.smartPreset === p.id}" data-rd-smart-preset="${p.id}">
+                    ${escapeHtml(p.label)}
+                  </button>
+                `,
+              ).join('')}
+            </div>
           </div>
 
           <div class="rd-meta-grid" data-el="Market Search › Core Filter Bar">
             <div class="rd-meta-cell">
               <span class="rd-meta-cell__k">Category</span>
-              <button type="button" class="rd-meta-select"><span>Belt</span>${svg('chevDown', 'rd-svg rd-svg--xs')}</button>
+              <span class="rd-meta-cell__v">${escapeHtml(activeSmart.category)}</span>
             </div>
             <div class="rd-meta-cell">
-              <span class="rd-meta-cell__k">Rarity</span>
-              <button type="button" class="rd-meta-select"><span>Any</span>${svg('chevDown', 'rd-svg rd-svg--xs')}</button>
-            </div>
-            <div class="rd-meta-cell">
-              <span class="rd-meta-cell__k">Max price</span>
-              <button type="button" class="rd-meta-select"><span>150 ex</span>${svg('chevDown', 'rd-svg rd-svg--xs')}</button>
+              <span class="rd-meta-cell__k">Listed age</span>
+              <button type="button" class="rd-meta-select" data-rd-cycle-age title="Cycle listed age filter">
+                <span>${escapeHtml(proto.listedAge === 'Any' ? 'Any time' : `<= ${proto.listedAge}`)}</span>
+                ${svg('chevDown', 'rd-svg rd-svg--xs')}
+              </button>
             </div>
             <div class="rd-meta-cell">
               <span class="rd-meta-cell__k">Trade status</span>
-              <button type="button" class="rd-meta-select rd-txt-accent" data-rd-open-overlay="popovers"><span>${tradeObj.short}</span>${svg('chevDown', 'rd-svg rd-svg--xs')}</button>
+              <button type="button" class="rd-meta-select rd-txt-accent" data-rd-open-overlay="popovers">
+                <span>${escapeHtml(tradeObj.short)}</span>
+                ${svg('chevDown', 'rd-svg rd-svg--xs')}
+              </button>
+            </div>
+            <div class="rd-meta-cell">
+              <span class="rd-meta-cell__k">Collapse sellers</span>
+              <button type="button" role="switch" aria-checked="${proto.collapseSellers}" aria-label="Collapse listings by seller account" class="rd-switch" data-rd-switch="collapseSellers"><span class="rd-switch__knob"></span></button>
             </div>
           </div>
+        </section>
 
-          <div class="rd-row" data-el="Market Search › Actions">
-            <button type="button" class="rd-btn rd-btn--ghost">${svg('chevRight', 'rd-svg rd-svg--xs')}<span>Advanced filters (4,053+ stats)</span></button>
-            <button type="button" class="rd-btn rd-btn--primary" data-rd-nav="market:results">Search Market</button>
+        <section class="rd-section" data-el="Market Search › Stat Group Modes">
+          <div class="rd-row">
+            <div class="rd-row rd-row--tight">
+              <h3 class="rd-sec-title">Stat group</h3>
+              <div class="rd-tabs" role="tablist" aria-label="Stat group mode">
+                ${STAT_GROUP_MODES.map(
+                  (gm) => `
+                    <button type="button" role="tab" aria-selected="${proto.statGroupMode === gm.id}" class="rd-tab-btn${proto.statGroupMode === gm.id ? ' is-on' : ''}" data-rd-stat-group-mode="${gm.id}">${gm.label}</button>
+                  `,
+                ).join('')}
+              </div>
+            </div>
+            <span class="rd-sec-meta">${proto.statGroupMode === 'WEIGHT' ? `Min sum ${activeSmart.minSum}` : proto.statGroupMode === 'COUNT' ? 'Min 2 of 3' : activeGroupMode.desc}</span>
           </div>
+
+          <div class="rd-sheet rd-sheet--compact">
+            ${proto.statGroupMode === 'NOT' ? `
+              <div class="rd-list-rows">
+                <div class="rd-listing-row"><span class="rd-chip rd-chip--bad">NOT</span><span class="rd-seller-col">Corrupted / Mirrored (blocks Omen of Whittling &amp; socket edits)</span></div>
+                <div class="rd-listing-row"><span class="rd-chip rd-chip--bad">NOT</span><span class="rd-seller-col">+# to Light Radius / #% reduced Attribute Requirements</span></div>
+              </div>
+            ` : `
+              <div class="rd-list-rows">
+                ${activeSmart.weights
+                  .map(
+                    (w) => `
+                      <div class="rd-listing-row">
+                        <span class="rd-chip rd-chip--accent rd-chip--mono">${proto.statGroupMode === 'WEIGHT' ? w.weight : proto.statGroupMode}</span>
+                        <span class="rd-seller-col">${linkWikiHtml(w.name)}</span>
+                        <span class="rd-age-col">min ${w.min}</span>
+                      </div>
+                    `,
+                  )
+                  .join('')}
+              </div>
+            `}
+          </div>
+        </section>
+
+        <section class="rd-section" data-el="Market Search › Progressive Equipment & Equippability Filters">
+          <div class="rd-row">
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-toggle-equip aria-expanded="${proto.showEquipFilters}">
+              ${svg(proto.showEquipFilters ? 'chevDown' : 'chevRight', 'rd-svg rd-svg--xs')}
+              <span>Equipment, defense &amp; character equippability filters</span>
+            </button>
+            <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-nav="market:results">Search Market</button>
+          </div>
+
+          ${proto.showEquipFilters ? `
+            <div class="rd-sheet rd-sheet--compact">
+              <div class="rd-eq-grid">
+                <label class="rd-mini-field"><span class="rd-mini-label">Min pDPS</span><input type="text" class="rd-mini-input" data-rd-eq="pdps" value="${escapeAttr(eq.pdps)}" placeholder="Any" /></label>
+                <label class="rd-mini-field"><span class="rd-mini-label">Total DPS</span><input type="text" class="rd-mini-input" data-rd-eq="totalDps" value="${escapeAttr(eq.totalDps)}" placeholder="Any" /></label>
+                <label class="rd-mini-field"><span class="rd-mini-label">AR / EV / ES</span><input type="text" class="rd-mini-input" data-rd-eq="ar" value="${escapeAttr(eq.ar)}" placeholder="Min EHP" /></label>
+                <label class="rd-mini-field"><span class="rd-mini-label">Block / Spirit</span><input type="text" class="rd-mini-input" data-rd-eq="spirit" value="${escapeAttr(eq.spirit)}" placeholder="25+" /></label>
+                <label class="rd-mini-field"><span class="rd-mini-label">Max Req Lv</span><input type="text" class="rd-mini-input" data-rd-eq="maxLv" value="${escapeAttr(eq.maxLv)}" placeholder="65" /></label>
+                <label class="rd-mini-field"><span class="rd-mini-label">Max Str</span><input type="text" class="rd-mini-input" data-rd-eq="maxStr" value="${escapeAttr(eq.maxStr)}" placeholder="120" /></label>
+                <label class="rd-mini-field"><span class="rd-mini-label">Max Dex / Int</span><input type="text" class="rd-mini-input" data-rd-eq="maxDex" value="${escapeAttr(eq.maxDex)}" placeholder="Any" /></label>
+                <label class="rd-mini-field"><span class="rd-mini-label">Open P / Open S</span><input type="text" class="rd-mini-input" data-rd-eq="openP" value="${escapeAttr(eq.openP ? `${eq.openP}P / 0S` : '')}" placeholder="1P / 0S" /></label>
+              </div>
+            </div>
+          ` : ''}
         </section>
       `;
     }
 
-    /* ---------- MARKET › RESULTS (Open List 42% + Single Elevated Inspector 58%) ---------- */
+    /* ---------- 3. MARKET › RESULTS (0-HTTP Multi-Sort, Inline Wiki Links, P1/S1 Tiers & Outlier Guard) ---------- */
     if (section === 'market' && subtab === 'results') {
-      const sel = MARKET_RESULTS_DATA.find((x) => x.id === proto.marketResultId) || MARKET_RESULTS_DATA[0];
+      const sorted = sortMarketListings(MARKET_RESULTS_DATA, proto.sortMode);
+      const sel = sorted.find((x) => x.id === proto.marketResultId) || sorted[0];
       const tradeObj = TRADE_MODES.find((m) => m.id === proto.tradeMode) || TRADE_MODES[0];
+      const activeSortObj = MARKET_SORT_MODES.find((m) => m.id === proto.sortMode) || MARKET_SORT_MODES[0];
+      const inspectorSeen = new Set();
 
       return `
         <div class="rd-group rd-group--fill">
-          <div class="rd-row" data-el="Market Results › Toolbar">
+          <div class="rd-toolbar" data-el="Market Results › Toolbar">
             <div class="rd-row rd-row--tight">
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-nav="market:search">${svg('chevLeft', 'rd-svg rd-svg--xs')}<span>Filters</span></button>
-              <span class="rd-sec-meta">184 listings</span>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-nav="market:search">
+                ${svg('chevLeft', 'rd-svg rd-svg--xs')}
+                <span>Filters</span>
+              </button>
+              <span class="rd-sec-meta">184 collapsed · 0-HTTP</span>
             </div>
             <div class="rd-row rd-row--tight">
               <button type="button" class="rd-btn rd-btn--xs" data-rd-open-overlay="popovers" data-el="Market Results › Trade Status Trigger">
-                <span>${tradeObj.short}</span>
+                <span>${escapeHtml(tradeObj.short)}</span>
                 ${svg('chevDown', 'rd-svg rd-svg--xs')}
               </button>
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-open-overlay="popovers" data-el="Market Results › Smart Sort Trigger">
-                <span>Sort: ${proto.sortMode}</span>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-open-overlay="popovers" title="Sort: ${escapeAttr(activeSortObj.label)}" data-el="Market Results › Smart Sort Trigger">
+                <span>Sort: ${escapeHtml(activeSortObj.short)}</span>
                 ${svg('chevDown', 'rd-svg rd-svg--xs')}
               </button>
             </div>
@@ -1183,65 +3267,102 @@
 
           <div class="rd-master-detail">
             <div class="rd-list-col" data-el="Market Results › Ranked Listings">
-              <div class="rd-row">
-                <span class="rd-caption">Ranked listings</span>
-                <span class="rd-sec-meta">148ms</span>
+              <div class="rd-row rd-row--nowrap">
+                <span class="rd-caption">1 div ≈ 327 ex</span>
+                <button type="button" class="rd-code-btn" data-rd-cycle-sort title="Instant 0-HTTP local re-sort">Cycle sort</button>
               </div>
               <div class="rd-scroll-pane rd-scroll-pane--list">
-                ${MARKET_RESULTS_DATA.map((item) => `
-                  <button type="button" class="rd-match-row${item.id === sel.id ? ' is-selected' : ''}" data-rd-market-item="${item.id}" aria-pressed="${item.id === sel.id}">
-                    <span class="rd-match-thumb rd-match-thumb--warn"><img src="/renders/icons/b_linen_belt.png" alt="" width="28" height="28" /></span>
-                    <div class="rd-match-body">
-                      <div class="rd-match-head">
-                        <span class="rd-match-name rd-txt-rare">${item.name}</span>
-                        <span class="rd-price-col rd-price-col--end">${item.price}</span>
-                      </div>
-                      <span class="rd-match-reason">Score ${item.score} — ${item.seller} (${item.age})</span>
-                    </div>
-                  </button>
-                `).join('')}
+                ${sorted
+                  .map(
+                    (item) => `
+                      <button type="button" class="rd-match-row${item.id === sel.id ? ' is-selected' : ''}" data-rd-market-item="${item.id}" aria-pressed="${item.id === sel.id}">
+                        <span class="rd-match-thumb rd-match-thumb--${item.isOutlier ? 'bad' : 'warn'}"><img src="${item.base === 'Heroic Armour' ? '/renders/icons/b_chain_mail.png' : '/renders/icons/b_linen_belt.png'}" alt="" width="28" height="28" /></span>
+                        <div class="rd-match-body">
+                          <div class="rd-match-head">
+                            <span class="rd-match-name rd-txt-rare">${escapeHtml(item.name)}</span>
+                            <span class="rd-price-col rd-price-col--end">${escapeHtml(item.price)}</span>
+                          </div>
+                          <div class="rd-match-meta">
+                            ${item.isOutlier
+                              ? `<span class="rd-match-tag rd-chip--warn">Low outlier</span>`
+                              : `<span class="rd-match-tag rd-chip--accent">${item.valuePerEx.toFixed(2)}/ex</span>`}
+                            <span class="rd-match-reason">Score ${item.score}${item.currency !== 'ex' ? ` · ≈${item.normEx} ex` : ''} · ${escapeHtml(item.age)}</span>
+                          </div>
+                        </div>
+                      </button>
+                    `,
+                  )
+                  .join('')}
               </div>
             </div>
 
             <div class="rd-inspector" data-el="Market Results › Listing Inspector">
               <div class="rd-detail-head">
                 <div class="rd-row">
-                  <h4 class="rd-detail-title rd-txt-rare">${sel.name}</h4>
-                  <span class="rd-chip rd-chip--accent rd-chip--mono">Score ${sel.score}</span>
+                  <h4 class="rd-detail-title rd-txt-rare">${escapeHtml(sel.name)}</h4>
+                  <div class="rd-row rd-row--tight">
+                    ${sel.isOutlier
+                      ? `<span class="rd-chip rd-chip--warn">Low outlier</span>`
+                      : `<span class="rd-chip rd-chip--good rd-chip--mono">${sel.valuePerEx.toFixed(2)} /ex</span>`}
+                    <span class="rd-chip rd-chip--accent rd-chip--mono">Score ${sel.score}</span>
+                  </div>
                 </div>
                 <div class="rd-spec-strip">
-                  <span>${sel.base}</span>
+                  <span>${linkExactOrText(sel.base)}</span>
                   <span>iLvl <strong>${sel.ilvl}</strong></span>
-                  <span>Req Lv <strong>${sel.reqLv}</strong></span>
-                  <span><strong>${sel.quality}</strong></span>
+                  <span>Lv <strong>${sel.reqLv}</strong></span>
+                  <span><strong>${sel.openPrefixes}</strong> Open P · <strong>${sel.openSuffixes}</strong> Open S</span>
+                  ${sel.socketable ? `<span>Socket: <strong>${linkExactOrText(sel.socketable)}</strong></span>` : ''}
                 </div>
               </div>
+
               <div class="rd-scroll-pane">
-                <div class="rd-art-detail">
-                  <div class="rd-art-frame"><img src="/renders/icons/b_linen_belt.png" alt="${escapeAttr(sel.base)}" width="64" height="64" /></div>
-                  <ul class="rd-mod-list">
-                    ${sel.mods.map(([txt, tier]) => `<li class="rd-mod-line"><span>${txt}</span><span class="rd-mod-tier">${tier}</span></li>`).join('')}
-                  </ul>
-                </div>
+                ${sel.isOutlier ? `
+                  <div class="rd-band rd-band--warn" data-el="Market Results › Price Outlier Explanation">
+                    <div class="rd-row rd-row--start rd-row--tight">
+                      ${svg('alertTriangle', 'rd-svg rd-svg--xs rd-txt-warn')}
+                      <span class="rd-band__title rd-txt-warn">Low price outlier — likely price-fixer bait</span>
+                    </div>
+                    <div class="rd-band__line">${escapeHtml(sel.outlierReason)}</div>
+                  </div>
+                ` : ''}
+
+                <ul class="rd-mod-list" data-el="Market Results › Tiered Modifiers with Wiki Links">
+                  ${sel.mods
+                    .map(([txt, tier]) => {
+                      const tierCls =
+                        tier === 'P1' || tier === 'S1'
+                          ? ' rd-tier-tag--top'
+                          : tier === 'Anoint' || tier === 'Corrupted'
+                            ? ' rd-tier-tag--anoint'
+                            : '';
+                      return `<li class="rd-mod-line"><span>${linkWikiHtml(txt, { seen: inspectorSeen })}</span><span class="rd-tier-tag${tierCls}">${escapeHtml(tier)}</span></li>`;
+                    })
+                    .join('')}
+                </ul>
+
                 <div class="rd-diff-grid" data-el="Market Results › Compare vs Equipped">
                   <div class="rd-band rd-band--good">
                     <span class="rd-band__title rd-txt-good">Gains vs equipped</span>
-                    <div class="rd-band__line">${sel.gains}</div>
+                    <div class="rd-band__line">${linkWikiHtml(sel.gains, { seen: inspectorSeen })}</div>
                   </div>
                   <div class="rd-band">
                     <span class="rd-band__title rd-txt-muted">Tradeoffs</span>
-                    <div class="rd-band__line">${sel.losses}</div>
+                    <div class="rd-band__line">${linkWikiHtml(sel.losses, { seen: inspectorSeen })}</div>
                   </div>
                 </div>
               </div>
+
               <div class="rd-col rd-row--push" data-el="Market Results › Seller Actions">
                 <div class="rd-row">
-                  <span class="rd-detail-sub">${sel.seller} — ${sel.buyout}</span>
-                  <span class="rd-price-col rd-price-col--end">${sel.price}</span>
+                  <span class="rd-detail-sub">${escapeHtml(sel.seller)} — ${escapeHtml(sel.buyout)} (${escapeHtml(sel.age)})</span>
+                  <span class="rd-price-col rd-price-col--end">${escapeHtml(sel.price)}${sel.currency !== 'ex' ? ` (≈${sel.normEx} ex)` : ''}</span>
                 </div>
                 <div class="rd-row rd-row--tight rd-row--start">
-                  <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-copy-btn="Traveling">Travel to Hideout</button>
-                  <button type="button" class="rd-btn rd-btn--sm" data-rd-copy-btn="Whisper sent">Whisper</button>
+                  ${sel.buyout === 'Instant buyout'
+                    ? `<button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-copy-btn="Traveling">Travel to Hideout</button>`
+                    : ''}
+                  <button type="button" class="rd-btn rd-btn--sm${sel.buyout !== 'Instant buyout' ? ' rd-btn--primary' : ''}" data-rd-copy-btn="Whisper sent">Whisper seller</button>
                 </div>
               </div>
             </div>
@@ -1250,8 +3371,9 @@
       `;
     }
 
-    /* ---------- MARKET › HISTORY (24px Group Gaps, Single Surface Step) ---------- */
+    /* ---------- 4. MARKET › HISTORY ---------- */
     if (section === 'market' && subtab === 'history') {
+      const seen = new Set();
       return `
         <section class="rd-section" data-el="Market History › Saved Searches">
           <h3 class="rd-sec-title">Saved searches</h3>
@@ -1259,15 +3381,15 @@
             <div class="rd-list-rows">
               <div class="rd-listing-row">
                 <div class="rd-col rd-col--fill">
-                  <div class="rd-seller-col rd-txt-strong">Belt — Strength + Fire Resistance (2×)</div>
-                  <div class="rd-age-col">Instant Buyout, max 150 ex, sorted by Best Value</div>
+                  <div class="rd-seller-col rd-txt-strong">${linkWikiHtml('Linen Belt — Eff. Life + Spirit + Open Mind', { seen })}</div>
+                  <div class="rd-age-col">WEIGHT min 110, max 100 ex, Collapse Sellers, Best Value (Score/ex)</div>
                 </div>
                 <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-nav="market:results">Run search</button>
               </div>
               <div class="rd-listing-row">
                 <div class="rd-col rd-col--fill">
-                  <div class="rd-seller-col rd-txt-strong">Two-Hand Sword — ≥ 400 pDPS</div>
-                  <div class="rd-age-col">Buyout + In Person, max 2 div, sorted by DPS</div>
+                  <div class="rd-seller-col rd-txt-strong">${linkWikiHtml('Expert Dualstring Bow — >= 420 pDPS + Greater Iron Rune', { seen })}</div>
+                  <div class="rd-age-col">Buyout + In Person, max 3 div, Max Dex 212, sorted by Total DPS</div>
                 </div>
                 <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-nav="market:results">Run search</button>
               </div>
@@ -1280,15 +3402,15 @@
           <div class="rd-sheet rd-sheet--flush-list">
             <div class="rd-list-rows">
               <div class="rd-listing-row">
-                <span class="rd-seller-col rd-txt-unique rd-txt-strong">Ingenuity (Utility Belt)</span>
+                <span class="rd-seller-col rd-txt-unique rd-txt-strong">${linkExactOrText('Ingenuity')} (${linkExactOrText('Utility Belt')})</span>
                 <span class="rd-price-col rd-price-col--end">12.5 div</span>
-                <span class="rd-age-col">Dec 24</span>
+                <span class="rd-age-col">Dec 25</span>
                 <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-nav="market:results">Open</button>
               </div>
               <div class="rd-listing-row">
-                <span class="rd-seller-col rd-txt-unique rd-txt-strong">The Coming Calamity (Heroic Armour)</span>
+                <span class="rd-seller-col rd-txt-unique rd-txt-strong">${linkExactOrText('The Coming Calamity')} (${linkExactOrText('Heroic Armour')})</span>
                 <span class="rd-price-col rd-price-col--end">4.2 div</span>
-                <span class="rd-age-col">Dec 24</span>
+                <span class="rd-age-col">Dec 25</span>
                 <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-nav="market:results">Open</button>
               </div>
             </div>
@@ -1297,42 +3419,43 @@
       `;
     }
 
-    /* ---------- MARKET › CATALOG ---------- */
+    /* ---------- 5. MARKET › CATALOG ---------- */
     if (section === 'market' && subtab === 'catalog') {
       return `
         <header class="rd-row">
           <h2 class="rd-heading">League economy catalog</h2>
-          <span class="rd-sec-meta">Conquerors of Wraeclast</span>
+          <span class="rd-sec-meta">1 div ≈ 327 ex · 1 chaos ≈ 13.4 ex</span>
         </header>
         <section class="rd-sheet rd-sheet--compact" data-el="Market Catalog › Economy Table">
           <table class="rd-table">
             <thead>
-              <tr><th>Item</th><th>Category</th><th class="rd-num">Value</th><th class="rd-num">Change vs 7d</th></tr>
+              <tr><th>Item (click for Wiki)</th><th>Category</th><th class="rd-num">Value</th><th class="rd-num">Change vs 7d</th></tr>
             </thead>
             <tbody>
-              <tr><td class="rd-txt-strong">Divine Orb</td><td>Currency</td><td class="rd-num">300 ex</td><td class="rd-num rd-txt-good">+4.5%</td></tr>
-              <tr><td class="rd-txt-unique rd-txt-strong">Ingenuity</td><td>Unique Belt</td><td class="rd-num">12.5 div</td><td class="rd-num rd-txt-good">+8.4%</td></tr>
-              <tr><td class="rd-txt-unique rd-txt-strong">Headhunter</td><td>Unique Belt</td><td class="rd-num">45.0 div</td><td class="rd-num rd-txt-bad">-2.1%</td></tr>
-              <tr><td class="rd-txt-unique rd-txt-strong">The Coming Calamity</td><td>Unique Armour</td><td class="rd-num">4.2 div</td><td class="rd-num rd-txt-good">+11.2%</td></tr>
+              <tr><td class="rd-txt-strong">Divine Orb</td><td>Currency</td><td class="rd-num">327 ex</td><td class="rd-num rd-txt-good">+4.5% vs 7d</td></tr>
+              <tr><td class="rd-txt-unique rd-txt-strong">${linkExactOrText('Ingenuity')}</td><td>Unique Belt</td><td class="rd-num">12.5 div</td><td class="rd-num rd-txt-good">+8.4% vs 7d</td></tr>
+              <tr><td class="rd-txt-unique rd-txt-strong">${linkExactOrText('Omen of Whittling')}</td><td>Ritual Omen</td><td class="rd-num">4.8 div</td><td class="rd-num rd-txt-good">+12.0% vs 7d</td></tr>
+              <tr><td class="rd-txt-good rd-txt-strong">${linkExactOrText('Soul Core of Azcapa')}</td><td>Socketable</td><td class="rd-num">64 ex</td><td class="rd-num rd-txt-good">+9.2% vs 7d</td></tr>
+              <tr><td class="rd-txt-warn rd-txt-strong">${linkExactOrText('Distilled Greed')}</td><td>Delirium Emotion</td><td class="rd-num">12 ex</td><td class="rd-num rd-txt-bad">-3.1% vs 7d</td></tr>
             </tbody>
           </table>
         </section>
       `;
     }
 
-    /* ---------- DATABASE › DATA STATES SPECIMEN (AS-W02) ---------- */
+    /* ---------- 6. DATABASE › DATA STATES SPECIMEN ---------- */
     if (section === 'database' && subtab === 'states') {
       return `
         <header class="rd-col">
-          <h2 class="rd-heading">Async data states &amp; error recovery</h2>
-          <p class="rd-subtext--muted">Every data view implements layout-matched skeletons, typed empty states with recovery actions, and persistent 3-part errors.</p>
+          <h2 class="rd-heading">Async data states &amp; 4-tier rate-limit pacing</h2>
+          <p class="rd-subtext--muted">Every data view implements layout-matched skeletons, typed empty states with recovery actions, and credential-scrubbed 4-tier GGG rate-limit pacing.</p>
         </header>
 
         <div class="rd-states-grid">
           <section class="rd-sheet" data-el="Data States › Loading Skeleton">
             <div class="rd-row">
               <h3 class="rd-sec-title">Loading skeleton</h3>
-              <span class="rd-sec-meta">Fetching Trade2…</span>
+              <span class="rd-sec-meta">TTL LRU miss · fetching…</span>
             </div>
             <div class="rd-skel-stack" aria-label="Loading search matches">
               <div class="rd-skel-row">
@@ -1363,7 +3486,7 @@
             <section class="rd-sheet" data-el="Data States › Typed Empty State">
               <div class="rd-empty-box">
                 <h3 class="rd-empty-box__title">No matches for “mirror belt”</h3>
-                <p class="rd-empty-box__copy">No Path of Exile 2 uniques, gems, quests, or bosses match both your query and the Uniques filter.</p>
+                <p class="rd-empty-box__copy">No Path of Exile 2 entries match both your query and active category or Tradeable filters.</p>
                 <button type="button" class="rd-btn rd-btn--sm rd-btn--accent" data-rd-nav="database:search">Clear filters</button>
               </div>
             </section>
@@ -1371,9 +3494,9 @@
             <section class="rd-sheet rd-sheet--bad" data-el="Data States › 3-Part Error Recovery">
               <div class="rd-row rd-row--start">
                 ${svg('alertTriangle', 'rd-svg rd-svg--sm rd-txt-bad')}
-                <span class="rd-band__title rd-txt-bad">Trade2 search paused by rate limit</span>
+                <span class="rd-band__title rd-txt-bad">Trade2 pacing active (bucket 14/15 · 300s)</span>
               </div>
-              <p class="rd-band__line">Official pathofexile.com asked Exalted-UI to wait 12 seconds before sending the next query. Your previous results stay visible.</p>
+              <p class="rd-band__line">Official pathofexile.com rate-limit bucket has 1 slot remaining; pacing next query by 4.2s to prevent a 300s lockout. Cached results stay visible.</p>
               <div class="rd-row rd-row--start">
                 <button type="button" class="rd-btn rd-btn--xs rd-btn--danger" data-rd-copy-btn="Retrying">
                   ${svg('rotateCcw', 'rd-svg rd-svg--xs')}
@@ -1386,135 +3509,217 @@
       `;
     }
 
-    /* ---------- DATABASE › SEARCH (Open Match List + Single Inspector + Real Empty State) ---------- */
+    /* ---------- 7. DATABASE › SEARCH (10 Categories, Sort, Tradeable, Anoints & WikiNavHistory) ---------- */
     if (section === 'database' && subtab === 'search') {
       const activeFilter = ctx.dbFilter || 'all';
       const rawQuery = ctx.dbQuery || '';
-      const q = rawQuery.trim().toLowerCase();
-      let list = DB_CATALOG;
-      if (activeFilter !== 'all') {
-        list = list.filter((e) => e.filterKey === activeFilter);
-      }
-      if (q && q !== 'herald') {
-        list = list.filter((e) => `${e.name} ${e.tag} ${e.reason} ${e.specsInline.join(' ')}`.toLowerCase().includes(q));
-      }
+      const sortObj = DB_SORT_MODES.find((s) => s.id === proto.dbSort) || DB_SORT_MODES[0];
+      const { entries: list, matchingAnoints } = searchDbCatalog(
+        rawQuery,
+        activeFilter,
+        proto.dbTradeable,
+        proto.dbSort,
+      );
       const selected = list.find((e) => e.id === ctx.activeDbEntry) || list[0] || null;
+      const navStripHtml = renderWikiNavStrip(proto.wikiNav);
 
       return `
         <div class="rd-group rd-group--fill">
+          ${navStripHtml}
+
           <div class="rd-search-bar" data-el="Database Search › Search Bar">
             <input
               type="text"
               class="rd-input rd-db-search-input"
               value="${escapeAttr(rawQuery)}"
-              placeholder="Search items, gems, skills, quests, bosses, or campaign rewards"
+              placeholder="Search uniques, gems, mechanics, runes"
               aria-label="Database search"
             />
-            <button type="button" class="rd-btn rd-btn--primary">Search</button>
-            <button type="button" class="rd-btn rd-btn--ghost" data-rd-db-clear>Clear</button>
+            <button type="button" class="rd-filter-chip${proto.dbTradeable ? ' is-on' : ''}" aria-pressed="${proto.dbTradeable}" data-rd-db-tradeable>Tradeable</button>
+            <button type="button" class="rd-btn rd-btn--sm" data-rd-db-sort title="Cycle sort order">
+              <span>Sort: ${escapeHtml(sortObj.label)}</span>
+              ${svg('chevDown', 'rd-svg rd-svg--xs')}
+            </button>
+            ${rawQuery || activeFilter !== 'all' || proto.dbTradeable ? `
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-db-clear>Clear</button>
+            ` : ''}
           </div>
 
-          <div class="rd-row rd-row--start rd-row--tight" data-el="Database Search › Automatic Type Filter">
-            ${DB_FILTERS.map((f) => `
-              <button type="button" class="rd-filter-chip${activeFilter === f.id ? ' is-on' : ''}" aria-pressed="${activeFilter === f.id}" data-rd-db-filter="${f.id}">${f.label}</button>
-            `).join('')}
+          <div class="rd-cat-strip" data-el="Database Search › 10-Category Filter Pills">
+            ${DB_FILTERS.map(
+              (f) => `
+                <button type="button" class="rd-filter-chip rd-filter-chip--sm${activeFilter === f.id ? ' is-on' : ''}" aria-pressed="${activeFilter === f.id}" data-rd-db-filter="${f.id}">${escapeHtml(f.label)}</button>
+              `,
+            ).join('')}
           </div>
 
           <div class="rd-master-detail">
             <div class="rd-list-col" data-el="Database Search › Matches Column">
               <div class="rd-row">
-                <span class="rd-caption rd-db-count">${list.length} ${list.length === 1 ? 'match' : 'matches'}</span>
-                <span class="rd-sec-meta">142ms</span>
+                <span class="rd-caption rd-db-count">${list.length} ${list.length === 1 ? 'entry' : 'entries'}</span>
+                <span class="rd-sec-meta">0.24ms · offline</span>
               </div>
               <div class="rd-scroll-pane rd-scroll-pane--list rd-db-match-list">
-                ${list.length ? list.map((e) => `
-                  <button type="button" class="rd-match-row${selected && e.id === selected.id ? ' is-selected' : ''}" data-rd-db-entry="${e.id}" aria-pressed="${Boolean(selected && e.id === selected.id)}">
-                    ${renderDbMatchThumb(e)}
-                    <div class="rd-match-body">
-                      <span class="rd-match-name rd-txt-${e.txtTone}">${e.name}</span>
-                      <div class="rd-match-meta">
-                        <span class="rd-match-tag rd-chip--${e.tagTone}">${e.tag}</span>
-                        <span class="rd-match-reason">${e.reason}</span>
-                      </div>
-                    </div>
-                  </button>
-                `).join('') : `
-                  <div class="rd-empty-box">
-                    <h4 class="rd-empty-box__title">No matches for “${escapeHtml(rawQuery)}”</h4>
-                    <p class="rd-empty-box__copy">Try a shorter keyword or reset active category filters to browse the full Path of Exile 2 catalog.</p>
-                    <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-db-clear>Clear filters</button>
+                ${matchingAnoints.length ? `
+                  <div class="rd-band rd-band--warn" data-el="Database Search › Matching 3-Emotion Anoints">
+                    <span class="rd-band__title rd-txt-warn">3-Emotion Amulet Anoint${matchingAnoints.length > 1 ? 's' : ''}</span>
+                    ${matchingAnoints
+                      .slice(0, 2)
+                      .map(
+                        (ar) => `
+                          <div class="rd-band__line">
+                            <strong>${linkExactOrText(ar.notable)}</strong>: ${ar.emotions.map((em) => linkExactOrText(em)).join(' + ')}
+                          </div>
+                        `,
+                      )
+                      .join('')}
                   </div>
-                `}
+                ` : ''}
+
+                ${list.length
+                  ? list
+                      .map(
+                        (e) => `
+                          <button type="button" class="rd-match-row${selected && e.id === selected.id ? ' is-selected' : ''}" data-rd-db-entry="${e.id}" aria-pressed="${Boolean(selected && e.id === selected.id)}">
+                            ${renderDbMatchThumb(e)}
+                            <div class="rd-match-body">
+                              <span class="rd-match-name rd-txt-${e.txtTone}">${escapeHtml(e.name)}</span>
+                              <div class="rd-match-meta">
+                                <span class="rd-match-tag rd-chip--${e.tagTone}">${escapeHtml(e.catBadge)}</span>
+                                <span class="rd-match-reason">${escapeHtml(e.reason)}</span>
+                              </div>
+                            </div>
+                          </button>
+                        `,
+                      )
+                      .join('')
+                  : `
+                    <div class="rd-empty-box">
+                      <h4 class="rd-empty-box__title">No matches for “${escapeHtml(rawQuery)}”</h4>
+                      <p class="rd-empty-box__copy">Try an acronym (ci, mom, hoa) or clear active category and Tradeable filters.</p>
+                      <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-db-clear>Clear filters</button>
+                    </div>
+                  `}
               </div>
             </div>
 
             <div class="rd-inspector" data-el="Database Search › Rich Detail Inspector">
-              ${selected ? renderDbInspector(selected) : `
-                <div class="rd-empty-box">
-                  <h4 class="rd-empty-box__title">Select a result to inspect</h4>
-                  <p class="rd-empty-box__copy">Pick any unique, gem, quest, boss, or campaign reward from the list to inspect stats, walkthrough steps, and market availability.</p>
-                </div>
-              `}
+              ${selected
+                ? renderDbInspector(selected)
+                : `
+                  <div class="rd-empty-box">
+                    <h4 class="rd-empty-box__title">Select an entry to inspect</h4>
+                    <p class="rd-empty-box__copy">Pick any unique, gem, mechanic, socketable, crafting recipe, passive, quest, boss, or base to view PoE2 1.0 details.</p>
+                  </div>
+                `}
             </div>
           </div>
         </div>
       `;
     }
 
-    /* ---------- DATABASE › HISTORY ---------- */
+    /* ---------- 8. DATABASE › HISTORY ---------- */
     if (section === 'database' && subtab === 'history') {
       return `
         <section class="rd-section" data-el="Database History › Combined History">
           <h3 class="rd-sec-title">Recent lookups and inspections</h3>
           <div class="rd-sheet rd-sheet--flush-list">
             <div class="rd-list-rows rd-list-rows--inset-badge">
-              <button type="button" class="rd-listing-row" data-rd-db-open="coming_calamity"><span class="rd-chip rd-chip--orange rd-leading-badge">Unique</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-unique">The Coming Calamity</span> — Grants Heralds (4.2 div)</span><span class="rd-age-col">Dec 24</span></button>
-              <button type="button" class="rd-listing-row" data-rd-db-open="ominous_altars"><span class="rd-chip rd-chip--accent rd-leading-badge">Quest</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-accent">Ominous Altars</span> — Act 1, +30 Spirit</span><span class="rd-age-col">Dec 24</span></button>
-              <button type="button" class="rd-listing-row" data-rd-db-open="hammer_gods"><span class="rd-chip rd-chip--good rd-leading-badge">Skill</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-good">Hammer of the Gods</span> — Uncut Lv 13</span><span class="rd-age-col">Dec 24</span></button>
-              <button type="button" class="rd-listing-row" data-rd-db-open="king_mists"><span class="rd-chip rd-chip--bad rd-leading-badge">Boss</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-bad">The King in the Mists</span> — Drops Ingenuity</span><span class="rd-age-col">Dec 23</span></button>
-              <button type="button" class="rd-listing-row" data-rd-db-open="venom_reward"><span class="rd-chip rd-chip--warn rd-leading-badge">Reward</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-warn">Venom Crypts Draught</span> — Permanent +5% Life</span><span class="rd-age-col">Dec 23</span></button>
-              <button type="button" class="rd-listing-row" data-rd-nav="database:inspect"><span class="rd-chip rd-chip--bad rd-leading-badge">Waystone</span><span class="rd-seller-col"><span class="rd-txt-strong">Deadly Core (Tier 15)</span> — 2 deadly mods</span><span class="rd-age-col">Dec 23</span></button>
+              <button type="button" class="rd-listing-row" data-rd-wiki-link="coming_calamity"><span class="rd-chip rd-chip--orange rd-leading-badge">Unique</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-unique">The Coming Calamity</span> — Grants Heralds (4.2 div)</span><span class="rd-age-col">Dec 25</span></button>
+              <button type="button" class="rd-listing-row" data-rd-wiki-link="soul_core_azcapa"><span class="rd-chip rd-chip--good rd-leading-badge">Augment</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-good">Soul Core of Azcapa</span> — +15 Spirit / +10% Rarity</span><span class="rd-age-col">Dec 25</span></button>
+              <button type="button" class="rd-listing-row" data-rd-wiki-link="heavy_stun"><span class="rd-chip rd-chip--accent rd-leading-badge">Mechanic</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-accent">Heavy Stun</span> — 100% Stun Bar, Crushing Blow &amp; Glory</span><span class="rd-age-col">Dec 25</span></button>
+              <button type="button" class="rd-listing-row" data-rd-wiki-link="open_mind"><span class="rd-chip rd-chip--violet rd-leading-badge">Anoint</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-violet">Open Mind</span> — Greed + Paranoia + Paranoia</span><span class="rd-age-col">Dec 25</span></button>
+              <button type="button" class="rd-listing-row" data-rd-wiki-link="simulacrum"><span class="rd-chip rd-chip--bad rd-leading-badge">Pinnacle</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-bad">Simulacrum (Kosis &amp; Omniphobia)</span> — Drops Megalomaniac</span><span class="rd-age-col">Dec 24</span></button>
+              <button type="button" class="rd-listing-row" data-rd-nav="database:inspect"><span class="rd-chip rd-chip--bad rd-leading-badge">Waystone</span><span class="rd-seller-col"><span class="rd-txt-strong">Deadly Core (Tier 15)</span> — One-Shot Triangle flagged</span><span class="rd-age-col">Dec 24</span></button>
             </div>
           </div>
         </section>
       `;
     }
 
-    /* ---------- DATABASE › INSPECT (Hardcore Waystone Safety Gate) ---------- */
+    /* ---------- 9. DATABASE › INSPECT (Archetype Waystone Safety & <=248-Char Stash Regex) ---------- */
     if (section === 'database' && subtab === 'inspect') {
+      const arch = proto.waystoneArchetype || 'HC';
+      const evalRes = evaluateWaystoneForArchetype(arch);
+      const activeRx = STASH_REGEX_PRESETS.find((r) => r.id === proto.stashRegexPreset) || STASH_REGEX_PRESETS[0];
+      const rxLen = activeRx.regex.length;
+      const waystoneSeen = new Set();
+
       return `
         <header class="rd-masthead" data-el="Database Inspect › Waystone Title Hero">
           <div class="rd-masthead__main">
             <div class="rd-masthead__top">
-              <h2 class="rd-masthead__title rd-txt-bad">Deadly Core</h2>
+              <h2 class="rd-masthead__title ${evalRes.deadlyCount ? 'rd-txt-bad' : 'rd-txt-good'}">Deadly Core</h2>
               <span class="rd-masthead__base">Waystone (Tier 15)</span>
-              <span class="rd-chip rd-chip--bad">Deadly — 2 flags</span>
+              <span class="rd-chip rd-chip--${evalRes.deadlyCount ? 'bad' : 'good'}">${evalRes.deadlyCount ? `${evalRes.deadlyCount} deadly (${escapeHtml(arch)})` : `Safe (${escapeHtml(arch)})`}</span>
             </div>
             <div class="rd-spec-strip">
               <span>Monster Lv <strong>79</strong></span>
-              <span>Drop <strong>+180%</strong></span>
-              <span>Pack <strong>+28%</strong></span>
+              <span>Waystone Drop <strong>+180%</strong></span>
+              <span>Pack Size <strong>+28%</strong></span>
               <span>Rarity <strong>+74%</strong></span>
             </div>
           </div>
-          <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-copy-btn="Copied regex" data-el="Database Inspect › Safe Stash Regex">Copy safe regex</button>
+          <div class="rd-tabs" role="tablist" aria-label="Build archetype safety profile" data-el="Database Inspect › Archetype Selector">
+            ${WAYSTONE_ARCHETYPES.map(
+              (a) => `
+                <button type="button" role="tab" aria-selected="${arch === a.id}" class="rd-tab-btn${arch === a.id ? ' is-on' : ''}" data-rd-archetype="${a.id}">${escapeHtml(a.label)}</button>
+              `,
+            ).join('')}
+          </div>
         </header>
 
-        <section class="rd-section" data-el="Database Inspect › Mod Danger Breakdown">
-          <h3 class="rd-sec-title">Hardcore safety breakdown</h3>
+        <section class="rd-section" data-el="Database Inspect › Lethal Combo & Mod Breakdown">
+          <div class="rd-band rd-band--bad" data-el="Database Inspect › Lethal Combo Warning Card">
+            <div class="rd-row rd-row--start rd-row--tight">
+              ${svg('alertTriangle', 'rd-svg rd-svg--xs rd-txt-bad')}
+              <span class="rd-band__title rd-txt-bad">${escapeHtml(evalRes.combo.title)}</span>
+            </div>
+            <div class="rd-band__line">${linkWikiHtml(evalRes.combo.copy, { seen: waystoneSeen })}</div>
+          </div>
+
           <div class="rd-sheet rd-sheet--flush-list">
             <div class="rd-list-rows rd-list-rows--inset-badge">
-              <div class="rd-listing-row"><span class="rd-chip rd-chip--bad rd-leading-badge">Deadly</span><span class="rd-seller-col">Players have -12% to all Maximum Player Resistances</span></div>
-              <div class="rd-listing-row"><span class="rd-chip rd-chip--bad rd-leading-badge">Deadly</span><span class="rd-seller-col">Monsters deal 28% of Damage as Extra Chaos</span></div>
-              <div class="rd-listing-row"><span class="rd-chip rd-chip--warn rd-leading-badge">Caution</span><span class="rd-seller-col">Monsters fire 2 additional Projectiles</span></div>
-              <div class="rd-listing-row"><span class="rd-chip rd-chip--good rd-leading-badge">Good</span><span class="rd-seller-col">Area contains 2 additional Shrines</span></div>
+              ${evalRes.mods
+                .map(
+                  (m) => `
+                    <div class="rd-listing-row rd-listing-row--compact">
+                      <span class="rd-chip rd-chip--${m.tone} rd-leading-badge">${escapeHtml(m.badge)}</span>
+                      <span class="rd-waystone-mod">${linkWikiHtml(m.text, { seen: waystoneSeen })}</span>
+                    </div>
+                  `,
+                )
+                .join('')}
             </div>
+          </div>
+        </section>
+
+        <section class="rd-section" data-el="Database Inspect › <=248-Char Stash Regex Builder">
+          <div class="rd-row">
+            <h3 class="rd-sec-title">PoE2 stash &amp; vendor regex</h3>
+            <span class="rd-sec-meta">&lt;= 248 char limit</span>
+          </div>
+
+          <div class="rd-cat-strip" data-el="Database Inspect › Regex Preset Pills">
+            ${STASH_REGEX_PRESETS.map(
+              (r) => `
+                <button type="button" class="rd-filter-chip rd-filter-chip--sm${activeRx.id === r.id ? ' is-on' : ''}" aria-pressed="${activeRx.id === r.id}" title="${escapeAttr(r.desc)}" data-rd-regex-preset="${r.id}">${escapeHtml(r.label)}</button>
+              `,
+            ).join('')}
+          </div>
+
+          <div class="rd-regex-box">
+            <code class="rd-regex-code">${escapeHtml(activeRx.regex)}</code>
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--primary" data-rd-copy-btn="Copied (${rxLen}/248)">
+              ${svg('copy', 'rd-svg rd-svg--xs')}
+              <span>Copy Regex (${rxLen}/248)</span>
+            </button>
           </div>
         </section>
       `;
     }
 
-    /* ---------- DUNGEONS › LIVE RUN (Full 1-Column + Live Drop Logger & Undo — #30) ---------- */
+    /* ---------- 10. DUNGEONS › LIVE RUN ---------- */
     if (section === 'dungeons' && subtab === 'live') {
       const totalVal = proto.runDrops.reduce((acc, d) => acc + d.qty * d.each, 0);
       const totalItems = proto.runDrops.reduce((acc, d) => acc + d.qty, 0);
@@ -1576,33 +3781,37 @@
           </div>
 
           <div class="rd-row rd-row--start rd-row--tight">
-            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Divine Orb:300:Currency:orange">+ Divine</button>
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Divine Orb:327:Currency:orange">+ Divine</button>
             <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Exalted Orb:1:Currency:warn">+ Exalted</button>
-            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Chaos Orb:2:Currency:warn">+ Chaos</button>
-            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Orb of Annulment:8:Currency:warn">+ Annul</button>
-            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Regal Orb:0.5:Currency:warn">+ Regal</button>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-add-drop="Unique Drop:45:Unique:orange">+ Unique</button>
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Chaos Orb:13.4:Currency:warn">+ Chaos</button>
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Distilled Greed:12:Currency:warn">+ Greed</button>
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Soul Core of Azcapa:64:Augment:good">+ Azcapa</button>
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-add-drop="Ingenuity:4087:Unique:orange">+ Unique</button>
           </div>
 
           <div class="rd-list-rows rd-list-rows--inset-badge">
-            ${proto.runDrops.map((d) => `
-              <div class="rd-listing-row">
-                <span class="rd-chip rd-chip--${d.tone} rd-leading-badge">${d.kind}</span>
-                <span class="rd-seller-col rd-txt-strong">${d.qty}× ${d.name}</span>
-                <span class="rd-price-col rd-price-col--end">${(d.qty * d.each).toFixed(1)} ex</span>
-              </div>
-            `).join('')}
+            ${proto.runDrops
+              .map(
+                (d) => `
+                  <div class="rd-listing-row">
+                    <span class="rd-chip rd-chip--${d.tone} rd-leading-badge">${escapeHtml(d.kind)}</span>
+                    <span class="rd-seller-col rd-txt-strong">${d.qty}× ${linkExactOrText(d.name)}</span>
+                    <span class="rd-price-col rd-price-col--end">${(d.qty * d.each).toFixed(1)} ex</span>
+                  </div>
+                `,
+              )
+              .join('')}
           </div>
         </section>
       `;
     }
 
-    /* ---------- DUNGEONS › RANKINGS ---------- */
+    /* ---------- 11. DUNGEONS › RANKINGS ---------- */
     if (section === 'dungeons' && subtab === 'rankings') {
       const zones = [
         { name: 'Savannah', badge: 'Best farm', badgeTone: 'good', runs: 12, avgSec: 214, avg: '3m 34s', xp: 100, valHr: 2321, total: 1656 },
+        { name: 'Simulacrum', badge: 'Pinnacle', badgeTone: 'violet', runs: 5, avgSec: 420, avg: '7m 00s', xp: 96, valHr: 1940, total: 1131 },
         { name: 'Steaming Springs', badge: 'Fastest', badgeTone: 'accent', runs: 8, avgSec: 118, avg: '1m 58s', xp: 100, valHr: 732, total: 192 },
-        { name: 'Mausoleum of the Praetor', badge: '', badgeTone: '', runs: 4, avgSec: 240, avg: '4m 00s', xp: 84, valHr: 75, total: 20 },
       ];
       const sorted = [...zones].sort((a, b) => {
         if (proto.rankingsSort === 'fastest') return a.avgSec - b.avgSec;
@@ -1628,22 +3837,26 @@
               <tr><th>Zone</th><th class="rd-num">Runs</th><th class="rd-num">Avg time</th><th class="rd-num">XP %</th><th class="rd-num">Value / hr</th></tr>
             </thead>
             <tbody>
-              ${sorted.map((z) => `
-                <tr>
-                  <td><span class="rd-txt-strong">${z.name}</span>${z.badge ? ` <span class="rd-chip rd-chip--${z.badgeTone}">${z.badge}</span>` : ''}</td>
-                  <td class="rd-num">${z.runs}</td>
-                  <td class="rd-num">${z.avg}</td>
-                  <td class="rd-num">${z.xp}%</td>
-                  <td class="rd-num${z.valHr > 1000 ? ' rd-txt-good rd-txt-strong' : ''}">${z.valHr.toLocaleString()} ex</td>
-                </tr>
-              `).join('')}
+              ${sorted
+                .map(
+                  (z) => `
+                    <tr>
+                      <td><span class="rd-txt-strong">${linkExactOrText(z.name)}</span>${z.badge ? ` <span class="rd-chip rd-chip--${z.badgeTone}">${escapeHtml(z.badge)}</span>` : ''}</td>
+                      <td class="rd-num">${z.runs}</td>
+                      <td class="rd-num">${z.avg}</td>
+                      <td class="rd-num">${z.xp}%</td>
+                      <td class="rd-num${z.valHr > 1000 ? ' rd-txt-good rd-txt-strong' : ''}">${z.valHr.toLocaleString()} ex</td>
+                    </tr>
+                  `,
+                )
+                .join('')}
             </tbody>
           </table>
         </section>
       `;
     }
 
-    /* ---------- DUNGEONS › HISTORY ---------- */
+    /* ---------- 12. DUNGEONS › HISTORY ---------- */
     if (section === 'dungeons' && subtab === 'history') {
       return `
         <section class="rd-section" data-el="Dungeons History › Completed Runs">
@@ -1655,8 +3868,8 @@
               </thead>
               <tbody>
                 <tr><td class="rd-txt-strong">Savannah (T15)</td><td class="rd-num">3m 34s</td><td class="rd-num rd-txt-good">1 portal</td><td class="rd-num rd-txt-warn">138 ex</td></tr>
+                <tr><td class="rd-txt-strong">${linkExactOrText('Simulacrum')} (Wave 15)</td><td class="rd-num">7m 00s</td><td class="rd-num rd-txt-good">Cleared</td><td class="rd-num rd-txt-warn">327 ex</td></tr>
                 <tr><td class="rd-txt-strong">Steaming Springs (T12)</td><td class="rd-num">1m 58s</td><td class="rd-num rd-txt-good">0 deaths</td><td class="rd-num rd-txt-warn">24 ex</td></tr>
-                <tr><td>Mausoleum of the Praetor</td><td class="rd-num">4m 00s</td><td class="rd-num">Completed</td><td class="rd-num rd-txt-warn">5 ex</td></tr>
               </tbody>
             </table>
           </div>
@@ -1664,7 +3877,7 @@
       `;
     }
 
-    /* ---------- NOTEBOOK ---------- */
+    /* ---------- 13. NOTEBOOK ---------- */
     if (section === 'notebook') {
       return `
         <div class="rd-group rd-group--fill">
@@ -1680,18 +3893,16 @@
             </div>
             <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Pinned">Pin HUD</button>
           </div>
-          <textarea class="rd-notes-area rd-notes-area--${proto.noteSize}" aria-label="Notebook editor" data-el="Notebook › Text Area">Atlas Farming Checklist:
-- Roll T15 Waystones avoiding -Max Res and Extra Chaos
-- Keep 2x Iron Rune ready for endgame Greatsword upgrade
-- Target Belt: +90 Life, +40 Str, +40% Fire Res, 2 Charm Slots
-
-Trade Notes:
-- Ingenuity 30%/30% hovering around 12–14 div</textarea>
+          <textarea class="rd-notes-area rd-notes-area--${proto.noteSize}" aria-label="Notebook editor" data-el="Notebook › Text Area">Atlas & Crafting Checklist:
+- Roll T15 Waystones avoiding -Max Res + Crit One-Shot Triangle
+- Anoint Amulet with Open Mind: Distilled Greed -> Distilled Paranoia -> Distilled Paranoia
+- Socket Soul Core of Azcapa (+15 Spirit) to fit Herald of Ash + Meta Gem
+- Shorthand search: belt life 80 res 60 <=50ex !corrupted ilvl:75+ maxlvl:65</textarea>
         </div>
       `;
     }
 
-    /* ---------- SETTINGS › GENERAL (24px Gaps, Clean 1-Column Setting Lists) ---------- */
+    /* ---------- 14. SETTINGS › GENERAL ---------- */
     if (section === 'settings' && subtab === 'general') {
       return `
         <section class="rd-section" data-el="Settings General › Preferences Card">
@@ -1760,7 +3971,7 @@ Trade Notes:
       `;
     }
 
-    /* ---------- SETTINGS › CUSTOMISATIONS (24px Gaps, Dark/Light + 7 Accents ONLY) ---------- */
+    /* ---------- 15. SETTINGS › CUSTOMISATIONS ---------- */
     const curTheme = ctx.theme;
     const curAccent = ctx.accent;
     return `
@@ -1795,12 +4006,14 @@ Trade Notes:
       <section class="rd-section" data-el="Settings Customisations › Accent Color">
         <h3 class="rd-sec-title">Accent color</h3>
         <div class="rd-swatches" data-el="Settings Customisations › Accent Color Swatches">
-          ${ACCENTS.map((a) => `
-            <button type="button" class="rd-swatch${curAccent === a.id ? ' is-on' : ''}" aria-pressed="${curAccent === a.id}" data-rd-set-accent="${a.id}" data-el="Customisations › Accent: ${a.label}">
-              <span class="rd-swatch__dot" data-swatch="${a.id}"></span>
-              <span>${a.label}</span>
-            </button>
-          `).join('')}
+          ${ACCENTS.map(
+            (a) => `
+              <button type="button" class="rd-swatch${curAccent === a.id ? ' is-on' : ''}" aria-pressed="${curAccent === a.id}" data-rd-set-accent="${a.id}" data-el="Customisations › Accent: ${a.label}">
+                <span class="rd-swatch__dot" data-swatch="${a.id}"></span>
+                <span>${a.label}</span>
+              </button>
+            `,
+          ).join('')}
         </div>
       </section>
 
@@ -1853,6 +4066,8 @@ Trade Notes:
     `;
   }
 
+  /* ---------- Popovers & Consent Modal ---------- */
+
   function renderOverlayMarkup(overlayType, ctx) {
     const proto = getProto(ctx || {});
 
@@ -1868,12 +4083,12 @@ Trade Notes:
               <button type="button" class="rd-win-btn" data-rd-close-overlay aria-label="Close privacy dialog">${svg('winClose', 'rd-svg rd-svg--xs')}</button>
             </div>
             <p class="rd-modal__copy">
-              Routine Price Checks and Market Searches stay anonymous. Connecting is only needed for one-click Instant Buyout Hideout travel.
+              Routine Price Checks and Market Searches stay anonymous (using automatic WEIGHT-to-COUNT anonymous fallback). Connecting is only needed for one-click Instant Buyout Hideout travel.
             </p>
             <div class="rd-band">
               <div class="rd-band__line">Encrypted locally via OS keyring / Windows DPAPI</div>
-              <div class="rd-band__line">Domain-locked strictly to official pathofexile.com Trade2 requests</div>
-              <div class="rd-band__line">Disconnect wipes your saved session immediately</div>
+              <div class="rd-band__line">Strict HTTPS domain allowlist locked to official pathofexile.com Trade2</div>
+              <div class="rd-band__line">Session tokens scrubbed from all logs and error banners</div>
             </div>
             <div class="rd-row rd-row--end">
               <button type="button" class="rd-btn rd-btn--sm" data-rd-close-overlay>Cancel</button>
@@ -1894,57 +4109,60 @@ Trade Notes:
             </div>
             <div class="rd-pop__body">
               <div class="rd-pop__list" role="radiogroup" aria-label="Trade status mode">
-                ${TRADE_MODES.map((m) => `
-                  <button type="button" role="radio" aria-checked="${proto.tradeMode === m.id}" class="rd-pop-opt${proto.tradeMode === m.id ? ' is-on' : ''}" data-rd-set-trademode="${m.id}">
-                    <span class="rd-pop-radio">${proto.tradeMode === m.id ? '<span class="rd-pop-radio__dot"></span>' : ''}</span>
-                    <span class="rd-pop-opt__copy">
-                      <span class="rd-pop-opt__label">${m.label}</span>
-                      <span class="rd-pop-opt__desc">${m.desc}</span>
-                    </span>
-                  </button>
-                `).join('')}
+                ${TRADE_MODES.map(
+                  (m) => `
+                    <button type="button" role="radio" aria-checked="${proto.tradeMode === m.id}" class="rd-pop-opt${proto.tradeMode === m.id ? ' is-on' : ''}" data-rd-set-trademode="${m.id}">
+                      <span class="rd-pop-radio">${proto.tradeMode === m.id ? '<span class="rd-pop-radio__dot"></span>' : ''}</span>
+                      <span class="rd-pop-opt__copy">
+                        <span class="rd-pop-opt__label">${escapeHtml(m.label)}</span>
+                        <span class="rd-pop-opt__desc">${escapeHtml(m.desc)}</span>
+                      </span>
+                    </button>
+                  `,
+                ).join('')}
               </div>
             </div>
           </div>
 
-          <div class="rd-pop rd-pop--wide" data-el="Popover › Smart Sort & Stat Filter">
+          <div class="rd-pop rd-pop--wide" data-el="Popover › 0-HTTP Multi-Sort & Weighted Filter">
             <div class="rd-pop__head">
-              <span class="rd-pop__title">Smart sort &amp; stat filter</span>
+              <span class="rd-pop__title">0-HTTP sort &amp; weights</span>
               <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-set-sortmode="Best Value">Reset</button>
             </div>
             <div class="rd-pop__body">
-              <span class="rd-caption">Ranking preset</span>
-              <div class="rd-pop-modes">
-                <button type="button" class="rd-pop-mode${proto.sortMode === 'Price' ? ' is-on' : ''}" data-rd-set-sortmode="Price"><span>Price</span>${svg('arrowUp', 'rd-svg rd-svg--xs')}</button>
-                <button type="button" class="rd-pop-mode${proto.sortMode === 'Best Value' ? ' is-on' : ''}" data-rd-set-sortmode="Best Value">Best Value</button>
-                <button type="button" class="rd-pop-mode${proto.sortMode === 'DPS' ? ' is-on' : ''}" data-rd-set-sortmode="DPS">DPS</button>
-                <button type="button" class="rd-pop-mode${proto.sortMode === 'Armour' ? ' is-on' : ''}" data-rd-set-sortmode="Armour">Armour</button>
-                <button type="button" class="rd-pop-mode${proto.sortMode === 'Evasion' ? ' is-on' : ''}" data-rd-set-sortmode="Evasion">Evasion</button>
-                <button type="button" class="rd-pop-mode${proto.sortMode === 'iLvl' ? ' is-on' : ''}" data-rd-set-sortmode="iLvl">iLvl</button>
+              <span class="rd-caption">Instant local re-sort (&lt;0.1ms, Ex-normalized)</span>
+              <div class="rd-cat-strip">
+                ${MARKET_SORT_MODES.map(
+                  (m) => `
+                    <button type="button" class="rd-filter-chip rd-filter-chip--sm${proto.sortMode === m.id ? ' is-on' : ''}" aria-pressed="${proto.sortMode === m.id}" data-rd-set-sortmode="${m.id}">
+                      <span>${escapeHtml(m.short)}</span>
+                    </button>
+                  `,
+                ).join('')}
               </div>
-              <span class="rd-caption">Weighted stat filters</span>
+              <span class="rd-caption">Active weighted stat group (anonymous-safe)</span>
               <div class="rd-pop__list">
                 <div class="rd-pop-stat">
-                  <span class="rd-pop-stat__name">+# total to Strength</span>
+                  <span class="rd-pop-stat__name">+# to maximum Life</span>
                   <span class="rd-stepper">
-                    <button type="button" class="rd-stepper__btn" aria-label="Decrease Strength weight">${svg('minus', 'rd-svg rd-svg--xs')}</button>
-                    <span class="rd-stepper__val">1×</span>
-                    <button type="button" class="rd-stepper__btn" aria-label="Increase Strength weight">${svg('plus', 'rd-svg rd-svg--xs')}</button>
+                    <button type="button" class="rd-stepper__btn" aria-label="Decrease Life weight">${svg('minus', 'rd-svg rd-svg--xs')}</button>
+                    <span class="rd-stepper__val">1.0×</span>
+                    <button type="button" class="rd-stepper__btn" aria-label="Increase Life weight">${svg('plus', 'rd-svg rd-svg--xs')}</button>
                   </span>
                 </div>
                 <div class="rd-pop-stat">
-                  <span class="rd-pop-stat__name">+#% total Fire Resistance</span>
+                  <span class="rd-pop-stat__name">+# to Spirit</span>
                   <span class="rd-stepper">
-                    <button type="button" class="rd-stepper__btn" aria-label="Decrease Fire Resistance weight">${svg('minus', 'rd-svg rd-svg--xs')}</button>
-                    <span class="rd-stepper__val">2×</span>
-                    <button type="button" class="rd-stepper__btn" aria-label="Increase Fire Resistance weight">${svg('plus', 'rd-svg rd-svg--xs')}</button>
+                    <button type="button" class="rd-stepper__btn" aria-label="Decrease Spirit weight">${svg('minus', 'rd-svg rd-svg--xs')}</button>
+                    <span class="rd-stepper__val">1.8×</span>
+                    <button type="button" class="rd-stepper__btn" aria-label="Increase Spirit weight">${svg('plus', 'rd-svg rd-svg--xs')}</button>
                   </span>
                 </div>
               </div>
             </div>
             <div class="rd-pop__foot">
-              <span class="rd-age-col">2 weighted stats active</span>
-              <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-close-overlay>Apply filter</button>
+              <span class="rd-age-col">Outlier bait deprioritized</span>
+              <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-close-overlay>Apply sort</button>
             </div>
           </div>
         </div>
@@ -1952,6 +4170,8 @@ Trade Notes:
     }
     return '';
   }
+
+  /* ---------- Full Window Renderer & Live Action Wiring ---------- */
 
   function renderRedesignWindow(opts) {
     const {
@@ -1976,7 +4196,7 @@ Trade Notes:
       subtab === 'states'
         ? { id: 'states', label: 'Data States' }
         : activeGroup.tabs.find((t) => t.id === subtab) || activeGroup.tabs[0];
-    const effectiveOverlay = interactive ? (proto?.liveOverlay || null) : overlay;
+    const effectiveOverlay = proto?.liveOverlay !== undefined && proto?.liveOverlay !== null ? proto.liveOverlay : overlay;
 
     const win = document.createElement('div');
     win.className = `rd-win${rail ? ' is-rail' : ''}`;
@@ -2004,18 +4224,22 @@ Trade Notes:
           </button>
           ${hasTree && isActive ? `
             <div class="rd-nav__sub" data-el="Sidebar Tree › ${g.label}">
-              ${g.tabs.map((t) => `
-                <button
-                  type="button"
-                  class="rd-nav__leaf${t.id === activeTab.id ? ' is-on' : ''}"
-                  data-rd-nav="${g.id}:${t.id}"
-                  data-el="Sidebar Tree › ${g.label} › ${t.label}"
-                  title="${g.label} › ${t.label}"
-                >
-                  <span class="rd-nav__leaf-ico">${svg(t.icon, 'rd-svg rd-svg--xs')}</span>
-                  <span class="rd-nav__leaf-label">${t.label}</span>
-                </button>
-              `).join('')}
+              ${g.tabs
+                .map(
+                  (t) => `
+                    <button
+                      type="button"
+                      class="rd-nav__leaf${t.id === activeTab.id ? ' is-on' : ''}"
+                      data-rd-nav="${g.id}:${t.id}"
+                      data-el="Sidebar Tree › ${g.label} › ${t.label}"
+                      title="${g.label} › ${t.label}"
+                    >
+                      <span class="rd-nav__leaf-ico">${svg(t.icon, 'rd-svg rd-svg--xs')}</span>
+                      <span class="rd-nav__leaf-label">${t.label}</span>
+                    </button>
+                  `,
+                )
+                .join('')}
             </div>
           ` : ''}
         </div>
@@ -2029,6 +4253,9 @@ Trade Notes:
       (activeGroup.id === 'database' && activeTab.id === 'search') ||
       (activeGroup.id === 'market' && activeTab.id === 'results') ||
       activeGroup.id === 'notebook';
+    const isDenseBody =
+      (activeGroup.id === 'database' && activeTab.id === 'inspect') ||
+      (activeGroup.id === 'market' && activeTab.id === 'search');
 
     win.innerHTML = `
       <div class="rd-shell">
@@ -2079,21 +4306,25 @@ Trade Notes:
             <div class="rd-page-head" data-el="Section Header & Top Tabs">
               <h2 class="rd-page-title">${activeGroup.label}</h2>
               <div class="rd-tabs" role="tablist" data-el="Top Tabs › ${activeGroup.label}">
-                ${activeGroup.tabs.map((t) => `
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected="${t.id === activeTab.id}"
-                    class="rd-tab-btn${t.id === activeTab.id ? ' is-on' : ''}"
-                    data-rd-nav="${activeGroup.id}:${t.id}"
-                    data-el="Top Tab › ${t.label}"
-                  >${t.label}</button>
-                `).join('')}
+                ${activeGroup.tabs
+                  .map(
+                    (t) => `
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected="${t.id === activeTab.id}"
+                        class="rd-tab-btn${t.id === activeTab.id ? ' is-on' : ''}"
+                        data-rd-nav="${activeGroup.id}:${t.id}"
+                        data-el="Top Tab › ${t.label}"
+                      >${t.label}</button>
+                    `,
+                  )
+                  .join('')}
               </div>
             </div>
           ` : ''}
 
-          <div class="rd-body${isFillBody ? ' rd-body--fill' : ''}">
+          <div class="rd-body${isFillBody ? ' rd-body--fill' : isDenseBody ? ' rd-body--dense' : ''}">
             ${renderBodyContent(activeGroup.id, activeTab.id, { theme, accent, activeDbEntry, dbQuery, dbFilter, proto })}
           </div>
 
@@ -2115,18 +4346,51 @@ Trade Notes:
       win.addEventListener('click', (ev) => {
         if (document.getElementById('app')?.classList.contains('is-annotating')) return;
 
-        // Close overlay if clicking backdrop or close button
+        // 1. Inline Wiki Hyperlink click (works across Market, Price Check, Database, Inspect, Dungeons)
+        const wikiLink = ev.target.closest('[data-rd-wiki-link]');
+        if (wikiLink) {
+          ev.stopPropagation();
+          onAction({
+            type: 'wikiNavigate',
+            targetId: wikiLink.dataset.rdWikiLink,
+            fromSection: activeGroup.id,
+            fromSubtab: activeTab.id,
+            currentDbEntry: activeDbEntry,
+          });
+          return;
+        }
+
+        // 2. Wiki Navigation Strip controls (Back, Forward, Breadcrumb, Back to Market / Price Check)
+        if (ev.target.closest('[data-rd-wiki-origin]')) {
+          onAction({ type: 'wikiRestoreOrigin' });
+          return;
+        }
+        if (ev.target.closest('[data-rd-wiki-back]')) {
+          onAction({ type: 'wikiStep', delta: -1 });
+          return;
+        }
+        if (ev.target.closest('[data-rd-wiki-fwd]')) {
+          onAction({ type: 'wikiStep', delta: 1 });
+          return;
+        }
+        const wikiCrumb = ev.target.closest('[data-rd-wiki-crumb]');
+        if (wikiCrumb) {
+          onAction({ type: 'wikiJumpCrumb', index: Number(wikiCrumb.dataset.rdWikiCrumb) });
+          return;
+        }
+
+        // 3. Close overlay if clicking backdrop or close button
         const closeOv = ev.target.closest('[data-rd-close-overlay]');
         if (closeOv) {
           if (closeOv.classList.contains('rd-overlay-backdrop') && ev.target !== closeOv) {
             /* Clicked inside modal/popover body — do not close */
           } else {
-            onAction({ type: 'protoPatch', patch: { liveOverlay: null } });
+            onAction({ type: 'closeOverlay' });
             return;
           }
         }
 
-        // Silent in-place button feedback (AS-W04)
+        // 4. Silent in-place button feedback (AS-W04)
         const copyBtn = ev.target.closest('[data-rd-copy-btn]');
         if (copyBtn) {
           const doneLabel = copyBtn.dataset.rdCopyBtn;
@@ -2145,7 +4409,66 @@ Trade Notes:
 
         const openOv = ev.target.closest('[data-rd-open-overlay]');
         if (openOv) {
-          onAction({ type: 'protoPatch', patch: { liveOverlay: openOv.dataset.rdOpenOverlay } });
+          onAction({ type: 'openOverlay', value: openOv.dataset.rdOpenOverlay });
+          return;
+        }
+
+        const shopEntryBtn = ev.target.closest('[data-rd-shop-entry]');
+        if (shopEntryBtn) {
+          onAction({ type: 'shopEntry', query: shopEntryBtn.dataset.rdShopEntry });
+          return;
+        }
+
+        const shorthandBtn = ev.target.closest('[data-rd-shorthand]');
+        if (shorthandBtn) {
+          onAction({ type: 'protoPatch', patch: { marketQuery: shorthandBtn.dataset.rdShorthand } });
+          return;
+        }
+
+        const smartPresetBtn = ev.target.closest('[data-rd-smart-preset]');
+        if (smartPresetBtn) {
+          onAction({
+            type: 'protoPatch',
+            patch: {
+              smartPreset: smartPresetBtn.dataset.rdSmartPreset,
+              statGroupMode: 'WEIGHT',
+              sortMode: 'Best Value',
+            },
+          });
+          return;
+        }
+
+        const statGroupModeBtn = ev.target.closest('[data-rd-stat-group-mode]');
+        if (statGroupModeBtn) {
+          onAction({ type: 'protoPatch', patch: { statGroupMode: statGroupModeBtn.dataset.rdStatGroupMode } });
+          return;
+        }
+
+        const pcGroupBtn = ev.target.closest('[data-rd-pc-group]');
+        if (pcGroupBtn) {
+          onAction({ type: 'protoPatch', patch: { priceGroupMode: pcGroupBtn.dataset.rdPcGroup } });
+          return;
+        }
+
+        if (ev.target.closest('[data-rd-toggle-equip]')) {
+          const cur = getProto({ proto });
+          onAction({ type: 'protoPatch', patch: { showEquipFilters: !cur.showEquipFilters } });
+          return;
+        }
+
+        if (ev.target.closest('[data-rd-cycle-age]')) {
+          const cur = getProto({ proto });
+          const idx = LISTED_AGES.indexOf(cur.listedAge);
+          const next = LISTED_AGES[(idx + 1) % LISTED_AGES.length];
+          onAction({ type: 'protoPatch', patch: { listedAge: next } });
+          return;
+        }
+
+        if (ev.target.closest('[data-rd-cycle-sort]')) {
+          const cur = getProto({ proto });
+          const idx = MARKET_SORT_MODES.findIndex((m) => m.id === cur.sortMode);
+          const next = MARKET_SORT_MODES[(idx + 1) % MARKET_SORT_MODES.length].id;
+          onAction({ type: 'protoPatch', patch: { sortMode: next } });
           return;
         }
 
@@ -2183,6 +4506,32 @@ Trade Notes:
         const marketItem = ev.target.closest('[data-rd-market-item]');
         if (marketItem) {
           onAction({ type: 'protoPatch', patch: { marketResultId: marketItem.dataset.rdMarketItem } });
+          return;
+        }
+
+        const archetypeBtn = ev.target.closest('[data-rd-archetype]');
+        if (archetypeBtn) {
+          onAction({ type: 'protoPatch', patch: { waystoneArchetype: archetypeBtn.dataset.rdArchetype } });
+          return;
+        }
+
+        const rxPresetBtn = ev.target.closest('[data-rd-regex-preset]');
+        if (rxPresetBtn) {
+          onAction({ type: 'protoPatch', patch: { stashRegexPreset: rxPresetBtn.dataset.rdRegexPreset } });
+          return;
+        }
+
+        if (ev.target.closest('[data-rd-db-tradeable]')) {
+          const cur = getProto({ proto });
+          onAction({ type: 'protoPatch', patch: { dbTradeable: !cur.dbTradeable } });
+          return;
+        }
+
+        if (ev.target.closest('[data-rd-db-sort]')) {
+          const cur = getProto({ proto });
+          const idx = DB_SORT_MODES.findIndex((s) => s.id === cur.dbSort);
+          const next = DB_SORT_MODES[(idx + 1) % DB_SORT_MODES.length].id;
+          onAction({ type: 'protoPatch', patch: { dbSort: next } });
           return;
         }
 
@@ -2269,12 +4618,7 @@ Trade Notes:
         }
         const dbEntryBtn = ev.target.closest('[data-rd-db-entry]');
         if (dbEntryBtn) {
-          onAction({ type: 'dbEntry', value: dbEntryBtn.dataset.rdDbEntry, openSearch: false });
-          return;
-        }
-        const dbOpenBtn = ev.target.closest('[data-rd-db-open]');
-        if (dbOpenBtn) {
-          onAction({ type: 'dbEntry', value: dbOpenBtn.dataset.rdDbOpen, openSearch: true });
+          onAction({ type: 'dbEntry', value: dbEntryBtn.dataset.rdDbEntry });
         }
       });
 
@@ -2287,36 +4631,80 @@ Trade Notes:
         });
       });
 
+      win.querySelectorAll('[data-rd-eq]').forEach((inp) => {
+        inp.addEventListener('change', () => {
+          onAction({ type: 'eqSet', key: inp.dataset.rdEq, value: inp.value.trim() });
+        });
+      });
+
+      const marketInput = win.querySelector('.rd-market-shorthand-input');
+      if (marketInput) {
+        marketInput.addEventListener('input', () => {
+          onAction({ type: 'marketQueryLive', value: marketInput.value });
+          const tokens = parseMarketShorthand(marketInput.value);
+          let tokenStrip = win.querySelector('[data-el="Market Search › Parsed Shorthand Tokens"]');
+          if (!tokens.length) {
+            if (tokenStrip) tokenStrip.remove();
+            return;
+          }
+          if (!tokenStrip) {
+            tokenStrip = document.createElement('div');
+            tokenStrip.className = 'rd-cat-strip';
+            tokenStrip.dataset.el = 'Market Search › Parsed Shorthand Tokens';
+            marketInput.closest('.rd-field')?.insertAdjacentElement('afterend', tokenStrip);
+          }
+          tokenStrip.innerHTML = tokens
+            .map((t) => `<span class="rd-chip rd-chip--${t.tone}">${escapeHtml(t.label)}</span>`)
+            .join('');
+        });
+      }
+
       const dbInput = win.querySelector('.rd-db-search-input');
       if (dbInput) {
         dbInput.addEventListener('input', () => {
           const raw = dbInput.value;
-          const q = raw.trim().toLowerCase();
           onAction({ type: 'dbQuery', value: raw });
-          let list = DB_CATALOG;
-          if (dbFilter && dbFilter !== 'all') {
-            list = list.filter((e) => e.filterKey === dbFilter);
-          }
-          if (q) {
-            list = list.filter((e) => `${e.name} ${e.tag} ${e.reason} ${e.specsInline.join(' ')}`.toLowerCase().includes(q));
-          }
+          const curProto = getProto({ proto });
+          const { entries: list, matchingAnoints } = searchDbCatalog(
+            raw,
+            dbFilter || 'all',
+            curProto.dbTradeable,
+            curProto.dbSort,
+          );
           const active = list.find((e) => e.id === activeDbEntry) || list[0] || null;
           const countEl = win.querySelector('.rd-db-count');
           const listEl = win.querySelector('.rd-db-match-list');
           const inspEl = win.querySelector('[data-el="Database Search › Rich Detail Inspector"]');
-          if (countEl) countEl.textContent = `${list.length} ${list.length === 1 ? 'match' : 'matches'}`;
+          if (countEl) countEl.textContent = `${list.length} ${list.length === 1 ? 'entry' : 'entries'}`;
           if (listEl) {
-            listEl.innerHTML = list.length
+            const anointHtml = matchingAnoints.length
+              ? `
+                <div class="rd-band rd-band--warn" data-el="Database Search › Matching 3-Emotion Anoints">
+                  <span class="rd-band__title rd-txt-warn">3-Emotion Amulet Anoint${matchingAnoints.length > 1 ? 's' : ''}</span>
+                  ${matchingAnoints
+                    .slice(0, 2)
+                    .map(
+                      (ar) => `
+                        <div class="rd-band__line">
+                          <strong>${linkExactOrText(ar.notable)}</strong>: ${ar.emotions.map((em) => linkExactOrText(em)).join(' + ')}
+                        </div>
+                      `,
+                    )
+                    .join('')}
+                </div>
+              `
+              : '';
+            const rowsHtml = list.length
               ? list
                   .map(
                     (e) => `
                       <button type="button" class="rd-match-row${active && e.id === active.id ? ' is-selected' : ''}" data-rd-db-entry="${e.id}" aria-pressed="${Boolean(active && e.id === active.id)}">
                         ${renderDbMatchThumb(e)}
                         <div class="rd-match-body">
-                          <span class="rd-match-name rd-txt-${e.txtTone}">${e.name}</span>
+                          <span class="rd-match-name rd-txt-${e.txtTone}">${escapeHtml(e.name)}</span>
                           <div class="rd-match-meta">
-                            <span class="rd-match-tag rd-chip--${e.tagTone}">${e.tag}</span>
-                            <span class="rd-match-reason">${e.reason}</span>
+                            <span class="rd-match-tag rd-chip--${e.tagTone}">${escapeHtml(e.catBadge)}</span>
+                            <span class="rd-match-reason">${escapeHtml(e.reason)}</span>
                           </div>
                         </div>
                       </button>
@@ -2326,18 +4714,19 @@ Trade Notes:
               : `
                 <div class="rd-empty-box">
                   <h4 class="rd-empty-box__title">No matches for “${escapeHtml(raw)}”</h4>
-                  <p class="rd-empty-box__copy">Try a shorter keyword or reset active category filters to browse the full Path of Exile 2 catalog.</p>
+                  <p class="rd-empty-box__copy">Try an acronym (ci, mom, hoa) or clear active category and Tradeable filters.</p>
                   <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-db-clear>Clear filters</button>
                 </div>
               `;
+            listEl.innerHTML = anointHtml + rowsHtml;
           }
           if (inspEl) {
             inspEl.innerHTML = active
               ? renderDbInspector(active)
               : `
                 <div class="rd-empty-box">
-                  <h4 class="rd-empty-box__title">Select a result to inspect</h4>
-                  <p class="rd-empty-box__copy">Pick any unique, gem, quest, boss, or campaign reward from the list to inspect stats, walkthrough steps, and market availability.</p>
+                  <h4 class="rd-empty-box__title">Select an entry to inspect</h4>
+                  <p class="rd-empty-box__copy">Pick any unique, gem, mechanic, socketable, crafting recipe, passive, quest, boss, or base to view PoE2 1.0 details.</p>
                 </div>
               `;
           }
@@ -2352,8 +4741,10 @@ Trade Notes:
     NAV_TREE,
     ACCENTS,
     DEFAULT_PROTO,
+    DB_CATALOG,
     COLUMNS: REDESIGN_COLUMNS,
     SPECIMENS: REDESIGN_SPECIMENS,
+    createSpecimenState,
     renderWindow: renderRedesignWindow,
   };
 })();

@@ -79,11 +79,12 @@ use crate::widgets::{
 };
 use crate::wiki_db::{
     analyze_waystone_for_archetype, anoint_recipes, build_stash_regex_for_entry,
-    get_wiki_entry_by_id, link_wiki_text_cached, resolve_wiki_link, search_anoint_recipes,
-    search_wiki_instant, AnointRecipe, DbEntryKind, InfoDbFilter, MarketOriginMarker,
+    get_wiki_entry_by_id, link_wiki_text_cached, lookup_query_for_parsed_item,
+    merge_wiki_results, resolve_wiki_link, search_anoint_recipes, search_wiki_instant,
+    should_fetch_live_wiki, AnointRecipe, DbEntryKind, InfoDbFilter, MarketOriginMarker,
     SourceCategory, StashRegexPreset, WaystoneBuildArchetype, WikiCategory, WikiDbClient,
-    WikiDbEntry, WikiDbSearchResult, WikiLinkSession, WikiNavHistory, WikiNavTarget,
-    WikiSearchOptions, WikiSortMode, WikiTextSegment, POE2_STASH_REGEX_MAX_CHARS,
+    WikiDbEntry, WikiDbSearchResult, WikiInstantSearchResult, WikiLinkSession, WikiNavHistory,
+    WikiNavTarget, WikiSearchOptions, WikiSortMode, WikiTextSegment, POE2_STASH_REGEX_MAX_CHARS,
 };
 
 thread_local! {
@@ -250,10 +251,11 @@ const MAX_ICON_SURFACES: usize = 256;
 const EMBEDDED_CHANGELOG: &str = include_str!("../assets/user-changelog.md");
 
 /// Routes requests across dedicated worker threads so slow startup warmups, poe2wiki lookups,
-/// or 9 MB background auto-update downloads NEVER block interactive Price Checks or Market searches!
+/// or 9 MB background auto-update downloads NEVER block interactive Price Checks, Market, or Database searches!
 struct TradeWorkRouter {
     trade_tx: mpsc::Sender<TradeWorkReq>,
     bg_tx: mpsc::Sender<TradeWorkReq>,
+    wiki_tx: mpsc::Sender<TradeWorkReq>,
     updater_tx: mpsc::Sender<TradeWorkReq>,
 }
 
@@ -263,6 +265,7 @@ impl TradeWorkRouter {
             TradeWorkReq::Shutdown => {
                 let _ = self.trade_tx.send(TradeWorkReq::Shutdown);
                 let _ = self.bg_tx.send(TradeWorkReq::Shutdown);
+                let _ = self.wiki_tx.send(TradeWorkReq::Shutdown);
                 let _ = self.updater_tx.send(TradeWorkReq::Shutdown);
                 Ok(())
             }
@@ -279,10 +282,12 @@ impl TradeWorkRouter {
             | TradeWorkReq::StartPoeLogin { .. } => {
                 self.updater_tx.send(req).map_err(|_| ())
             }
-            TradeWorkReq::Warmup { .. }
-            | TradeWorkReq::FetchExactItemIcon { .. }
-            | TradeWorkReq::SearchWikiDb { .. }
-            | TradeWorkReq::FetchWikiNotes { .. } => self.bg_tx.send(req).map_err(|_| ()),
+            TradeWorkReq::SearchWikiDb { .. } | TradeWorkReq::FetchWikiNotes { .. } => {
+                self.wiki_tx.send(req).map_err(|_| ())
+            }
+            TradeWorkReq::Warmup { .. } | TradeWorkReq::FetchExactItemIcon { .. } => {
+                self.bg_tx.send(req).map_err(|_| ())
+            }
         }
     }
 }
@@ -297,10 +302,14 @@ fn spawn_trade_worker(
 ) {
     let (trade_tx, trade_rx) = mpsc::channel::<TradeWorkReq>();
     let (bg_tx, bg_rx) = mpsc::channel::<TradeWorkReq>();
+    let (wiki_tx, wiki_rx) = mpsc::channel::<TradeWorkReq>();
     let (updater_tx, updater_rx) = mpsc::channel::<TradeWorkReq>();
     let (icon_tx, icon_rx) = mpsc::channel::<IconWorkReq>();
     let (resp_tx, resp_rx) = mpsc::channel::<TradeWorkResp>();
-    let mut joins = Vec::with_capacity(3 + ICON_WORKER_THREADS);
+    let shared_catalog = std::sync::Arc::new(std::sync::RwLock::new(
+        TradeClient::new().item_catalog,
+    ));
+    let mut joins = Vec::with_capacity(4 + ICON_WORKER_THREADS);
 
     // 1) Dedicated interactive Trade2 worker (Price Check + Live Market + Load More ONLY!)
     let trade_resp_tx = resp_tx.clone();
@@ -422,13 +431,13 @@ fn spawn_trade_worker(
         .expect("failed spawning exalted-ui trade worker");
     joins.push(trade_join);
 
-    // 2) Dedicated background Warmup + Info DB + Exact Icon worker (never blocks Trade2 searches!)
+    // 2) Dedicated background Warmup + Exact Icon worker (never blocks Trade2 OR Database searches!)
     let bg_resp_tx = resp_tx.clone();
+    let bg_catalog = std::sync::Arc::clone(&shared_catalog);
     let bg_join = thread::Builder::new()
         .name("exalted-ui-bg".to_string())
         .spawn(move || {
             let mut client = TradeClient::new();
-            let mut wiki_db = WikiDbClient::new();
             while let Ok(req) = bg_rx.recv() {
                 match req {
                     TradeWorkReq::Shutdown => break,
@@ -502,7 +511,10 @@ fn spawn_trade_worker(
                         }
                         if let Some(cat) = res_cat {
                             if !cat.bases_lower.is_empty() {
-                                client.item_catalog = cat;
+                                client.item_catalog = cat.clone();
+                                if let Ok(mut guard) = bg_catalog.write() {
+                                    *guard = cat;
+                                }
                             }
                         }
 
@@ -529,15 +541,90 @@ fn spawn_trade_worker(
                         });
                         notify_fd(wake_write_fd);
                     }
+                    _ => {}
+                }
+            }
+        })
+        .expect("failed spawning exalted-ui background worker");
+    joins.push(bg_join);
+
+    // 2b) Dedicated interactive PoE2 Wiki Database worker (coalesces rapid SearchWikiDb queries
+    //     and runs them ahead of background FetchWikiNotes, never blocked by startup Warmup!)
+    let wiki_resp_tx = resp_tx.clone();
+    let wiki_catalog = std::sync::Arc::clone(&shared_catalog);
+    let wiki_join = thread::Builder::new()
+        .name("exalted-ui-wiki".to_string())
+        .spawn(move || {
+            let mut wiki_db = WikiDbClient::new();
+            let mut pending_notes: std::collections::VecDeque<TradeWorkReq> =
+                std::collections::VecDeque::new();
+            loop {
+                let first = match wiki_rx.try_recv() {
+                    Ok(r) => r,
+                    Err(mpsc::TryRecvError::Empty) => match pending_notes.pop_front() {
+                        Some(r) => r,
+                        None => match wiki_rx.recv() {
+                            Ok(r) => r,
+                            Err(_) => break,
+                        },
+                    },
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                };
+                let mut req = first;
+                // Drain queued wiki requests: keep only the newest SearchWikiDb and jump ahead of FetchWikiNotes!
+                let mut saw_shutdown = matches!(req, TradeWorkReq::Shutdown);
+                if !saw_shutdown {
+                    let mut latest_search: Option<TradeWorkReq> =
+                        if matches!(req, TradeWorkReq::SearchWikiDb { .. }) {
+                            Some(req)
+                        } else {
+                            pending_notes.push_front(req);
+                            None
+                        };
+                    while let Ok(next) = wiki_rx.try_recv() {
+                        match next {
+                            TradeWorkReq::Shutdown => {
+                                saw_shutdown = true;
+                                pending_notes.clear();
+                                latest_search = None;
+                                break;
+                            }
+                            TradeWorkReq::SearchWikiDb { .. } => {
+                                latest_search = Some(next);
+                            }
+                            other => {
+                                pending_notes.push_back(other);
+                            }
+                        }
+                    }
+                    if saw_shutdown {
+                        break;
+                    }
+                    req = match latest_search {
+                        Some(s) => s,
+                        None => match pending_notes.pop_front() {
+                            Some(n) => n,
+                            None => continue,
+                        },
+                    };
+                }
+                match req {
+                    TradeWorkReq::Shutdown => break,
                     TradeWorkReq::SearchWikiDb {
                         request_id,
                         query,
                         filter,
                     } => {
-                        let res = wiki_db
-                            .search(&query, filter)
-                            .map_err(|e| format!("{e}"));
-                        let _ = bg_resp_tx.send(TradeWorkResp::WikiDbSearchDone {
+                        let cat_guard = wiki_catalog.read().ok();
+                        let cat_ref = cat_guard.as_deref().filter(|c| {
+                            !c.bases_lower.is_empty() || !c.uniques_lower.is_empty()
+                        });
+                        let res = match cat_ref {
+                            Some(cat) => wiki_db.search_with_catalog(&query, filter, Some(cat)),
+                            None => wiki_db.search(&query, filter),
+                        }
+                        .map_err(|e| format!("{e}"));
+                        let _ = wiki_resp_tx.send(TradeWorkResp::WikiDbSearchDone {
                             request_id,
                             result: res,
                         });
@@ -565,7 +652,7 @@ fn spawn_trade_worker(
                         } else {
                             crate::wiki_db::EquipmentDetailProps::default()
                         };
-                        let _ = bg_resp_tx.send(TradeWorkResp::WikiNotesReady {
+                        let _ = wiki_resp_tx.send(TradeWorkResp::WikiNotesReady {
                             page_name,
                             notes,
                             granted_sources,
@@ -578,8 +665,8 @@ fn spawn_trade_worker(
                 }
             }
         })
-        .expect("failed spawning exalted-ui background worker");
-    joins.push(bg_join);
+        .expect("failed spawning exalted-ui wiki worker");
+    joins.push(wiki_join);
 
     // 3) Dedicated GitHub Updater worker (downloading a 9 MB installer NEVER blocks searches or wiki!)
     let up_resp_tx = resp_tx.clone();
@@ -670,6 +757,7 @@ fn spawn_trade_worker(
         TradeWorkRouter {
             trade_tx,
             bg_tx,
+            wiki_tx,
             updater_tx,
         },
         icon_tx,
@@ -1126,6 +1214,8 @@ enum UiAction {
     SetInfoSubTab(InfoSubTab),
     FocusInfoDbSearch,
     ClearInfoDbSearch,
+    ResetInfoDbFiltersKeepQuery,
+    ForceLiveInfoDbSearch,
     SetInfoDbFilter(InfoDbFilter),
     SetDbCategoryPill(DbCategoryPill),
     CycleWikiSortMode,
@@ -1190,6 +1280,7 @@ enum UiAction {
     },
     CloseSlotAugmentPicker,
     ExecuteTradeSearch,
+    BroadenPriceCheckSearch,
     LoadMorePrice,
     InspectPriceListing(Option<usize>),
     OpenTradeUrl(String),
@@ -1208,6 +1299,7 @@ enum UiAction {
     PickMarketCategory(MarketCategory),
     PickItemAutocomplete(String),
     ExecuteMarketSearch,
+    BroadenMarketSearch,
     ResetMarketFilters,
     LoadMoreMarket,
     SelectMarketListing(usize),
@@ -2265,11 +2357,14 @@ pub struct DashboardState {
     pub info_db_tradeable_only: bool,
     pub info_db_elapsed_us: u64,
     pub info_db_anoints: Vec<&'static AnointRecipe>,
+    pub info_db_live_attempted: bool,
+    pub info_db_live_match_count: usize,
     pub waystone_archetype: WaystoneBuildArchetype,
     pub stash_regex_preset: StashRegexPreset,
     pub market_equip_drawer: MarketEquipDrawer,
     pub market_stat_mode: StatGroupMode,
     pub market_active_smart_preset: Option<SmartStatPreset>,
+    pub market_shorthand_inferred_category: Option<MarketCategory>,
     pub price_local_sort: MarketSort,
 }
 
@@ -2406,11 +2501,14 @@ impl DashboardState {
             info_db_tradeable_only: false,
             info_db_elapsed_us: instant_init.elapsed_us,
             info_db_anoints: Vec::new(),
+            info_db_live_attempted: false,
+            info_db_live_match_count: 0,
             waystone_archetype: WaystoneBuildArchetype::GeneralHardcore,
             stash_regex_preset: StashRegexPreset::VendorBootsMoveSpeed20,
             market_equip_drawer: MarketEquipDrawer::Core,
             market_stat_mode: StatGroupMode::And,
             market_active_smart_preset: None,
+            market_shorthand_inferred_category: None,
             price_local_sort: MarketSort::PriceAsc,
         }
     }
@@ -2496,9 +2594,13 @@ impl DashboardState {
             }
         }
 
+        self.info_db_request_id = self.info_db_request_id.wrapping_add(1);
         self.info_db_elapsed_us = instant.elapsed_us;
         self.info_db_is_searching = false;
+        self.info_db_search_started_at = None;
         self.info_db_error = None;
+        self.info_db_live_attempted = false;
+        self.info_db_live_match_count = 0;
         self.info_db_scroll = 0;
         self.info_db_selected_idx = if instant.entries.is_empty() {
             None
@@ -2512,6 +2614,198 @@ impl DashboardState {
             from_cache: true,
             entries: instant.entries,
         });
+    }
+
+    /// Normalize a wiki query/name for exact/prefix match comparison (case, apostrophe, and punctuation tolerant).
+    fn normalize_wiki_match_key(raw: &str) -> String {
+        raw.replace(['’', '\'', '-', '_'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    }
+
+    /// Resolve the best Database/Wiki search term for an in-game parsed item.
+    /// Random Rare/Magic/Normal item titles (e.g. `"Woe Wrap"`) never exist in the wiki — search their `base_type` (`"Ornate Plate"`).
+    pub fn item_wiki_lookup_name(item: &ParsedPoe2Item) -> String {
+        lookup_query_for_parsed_item(item)
+    }
+
+    /// Determine whether Database search should fetch live `poe2wiki.net` results to augment/fill the offline 1.0 catalog.
+    /// Delegates to `wiki_db::should_fetch_live_wiki` so weak/tangential offline hits never block live lookups,
+    /// and on explicit Enter/Search also queries live whenever no exact title match exists in offline results.
+    pub fn should_query_live_wiki(&self, explicit_submit: bool) -> bool {
+        let q = self.info_db_query.trim();
+        if q.len() < 2 {
+            return false;
+        }
+        let entries = self
+            .info_db_result
+            .as_ref()
+            .map(|r| r.entries.clone())
+            .unwrap_or_default();
+        let snap = WikiInstantSearchResult {
+            query: q.to_string(),
+            elapsed_us: self.info_db_elapsed_us,
+            total_matches: entries.len(),
+            category_counts: Vec::new(),
+            entries,
+        };
+        if should_fetch_live_wiki(q, &snap) {
+            return true;
+        }
+        if !explicit_submit {
+            return false;
+        }
+        let q_norm = Self::normalize_wiki_match_key(q);
+        let has_exact = snap.entries.iter().any(|e| {
+            let n = Self::normalize_wiki_match_key(&e.name);
+            let p = Self::normalize_wiki_match_key(&e.page_name);
+            n == q_norm || p == q_norm
+        });
+        !has_exact || snap.entries.len() < 5
+    }
+
+    /// Non-destructively merge live `poe2wiki` / Trade2 catalog entries with existing instant offline results:
+    /// deduplicates & enriches offline rows with live icons/stats via `wiki_db::merge_wiki_results`,
+    /// ranks exact live hits #1, resets `info_db_scroll`, and never wipes offline matches when live returns 0 rows.
+    pub fn merge_live_wiki_results(&mut self, live: WikiDbSearchResult) -> usize {
+        self.info_db_is_searching = false;
+        self.info_db_search_started_at = None;
+        self.info_db_live_attempted = true;
+        self.info_db_error = None;
+
+        let pill = self.info_db_pill;
+        let legacy_filter = if matches!(pill, DbCategoryPill::Rewards) {
+            InfoDbFilter::Reward
+        } else {
+            pill.to_legacy()
+        };
+        let existing = self
+            .info_db_result
+            .as_ref()
+            .map(|r| r.entries.clone())
+            .unwrap_or_default();
+        let live_raw_count = live.entries.len();
+        self.info_db_live_match_count = live_raw_count;
+
+        if live_raw_count == 0 && !existing.is_empty() {
+            self.info_db_scroll = self.info_db_scroll.min(existing.len().saturating_sub(1));
+            return existing.len();
+        }
+
+        let query = self.info_db_query.trim().to_string();
+        let mut merged = merge_wiki_results(
+            existing,
+            live.entries,
+            &query,
+            pill.single_wiki_category(),
+            legacy_filter,
+            self.info_db_tradeable_only,
+            self.info_db_sort,
+            if pill == DbCategoryPill::Passives { 2000 } else { 80 },
+        );
+        if pill == DbCategoryPill::Passives {
+            merged.retain(|e| e.item_class.starts_with("Amulet Anoint") || pill.matches_entry(e));
+            merged.truncate(80);
+        }
+
+        let total_len = merged.len();
+        self.info_db_scroll = 0;
+        self.info_db_selected_idx = if total_len == 0 { None } else { Some(0) };
+        self.info_db_result = Some(WikiDbSearchResult {
+            query,
+            filter: self.info_db_filter,
+            elapsed_ms: live.elapsed_ms,
+            from_cache: live.from_cache && live_raw_count == 0,
+            entries: merged,
+        });
+        total_len
+    }
+
+    /// Handle a transient live `poe2wiki` failure without wiping already-visible offline matches.
+    pub fn handle_live_wiki_error(&mut self, err: String) {
+        self.info_db_is_searching = false;
+        self.info_db_search_started_at = None;
+        self.info_db_live_attempted = true;
+        let has_offline = self
+            .info_db_result
+            .as_ref()
+            .is_some_and(|r| !r.entries.is_empty());
+        if has_offline {
+            self.info_db_error = None;
+            self.status_banner = Some(format!("Offline results shown (live wiki unavailable: {err})"));
+        } else {
+            self.info_db_error = Some(err);
+        }
+    }
+
+    /// Progressively relax the most restrictive Market Search filter on a 0-match result.
+    pub fn broaden_market_filters(&mut self) -> Option<String> {
+        let mq = &mut self.market_query;
+        if !mq.stat_groups.is_empty() || !mq.excluded_stats.is_empty() {
+            mq.stat_groups.clear();
+            mq.excluded_stats.clear();
+            self.market_active_smart_preset = None;
+            return Some("Cleared stat groups & excluded mods".to_string());
+        }
+        if mq.custom_stats.iter().any(|s| s.enabled) {
+            mq.custom_stats.clear();
+            return Some("Cleared stat filters".to_string());
+        }
+        if mq.max_price.is_some()
+            || (!mq.max_price_currency.is_empty() && mq.max_price_currency != "any")
+        {
+            mq.max_price = None;
+            mq.min_price = None;
+            mq.max_price_currency = "any".to_string();
+            return Some("Removed price budget cap".to_string());
+        }
+        if mq.min_ilvl.is_some()
+            || mq.max_ilvl.is_some()
+            || mq.use_my_level
+            || mq.max_req_level.is_some()
+            || mq.min_sockets.is_some()
+            || mq.min_rune_sockets.is_some()
+            || mq.effective_min_total_dps().is_some()
+            || mq.min_armour.is_some()
+            || mq.min_evasion.is_some()
+            || mq.min_es.is_some()
+        {
+            mq.min_ilvl = None;
+            mq.max_ilvl = None;
+            mq.use_my_level = false;
+            mq.max_req_level = None;
+            mq.min_sockets = None;
+            mq.min_rune_sockets = None;
+            mq.min_dps = None;
+            mq.min_total_dps = None;
+            mq.min_pdps = None;
+            mq.min_edps = None;
+            mq.min_armour = None;
+            mq.min_evasion = None;
+            mq.min_es = None;
+            return Some("Cleared item level, level cap & defense/DPS minimums".to_string());
+        }
+        if mq.corrupted != CorruptedFilter::Any
+            || mq.listed_age != ListedAgeFilter::Any
+            || mq.rarity != MarketRarityFilter::Any
+        {
+            mq.corrupted = CorruptedFilter::Any;
+            mq.listed_age = ListedAgeFilter::Any;
+            mq.rarity = MarketRarityFilter::Any;
+            return Some("Reset rarity, corruption & listing age filters".to_string());
+        }
+        if mq.category != MarketCategory::Any && !self.search_query.trim().is_empty() {
+            mq.category = MarketCategory::Any;
+            self.market_shorthand_inferred_category = None;
+            return Some("Expanded search to All Categories".to_string());
+        }
+        if mq.status != MarketStatusFilter::Any {
+            mq.status = MarketStatusFilter::Any;
+            return Some("Expanded to Any seller status (including offline)".to_string());
+        }
+        None
     }
 
     fn select_or_inject_wiki_entry(&mut self, entry: WikiDbEntry) {
@@ -2689,15 +2983,26 @@ impl DashboardState {
 
     /// Parse inline Market shorthand (`belt life 80 res 60 <=50ex !corrupted ilvl:75+ maxlvl:65`)
     /// into structured `MarketSearchQuery` fields immediately.
+    /// Automatically clears any previously auto-inferred shorthand category so searching `"Linen Belt"`
+    /// followed later by `"Astramentis"` or `"Divine Orb"` never gets stuck filtering inside `Belt`.
     pub fn apply_market_shorthand_input(&mut self) -> crate::trade::ParsedShorthandQuery {
+        if let Some(inferred) = self.market_shorthand_inferred_category.take() {
+            if self.market_query.category == inferred {
+                self.market_query.category = MarketCategory::Any;
+            }
+        }
         let raw = self.search_query.trim().to_string();
         if raw.is_empty() {
             self.market_query.name_query.clear();
             return crate::trade::ParsedShorthandQuery::default();
         }
+        let prev_category = self.market_query.category;
         let parsed = self
             .market_query
             .apply_shorthand_query(&raw, &self.stat_index, None);
+        if prev_category == MarketCategory::Any && parsed.category.is_some() {
+            self.market_shorthand_inferred_category = parsed.category;
+        }
         self.search_query = parsed.leftover_text.clone();
         parsed
     }
@@ -3619,6 +3924,7 @@ struct DashboardRuntime {
     last_hud_tick: Instant,
     last_cursor_blink: Instant,
     last_loading_tick: Instant,
+    info_db_live_debounce_at: Option<Instant>,
     last_auto_update_check: Instant,
     auto_update_attempted: bool,
     manual_update_check: bool,
@@ -3712,6 +4018,7 @@ impl DashboardRuntime {
             last_hud_tick: Instant::now(),
             last_cursor_blink: Instant::now(),
             last_loading_tick: Instant::now(),
+            info_db_live_debounce_at: None,
             last_auto_update_check: Instant::now(),
             auto_update_attempted: false,
             manual_update_check: false,
@@ -3868,6 +4175,7 @@ impl DashboardRuntime {
             last_hud_tick: Instant::now(),
             last_cursor_blink: Instant::now(),
             last_loading_tick: Instant::now(),
+            info_db_live_debounce_at: None,
             last_auto_update_check: Instant::now(),
             auto_update_attempted: false,
             manual_update_check: false,
@@ -4011,6 +4319,15 @@ impl DashboardRuntime {
                 self.last_loading_tick = Instant::now();
                 self.dirty = true;
             }
+            if let Some(due) = self.info_db_live_debounce_at {
+                if Instant::now() >= due {
+                    self.info_db_live_debounce_at = None;
+                    if self.state.should_query_live_wiki(false) {
+                        self.dispatch_info_db_live_fallback();
+                        self.dirty = true;
+                    }
+                }
+            }
             if self.state.widgets.auto_update_enabled
                 && !self.auto_update_attempted
                 && self.last_auto_update_check.elapsed() >= Duration::from_secs(1800)
@@ -4024,7 +4341,7 @@ impl DashboardRuntime {
                 let _ = self.render_and_present();
             }
 
-            let timeout_ms = if self.state.runs.is_running()
+            let mut timeout_ms = if self.state.runs.is_running()
                 && (self.state.interactive || self.state.widgets.stopwatch_pinned)
             {
                 200
@@ -4035,6 +4352,13 @@ impl DashboardRuntime {
             } else {
                 u32::MAX
             };
+            if let Some(due) = self.info_db_live_debounce_at {
+                let rem = due
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(16, 400) as u32;
+                timeout_ms = timeout_ms.min(rem);
+            }
             wait_for_messages(timeout_ms);
         }
         self.shutdown_workers();
@@ -4091,6 +4415,15 @@ impl DashboardRuntime {
                 self.last_loading_tick = Instant::now();
                 self.dirty = true;
             }
+            if let Some(due) = self.info_db_live_debounce_at {
+                if Instant::now() >= due {
+                    self.info_db_live_debounce_at = None;
+                    if self.state.should_query_live_wiki(false) {
+                        self.dispatch_info_db_live_fallback();
+                        self.dirty = true;
+                    }
+                }
+            }
             if self.state.widgets.auto_update_enabled
                 && !self.auto_update_attempted
                 && self.last_auto_update_check.elapsed() >= Duration::from_secs(1800)
@@ -4104,8 +4437,8 @@ impl DashboardRuntime {
                 let _ = self.render_and_present();
             }
 
-            // True 0.0% idle CPU when no run timer, loading shimmer, or text focus is active!
-            let timeout_ms = if self.state.runs.is_running()
+            // True 0.0% idle CPU when no run timer, loading shimmer, live debounce, or text focus is active!
+            let mut timeout_ms = if self.state.runs.is_running()
                 && (self.state.interactive || self.state.widgets.stopwatch_pinned)
             {
                 200
@@ -4116,6 +4449,17 @@ impl DashboardRuntime {
             } else {
                 -1
             };
+            if let Some(due) = self.info_db_live_debounce_at {
+                let rem = due
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(16, 400) as i32;
+                timeout_ms = if timeout_ms < 0 {
+                    rem
+                } else {
+                    timeout_ms.min(rem)
+                };
+            }
 
             let mut pfds = [
                 libc::pollfd {
@@ -4220,6 +4564,28 @@ impl DashboardRuntime {
                 announce,
             } => {
                 if !leagues.is_empty() {
+                    let cur_valid = leagues
+                        .iter()
+                        .any(|l| l.eq_ignore_ascii_case(&self.state.widgets.trade_league));
+                    if !cur_valid {
+                        let next_league = leagues
+                            .iter()
+                            .find(|l| {
+                                !l.eq_ignore_ascii_case("standard")
+                                    && !l.eq_ignore_ascii_case("hardcore")
+                                    && !l.to_ascii_lowercase().starts_with("hc ")
+                            })
+                            .or_else(|| leagues.first())
+                            .cloned();
+                        if let Some(nl) = next_league {
+                            self.state.widgets.trade_league = nl.clone();
+                            self.state.market_query.league = nl.clone();
+                            if let Some(ref mut pc) = self.state.price_check {
+                                pc.league = nl;
+                            }
+                            let _ = save_widgets_config(&self.state.widgets);
+                        }
+                    }
                     self.state.leagues = leagues;
                 }
                 if !stat_index.is_empty() {
@@ -4418,6 +4784,14 @@ impl DashboardRuntime {
                             } else {
                                 Some(0)
                             };
+                            if !prev_same_query {
+                                self.state.market_scroll = 0;
+                            } else {
+                                self.state.market_scroll = self
+                                    .state
+                                    .market_scroll
+                                    .min(res.listings.len().saturating_sub(1));
+                            }
                             self.state.market_result = Some(res);
                             self.state.market_selected_idx = next_sel;
                             self.state.market_error = None;
@@ -4432,23 +4806,24 @@ impl DashboardRuntime {
             }
             TradeWorkResp::WikiDbSearchDone { request_id, result } => {
                 if self.state.info_db_request_id == request_id {
-                    self.state.info_db_is_searching = false;
-                    self.state.info_db_search_started_at = None;
                     match result {
                         Ok(res) => {
-                            let next_sel = if res.entries.is_empty() { None } else { Some(0) };
-                            let hit_count = res.entries.len();
-                            let first_source = res
-                                .entries
-                                .first()
-                                .map(|e| format!("{} · {}", e.source_category.badge(), e.source_short))
-                                .unwrap_or_else(|| "No matches".to_string());
-                            let first_page = res.entries.first().map(|e| e.page_name.clone());
                             let q_for_hist = res.query.clone();
                             let f_for_hist = res.filter;
-                            self.state.info_db_result = Some(res);
-                            self.state.info_db_selected_idx = next_sel;
-                            self.state.info_db_error = None;
+                            let hit_count = self.state.merge_live_wiki_results(res);
+                            let first_source = self
+                                .state
+                                .info_db_result
+                                .as_ref()
+                                .and_then(|r| r.entries.first())
+                                .map(|e| format!("{} · {}", e.source_category.badge(), e.source_short))
+                                .unwrap_or_else(|| "No matches".to_string());
+                            let first_page = self
+                                .state
+                                .info_db_result
+                                .as_ref()
+                                .and_then(|r| r.entries.first())
+                                .map(|e| e.page_name.clone());
                             self.ensure_visible_icons_queued();
                             if let Some(pg) = first_page {
                                 self.maybe_fetch_wiki_notes(&pg);
@@ -4470,7 +4845,7 @@ impl DashboardRuntime {
                             }
                         }
                         Err(e) => {
-                            self.state.info_db_error = Some(e);
+                            self.state.handle_live_wiki_error(e);
                         }
                     }
                     self.dirty = true;
@@ -5086,10 +5461,31 @@ impl DashboardRuntime {
         }
     }
 
+    fn dispatch_info_db_live_fallback(&mut self) {
+        self.info_db_live_debounce_at = None;
+        let query = self.state.info_db_query.trim().to_string();
+        if query.len() < 2 {
+            return;
+        }
+        let filter = self.state.info_db_pill.to_legacy();
+        self.state.info_db_filter = filter;
+        let req_id = self.state.info_db_request_id;
+        self.state.info_db_is_searching = true;
+        self.state.info_db_search_started_at = Some(Instant::now());
+        self.state.info_db_error = None;
+        let _ = self.trade_tx.send(TradeWorkReq::SearchWikiDb {
+            request_id: req_id,
+            query,
+            filter,
+        });
+    }
+
     fn dispatch_info_db_search(&mut self) {
+        self.info_db_live_debounce_at = None;
         let query = self.state.info_db_query.trim().to_string();
         let pill = self.state.info_db_pill;
-        let filter = self.state.info_db_filter;
+        let filter = pill.to_legacy();
+        self.state.info_db_filter = filter;
         self.state.info_subtab = InfoSubTab::Results;
         self.state.text_focus = TextFocus::None;
         self.state.run_instant_wiki_search();
@@ -5101,6 +5497,7 @@ impl DashboardRuntime {
             .as_ref()
             .map(|r| r.entries.len())
             .unwrap_or(0);
+        let will_query_live = self.state.should_query_live_wiki(true);
         let first_summary = self
             .state
             .info_db_result
@@ -5117,7 +5514,7 @@ impl DashboardRuntime {
             format!("{query} ({})", pill.label())
         };
         let summary = if hit_count == 0 {
-            if query.is_empty() {
+            if query.is_empty() || !will_query_live {
                 "0 matches".to_string()
             } else {
                 format!("{} · Searching live wiki…", pill.label())
@@ -5144,24 +5541,8 @@ impl DashboardRuntime {
         self.state.widgets.info_db_history.truncate(15);
         let _ = save_widgets_config(&self.state.widgets);
 
-        // Only query remote poe2wiki Cargo API as fallback when offline 1.0 catalog has 0 matches!
-        if hit_count == 0
-            && !query.is_empty()
-            && matches!(
-                pill,
-                DbCategoryPill::All | DbCategoryPill::Uniques | DbCategoryPill::Gems | DbCategoryPill::Bases
-            )
-        {
-            self.next_request_id = self.next_request_id.wrapping_add(1);
-            let req_id = self.next_request_id;
-            self.state.info_db_request_id = req_id;
-            self.state.info_db_is_searching = true;
-            self.state.info_db_search_started_at = Some(Instant::now());
-            let _ = self.trade_tx.send(TradeWorkReq::SearchWikiDb {
-                request_id: req_id,
-                query,
-                filter,
-            });
+        if will_query_live {
+            self.dispatch_info_db_live_fallback();
         }
     }
 
@@ -5247,6 +5628,7 @@ impl DashboardRuntime {
         self.close_status_popover();
         self.state.market_query.reset_filters();
         self.state.market_active_smart_preset = None;
+        self.state.market_shorthand_inferred_category = None;
         self.state.search_query = s.name_query.clone();
         self.state.market_query.category = MarketCategory::from_id(&s.category_id);
         self.state.market_query.rarity = MarketRarityFilter::from_id(&s.rarity);
@@ -5923,6 +6305,11 @@ impl DashboardRuntime {
                 }
                 self.state.info_subtab = InfoSubTab::Results;
                 self.state.run_instant_wiki_search();
+                self.info_db_live_debounce_at = if self.state.should_query_live_wiki(false) {
+                    Some(Instant::now() + Duration::from_millis(320))
+                } else {
+                    None
+                };
                 self.ensure_visible_icons_queued();
             }
             TextFocus::ItemSearch => {
@@ -6375,7 +6762,7 @@ impl DashboardRuntime {
         }
     }
 
-    fn on_mouse_wheel(&mut self, down: bool, event_x: i32) {
+    fn on_mouse_wheel(&mut self, down: bool, _event_x: i32, event_y: i32) {
         if !self.state.interactive {
             return;
         }
@@ -6485,9 +6872,20 @@ impl DashboardRuntime {
                     self.dirty = true;
                     return;
                 }
-                let mx = event_x as f64;
-                let split_x = ((self.width as f64 - 28.0) * 0.47).clamp(335.0, 440.0) + 20.0;
-                if mx >= split_x && self.state.price_selected_listing.is_none() {
+                let my = event_y as f64;
+                let show_slots = self
+                    .state
+                    .price_check
+                    .as_ref()
+                    .is_some_and(|pc| (pc.editor.is_weapon || pc.editor.is_armour) && pc.editor.slots_visible);
+                let body_y = 50.0;
+                let body_h = (self.height as f64 - body_y - 32.0).max(200.0);
+                let mast_h = if show_slots { 122.0 } else { 94.0 };
+                let cy = body_y + mast_h + 10.0;
+                let ch = (body_h - mast_h - 10.0).max(200.0);
+                let sheet_h = (ch * 0.45).clamp(168.0, 218.0);
+                let sheet_bottom_y = cy + sheet_h;
+                if my <= sheet_bottom_y && self.state.price_selected_listing.is_none() {
                     let max_l = self
                         .state
                         .price_check
@@ -6519,6 +6917,21 @@ impl DashboardRuntime {
             }
             DashboardTab::ItemInfo => {
                 match self.state.info_subtab {
+                    InfoSubTab::Search if self.state.info_db_result.is_some() => {
+                        let max_r = self
+                            .state
+                            .info_db_result
+                            .as_ref()
+                            .map(|r| r.entries.len().saturating_sub(6))
+                            .unwrap_or(0);
+                        if down {
+                            self.state.info_db_scroll =
+                                (self.state.info_db_scroll + 1).min(max_r);
+                        } else {
+                            self.state.info_db_scroll =
+                                self.state.info_db_scroll.saturating_sub(1);
+                        }
+                    }
                     InfoSubTab::Search | InfoSubTab::History => {
                         let total_hist = self.state.widgets.info_db_history.len()
                             + self.state.widgets.info_history.len();
@@ -6898,8 +7311,8 @@ impl DashboardRuntime {
             } if can_interact => self.on_mouse_move(x, y, root_x, root_y),
             Win32Event::MouseLeave if can_interact => self.on_mouse_leave(),
             Win32Event::MouseUp { .. } => self.on_mouse_up(),
-            Win32Event::MouseWheel { delta, x, .. } if self.state.interactive => {
-                self.on_mouse_wheel(delta < 0, x);
+            Win32Event::MouseWheel { delta, x, y } if self.state.interactive => {
+                self.on_mouse_wheel(delta < 0, x, y);
             }
             Win32Event::MouseDown {
                 x,
@@ -7034,7 +7447,7 @@ impl DashboardRuntime {
             Event::ButtonRelease(b) if b.detail == 1 => self.on_mouse_up(),
             Event::ButtonPress(b) if self.state.interactive && (b.detail == 4 || b.detail == 5) => {
                 self.focus_overlay_window();
-                self.on_mouse_wheel(b.detail == 5, b.event_x as i32);
+                self.on_mouse_wheel(b.detail == 5, b.event_x as i32, b.event_y as i32);
             }
             Event::ButtonPress(b) if can_interact && b.detail == 1 => {
                 let shift = (u16::from(b.state) & 1) != 0;
@@ -7478,6 +7891,11 @@ impl DashboardRuntime {
                     self.state.info_db_query.pop();
                     self.state.info_subtab = InfoSubTab::Results;
                     self.state.run_instant_wiki_search();
+                    self.info_db_live_debounce_at = if self.state.should_query_live_wiki(false) {
+                        Some(Instant::now() + Duration::from_millis(320))
+                    } else {
+                        None
+                    };
                     self.ensure_visible_icons_queued();
                 } else if is_enter {
                     self.state.text_selected_all = false;
@@ -7491,6 +7909,12 @@ impl DashboardRuntime {
                         self.state.info_db_query.push((keysym as u8) as char);
                         self.state.info_subtab = InfoSubTab::Results;
                         self.state.run_instant_wiki_search();
+                        self.info_db_live_debounce_at =
+                            if self.state.should_query_live_wiki(false) {
+                                Some(Instant::now() + Duration::from_millis(320))
+                            } else {
+                                None
+                            };
                         self.ensure_visible_icons_queued();
                     }
                 }
@@ -7665,7 +8089,11 @@ impl DashboardRuntime {
                 self.state.slot_picker_query.clear();
                 self.state.slot_picker_scroll = 0;
             }
-            TextFocus::InfoDbSearch => self.state.info_db_query.clear(),
+            TextFocus::InfoDbSearch => {
+                self.state.info_db_query.clear();
+                self.info_db_live_debounce_at = None;
+                self.state.run_instant_wiki_search();
+            }
             TextFocus::ItemSearch => {
                 self.state.search_query.clear();
                 self.state.search_scroll = 0;
@@ -7950,6 +8378,7 @@ impl DashboardRuntime {
                 self.grab_keyboard_focus();
             }
             UiAction::ClearInfoDbSearch => {
+                self.info_db_live_debounce_at = None;
                 self.state.info_db_query.clear();
                 self.state.info_db_filter = InfoDbFilter::All;
                 self.state.info_db_pill = DbCategoryPill::All;
@@ -7960,19 +8389,42 @@ impl DashboardRuntime {
                 self.state.text_focus = TextFocus::InfoDbSearch;
                 self.grab_keyboard_focus();
             }
+            UiAction::ResetInfoDbFiltersKeepQuery => {
+                self.state.info_db_filter = InfoDbFilter::All;
+                self.state.info_db_pill = DbCategoryPill::All;
+                self.state.info_db_tradeable_only = false;
+                self.dispatch_info_db_search();
+            }
+            UiAction::ForceLiveInfoDbSearch => {
+                if !self.state.info_db_query.trim().is_empty() {
+                    self.state.info_subtab = InfoSubTab::Results;
+                    self.state.text_focus = TextFocus::None;
+                    self.state.info_db_request_id =
+                        self.state.info_db_request_id.wrapping_add(1);
+                    self.dispatch_info_db_live_fallback();
+                }
+            }
             UiAction::SetInfoDbFilter(f) => {
+                self.info_db_live_debounce_at = None;
                 self.state.info_db_filter = f;
                 self.state.info_db_pill = DbCategoryPill::from_legacy(f);
                 self.state.info_subtab = InfoSubTab::Results;
                 self.state.run_instant_wiki_search();
                 self.ensure_visible_icons_queued();
+                if self.state.should_query_live_wiki(false) {
+                    self.dispatch_info_db_live_fallback();
+                }
             }
             UiAction::SetDbCategoryPill(pill) => {
+                self.info_db_live_debounce_at = None;
                 self.state.info_db_pill = pill;
                 self.state.info_db_filter = pill.to_legacy();
                 self.state.info_subtab = InfoSubTab::Results;
                 self.state.run_instant_wiki_search();
                 self.ensure_visible_icons_queued();
+                if self.state.should_query_live_wiki(false) {
+                    self.dispatch_info_db_live_fallback();
+                }
             }
             UiAction::CycleWikiSortMode => {
                 let modes = WikiSortMode::ALL;
@@ -7985,9 +8437,13 @@ impl DashboardRuntime {
                 self.ensure_visible_icons_queued();
             }
             UiAction::ToggleWikiTradeableOnly => {
+                self.info_db_live_debounce_at = None;
                 self.state.info_db_tradeable_only = !self.state.info_db_tradeable_only;
                 self.state.run_instant_wiki_search();
                 self.ensure_visible_icons_queued();
+                if self.state.should_query_live_wiki(false) {
+                    self.dispatch_info_db_live_fallback();
+                }
             }
             UiAction::ExecuteInfoDbSearch => {
                 self.dispatch_info_db_search();
@@ -8068,7 +8524,10 @@ impl DashboardRuntime {
             UiAction::RunInfoDbHistoryItem(idx) => {
                 if let Some(h) = self.state.widgets.info_db_history.get(idx).cloned() {
                     self.state.info_db_query = h.query;
-                    self.state.info_db_filter = InfoDbFilter::from_id(&h.filter_id);
+                    let filt = InfoDbFilter::from_id(&h.filter_id);
+                    self.state.info_db_filter = filt;
+                    self.state.info_db_pill = DbCategoryPill::from_legacy(filt);
+                    self.state.info_db_tradeable_only = false;
                     self.dispatch_info_db_search();
                 }
             }
@@ -8353,7 +8812,7 @@ impl DashboardRuntime {
                         if self.state.market_query.status != status {
                             self.state.market_query.status = status;
                             if self.state.search_subtab == SearchSubTab::Results {
-                                self.dispatch_market_search();
+                                self.dispatch_market_search_ex(false);
                             }
                         }
                     }
@@ -8434,6 +8893,17 @@ impl DashboardRuntime {
             UiAction::ExecuteTradeSearch => {
                 self.dispatch_trade_search();
             }
+            UiAction::BroadenPriceCheckSearch => {
+                let note = self
+                    .state
+                    .price_check
+                    .as_mut()
+                    .and_then(|pc| pc.broaden_filters());
+                if let Some(msg) = note {
+                    self.state.status_banner = Some(format!("Broadened search: {msg}"));
+                }
+                self.dispatch_trade_search();
+            }
             UiAction::LoadMorePrice => {
                 self.dispatch_price_load_more();
             }
@@ -8490,16 +8960,27 @@ impl DashboardRuntime {
             }
             UiAction::PickMarketCategory(cat) => {
                 self.state.market_query.category = cat;
+                self.state.market_shorthand_inferred_category = None;
                 self.state.category_picker_open = false;
             }
             UiAction::PickItemAutocomplete(name) => {
                 self.state.search_query = name;
+                self.state.market_query.category = MarketCategory::Any;
+                self.state.market_query.rarity = MarketRarityFilter::Any;
+                self.state.market_shorthand_inferred_category = None;
                 self.state.text_focus = TextFocus::None;
                 self.dispatch_market_search_ex(false);
             }
             UiAction::ExecuteMarketSearch => {
                 self.state.text_focus = TextFocus::None;
                 self.dispatch_market_search();
+            }
+            UiAction::BroadenMarketSearch => {
+                self.state.text_focus = TextFocus::None;
+                if let Some(msg) = self.state.broaden_market_filters() {
+                    self.state.status_banner = Some(format!("Broadened market search: {msg}"));
+                }
+                self.dispatch_market_search_ex(false);
             }
             UiAction::ResetMarketFilters => {
                 self.state.search_query.clear();
@@ -8510,6 +8991,7 @@ impl DashboardRuntime {
                 self.close_status_popover();
                 self.state.market_sort_combo_draft.clear();
                 self.state.market_active_smart_preset = None;
+                self.state.market_shorthand_inferred_category = None;
                 self.state.market_stat_mode = StatGroupMode::And;
                 self.state.market_equip_drawer = MarketEquipDrawer::Core;
                 self.state.market_query.reset_filters();
@@ -8566,9 +9048,14 @@ impl DashboardRuntime {
                 if self.state.market_query.collapse_by_account {
                     if let Some(ref mut res) = self.state.market_result {
                         res.listings = collapse_listings_by_seller(&res.listings);
+                        self.state.market_scroll = 0;
                         self.state.market_selected_idx =
                             (!res.listings.is_empty()).then_some(0);
                     }
+                } else if self.state.search_subtab == SearchSubTab::Results
+                    && self.state.market_result.is_some()
+                {
+                    self.dispatch_market_search_ex(false);
                 }
             }
             UiAction::SetMarketEquipDrawer(drawer) => {
@@ -8909,6 +9396,7 @@ impl DashboardRuntime {
                 self.close_status_popover();
                 self.state.market_sort_combo_draft.clear();
                 self.state.market_active_smart_preset = None;
+                self.state.market_shorthand_inferred_category = None;
                 self.state.market_query.reset_filters();
                 self.dispatch_market_search_ex(false);
             }
@@ -8923,6 +9411,8 @@ impl DashboardRuntime {
                 self.close_market_sort_popover();
                 self.close_status_popover();
                 self.state.market_sort_combo_draft.clear();
+                self.state.market_active_smart_preset = None;
+                self.state.market_shorthand_inferred_category = None;
                 self.state.stat_search_query.clear();
                 self.state.market_result = None;
                 self.state.market_selected_idx = None;
@@ -8932,7 +9422,7 @@ impl DashboardRuntime {
                     .apply_from_price_check(&pc, &self.state.stat_index);
                 self.state.market_advanced_open =
                     self.state.market_query.advanced_filter_count() > 0;
-                self.dispatch_market_search();
+                self.dispatch_market_search_ex(false);
             }
             UiAction::OpenTradeUrl(url) | UiAction::OpenUrl(url) => {
                 let _ = open_url(&url);
@@ -13464,7 +13954,7 @@ fn render_tab_price_check(
         25.0,
         "Wiki",
         ButtonTone::Neutral,
-        UiAction::OpenUrl(poe2_wiki_url(&pc.item.name)),
+        UiAction::OpenUrl(poe2_wiki_url(&DashboardState::item_wiki_lookup_name(&pc.item))),
     );
     lx += wiki_w + link_gap;
     draw_toned_button(
@@ -13944,6 +14434,10 @@ fn render_tab_price_check(
                 Some(format!("{:+.1}% vs 7d", eco.sparkline_change)),
                 eco.sparkline_change >= 0.0,
             )
+        } else if pc.is_searching {
+            ("Searching…".to_string(), None, true)
+        } else if res.listings.is_empty() {
+            ("0 matches".to_string(), None, true)
         } else {
             ("Live Trade2".to_string(), None, true)
         }
@@ -14070,17 +14564,101 @@ fn render_tab_price_check(
         }
 
         if res.listings.is_empty() {
-            draw_text_single_line(
-                cr,
-                x + pad,
-                row_y + 10.0,
-                inner_w,
-                res.status_note
+            if pc.is_searching {
+                draw_text_single_line(
+                    cr,
+                    x + pad,
+                    row_y + 2.0,
+                    inner_w,
+                    "Searching live Path of Exile 2 Trade2 listings…",
+                    "Cantarell 8.4",
+                    pal.ink_2,
+                );
+                draw_skeleton_list_rows(
+                    cr,
+                    x + pad,
+                    row_y + 22.0,
+                    inner_w,
+                    list_bottom,
+                    28.0,
+                    &pal,
+                )?;
+            } else {
+                let empty_msg = res
+                    .status_note
                     .as_deref()
-                    .unwrap_or("No active listings found — try relaxing stat filters below."),
-                "Cantarell 9.0",
-                pal.ink_2,
-            );
+                    .unwrap_or("No matching listings — broaden filters or try the Base preset.");
+                let (_, msg_h) = draw_text(
+                    cr,
+                    x + pad,
+                    row_y + 6.0,
+                    empty_msg,
+                    "Cantarell 8.8",
+                    pal.ink_2,
+                    inner_w as i32,
+                );
+                let rec_y = (row_y + 6.0 + msg_h as f64 + 10.0).min(list_bottom - 26.0);
+                let mut rx = x + pad;
+                let broaden_lbl = "Broaden search";
+                let broaden_w =
+                    (measure_single_line_width(cr, broaden_lbl, "Cantarell Bold 8.4") + 20.0)
+                        .ceil()
+                        .max(116.0);
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    rx,
+                    rec_y,
+                    broaden_w,
+                    24.0,
+                    broaden_lbl,
+                    ButtonTone::AccentSoft,
+                    UiAction::BroadenPriceCheckSearch,
+                );
+                rx += broaden_w + 8.0;
+                if pc.active_preset != Some(FilterPreset::BaseOnly) {
+                    let base_lbl = "Try Base";
+                    let base_w =
+                        (measure_single_line_width(cr, base_lbl, "Cantarell Bold 8.4") + 18.0)
+                            .ceil()
+                            .max(76.0);
+                    if rx + base_w <= x + w - pad {
+                        draw_toned_button(
+                            cr,
+                            hitboxes,
+                            state.hover_pos,
+                            rx,
+                            rec_y,
+                            base_w,
+                            24.0,
+                            base_lbl,
+                            ButtonTone::Neutral,
+                            UiAction::ApplyFilterPreset(FilterPreset::BaseOnly),
+                        );
+                        rx += base_w + 8.0;
+                    }
+                }
+                let retry_lbl = "Retry";
+                let retry_w =
+                    (measure_single_line_width(cr, retry_lbl, "Cantarell Bold 8.4") + 18.0)
+                        .ceil()
+                        .max(60.0);
+                if rx + retry_w <= x + w - pad {
+                    draw_toned_button(
+                        cr,
+                        hitboxes,
+                        state.hover_pos,
+                        rx,
+                        rec_y,
+                        retry_w,
+                        24.0,
+                        retry_lbl,
+                        ButtonTone::Neutral,
+                        UiAction::ExecuteTradeSearch,
+                    );
+                }
+            }
         } else {
             let row_step = 28.0;
             let vis_cap = (((list_bottom - row_y) / row_step).floor().max(1.0)) as usize;
@@ -17014,7 +17592,22 @@ fn render_info_db_results_view(
 
     // ── LEFT PANE: OPEN CANVAS AUTOMATIC RESULTS (Zero outer card border — AS-B02) ──
     let (count_txt, speed_txt) = if state.info_db_is_searching {
-        ("Searching catalog…".to_string(), String::new())
+        let existing_n = state
+            .info_db_result
+            .as_ref()
+            .map(|r| r.entries.len())
+            .unwrap_or(0);
+        if existing_n > 0 {
+            (
+                format!(
+                    "{existing_n} {} · checking live wiki…",
+                    if existing_n == 1 { "match" } else { "matches" }
+                ),
+                String::new(),
+            )
+        } else {
+            ("Searching live PoE2 Wiki…".to_string(), String::new())
+        }
     } else if let Some(ref res) = state.info_db_result {
         let n = res.entries.len();
         let cnt = format!("{n} {}", if n == 1 { "match" } else { "matches" });
@@ -17053,6 +17646,10 @@ fn render_info_db_results_view(
     }
 
     let list_start_y = split_y + 24.0;
+    let info_has_entries = state
+        .info_db_result
+        .as_ref()
+        .is_some_and(|r| !r.entries.is_empty());
     if let Some(ref err) = state.info_db_error {
         draw_error_retry_card(
             cr,
@@ -17063,14 +17660,31 @@ fn render_info_db_results_view(
             left_w,
             "Could not reach PoE2 Wiki database",
             err,
-            UiAction::ExecuteInfoDbSearch,
+            UiAction::ForceLiveInfoDbSearch,
             &pal,
         )?;
-    } else if state.info_db_is_searching && state.info_db_result.is_none() {
+    } else if state.info_db_is_searching && !info_has_entries {
+        let mut sk_y = list_start_y;
+        if let Some(secs) = state
+            .info_db_search_started_at
+            .map(|t| t.elapsed().as_secs())
+            .filter(|&s| s >= 4)
+        {
+            let bh = draw_slow_loading_notice(
+                cr,
+                x,
+                sk_y,
+                left_w,
+                secs,
+                "PoE2 Wiki servers",
+                &pal,
+            )?;
+            sk_y += bh + 6.0;
+        }
         draw_skeleton_list_rows(
             cr,
             x,
-            list_start_y,
+            sk_y,
             left_w,
             split_y + split_h - 4.0,
             50.0,
@@ -17097,42 +17711,103 @@ fn render_info_db_results_view(
             }
         }
         if res.entries.is_empty() {
-            let empty_title = if res.query.trim().is_empty() {
-                format!("No matches in {}", res.filter.label())
+            let trimmed_q = res.query.trim();
+            let has_restrictive_filter =
+                state.info_db_pill != DbCategoryPill::All || state.info_db_tradeable_only;
+            let empty_title = if trimmed_q.is_empty() {
+                format!("No matches in {}", state.info_db_pill.label())
+            } else if has_restrictive_filter {
+                format!("No matches for \"{trimmed_q}\" in {}", state.info_db_pill.label())
             } else {
-                format!("No matches for \"{}\"", res.query.trim())
+                format!("No matches for \"{trimmed_q}\"")
             };
-            draw_aperture_sheet(cr, x, list_top + 4.0, left_w, 126.0, &pal)?;
+            let empty_body = if has_restrictive_filter {
+                "An active category or Tradeable filter may be hiding results. Search all categories or query live PoE2 Wiki."
+            } else if !trimmed_q.is_empty() && !state.info_db_live_attempted {
+                "Not in the instant offline index yet — search live PoE2 Wiki or try a shorter keyword."
+            } else {
+                "Try a shorter keyword, base type name, or search live PoE2 Wiki again."
+            };
+            draw_aperture_sheet(cr, x, list_top + 4.0, left_w, 140.0, &pal)?;
             draw_text_exact(
                 cr,
                 x + 14.0,
-                list_top + 18.0,
+                list_top + 16.0,
                 &empty_title,
-                "Cantarell Bold 9.4",
+                "Cantarell Bold 9.2",
                 pal.ink,
                 (left_w - 28.0) as i32,
             );
             draw_text_exact(
                 cr,
                 x + 14.0,
-                list_top + 40.0,
-                "Try a shorter keyword or reset active category filters to browse the full Path of Exile 2 catalog.",
-                "Cantarell 8.2",
+                list_top + 38.0,
+                empty_body,
+                "Cantarell 8.1",
                 pal.ink_2,
                 (left_w - 28.0) as i32,
             );
-            draw_toned_button(
-                cr,
-                hitboxes,
-                state.hover_pos,
-                x + 14.0,
-                list_top + 90.0,
-                104.0,
-                26.0,
-                "Clear filters",
-                ButtonTone::AccentSoft,
-                UiAction::ClearInfoDbSearch,
-            );
+            let btn_y = list_top + 104.0;
+            let mut bx = x + 14.0;
+            let max_bx = x + left_w - 14.0;
+            if has_restrictive_filter {
+                let all_lbl = "Search All";
+                let all_w = (measure_single_line_width(cr, all_lbl, "Cantarell Bold 8.4") + 20.0)
+                    .ceil()
+                    .max(86.0);
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    bx,
+                    btn_y,
+                    all_w,
+                    26.0,
+                    all_lbl,
+                    ButtonTone::AccentSoft,
+                    UiAction::ResetInfoDbFiltersKeepQuery,
+                );
+                bx += all_w + 8.0;
+            } else if !trimmed_q.is_empty() {
+                let live_lbl = if state.info_db_live_attempted {
+                    "Retry live"
+                } else {
+                    "Search live"
+                };
+                let live_w = (measure_single_line_width(cr, live_lbl, "Cantarell Bold 8.4") + 20.0)
+                    .ceil()
+                    .max(88.0);
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    bx,
+                    btn_y,
+                    live_w,
+                    26.0,
+                    live_lbl,
+                    ButtonTone::AccentSoft,
+                    UiAction::ForceLiveInfoDbSearch,
+                );
+                bx += live_w + 8.0;
+            }
+            let clr_w = (measure_single_line_width(cr, "Clear", "Cantarell Bold 8.4") + 20.0)
+                .ceil()
+                .clamp(62.0, (max_bx - bx).max(62.0));
+            if bx + clr_w <= max_bx {
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    bx,
+                    btn_y,
+                    clr_w,
+                    26.0,
+                    "Clear",
+                    ButtonTone::Neutral,
+                    UiAction::ClearInfoDbSearch,
+                );
+            }
         } else {
             let list_bottom = split_y + split_h - 4.0;
             let row_h = 52.0;
@@ -18505,6 +19180,7 @@ fn render_in_game_item_inspect(
     let pal = active_palette();
     draw_card_surface(cr, x, y, w, h, pal.surface, pal.line_2, 3.0)?;
     let mut inspect_links = WikiLinkSession::new(None);
+    let lookup_name = DashboardState::item_wiki_lookup_name(item);
     draw_wiki_resolved_title_line(
         cr,
         hitboxes,
@@ -18513,7 +19189,7 @@ fn render_in_game_item_inspect(
         y + 12.0,
         w - 190.0,
         &item.display_title(),
-        Some(&item.name),
+        Some(&lookup_name),
         "Cantarell Bold 12.5",
         if pal.is_dark() { pal.warn } else { pal.ink },
         WikiLinkOrigin::Inspect,
@@ -18529,7 +19205,7 @@ fn render_in_game_item_inspect(
         "Where to Find",
         ButtonTone::Primary,
         UiAction::QuickInfoDbSearch {
-            query: item.name.clone(),
+            query: lookup_name.clone(),
             filter: InfoDbFilter::All,
         },
     );
@@ -18559,7 +19235,7 @@ fn render_in_game_item_inspect(
     let mut bx = x + 14.0;
     let by = y + 62.0;
     let btns = [
-        ("PoE2 Wiki", UiAction::OpenUrl(poe2_wiki_url(&item.name))),
+        ("PoE2 Wiki", UiAction::OpenUrl(poe2_wiki_url(&lookup_name))),
         ("PoE2DB", UiAction::OpenUrl(poe2db_url(item))),
         ("Craft of Exile", UiAction::OpenUrl(craft_of_exile_url(raw))),
         ("FilterBlade", UiAction::OpenUrl(filterblade_url(raw))),
@@ -21768,6 +22444,10 @@ fn render_market_results_view(
         (left_w - 20.0) as i32,
     );
 
+    let mkt_has_listings = state
+        .market_result
+        .as_ref()
+        .is_some_and(|r| !r.listings.is_empty());
     if let Some(ref err) = state.market_error {
         draw_error_retry_card(
             cr,
@@ -21781,7 +22461,7 @@ fn render_market_results_view(
             UiAction::ExecuteMarketSearch,
             &pal,
         )?;
-    } else if state.market_is_searching && state.market_result.is_none() {
+    } else if state.market_is_searching && !mkt_has_listings {
         let mut sy = split_y + 30.0;
         if let Some(secs) = state
             .market_search_started_at
@@ -21840,18 +22520,73 @@ fn render_market_results_view(
             }
         }
         if res.listings.is_empty() {
-            draw_text_exact(
+            let empty_msg = res
+                .status_note
+                .as_deref()
+                .unwrap_or("No matching items found — loosen filters or retry live search.");
+            let (_, msg_h) = draw_text(
                 cr,
                 x + 10.0,
                 ry + 8.0,
-                res.status_note
-                    .as_deref()
-                    .unwrap_or("No matching items found — click Edit Filters to loosen criteria."),
-                "Cantarell 9.0",
-                pal.ink_3,
+                empty_msg,
+                "Cantarell 8.7",
+                pal.ink_2,
                 (left_w - 20.0) as i32,
             );
+            let rec_y = (ry + 8.0 + msg_h as f64 + 12.0).min(split_y + split_h - 34.0);
+            let mut bx = x + 10.0;
+            let max_bx = x + left_w - 10.0;
+            let loosen_lbl = "Loosen filters";
+            let loosen_w =
+                (measure_single_line_width(cr, loosen_lbl, "Cantarell Bold 8.4") + 20.0)
+                    .ceil()
+                    .max(108.0);
+            draw_toned_button(
+                cr,
+                hitboxes,
+                state.hover_pos,
+                bx,
+                rec_y,
+                loosen_w,
+                25.0,
+                loosen_lbl,
+                ButtonTone::AccentSoft,
+                UiAction::BroadenMarketSearch,
+            );
+            bx += loosen_w + 8.0;
+            let retry_lbl = "Retry";
+            let retry_w = (measure_single_line_width(cr, retry_lbl, "Cantarell Bold 8.4") + 20.0)
+                .ceil()
+                .max(62.0);
+            if bx + retry_w <= max_bx {
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    bx,
+                    rec_y,
+                    retry_w,
+                    25.0,
+                    retry_lbl,
+                    ButtonTone::Neutral,
+                    UiAction::ExecuteMarketSearch,
+                );
+            }
         } else {
+            if let Some(ref note) = res.status_note {
+                if !note.trim().is_empty() {
+                    draw_text_single_line(
+                        cr,
+                        x + 10.0,
+                        ry,
+                        left_w - 20.0,
+                        note,
+                        "Cantarell 7.8",
+                        pal.warn,
+                    );
+                    ry += 16.0;
+                }
+            }
             let row_h = 44.0;
             let show_mkt_more = res.has_more() || state.market_is_searching;
             let mkt_bottom = split_y + split_h - if show_mkt_more { 31.0 } else { 6.0 };
@@ -33030,5 +33765,299 @@ mod tests {
             top_id, "bait_whisper",
             "BestValue local re-sort must deprioritize flagged whisper-only price-fixer outliers"
         );
+    }
+
+    #[test]
+    fn ui_database_live_fallback_merge_stale_seq_and_scroll_reset() {
+        let mut state = DashboardState::new(
+            WidgetsConfig::default(),
+            vec!["Conquerors of Wraeclast".into()],
+            None,
+        );
+        state.interactive = true;
+        state.tab = DashboardTab::ItemInfo;
+        state.info_subtab = InfoSubTab::Results;
+
+        // 1) Rare item lookup resolves to base_type (`Ornate Plate`), NEVER random rare title (`Woe Wrap`)
+        let woe_raw = "Item Class: Body Armours\nRarity: Rare\nWoe Wrap\nOrnate Plate\n--------\nArmour: 498\n--------\nItem Level: 79\n--------\nRegenerate 1.67% of Maximum Life per second (implicit)\n--------\n+163 to Armour\n85% increased Armour\n+23% to Lightning Resistance\n";
+        let woe_parsed = crate::parser::parse_poe2_item(woe_raw, None);
+        assert_eq!(
+            DashboardState::item_wiki_lookup_name(&woe_parsed),
+            "Ornate Plate",
+            "Rare gear Database/Wiki lookup must target base_type, not random rare name"
+        );
+        state.item_info_raw = Some(woe_raw.to_string());
+        state.item_info_parsed = Some(woe_parsed);
+        state.info_subtab = InfoSubTab::Inspect;
+        let (_, insp_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(
+            insp_hbs.iter().any(|h| matches!(
+                &h.action,
+                UiAction::QuickInfoDbSearch { query, .. } if query == "Ornate Plate"
+            )),
+            "In-game Inspect 'Where to Find' must query base_type 'Ornate Plate'"
+        );
+
+        // 2) Non-static PoE2 base triggers live fallback, and run_instant_wiki_search bumps request_id
+        state.info_subtab = InfoSubTab::Results;
+        state.info_db_pill = DbCategoryPill::All;
+        state.info_db_query = "Ornate Plate".into();
+        let seq_before = state.info_db_request_id;
+        state.run_instant_wiki_search();
+        assert_ne!(
+            state.info_db_request_id, seq_before,
+            "run_instant_wiki_search must bump info_db_request_id to reject stale in-flight live responses"
+        );
+        assert!(
+            state.should_query_live_wiki(false),
+            "Non-static PoE2 base 'Ornate Plate' must trigger live wiki fallback even if offline has tangential hits"
+        );
+        assert!(state.should_query_live_wiki(true));
+
+        // 3) While live wiki search is active with 0 entries, NEVER flash premature 'No matches' / Clear button
+        state.info_db_result = Some(WikiDbSearchResult {
+            query: "Ornate Plate".into(),
+            filter: InfoDbFilter::All,
+            elapsed_ms: 0,
+            from_cache: true,
+            entries: Vec::new(),
+        });
+        state.info_db_is_searching = true;
+        let (_, loading_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(
+            !loading_hbs
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ForceLiveInfoDbSearch | UiAction::ResetInfoDbFiltersKeepQuery)),
+            "Loading state with 0 entries must render skeleton, NOT premature empty-state recovery buttons"
+        );
+
+        // 4) Merging live wiki results preserves offline hits, ranks exact live hit #1, and resets stale scroll
+        let offline_stub = get_wiki_entry_by_id("Herald of Ash").expect("offline Herald of Ash");
+        state.info_db_result = Some(WikiDbSearchResult {
+            query: "Ornate Plate".into(),
+            filter: InfoDbFilter::All,
+            elapsed_ms: 0,
+            from_cache: true,
+            entries: vec![offline_stub.clone()],
+        });
+        state.info_db_scroll = 9;
+        let live_ornate = WikiDbEntry {
+            page_name: "Ornate Plate".into(),
+            name: "Ornate Plate".into(),
+            item_class: "Body Armour".into(),
+            rarity: "Normal".into(),
+            entry_kind: DbEntryKind::Item,
+            buyable: true,
+            base_item: Some("Ornate Plate".into()),
+            required_level: Some(65),
+            drop_level: Some(65),
+            source_category: SourceCategory::GlobalDrop,
+            source_short: "World drop · Body Armour base".into(),
+            where_to_find: vec!["Drops anywhere from level 65+ monsters.".into()],
+            equipment_props: vec!["Armour: 300".into()],
+            granted_skills: Vec::new(),
+            stat_lines: vec!["Regenerate (1.5-2.5)% of Maximum Life per second".into()],
+            help_text: None,
+            icon_url: None,
+            icon_cache_key: None,
+            wiki_url: "https://www.poe2wiki.net/wiki/Ornate_Plate".into(),
+            poe2db_url: "https://poe2db.tw/us/Ornate_Plate".into(),
+            extra_notes: None,
+            skill_details: None,
+            quest_details: None,
+            boss_details: None,
+            match_reason: Some("Live poe2wiki".into()),
+        };
+        let total = state.merge_live_wiki_results(WikiDbSearchResult {
+            query: "Ornate Plate".into(),
+            filter: InfoDbFilter::All,
+            elapsed_ms: 420,
+            from_cache: false,
+            entries: vec![live_ornate],
+        });
+        assert_eq!(total, 2, "Live merge must keep offline entries alongside new live entries");
+        assert_eq!(state.info_db_scroll, 0, "Live merge must reset stale info_db_scroll to 0");
+        assert_eq!(state.info_db_selected_idx, Some(0));
+        assert!(!state.info_db_is_searching);
+        let res = state.info_db_result.as_ref().unwrap();
+        assert_eq!(
+            res.entries[0].name, "Ornate Plate",
+            "Exact live match must rank #1 above tangential offline entries"
+        );
+
+        // 5) Transient live wiki error NEVER wipes already-visible offline hits
+        state.info_db_is_searching = true;
+        state.handle_live_wiki_error("HTTP 429 rate limited".into());
+        assert!(
+            state.info_db_error.is_none(),
+            "Live error must not replace existing offline results with an error card"
+        );
+        assert_eq!(state.info_db_result.as_ref().unwrap().entries.len(), 2);
+
+        // 6) Restrictive pill empty state exposes 1-click 'Search All' (`ResetInfoDbFiltersKeepQuery`)
+        state.info_db_pill = DbCategoryPill::Bosses;
+        state.info_db_filter = InfoDbFilter::BossOrMob;
+        state.info_db_query = "Ornate Plate".into();
+        state.info_db_is_searching = false;
+        state.info_db_result = Some(WikiDbSearchResult {
+            query: "Ornate Plate".into(),
+            filter: InfoDbFilter::BossOrMob,
+            elapsed_ms: 1,
+            from_cache: true,
+            entries: Vec::new(),
+        });
+        let (pill_surf, pill_empty_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        if let Ok(dir) = std::env::var("EXALTED_UI_FIX_UI_SHOTS") {
+            let mut f = std::fs::File::create(std::path::Path::new(&dir).join("db_empty_pill_recovery_dark_std.png")).unwrap();
+            pill_surf.write_to_png(&mut f).unwrap();
+        }
+        assert!(
+            pill_empty_hbs
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ResetInfoDbFiltersKeepQuery)),
+            "Empty Database result under restrictive pill must offer 1-click Search All recovery"
+        );
+
+        // 7) Unrestricted empty state exposes 1-click live search retry (`ForceLiveInfoDbSearch`)
+        state.info_db_pill = DbCategoryPill::All;
+        state.info_db_filter = InfoDbFilter::All;
+        let (_, all_empty_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(
+            all_empty_hbs
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ForceLiveInfoDbSearch)),
+            "Empty Database result under All must offer 1-click Search live / Retry live"
+        );
+    }
+
+    #[test]
+    fn ui_price_check_and_market_zero_match_recovery_scroll_and_shorthand_reset() {
+        let mut state = DashboardState::new(
+            WidgetsConfig::default(),
+            vec!["Conquerors of Wraeclast".into()],
+            None,
+        );
+        state.interactive = true;
+
+        // 1) Shorthand auto-inferred category must NOT stay sticky when searching a different item next!
+        state.search_query = "Linen Belt".into();
+        let _ = state.apply_market_shorthand_input();
+        assert_eq!(state.market_query.category, MarketCategory::Belt);
+        assert_eq!(state.market_shorthand_inferred_category, Some(MarketCategory::Belt));
+
+        state.search_query = "Astramentis".into();
+        let _ = state.apply_market_shorthand_input();
+        assert_eq!(
+            state.market_query.category,
+            MarketCategory::Any,
+            "Auto-inferred Belt category must clear when user searches 'Astramentis' next"
+        );
+        assert_eq!(state.market_query.name_query, "Astramentis");
+
+        // Manually chosen category IS preserved across plain text searches
+        state.market_query.category = MarketCategory::Amulet;
+        state.market_shorthand_inferred_category = None;
+        state.search_query = "Astramentis".into();
+        let _ = state.apply_market_shorthand_input();
+        assert_eq!(
+            state.market_query.category,
+            MarketCategory::Amulet,
+            "Manually selected category must be preserved"
+        );
+
+        // 2) Price Check 0-match empty state emits Broaden search + Try Base + Retry, and hides them while searching
+        let woe_raw = "Item Class: Body Armours\nRarity: Rare\nWoe Wrap\nOrnate Plate\n--------\nQuality: +7% (augmented)\nArmour: 498 (augmented)\n--------\nItem Level: 79\n--------\nRegenerate 1.67% of Maximum Life per second (implicit)\n--------\n+163 to Armour\n85% increased Armour\n+23% to Lightning Resistance\n";
+        let woe_item = crate::parser::parse_poe2_item(woe_raw, None);
+        let mut pc = PriceCheckState::build(
+            woe_raw.to_string(),
+            woe_item,
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &HashMap::new(),
+        );
+        pc.is_searching = false;
+        pc.trade_result = Some(TradeSearchResult {
+            league: "Conquerors of Wraeclast".into(),
+            total_matches: 0,
+            query_id: "q_zero".into(),
+            trade_url: "https://www.pathofexile.com/trade2".into(),
+            listings: Vec::new(),
+            all_result_ids: Vec::new(),
+            fetched_count: 0,
+            estimate: None,
+            cached: false,
+            elapsed_ms: 140,
+            status_note: Some("0 matches with iLvl 79+ and 3 stat filters active".into()),
+        });
+        state.price_check = Some(pc);
+        state.tab = DashboardTab::PriceCheck;
+
+        let (pc_surf, pc_zero_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        if let Ok(dir) = std::env::var("EXALTED_UI_FIX_UI_SHOTS") {
+            let mut f = std::fs::File::create(std::path::Path::new(&dir).join("price_zero_recovery_dark_std.png")).unwrap();
+            pc_surf.write_to_png(&mut f).unwrap();
+        }
+        assert!(
+            pc_zero_hbs.iter().any(|h| matches!(h.action, UiAction::BroadenPriceCheckSearch)),
+            "Price Check 0-match empty state must offer 1-click Broaden search"
+        );
+        assert!(
+            pc_zero_hbs
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ApplyFilterPreset(FilterPreset::BaseOnly))),
+            "Price Check 0-match empty state must offer Try Base recovery"
+        );
+        // Verify compact 760x560 renders cleanly too
+        let mut compact = ImageSurface::create(Format::ARgb32, 760, 560).unwrap();
+        let _ = render_interactive_dashboard_into(&mut compact, &state, 0.94).unwrap();
+        if let Ok(dir) = std::env::var("EXALTED_UI_FIX_UI_SHOTS") {
+            let mut f = std::fs::File::create(std::path::Path::new(&dir).join("price_zero_recovery_dark_compact.png")).unwrap();
+            compact.write_to_png(&mut f).unwrap();
+        }
+
+        // While retrying a 0-match Price Check, skeleton renders instead of stale 0-match buttons
+        state.price_check.as_mut().unwrap().is_searching = true;
+        let (_, pc_retry_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(
+            !pc_retry_hbs.iter().any(|h| matches!(h.action, UiAction::BroadenPriceCheckSearch)),
+            "Retrying a 0-match Price Check must show loading skeleton instead of stale empty state"
+        );
+
+        // 3) Market Results 0-match empty state emits Loosen filters + Edit Filters + Retry
+        state.tab = DashboardTab::ItemSearch;
+        state.search_subtab = SearchSubTab::Results;
+        state.market_is_searching = false;
+        state.market_query.min_ilvl = Some(82);
+        state.market_query.max_price = Some((10.0, "exalted".into()));
+        state.market_result = Some(TradeSearchResult {
+            league: "Conquerors of Wraeclast".into(),
+            total_matches: 0,
+            query_id: "q_mkt_zero".into(),
+            trade_url: "https://www.pathofexile.com/trade2".into(),
+            listings: Vec::new(),
+            all_result_ids: Vec::new(),
+            fetched_count: 0,
+            estimate: None,
+            cached: false,
+            elapsed_ms: 95,
+            status_note: Some("No items found — loosen budget, level cap, or stat filters".into()),
+        });
+        let (mkt_surf, mkt_zero_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        if let Ok(dir) = std::env::var("EXALTED_UI_FIX_UI_SHOTS") {
+            let mut f = std::fs::File::create(std::path::Path::new(&dir).join("market_zero_recovery_dark_std.png")).unwrap();
+            mkt_surf.write_to_png(&mut f).unwrap();
+        }
+        assert!(
+            mkt_zero_hbs.iter().any(|h| matches!(h.action, UiAction::BroadenMarketSearch)),
+            "Market 0-match empty state must offer 1-click Loosen filters"
+        );
+        // Verify broaden_market_filters progressively relaxes budget then ilvl
+        let step1 = state.broaden_market_filters();
+        assert!(step1.is_some());
+        assert!(state.market_query.max_price.is_none());
+        let step2 = state.broaden_market_filters();
+        assert!(step2.is_some());
+        assert!(state.market_query.min_ilvl.is_none());
     }
 }

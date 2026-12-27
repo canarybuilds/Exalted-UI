@@ -558,6 +558,9 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
     let mut has_base_es_prop = false;
     let mut has_base_charm_slots_prop = false;
     let mut in_requirements_block = false;
+    // Track `Ctrl+Alt+C` advanced header blocks (`{ Implicit Modifier }`, `{ Enchant }`, etc.)
+    // so implicits/enchants/runes/fractured mods aren't miscounted as open/filled explicit affixes.
+    let mut header_non_explicit = false;
 
     static ILVL_RE: OnceLock<Regex> = OnceLock::new();
     static REQLVL_RE: OnceLock<Regex> = OnceLock::new();
@@ -595,8 +598,12 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
     for raw_line in parse_lines {
         let ll = raw_line.to_lowercase();
 
-        // Skip Ctrl+Alt+C advanced modifier header lines like `{ Prefix Modifier "Hale" (Tier: 10) }`
+        // Track & skip Ctrl+Alt+C advanced modifier header lines like `{ Prefix Modifier "Hale" (Tier: 10) }`
         if raw_line.starts_with('{') && raw_line.ends_with('}') {
+            header_non_explicit = ll.contains("implicit")
+                || ll.contains("enchant")
+                || ll.contains("rune")
+                || ll.contains("fractured");
             continue;
         }
         if ll == "equipped"
@@ -619,6 +626,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             || ll == "--------"
         {
             in_requirements_block = false;
+            header_non_explicit = false;
             continue;
         }
 
@@ -822,190 +830,361 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             continue;
         }
 
-        // Core Modifiers (exact numeric extraction!)
+        // Core Modifiers (exact numeric extraction — guard against conditional/aura/minion/jewel/hybrid mis-parses!)
         let val_opt = extract_first_f64(&norm_line, first_num_re);
         let Some(val) = val_opt else {
             continue;
         };
 
+        let unconditional = is_unconditional_player_mod(&nl);
         let mut matched = true;
-        if nl.contains("to maximum life") {
+        if unconditional && nl.contains("to maximum life") && !nl.contains('%') {
             add_stat(&mut stats, StatId::MaxLife, val);
             display_lines.push(format!("+{val:.0} to Maximum Life"));
-        } else if nl.contains("to maximum mana") {
+        } else if unconditional && nl.contains("to maximum mana") && !nl.contains('%') {
             add_stat(&mut stats, StatId::MaxMana, val);
             display_lines.push(format!("+{val:.0} to Maximum Mana"));
-        } else if nl.contains("to all attributes") {
+        } else if unconditional && nl.contains("to all attributes") {
             add_stat(&mut stats, StatId::AllAttributes, val);
             display_lines.push(format!("+{val:.0} to All Attributes"));
-        } else if nl.contains("to strength") && !nl.contains("requires") {
+        } else if unconditional
+            && nl.contains("to strength and dexterity")
+            && !nl.contains("requires")
+        {
+            add_stat(&mut stats, StatId::Strength, val);
+            add_stat(&mut stats, StatId::Dexterity, val);
+            display_lines.push(format!("+{val:.0} to Strength and Dexterity"));
+        } else if unconditional
+            && nl.contains("to strength and intelligence")
+            && !nl.contains("requires")
+        {
+            add_stat(&mut stats, StatId::Strength, val);
+            add_stat(&mut stats, StatId::Intelligence, val);
+            display_lines.push(format!("+{val:.0} to Strength and Intelligence"));
+        } else if unconditional
+            && nl.contains("to dexterity and intelligence")
+            && !nl.contains("requires")
+        {
+            add_stat(&mut stats, StatId::Dexterity, val);
+            add_stat(&mut stats, StatId::Intelligence, val);
+            display_lines.push(format!("+{val:.0} to Dexterity and Intelligence"));
+        } else if unconditional
+            && nl.contains("to strength")
+            && !nl.contains("requires")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::Strength, val);
             display_lines.push(format!("+{val:.0} Strength (= +{:.0} Life)", val * 2.0));
-        } else if nl.contains("to dexterity") && !nl.contains("requires") {
+        } else if unconditional
+            && nl.contains("to dexterity")
+            && !nl.contains("requires")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::Dexterity, val);
             display_lines.push(format!("+{val:.0} Dexterity"));
-        } else if nl.contains("to intelligence") && !nl.contains("requires") {
+        } else if unconditional
+            && nl.contains("to intelligence")
+            && !nl.contains("requires")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::Intelligence, val);
             display_lines.push(format!("+{val:.0} Intelligence"));
-        } else if nl.contains("maximum fire resistance") {
+        } else if unconditional && nl.contains("to maximum fire resistance") {
             add_stat(&mut stats, StatId::MaxFireRes, val);
             display_lines.push(format!("+{val:.0}% to Max Fire Res"));
-        } else if nl.contains("to all elemental resistances") {
+        } else if unconditional && nl.contains("to all elemental resistances") {
             add_stat(&mut stats, StatId::AllEleRes, val);
             add_stat(&mut stats, StatId::FireRes, val);
             add_stat(&mut stats, StatId::ColdRes, val);
             add_stat(&mut stats, StatId::LightningRes, val);
             display_lines.push(format!("+{val:.0}% to All Elemental Res"));
-        } else if nl.contains("to fire resistance") {
+        } else if unconditional && nl.contains("to fire and cold resistance") {
+            add_stat(&mut stats, StatId::FireRes, val);
+            add_stat(&mut stats, StatId::ColdRes, val);
+            display_lines.push(format!("+{val:.0}% to Fire and Cold Res"));
+        } else if unconditional && nl.contains("to fire and lightning resistance") {
+            add_stat(&mut stats, StatId::FireRes, val);
+            add_stat(&mut stats, StatId::LightningRes, val);
+            display_lines.push(format!("+{val:.0}% to Fire and Lightning Res"));
+        } else if unconditional && nl.contains("to cold and lightning resistance") {
+            add_stat(&mut stats, StatId::ColdRes, val);
+            add_stat(&mut stats, StatId::LightningRes, val);
+            display_lines.push(format!("+{val:.0}% to Cold and Lightning Res"));
+        } else if unconditional
+            && nl.contains("to fire resistance")
+            && !nl.contains("maximum")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::FireRes, val);
             display_lines.push(format!("+{val:.0}% to Fire Resistance"));
-        } else if nl.contains("to cold resistance") {
+        } else if unconditional
+            && nl.contains("to cold resistance")
+            && !nl.contains("maximum")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::ColdRes, val);
             display_lines.push(format!("+{val:.0}% to Cold Resistance"));
-        } else if nl.contains("to lightning resistance") {
+        } else if unconditional
+            && nl.contains("to lightning resistance")
+            && !nl.contains("maximum")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::LightningRes, val);
             display_lines.push(format!("+{val:.0}% to Lightning Resistance"));
-        } else if nl.contains("to chaos resistance") {
+        } else if unconditional
+            && nl.contains("to chaos resistance")
+            && !nl.contains("maximum")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::ChaosRes, val);
             display_lines.push(format!("+{val:.0}% to Chaos Resistance"));
-        } else if nl.contains("movement speed") {
+        } else if unconditional
+            && nl.contains("increased movement speed")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::MovementSpeed, val);
             display_lines.push(format!("+{val:.0}% Movement Speed"));
-        } else if nl.contains("life regeneration") || (nl.contains("regenerate") && nl.contains("life")) {
+        } else if unconditional
+            && !nl.contains('%')
+            && !nl.contains("maximum life")
+            && !nl.contains("rate")
+            && !nl.contains("mana")
+            && (nl.contains("life regeneration per second")
+                || (nl.contains("regenerate") && nl.contains("life per second")))
+        {
             add_stat(&mut stats, StatId::LifeRegen, val);
             display_lines.push(format!("{val:.1} Life Regen/s"));
-        } else if nl.contains("mana recovery from flasks") {
+        } else if unconditional
+            && nl.contains("increased mana recovery from flasks")
+            && !nl.contains("life and mana")
+        {
             add_stat(&mut stats, StatId::ManaFlaskRecovery, val);
             display_lines.push(format!("{val:.0}% Mana Recovery from Flasks"));
-        } else if nl.contains("life recovery from flasks") {
+        } else if unconditional
+            && nl.contains("increased life recovery from flasks")
+            && !nl.contains("life and mana")
+        {
             add_stat(&mut stats, StatId::LifeFlaskRecovery, val);
             display_lines.push(format!("{val:.0}% Life Recovery from Flasks"));
-        } else if nl.contains("mana regeneration") {
+        } else if unconditional
+            && nl.contains("increased mana regeneration")
+            && !nl.contains("life and mana")
+        {
             add_stat(&mut stats, StatId::ManaRegen, val);
             display_lines.push(format!("{val:.0}% Mana Regeneration"));
-        } else if (nl.contains("to armour") || nl.contains("to armor")) && !nl.contains('%') {
+        } else if unconditional
+            && (nl.contains("to armour") || nl.contains("to armor"))
+            && !nl.contains('%')
+            && !nl.contains("and ")
+        {
             // ONLY add flat Armour mod if NOT already folded into an Armour piece's `Armour:` header!
             if !has_base_armour_prop {
                 add_stat(&mut stats, StatId::Armour, val);
                 display_lines.push(format!("+{val:.0} to Armour"));
             }
-        } else if nl.contains("to evasion rating") && !nl.contains('%') {
+        } else if unconditional
+            && nl.contains("to evasion rating")
+            && !nl.contains('%')
+            && !nl.contains("and ")
+            && !nl.contains("convert")
+        {
             if !has_base_evasion_prop {
                 add_stat(&mut stats, StatId::Evasion, val);
                 display_lines.push(format!("+{val:.0} to Evasion"));
             }
-        } else if nl.contains("to maximum energy shield") && !nl.contains('%') {
+        } else if unconditional
+            && nl.contains("to maximum energy shield")
+            && !nl.contains('%')
+            && !nl.contains("and ")
+        {
             if !has_base_es_prop {
                 add_stat(&mut stats, StatId::EnergyShield, val);
                 display_lines.push(format!("+{val:.0} to Energy Shield"));
             }
-        } else if nl.contains("increased physical damage") {
+        } else if unconditional
+            && nl.contains("increased physical damage")
+            && !nl.contains("damage taken")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::IncPhysDmg, val);
             display_lines.push(format!("{val:.0}% increased Physical Damage"));
-        } else if nl.contains("elemental damage with attacks") {
+        } else if unconditional && nl.contains("elemental damage with attacks") {
             add_stat(&mut stats, StatId::EleDamageWithAttacks, val);
             display_lines.push(format!("{val:.0}% Elemental Damage with Attacks"));
-        } else if nl.contains("increased fire damage") {
+        } else if unconditional && nl.contains("increased fire damage") && !nl.contains("and ") {
             add_stat(&mut stats, StatId::FireDamagePct, val);
             display_lines.push(format!("{val:.0}% increased Fire Damage"));
-        } else if nl.contains("increased cold damage") {
+        } else if unconditional && nl.contains("increased cold damage") && !nl.contains("and ") {
             add_stat(&mut stats, StatId::ColdDamagePct, val);
             display_lines.push(format!("{val:.0}% increased Cold Damage"));
-        } else if nl.contains("increased lightning damage") {
+        } else if unconditional && nl.contains("increased lightning damage") && !nl.contains("and ") {
             add_stat(&mut stats, StatId::LightningDamagePct, val);
             display_lines.push(format!("{val:.0}% increased Lightning Damage"));
-        } else if nl.contains("increased spell damage") {
+        } else if unconditional
+            && nl.contains("increased spell damage")
+            && !nl.contains("with spells")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::SpellDamage, val);
             display_lines.push(format!("{val:.0}% increased Spell Damage"));
-        } else if nl.contains("increased attack speed") {
+        } else if unconditional
+            && nl.contains("increased attack speed")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::AttackSpeed, val);
             display_lines.push(format!("{val:.0}% increased Attack Speed"));
-        } else if nl.contains("increased cast speed") {
+        } else if unconditional
+            && nl.contains("increased cast speed")
+            && !nl.contains("and ")
+        {
             add_stat(&mut stats, StatId::CastSpeed, val);
             display_lines.push(format!("{val:.0}% increased Cast Speed"));
-        } else if nl.contains("critical damage bonus") {
+        } else if unconditional
+            && nl.contains("increased critical damage bonus")
+            && !nl.contains("for attack")
+            && !nl.contains("spell")
+        {
             add_stat(&mut stats, StatId::CritDamageBonus, val);
             display_lines.push(format!("{val:.0}% Critical Damage Bonus"));
-        } else if nl.contains("increased critical") && nl.contains("chance") {
+        } else if unconditional
+            && (nl.contains("increased critical hit chance")
+                || nl.contains("increased critical strike chance"))
+            && !nl.contains("for spells")
+            && !nl.contains("for attacks")
+            && !nl.contains("unarmed")
+        {
             add_stat(&mut stats, StatId::CritChance, val);
             display_lines.push(format!("{val:.0}% increased Crit Chance"));
-        } else if nl.contains("to accuracy rating") {
+        } else if unconditional && nl.contains("to accuracy rating") && !nl.contains('%') {
             add_stat(&mut stats, StatId::Accuracy, val);
             display_lines.push(format!("+{val:.0} Accuracy Rating"));
-        } else if nl.contains("stun buildup") {
+        } else if unconditional
+            && nl.contains("increased stun buildup")
+            && !nl.contains("double")
+        {
             add_stat(&mut stats, StatId::StunBuildup, val);
             display_lines.push(format!("{val:.0}% increased Stun Buildup"));
-        } else if nl.contains("stun duration") {
+        } else if unconditional && nl.contains("increased stun duration") {
             add_stat(&mut stats, StatId::StunDuration, val);
             display_lines.push(format!("{val:.0}% increased Stun Duration"));
-        } else if nl.contains("stun threshold") {
+        } else if unconditional && nl.contains("to stun threshold") && !nl.contains('%') {
             add_stat(&mut stats, StatId::StunThreshold, val);
             display_lines.push(format!("+{val:.0} Stun Threshold"));
-        } else if nl.contains("armour break") {
+        } else if unconditional
+            && nl.contains("armour break")
+            && !nl.contains("duration")
+            && !nl.contains("taken")
+            && !nl.contains("level of")
+        {
             add_stat(&mut stats, StatId::ArmourBreak, val);
             display_lines.push(format!("{val:.0}% increased Armour Break"));
-        } else if nl.contains("chance to ignite") {
+        } else if unconditional && nl.contains("chance to ignite") {
             add_stat(&mut stats, StatId::IgniteChance, val);
             display_lines.push(format!("{val:.0}% Ignite Chance"));
-        } else if nl.contains("bleeding") && nl.contains("chance") {
+        } else if unconditional
+            && (nl.contains("chance to inflict bleeding") || (nl.contains("bleeding") && nl.contains("chance")))
+            && !nl.contains("aggravate")
+            && !nl.contains("knock back")
+            && !nl.contains("when hit")
+            && !nl.contains("with spells")
+        {
             add_stat(&mut stats, StatId::BleedChance, val);
             display_lines.push(format!("{val:.0}% Bleed Chance"));
-        } else if nl.contains("freeze buildup") {
+        } else if unconditional
+            && nl.contains("increased freeze buildup")
+            && !nl.contains("contributes")
+        {
             add_stat(&mut stats, StatId::FreezeBuildup, val);
             display_lines.push(format!("{val:.0}% Freeze Buildup"));
-        } else if nl.contains("chance to shock") {
+        } else if unconditional && nl.contains("chance to shock") {
             add_stat(&mut stats, StatId::ShockChance, val);
             display_lines.push(format!("{val:.0}% Shock Chance"));
-        } else if nl.contains("area of effect") {
+        } else if unconditional
+            && nl.contains("increased area of effect")
+            && !nl.contains("presence")
+            && !nl.contains("of curses")
+            && !nl.contains("for attacks")
+        {
             add_stat(&mut stats, StatId::AreaOfEffect, val);
             display_lines.push(format!("{val:.0}% Area of Effect"));
-        } else if nl.contains("level of all melee") || nl.contains("levels to melee") {
+        } else if unconditional
+            && (nl.contains("to level of all melee skills") || nl.contains("levels to melee skills"))
+        {
             add_stat(&mut stats, StatId::MeleeLevels, val);
             display_lines.push(format!("+{val:.0} to Melee Skill Levels"));
-        } else if nl.contains("level of all fire") || nl.contains("levels to fire") {
+        } else if unconditional
+            && (nl.contains("to level of all fire skills") || nl.contains("levels to fire skills"))
+        {
             add_stat(&mut stats, StatId::FireSkillLevels, val);
             display_lines.push(format!("+{val:.0} to Fire Skill Levels"));
-        } else if nl.contains("level of all minion") || nl.contains("levels to minion") {
+        } else if unconditional
+            && (nl.contains("to level of all minion skills")
+                || nl.contains("levels to minion skills"))
+        {
             add_stat(&mut stats, StatId::MinionSkillLevels, val);
             display_lines.push(format!("+{val:.0} to Minion Skill Levels"));
-        } else if nl.contains("level of all") && nl.contains("skill") {
+        } else if unconditional
+            && (nl.ends_with("to level of all skills")
+                || nl.ends_with("to level of all skill gems")
+                || nl.contains("to level of all skills ")
+                || nl.contains("to level of all skill gems "))
+        {
             add_stat(&mut stats, StatId::AllSkillLevels, val);
             display_lines.push(format!("+{val:.0} to All Skill Levels"));
-        } else if nl.contains("to spirit") {
+        } else if unconditional && nl.contains("to spirit") && !nl.contains('%') {
             add_stat(&mut stats, StatId::Spirit, val);
             display_lines.push(format!("+{val:.0} to Spirit"));
-        } else if nl.contains("rarity of items found") {
+        } else if unconditional
+            && nl.contains("increased rarity of items found")
+            && !nl.contains("in map")
+        {
             add_stat(&mut stats, StatId::ItemRarity, val);
             display_lines.push(format!("{val:.0}% Increased Item Rarity"));
-        } else if nl.contains("life per enemy killed") || nl.contains("life gained on kill") {
+        } else if unconditional
+            && (nl.contains("life per enemy killed") || nl.contains("life gained on kill"))
+        {
             add_stat(&mut stats, StatId::LifeOnKill, val);
             display_lines.push(format!("+{val:.0} Life on Kill"));
-        } else if nl.contains("mana per enemy killed") || nl.contains("mana gained on kill") {
+        } else if unconditional
+            && (nl.contains("mana per enemy killed") || nl.contains("mana gained on kill"))
+        {
             add_stat(&mut stats, StatId::ManaOnKill, val);
             display_lines.push(format!("+{val:.0} Mana on Kill"));
-        } else if nl.contains("life per enemy hit") || nl.contains("life gained on hit") {
+        } else if unconditional
+            && (nl.contains("life per enemy hit") || nl.contains("life gained on hit"))
+        {
             add_stat(&mut stats, StatId::LifeOnHit, val);
             display_lines.push(format!("+{val:.0} Life on Hit"));
-        } else if nl.contains("leeched as life") {
+        } else if unconditional
+            && nl.contains("leeched as life")
+            && !nl.contains("spell")
+            && !nl.contains("thorns")
+            && !nl.contains("blood loss")
+        {
             add_stat(&mut stats, StatId::LifeLeech, val);
             display_lines.push(format!("{val:.1}% Life Leech"));
-        } else if nl.contains("leeched as mana") {
+        } else if unconditional && nl.contains("leeched as mana") {
             add_stat(&mut stats, StatId::ManaLeech, val);
             display_lines.push(format!("{val:.1}% Mana Leech"));
-        } else if nl.contains("flask charges gained") {
+        } else if unconditional
+            && nl.contains("increased flask charges gained")
+            && !nl.contains("life flask")
+            && !nl.contains("mana flask")
+        {
             add_stat(&mut stats, StatId::FlaskChargesGained, val);
             display_lines.push(format!("{val:.0}% Flask Charges Gained"));
-        } else if nl.contains("reduced attribute requirements") {
+        } else if unconditional && nl.contains("reduced attribute requirements") {
             add_stat(&mut stats, StatId::ReducedAttrReqs, val);
             display_lines.push(format!("{val:.0}% Reduced Attribute Reqs"));
-        } else if nl.contains("light radius") {
+        } else if unconditional && nl.contains("increased light radius") {
             add_stat(&mut stats, StatId::LightRadius, val);
             display_lines.push(format!("{val:.0}% Light Radius"));
         } else {
             matched = false;
         }
 
-        let is_non_explicit_tag = ll.contains("(implicit)")
+        let is_non_explicit_tag = header_non_explicit
+            || ll.contains("(implicit)")
             || ll.contains("(rune)")
             || ll.contains("(enchant)")
             || ll.contains("(fractured)");
@@ -1754,6 +1933,90 @@ fn detect_slot(lower: &str, category: &ItemCategory, weapon_class: Option<&str>)
     "Equipment".to_string()
 }
 
+/// Guard against conditional, minion, ally, enemy, monster, jewel-radius, per-socket,
+/// weapon-restricted, or negative-conversion mods polluting direct player `StatId` buckets
+/// (so Price Check resolves their exact official Trade2 stat ID via template lookup instead).
+fn is_unconditional_player_mod(nl: &str) -> bool {
+    const DISQUALIFIERS: &[&str] = &[
+        "minions ",
+        "minions' ",
+        "minion's ",
+        "allies ",
+        "monsters ",
+        "enemies ",
+        "in your presence",
+        "in radius",
+        "conquered ",
+        "per socket",
+        "per charm",
+        "per level",
+        "per rune",
+        "per charge",
+        "per frenzy",
+        "per power",
+        "per endurance",
+        "per rage",
+        "per soul",
+        "per 10 ",
+        "per 20 ",
+        "per 25 ",
+        "per 100 ",
+        "per undead",
+        "per equipped",
+        "per red ",
+        "per green ",
+        "per blue ",
+        "per maximum",
+        "for each",
+        "for every",
+        "while ",
+        "when on ",
+        "when hit",
+        "if you",
+        "during ",
+        "penalty",
+        "do not apply",
+        "cannot ",
+        "instead",
+        "in map",
+        "in this area",
+        "abyssal wasting",
+        "every rage",
+        "every 4 seconds",
+        "triggered spells",
+        "non-channelling",
+        "with bows",
+        "with crossbows",
+        "with quarterstaves",
+        "with spears",
+        "with maces",
+        "with daggers",
+        "with claws",
+        "with swords",
+        "with axes",
+        "with wands",
+        "with staves",
+        "with flails",
+        "with ambushing",
+        "warcry skills",
+        "curse skills",
+        "banner skills",
+        "spell skills have",
+        "sand disks",
+        "totems ",
+        "expedition ",
+        "on parried",
+        "against heavy stunned",
+        "reduced critical",
+        "no critical",
+        "no life regeneration",
+        "overflow",
+        "is doubled",
+        "is instant",
+    ];
+    !DISQUALIFIERS.iter().any(|d| nl.contains(d))
+}
+
 /// Reject vendor gold/button OCR gibberish (like `+ a2 Wom aN . re x`) from extra_mod_lines.
 fn looks_like_real_mod_line(nl: &str) -> bool {
     const MOD_KEYWORDS: &[&str] = &[
@@ -2223,5 +2486,110 @@ Quality: +20%";
         assert_eq!(g.category, ItemCategory::SkillGem);
         assert_eq!(g.gem_level, Some(18));
         assert_eq!(g.quality, Some(20));
+    }
+
+    #[test]
+    fn does_not_misparse_pct_life_regen_spell_skills_or_conditional_mods() {
+        // 1) Exact Woe Wrap — Ornate Plate (Ctrl+Alt+C advanced tooltip with `{ Implicit Modifier }`)
+        let woe_wrap = "\
+Item Class: Body Armours
+Rarity: Rare
+Woe Wrap
+Ornate Plate
+--------
+Quality: +7% (augmented)
+Armour: 840 (augmented)
+--------
+Item Level: 79
+--------
+{ Implicit Modifier — Life }
+Regenerate 1.67(1.5-2.5)% of Maximum Life per second
+--------
+{ Prefix Modifier \"Encased\" (Tier: 5) }
++163(160-190) to Armour
+{ Prefix Modifier \"Thickened\" (Tier: 4) }
+85(80-91)% increased Armour
+{ Suffix Modifier \"of the Lightning\" (Tier: 4) }
++23(21-25)% to Lightning Resistance";
+        let ww = parse_poe2_item(woe_wrap, None);
+        assert_eq!(ww.slot, "Body Armour");
+        assert_eq!(ww.item_level, Some(79));
+        assert_eq!(ww.quality, Some(7));
+        assert_eq!(ww.stats.get(&StatId::LightningRes), Some(&23.0));
+        assert_eq!(
+            ww.stats.get(&StatId::LifeRegen),
+            None,
+            "Regenerate 1.67% of Maximum Life/s MUST NOT populate flat LifeRegen!"
+        );
+        assert_eq!(
+            ww.explicit_mod_count, 3,
+            "Implicit under {{ Implicit Modifier }} must not count as an explicit affix"
+        );
+
+        // 2) True flat Life Regeneration per second DOES populate LifeRegen, while % rate & ally regen do NOT!
+        let flat_regen_clip = "\
+Item Class: Belts
+Rarity: Rare
+Vital Bind
+Heavy Belt
+--------
+Item Level: 70
+--------
+18.5 Life Regeneration per second
+15% increased Life Regeneration rate
+Allies in your Presence Regenerate 12 Life per second";
+        let fr = parse_poe2_item(flat_regen_clip, None);
+        assert_eq!(fr.stats.get(&StatId::LifeRegen), Some(&18.5));
+
+        // 3) +Spell / +Projectile / +Fire Spell / +Lightning Spell skills MUST NOT collapse into AllSkillLevels!
+        let caster_wand = "\
+Item Class: Wands
+Rarity: Rare
+Storm Rod
+Attuned Wand
+--------
+Item Level: 81
+--------
++4 to Level of all Lightning Spell Skills
++2 to Level of all Fire Spell Skills
++3 to Level of all Spell Skills
++4 to Level of all Projectile Skills
++25% increased Critical Hit Chance for Spells";
+        let cw = parse_poe2_item(caster_wand, None);
+        assert_eq!(cw.stats.get(&StatId::AllSkillLevels), None);
+        assert_eq!(cw.stats.get(&StatId::FireSkillLevels), None);
+        assert_eq!(cw.stats.get(&StatId::CritChance), None);
+        assert!(cw
+            .extra_mod_lines
+            .iter()
+            .any(|l| l.contains("Lightning Spell Skills")));
+
+        // 4) True +All Skills, +Melee Skills, +Minion Skills, +Fire Skills, and hybrid Attr/Res DO parse cleanly!
+        let amulet_clip = "\
+Item Class: Amulets
+Rarity: Rare
+Solar Locket
+Gold Amulet
+--------
+Item Level: 82
+--------
++2 to Level of all Skills
++2 to Level of all Minion Skills
++18 to Strength and Dexterity
++22% to Fire and Cold Resistances
+20% increased Stun Threshold";
+        let am = parse_poe2_item(amulet_clip, None);
+        assert_eq!(am.stats.get(&StatId::AllSkillLevels), Some(&2.0));
+        assert_eq!(am.stats.get(&StatId::MinionSkillLevels), Some(&2.0));
+        assert_eq!(am.stats.get(&StatId::Strength), Some(&18.0));
+        assert_eq!(am.stats.get(&StatId::Dexterity), Some(&18.0));
+        assert_eq!(am.stats.get(&StatId::FireRes), Some(&22.0));
+        assert_eq!(am.stats.get(&StatId::ColdRes), Some(&22.0));
+        assert_eq!(am.total_ele_res(), 44.0);
+        assert_eq!(
+            am.stats.get(&StatId::StunThreshold),
+            None,
+            "% increased Stun Threshold must not collide with flat +Stun Threshold"
+        );
     }
 }

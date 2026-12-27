@@ -1591,6 +1591,24 @@ impl MarketCategory {
             .unwrap_or(MarketCategory::Any)
     }
 
+    pub fn is_weapon(self) -> bool {
+        matches!(
+            self,
+            MarketCategory::TwoHandSword
+                | MarketCategory::OneHandSword
+                | MarketCategory::TwoHandMace
+                | MarketCategory::OneHandMace
+                | MarketCategory::TwoHandAxe
+                | MarketCategory::Bow
+                | MarketCategory::Crossbow
+                | MarketCategory::Quarterstaff
+                | MarketCategory::Staff
+                | MarketCategory::Wand
+                | MarketCategory::Sceptre
+                | MarketCategory::Spear
+        )
+    }
+
     pub fn trade2_option(self) -> Option<&'static str> {
         if self == MarketCategory::Any {
             None
@@ -3948,7 +3966,9 @@ impl ParsedShorthandQuery {
             q.rarity = rar;
         }
         if let Some((amt, ref cur)) = self.max_price {
-            q.max_price = Some((amt, cur.clone()));
+            if amt > 0.0 {
+                q.max_price = Some((amt, cur.clone()));
+            }
             q.max_price_currency = cur.clone();
         }
         if let Some(min_p) = self.min_price {
@@ -4082,6 +4102,7 @@ fn parse_shorthand_currency_suffix(raw: &str) -> Option<(f64, String)> {
 fn resolve_shorthand_stat_alias(
     alias: &str,
     stat_index: &HashMap<String, String>,
+    category_hint: Option<MarketCategory>,
 ) -> Option<(String, String, String)> {
     let find = |keys: &[&str], fallback: &str| -> String {
         for k in keys {
@@ -4091,6 +4112,7 @@ fn resolve_shorthand_stat_alias(
         }
         fallback.to_string()
     };
+    let is_weapon_cat = category_hint.is_some_and(MarketCategory::is_weapon);
     let low = alias.trim().to_ascii_lowercase();
     let hit: (&str, String, &str) = match low.as_str() {
         "life" | "hp" | "maxlife" => (
@@ -4230,14 +4252,30 @@ fn resolve_shorthand_stat_alias(
             ),
             "#% increased Cast Speed",
         ),
-        "as" | "ias" | "atkspeed" => (
-            "EXPLICIT",
-            find(
-                &["explicit:#% increased attack speed"],
-                "explicit.stat_210067635",
-            ),
-            "#% increased Attack Speed",
-        ),
+        "as" | "ias" | "atkspeed" => {
+            if is_weapon_cat {
+                (
+                    "EXPLICIT",
+                    find(
+                        &[
+                            "explicit:#% increased attack speed (local)",
+                            "explicit:#% increased attack speed",
+                        ],
+                        "explicit.stat_210067635",
+                    ),
+                    "#% increased Attack Speed (Local)",
+                )
+            } else {
+                (
+                    "EXPLICIT",
+                    find(
+                        &["explicit:#% increased attack speed"],
+                        "explicit.stat_681332047",
+                    ),
+                    "#% increased Attack Speed",
+                )
+            }
+        }
         "spelldmg" | "spell" => (
             "EXPLICIT",
             find(
@@ -4290,18 +4328,34 @@ fn resolve_shorthand_stat_alias(
             "EXPLICIT",
             find(
                 &["explicit:# to # physical thorns damage"],
-                "explicit.stat_3485067555",
+                "explicit.stat_2881298780",
             ),
-            "Physical Thorns Damage",
+            "# to # Physical Thorns damage",
         ),
-        "accuracy" | "acc" => (
-            "EXPLICIT",
-            find(
-                &["explicit:# to accuracy rating"],
-                "explicit.stat_803737631",
-            ),
-            "# to Accuracy Rating",
-        ),
+        "accuracy" | "acc" => {
+            if is_weapon_cat {
+                (
+                    "EXPLICIT",
+                    find(
+                        &[
+                            "explicit:# to accuracy rating (local)",
+                            "explicit:# to accuracy rating",
+                        ],
+                        "explicit.stat_691932474",
+                    ),
+                    "# to Accuracy Rating (Local)",
+                )
+            } else {
+                (
+                    "EXPLICIT",
+                    find(
+                        &["explicit:# to accuracy rating"],
+                        "explicit.stat_803737631",
+                    ),
+                    "# to Accuracy Rating",
+                )
+            }
+        }
         _ => return None,
     };
     Some((hit.1, hit.0.to_string(), hit.2.to_string()))
@@ -4345,7 +4399,25 @@ pub fn parse_market_shorthand(
     catalog: Option<&ItemCatalog>,
 ) -> ParsedShorthandQuery {
     let mut out = ParsedShorthandQuery::default();
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    // If the entire input exactly matches an official PoE2 Unique or Base Type (e.g.
+    // "Waystone (Tier 15)", "Ring Mail", "Body Rune", "Practical Magic", "Essence of the Body"),
+    // preserve it intact so shorthand tokenization never mangles a real item search!
+    if let Some(cat_db) = catalog {
+        if let Some(canon_u) = cat_db.resolve_unique(trimmed) {
+            out.leftover_text = canon_u;
+            return out;
+        }
+        if let Some(canon_b) = cat_db.bases_lower.get(&trimmed.to_ascii_lowercase()) {
+            out.leftover_text = canon_b.clone();
+            return out;
+        }
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     if tokens.is_empty() {
         return out;
     }
@@ -4355,6 +4427,11 @@ pub fn parse_market_shorthand(
     while i < tokens.len() {
         let raw_tok = tokens[i].trim();
         let low = raw_tok.to_ascii_lowercase();
+        let next_low_opt = tokens.get(i + 1).map(|t| t.trim().to_ascii_lowercase());
+        let prev_low_opt = i
+            .checked_sub(1)
+            .and_then(|p| tokens.get(p))
+            .map(|t| t.trim().to_ascii_lowercase());
 
         // 1) Two-word weapon category shorthands (`2h sword`, `1h sword`, `2h mace`, `1h mace`, `2h axe`, `body armour`)
         if i + 1 < tokens.len() && out.category.is_none() {
@@ -4441,7 +4518,7 @@ pub fn parse_market_shorthand(
                 i += 1;
                 continue;
             }
-            "magic" => {
+            "magic" if prev_low_opt.as_deref() != Some("practical") => {
                 out.rarity = Some(MarketRarityFilter::Magic);
                 i += 1;
                 continue;
@@ -4479,7 +4556,9 @@ pub fn parse_market_shorthand(
         // Negated stat (`!lightradius`, `!thorns`, `!accuracy`, or `!stat_name`)
         if let Some(neg_body) = low.strip_prefix('!') {
             if !neg_body.is_empty() {
-                if let Some((id, _, lbl)) = resolve_shorthand_stat_alias(neg_body, stat_index) {
+                if let Some((id, _, lbl)) =
+                    resolve_shorthand_stat_alias(neg_body, stat_index, out.category)
+                {
                     out.excluded_stats.push((id, lbl, None, None));
                     i += 1;
                     continue;
@@ -4507,7 +4586,9 @@ pub fn parse_market_shorthand(
                         _ => None,
                     };
                     if let Some(a) = alias {
-                        if let Some((id, grp, lbl)) = resolve_shorthand_stat_alias(a, stat_index) {
+                        if let Some((id, grp, lbl)) =
+                            resolve_shorthand_stat_alias(a, stat_index, out.category)
+                        {
                             out.stat_filters.push((id, grp, lbl, Some(lv), None));
                             i += 1;
                             continue;
@@ -4695,7 +4776,7 @@ pub fn parse_market_shorthand(
                         }
                     } else if let Ok(num) = v_clean.parse::<f64>() {
                         if let Some((id, grp, lbl)) =
-                            resolve_shorthand_stat_alias(other_key, stat_index)
+                            resolve_shorthand_stat_alias(other_key, stat_index, out.category)
                         {
                             if op == "<=" {
                                 out.stat_filters.push((id, grp, lbl, None, Some(num)));
@@ -4738,7 +4819,7 @@ pub fn parse_market_shorthand(
                         "soc" | "sockets" => out.min_rune_sockets = Some(val.round() as u32),
                         other_stat => {
                             if let Some((id, grp, lbl)) =
-                                resolve_shorthand_stat_alias(other_stat, stat_index)
+                                resolve_shorthand_stat_alias(other_stat, stat_index, out.category)
                             {
                                 out.stat_filters.push((id, grp, lbl, Some(val), None));
                             } else {
@@ -4755,18 +4836,39 @@ pub fn parse_market_shorthand(
         }
 
         // 6) Standalone category keyword (e.g. `"belt"` in `"belt life 80 res 60"`), while preserving
-        //    multi-word base/unique phrases like `"Utility Belt"` or `"Ruby Ring"` when preceded by a base modifier!
+        //    real PoE2 item names that contain slot words (`"Utility Belt"`, `"Waystone (Tier 15)"`,
+        //    `"Ring Mail"`, `"Ring Flail"`, `"Body Rune"`, `"Essence of the Body"`, `"Shield Charge"`,
+        //    `"Spear of Solaris"`, `"Belt of the Deceiver"`).
         if out.category.is_none() {
-            if let Some(cat) = match_shorthand_category(&low) {
-                if leftover.is_empty() {
-                    out.category = Some(cat);
-                    i += 1;
-                    continue;
-                } else {
-                    out.category = Some(cat);
-                    leftover.push(raw_tok.to_string());
-                    i += 1;
-                    continue;
+            let is_currency_or_compound_noun = (low == "body"
+                && (next_low_opt.as_deref() == Some("rune")
+                    || prev_low_opt.as_deref() == Some("the")
+                    || leftover
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case("essence") || w.eq_ignore_ascii_case("rune"))))
+                || (low == "ring"
+                    && matches!(next_low_opt.as_deref(), Some("mail" | "flail")))
+                || (low == "waystone"
+                    && next_low_opt
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with("(tier") || n == "tier"))
+                || matches!(
+                    next_low_opt.as_deref(),
+                    Some("of" | "charge" | "wall" | "mail" | "flail" | "rune")
+                );
+
+            if !is_currency_or_compound_noun {
+                if let Some(cat) = match_shorthand_category(&low) {
+                    if leftover.is_empty() {
+                        out.category = Some(cat);
+                        i += 1;
+                        continue;
+                    } else {
+                        out.category = Some(cat);
+                        leftover.push(raw_tok.to_string());
+                        i += 1;
+                        continue;
+                    }
                 }
             }
         }
@@ -5145,7 +5247,7 @@ impl PriceCheckState {
             (StatId::AttackSpeed, "increased attack speed", false),
             (StatId::CritChance, "increased critical hit chance", false),
             (StatId::CritDamageBonus, "increased critical damage bonus", false),
-            (StatId::LifeRegen, "regenerate", false),
+            (StatId::LifeRegen, "life regeneration per second", false),
             (StatId::ManaRegen, "increased mana regeneration rate", false),
             (StatId::ItemRarity, "increased rarity of items found", false),
             (StatId::StunBuildup, "increased stun buildup", false),
@@ -5153,10 +5255,12 @@ impl PriceCheckState {
             (StatId::ManaOnKill, "mana per enemy killed", false),
         ];
 
+        let item_scope = StatScopeHint::from_item(&item);
         for (sid, needle, default_on) in priority_stats {
             if let Some(&val) = item.stats.get(&sid) {
                 if val > 0.0 {
-                    let trade_id = lookup_trade_stat_id(stat_index, sid, needle);
+                    let trade_id =
+                        lookup_trade_stat_id_for_scope(stat_index, sid, needle, item_scope);
                     if let Some(ref tid) = trade_id {
                         seen_stat_ids.insert(tid.clone());
                     }
@@ -5177,9 +5281,9 @@ impl PriceCheckState {
         }
 
         // 2) Walk EVERY real modifier line on the hovered item (explicit, implicit, fractured, rune)
-        //    and match directly against all 4,053 official Path of Exile 2 Trade2 stats!
-        //    This guarantees mods like "+8 to Stun Threshold", "15% increased Armour and Evasion",
-        //    Mana, Accuracy, Thorns, Block, Leech, etc. are NEVER missed!
+        //    and match directly against all ~4,000+ official Path of Exile 2 Trade2 stats using
+        //    slot-aware `(Local)` vs global resolution so Armour/Evasion/ES/Weapon local mods
+        //    never resolve to 0-match global stat IDs!
         for raw_mod in extract_raw_item_mod_lines(&raw_text) {
             let (clean_line, is_implicit) = strip_mod_line_tags(&raw_mod);
             if clean_line.is_empty() {
@@ -5195,7 +5299,9 @@ impl PriceCheckState {
                     || template == format!("#% {needle}")
                     || template == format!("+# {needle}")
                     || template == format!("+#% {needle}")
-                    || (needle == "regenerate" && template.starts_with("regenerate # life per second"))
+                    || (needle == "life regeneration per second"
+                        && (template == "# life regeneration per second"
+                            || template.starts_with("regenerate # life per second")))
             }) {
                 continue;
             }
@@ -5203,18 +5309,22 @@ impl PriceCheckState {
                 continue;
             }
 
-            let (trade_id, inverted) =
-                match lookup_exact_mod_template_with_sign(stat_index, &template, is_implicit) {
-                    Some((id, inv)) => (Some(id), inv),
-                    None => (None, false),
-                };
+            let (trade_id, inverted) = match lookup_exact_mod_template_for_item_with_sign(
+                stat_index,
+                &template,
+                is_implicit,
+                &item,
+            ) {
+                Some((id, inv)) => (Some(id), inv),
+                None => (None, false),
+            };
             if let Some(ref tid) = trade_id {
                 if seen_stat_ids.contains(tid) {
                     continue;
                 }
                 seen_stat_ids.insert(tid.clone());
             } else if !stat_index.is_empty() {
-                // When the full 4,053-stat index is loaded, skip non-mod flavor/metadata text
+                // When the full Trade2 stat index is loaded, skip non-mod flavor/metadata text
                 // that doesn't match any official Trade2 stat.
                 continue;
             }
@@ -5235,13 +5345,24 @@ impl PriceCheckState {
             } else {
                 None
             };
+            let label = shorten_mod_filter_label(&clean_line, is_implicit);
+            // Auto-enable high-value non-implicit skill-level explicit mods (e.g. `+3 to Level of all
+            // Spell Skills`, `+4 to Level of all Projectile Skills`, `+4 to Level of all Lightning Spell Skills`)
+            // on non-Uniques when < 4 priority filters are active.
+            let auto_enable_skill_lvl = !item.rarity.eq_ignore_ascii_case("unique")
+                && !is_implicit
+                && rolled > 0.0
+                && trade_id.is_some()
+                && template.contains("to level of all ")
+                && template.contains(" skill")
+                && stat_filters.iter().filter(|f| f.enabled).count() < 4;
             stat_filters.push(TradeStatFilter {
-                label: shorten_mod_filter_label(&clean_line, is_implicit),
+                label,
                 trade_stat_id: trade_id,
                 rolled_value: rolled,
                 min_value: min_v,
                 max_value: None,
-                enabled: false,
+                enabled: auto_enable_skill_lvl,
                 is_custom: false,
             });
         }
@@ -5387,19 +5508,26 @@ impl PriceCheckState {
 
     /// Rebuild stat filters when `stat_index` finishes loading after an early Ctrl+D check,
     /// preserving any custom user-added stat filters while restoring official Trade2 stat IDs
-    /// and auto-enabled Unique primary roll filters.
+    /// and auto-enabled Unique primary roll filters. If only some filters are missing IDs
+    /// (e.g. a custom stat was added before hydration), fill only the missing IDs in-place
+    /// without discarding user toggles or min/max tweaks.
     pub fn hydrate_missing_stat_ids(&mut self, stat_index: &HashMap<String, String>) -> bool {
-        if stat_index.is_empty()
-            || !self.stat_filters.iter().all(|f| f.trade_stat_id.is_none())
-        {
+        if stat_index.is_empty() {
             return false;
         }
-        let custom: Vec<TradeStatFilter> = self
+        let non_custom_missing = self
             .stat_filters
             .iter()
-            .filter(|f| f.is_custom)
-            .cloned()
-            .collect();
+            .filter(|f| !f.is_custom && f.trade_stat_id.is_none())
+            .count();
+        if non_custom_missing == 0 {
+            return false;
+        }
+        let all_non_custom_missing = self
+            .stat_filters
+            .iter()
+            .filter(|f| !f.is_custom)
+            .all(|f| f.trade_stat_id.is_none());
         let rebuilt = Self::build(
             self.raw_text.clone(),
             self.item.clone(),
@@ -5408,10 +5536,33 @@ impl PriceCheckState {
             None,
             stat_index,
         );
-        let mut next = custom;
-        next.extend(rebuilt.stat_filters);
-        self.stat_filters = next;
-        true
+        if all_non_custom_missing {
+            let custom: Vec<TradeStatFilter> = self
+                .stat_filters
+                .iter()
+                .filter(|f| f.is_custom)
+                .cloned()
+                .collect();
+            let mut next = custom;
+            next.extend(rebuilt.stat_filters);
+            self.stat_filters = next;
+            return true;
+        }
+        let mut hydrated_any = false;
+        for f in &mut self.stat_filters {
+            if f.is_custom || f.trade_stat_id.is_some() {
+                continue;
+            }
+            if let Some(src) = rebuilt
+                .stat_filters
+                .iter()
+                .find(|r| r.label.eq_ignore_ascii_case(&f.label) && r.trade_stat_id.is_some())
+            {
+                f.trade_stat_id = src.trade_stat_id.clone();
+                hydrated_any = true;
+            }
+        }
+        hydrated_any
     }
 
     pub fn cycle_price_currency(&mut self) {
@@ -5500,7 +5651,8 @@ impl PriceCheckState {
             FilterPreset::Smart => {
                 self.filter_ilvl = false;
                 self.filter_sockets = false;
-                self.filter_dps = self.item.slot == "Weapon" && self.min_dps.map(|d| d > 20.0).unwrap_or(false);
+                self.filter_dps =
+                    self.item.slot == "Weapon" && self.min_dps.map(|d| d > 20.0).unwrap_or(false);
                 let mult = if is_unique { 0.90 } else { 0.80 };
                 let mut enabled_non_custom = 0usize;
                 for f in self.stat_filters.iter_mut() {
@@ -5518,11 +5670,65 @@ impl PriceCheckState {
                         );
                     if f.is_custom {
                         f.enabled = true;
-                    } else if !is_indiv_ele && enabled_non_custom < 4 && f.rolled_value >= 0.0 {
+                    } else if is_unique {
+                        let is_charm_slot = f.label.to_ascii_lowercase().contains("charm slot");
+                        let is_drawback = f.rolled_value < 0.0
+                            || f.label.to_ascii_lowercase().contains("red.")
+                            || f.label.to_ascii_lowercase().contains("reduced")
+                            || f.label.to_ascii_lowercase().contains("less ")
+                            || f.label.to_ascii_lowercase().contains("cannot");
+                        let skip_imp = f.label.starts_with("[Imp]") && !is_charm_slot;
+                        let skip_low_charm = is_charm_slot && f.rolled_value < 2.0;
+                        if !is_indiv_ele
+                            && !is_drawback
+                            && !skip_imp
+                            && !skip_low_charm
+                            && enabled_non_custom < 3
+                            && f.rolled_value > 0.0
+                        {
+                            f.enabled = true;
+                            enabled_non_custom += 1;
+                        } else {
+                            f.enabled = false;
+                        }
+                    } else if !is_indiv_ele
+                        && enabled_non_custom < 4
+                        && f.rolled_value > 0.0
+                        && is_smart_high_value_filter(f)
+                    {
                         f.enabled = true;
                         enabled_non_custom += 1;
                     } else {
                         f.enabled = false;
+                    }
+                }
+                // If a non-Unique rolled fewer than 2 high-value stats (e.g. a chest with only
+                // 1 resist + local armour mods), enable at most 1 non-implicit explicit fallback
+                // so Smart stays comparable without over-constraining into 0 matches.
+                if !is_unique && enabled_non_custom < 2 {
+                    for f in self.stat_filters.iter_mut() {
+                        if enabled_non_custom >= 2 {
+                            break;
+                        }
+                        if f.enabled || f.is_custom || f.rolled_value <= 0.0 {
+                            continue;
+                        }
+                        if f.label.starts_with("[Imp]") || is_niche_low_signal_filter(f) {
+                            continue;
+                        }
+                        let is_indiv_ele = has_ele_rollup
+                            && matches!(
+                                f.trade_stat_id.as_deref(),
+                                Some(
+                                    "pseudo.pseudo_total_fire_resistance"
+                                        | "pseudo.pseudo_total_cold_resistance"
+                                        | "pseudo.pseudo_total_lightning_resistance"
+                                )
+                            );
+                        if !is_indiv_ele && f.trade_stat_id.is_some() {
+                            f.enabled = true;
+                            enabled_non_custom += 1;
+                        }
                     }
                 }
             }
@@ -5561,6 +5767,191 @@ impl PriceCheckState {
                 }
             }
         }
+    }
+
+    /// One-click progressive relaxation for 0-match Price Checks: loosens the tightest active
+    /// constraint one step at a time and returns a plain-English summary of what was relaxed.
+    #[allow(dead_code)]
+    pub fn broaden_filters(&mut self) -> Option<String> {
+        self.active_preset = None;
+        if self.filter_ilvl || self.filter_sockets {
+            let mut removed = Vec::new();
+            if self.filter_ilvl {
+                self.filter_ilvl = false;
+                removed.push("iLvl");
+            }
+            if self.filter_sockets {
+                self.filter_sockets = false;
+                removed.push("Sockets");
+            }
+            return Some(format!("Removed {} filter", removed.join(" + ")));
+        }
+        if self.status == MarketStatusFilter::InstantBuyout
+            || self.status == MarketStatusFilter::OnlineLeague
+            || self.status == MarketStatusFilter::Online
+        {
+            self.status = MarketStatusFilter::Available;
+            return Some("Switched status to Buyout + In Person".to_string());
+        }
+        if self.price_currency != "any" && !self.price_currency.is_empty() {
+            self.price_currency = "any".to_string();
+            return Some("Cleared currency filter".to_string());
+        }
+        let enabled_indices: Vec<usize> = self
+            .stat_filters
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.enabled)
+            .map(|(i, _)| i)
+            .collect();
+        if enabled_indices.len() > 2 {
+            // Drop implicits / niche / lower-priority filters first so the top 2 core mods remain.
+            let mut ranked = enabled_indices;
+            ranked.sort_by_key(|&i| {
+                let f = &self.stat_filters[i];
+                let tier = if f.is_custom {
+                    0u8
+                } else if is_smart_high_value_filter(f) {
+                    1u8
+                } else if f.label.starts_with("[Imp]") || is_niche_low_signal_filter(f) {
+                    3u8
+                } else {
+                    2u8
+                };
+                (tier, i)
+            });
+            for &drop_idx in ranked.iter().skip(2) {
+                self.stat_filters[drop_idx].enabled = false;
+            }
+            for &keep_idx in ranked.iter().take(2) {
+                let f = &mut self.stat_filters[keep_idx];
+                if !f.is_custom && f.rolled_value > 0.0 {
+                    f.min_value = Some((f.rolled_value * 0.70).floor().max(1.0));
+                }
+            }
+            return Some("Kept top 2 mods at 70% minimum".to_string());
+        }
+        if !enabled_indices.is_empty() {
+            let mut lowered = false;
+            for &idx in &enabled_indices {
+                let f = &mut self.stat_filters[idx];
+                if !f.is_custom && f.rolled_value > 0.0 {
+                    let target = (f.rolled_value * 0.65).floor().max(1.0);
+                    if f.min_value.is_some_and(|cur| cur > target) {
+                        f.min_value = Some(target);
+                        lowered = true;
+                    }
+                }
+            }
+            if lowered {
+                return Some("Lowered mod minimums to 65%".to_string());
+            }
+            for f in &mut self.stat_filters {
+                f.enabled = false;
+            }
+            return Some("Cleared mod filters to search base category".to_string());
+        }
+        if self.corrupted_filter != CorruptedFilter::Any {
+            self.corrupted_filter = CorruptedFilter::Any;
+            return Some("Included corrupted & uncorrupted listings".to_string());
+        }
+        if self.status != MarketStatusFilter::Any {
+            self.status = MarketStatusFilter::Any;
+            return Some("Expanded to Any seller status (including offline)".to_string());
+        }
+        None
+    }
+}
+
+fn is_niche_low_signal_filter(f: &TradeStatFilter) -> bool {
+    let low = f.label.to_ascii_lowercase();
+    low.contains("life regen")
+        || low.contains("regenerate")
+        || low.contains("light radius")
+        || low.contains("stun threshold")
+        || low.contains("life on kill")
+        || low.contains("mana on kill")
+        || low.contains("reduced attr")
+        || low.contains("thorns")
+        || low.contains("flask")
+        || matches!(
+            f.trade_stat_id.as_deref(),
+            Some(
+                "explicit.stat_3325883026"
+                    | "explicit.stat_836936635"
+                    | "implicit.stat_836936635"
+                    | "explicit.stat_1263695895"
+                    | "explicit.stat_915769802"
+                    | "explicit.stat_2881298780"
+            )
+        )
+}
+
+fn is_smart_high_value_filter(f: &TradeStatFilter) -> bool {
+    if f.label.starts_with("[Imp]") || is_niche_low_signal_filter(f) {
+        return false;
+    }
+    let tid = f.trade_stat_id.as_deref().unwrap_or("");
+    if matches!(
+        tid,
+        "pseudo.pseudo_total_elemental_resistance"
+            | "pseudo.pseudo_total_life"
+            | "pseudo.pseudo_total_fire_resistance"
+            | "pseudo.pseudo_total_cold_resistance"
+            | "pseudo.pseudo_total_lightning_resistance"
+            | "pseudo.pseudo_total_chaos_resistance"
+            | "pseudo.pseudo_increased_movement_speed"
+            | "explicit.stat_2250533757"
+            | "explicit.stat_3981240776"
+            | "explicit.stat_9187492"
+            | "explicit.stat_599749213"
+            | "explicit.stat_591105508"
+            | "explicit.stat_4283407333"
+            | "explicit.stat_124131830"
+            | "explicit.stat_1202301673"
+            | "explicit.stat_1545858329"
+            | "explicit.stat_2254480358"
+            | "explicit.stat_4226189338"
+            | "explicit.stat_1600707273"
+            | "explicit.stat_3035140377"
+            | "explicit.stat_2162097452"
+            | "explicit.stat_387439868"
+            | "explicit.stat_2891184298"
+            | "explicit.stat_2974417149"
+    ) {
+        return true;
+    }
+    let low = f.label.to_ascii_lowercase();
+    low.contains("level of all ") && low.contains(" skill")
+}
+
+fn build_empty_price_check_note(state: &PriceCheckState) -> String {
+    let enabled_stats = state.stat_filters.iter().filter(|f| f.enabled).count();
+    let mut parts: Vec<String> = Vec::new();
+    if enabled_stats > 0 {
+        parts.push(format!(
+            "{enabled_stats} mod filter{}",
+            if enabled_stats == 1 { "" } else { "s" }
+        ));
+    }
+    if state.filter_ilvl {
+        if let Some(ilvl) = state.min_ilvl {
+            parts.push(format!("iLvl {ilvl}+"));
+        }
+    }
+    if state.status == MarketStatusFilter::InstantBuyout {
+        parts.push("Instant Buyout only".to_string());
+    }
+    if state.price_currency != "any" && !state.price_currency.is_empty() {
+        parts.push(format!("{} only", state.short_price_currency()));
+    }
+    if parts.is_empty() {
+        "No matching listings — try Base preset or switch status to Any".to_string()
+    } else {
+        format!(
+            "No matching listings ({}) — try Smart / Base preset or uncheck a filter",
+            parts.join(" + ")
+        )
     }
 }
 
@@ -7719,13 +8110,14 @@ impl TradeClient {
     pub fn search_trade(&mut self, state: &PriceCheckState) -> Result<TradeSearchResult> {
         let league = map_ssf_to_trade_league(&state.league);
         let query_body = build_trade2_query_json(state);
+        let empty_note = build_empty_price_check_note(state);
         self.execute_trade2_search(
             league,
             &state.core_currency,
             state.divine_to_exalted,
             state.divine_to_chaos,
             query_body,
-            "No matching listings — try Smart / Base preset or uncheck a filter",
+            &empty_note,
         )
     }
 
@@ -7745,18 +8137,33 @@ impl TradeClient {
             query_body,
             "No items found — loosen budget, level cap, or stat filters",
         )?;
-        // Enforce exact local `WEIGHT` / `COUNT` / `NOT` thresholds when lowered for anonymous safety.
-        if !q.stat_groups.is_empty() {
-            res.listings
-                .retain(|l| q.stat_groups.iter().all(|g| g.matches_listing(l)));
-        }
-        if let Some(min_pre) = q.min_open_prefixes.filter(|&v| v > 0) {
-            res.listings
-                .retain(|l| l.open_prefixes().map(|p| p >= min_pre).unwrap_or(true));
-        }
-        if let Some(min_suf) = q.min_open_suffixes.filter(|&v| v > 0) {
-            res.listings
-                .retain(|l| l.open_suffixes().map(|s| s >= min_suf).unwrap_or(true));
+        // Only apply local threshold enforcement for `Weight` groups (which are lowered to
+        // anonymous-safe `count` groups on Trade2). `And` / `Count` / `Not` and open-affix
+        // filters are ALREADY enforced authoritatively server-side by GGG Trade2 — re-filtering
+        // them locally would risk falsely dropping valid listings when fetch hashes differ.
+        // Never wipe a non-empty Trade2 response down to 0 results: if none of the first page
+        // hits the exact weight sum (e.g. cheap `price: asc` listings), keep the closest matches
+        // and surface a clear status note!
+        let active_weight_groups: Vec<&TradeStatGroup> = q
+            .stat_groups
+            .iter()
+            .filter(|g| g.enabled && g.mode == StatGroupMode::Weight)
+            .collect();
+        if !active_weight_groups.is_empty() && !res.listings.is_empty() {
+            let exact: Vec<TradeListing> = res
+                .listings
+                .iter()
+                .filter(|l| active_weight_groups.iter().all(|g| g.matches_listing(l)))
+                .cloned()
+                .collect();
+            if !exact.is_empty() {
+                res.listings = exact;
+            } else {
+                res.status_note = Some(
+                    "Showing closest matches — click Load More or raise budget for stricter weight threshold"
+                        .to_string(),
+                );
+            }
         }
         resort_listings_instant(
             &mut res.listings,
@@ -8118,7 +8525,9 @@ fn execute_trade2_search_network(
         .unwrap_or_else(|| "https://www.pathofexile.com/trade2".to_string());
 
     if all_ids.is_empty() {
-        let res = TradeSearchResult {
+        // Never poison the 120s TTL cache with 0-match responses so clicking Retry / Search
+        // always queries PoE2 Trade2 fresh instead of repeating a stale cached 0-match banner.
+        return Ok(TradeSearchResult {
             league: league.to_string(),
             total_matches: total,
             query_id,
@@ -8130,22 +8539,35 @@ fn execute_trade2_search_network(
             cached: false,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             status_note: Some(empty_note.to_string()),
-        };
-        if let Ok(mut cache) = global_search_cache().lock() {
-            cache.insert(cache_key.to_string(), res.clone());
-        }
-        return Ok(res);
+        });
     }
 
-    let first_count = all_ids.len().min(10);
+    let mut fetched_count = all_ids.len().min(10);
+    // Propagate fetch errors cleanly (429 / 5xx / timeout) instead of silently swallowing them
+    // into a fake 0-listing Ok result that poisons the cache!
     let mut listings = fetch_listings_batch_with_cache(
         http,
         &query_id,
-        &all_ids[..first_count],
+        &all_ids[..fetched_count],
         div_to_ex,
         div_to_chaos,
-    )
-    .unwrap_or_default();
+    )?;
+
+    // If all 10 top listings were already sold (`null`) or unpriced while more result IDs exist,
+    // automatically pull the next batch of up to 10 IDs so valid listings still surface!
+    if listings.is_empty() && all_ids.len() > fetched_count {
+        let next_end = (fetched_count + 10).min(all_ids.len());
+        if let Ok(extra) = fetch_listings_batch_with_cache(
+            http,
+            &query_id,
+            &all_ids[fetched_count..next_end],
+            div_to_ex,
+            div_to_chaos,
+        ) {
+            fetched_count = next_end;
+            listings = extra;
+        }
+    }
 
     if query_body.pointer("/sort/price").and_then(|v| v.as_str()) == Some("asc") {
         listings.sort_by(|a, b| {
@@ -8155,8 +8577,19 @@ fn execute_trade2_search_network(
         });
     }
 
+    let status_note = if listings.is_empty() {
+        Some(if total > 0 {
+            "Matching listings were unpriced or just sold — click Search to refresh".to_string()
+        } else {
+            empty_note.to_string()
+        })
+    } else {
+        None
+    };
+
     annotate_price_outliers(&mut listings, div_to_ex, div_to_chaos);
     let estimate = compute_price_estimate(&listings, core_currency, div_to_ex, div_to_chaos);
+    let has_listings = !listings.is_empty();
     let res = TradeSearchResult {
         league: league.to_string(),
         total_matches: total,
@@ -8164,14 +8597,16 @@ fn execute_trade2_search_network(
         trade_url,
         listings,
         all_result_ids: all_ids,
-        fetched_count: first_count,
+        fetched_count,
         estimate,
         cached: false,
         elapsed_ms: t0.elapsed().as_millis() as u64,
-        status_note: None,
+        status_note,
     };
-    if let Ok(mut cache) = global_search_cache().lock() {
-        cache.insert(cache_key.to_string(), res.clone());
+    if has_listings {
+        if let Ok(mut cache) = global_search_cache().lock() {
+            cache.insert(cache_key.to_string(), res.clone());
+        }
     }
     Ok(res)
 }
@@ -8931,6 +9366,15 @@ pub fn parse_trade2_fetch_entry(
         stat_values.insert(META_DIV_TO_CHAOS.to_string(), div_to_chaos.max(1.0));
     }
     compute_pseudo_stat_totals(&mut stat_values);
+    if let Some(es) = energy_shield.filter(|&v| v > 0) {
+        let cur = stat_values
+            .get("pseudo.pseudo_total_energy_shield")
+            .copied()
+            .unwrap_or(0.0);
+        if (es as f64) > cur {
+            stat_values.insert("pseudo.pseudo_total_energy_shield".to_string(), es as f64);
+        }
+    }
 
     let short_cur = shorten_currency(&currency);
     let price_div = listing_to_divines(amount, &short_cur, div_to_ex, div_to_chaos);
@@ -9847,9 +10291,10 @@ pub fn build_market_search_json_with_options(
             stat_entries.push(json!({ "id": id, "value": { "min": open_suf } }));
         }
     }
-    // 3) Quick stat chips (backward compatible)
+    // 3) Quick stat chips (backward compatible, slot-aware for weapon local attack speed/accuracy)
+    let quick_scope = StatScopeHint::from_market_category(q.category);
     for s in q.stats.iter().filter(|s| s.enabled) {
-        if let Some(id) = lookup_trade_stat_id(stat_index, s.sid, s.needle) {
+        if let Some(id) = lookup_trade_stat_id_for_scope(stat_index, s.sid, s.needle, quick_scope) {
             if used_ids.insert(id.clone()) {
                 stat_entries.push(json!({ "id": id, "value": { "min": s.min_value } }));
             }
@@ -10000,7 +10445,13 @@ pub fn build_market_search_json_with_options(
                 } else {
                     // Anonymous-safe lowering: GGG rejects `"type": "weight"` without POESESSID
                     // (HTTP 400 code: 2), whereas `"type": "count"` succeeds anonymously!
-                    let min_cnt = if grp.min_threshold.is_some() || active_f.len() <= 2 {
+                    // By the Pigeonhole Principle, any item with `sum(w_i * x_i) >= T` across `k`
+                    // non-negative stats MUST have at least 1 stat with `x_i >= floor(T / (k * w_i))`.
+                    // Applying that lossless lower bound prevents cheap 1ex low-roll junk from
+                    // filling the top-10 `price: asc` batch when a Smart Stat Preset is active!
+                    let k = active_f.len().max(1) as f64;
+                    let threshold = grp.min_threshold.filter(|&t| t > 0.0);
+                    let min_cnt = if threshold.is_some() || active_f.len() <= 2 {
                         1u64
                     } else {
                         2u64
@@ -10009,7 +10460,22 @@ pub fn build_market_search_json_with_options(
                         .iter()
                         .map(|f| {
                             let mut val_obj = serde_json::Map::new();
-                            if let Some(mn) = f.min_value {
+                            let w = sanitize_weight(f.weight.unwrap_or(1.0));
+                            let derived_min = threshold.and_then(|t| {
+                                let lb = (t / (k * w)).floor();
+                                if lb >= 1.0 {
+                                    Some(lb)
+                                } else {
+                                    None
+                                }
+                            });
+                            let eff_min = match (f.min_value, derived_min) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                            if let Some(mn) = eff_min {
                                 val_obj.insert("min".to_string(), json!(mn));
                             }
                             if let Some(mx) = f.max_value {
@@ -10230,10 +10696,39 @@ pub fn build_trade2_query_json(state: &PriceCheckState) -> Value {
         if is_unique {
             query.insert("name".to_string(), json!(primary_name));
             if let Some(ref bt) = state.item.base_type {
-                query.insert("type".to_string(), json!(bt));
+                let cleaned_bt = clean_base_name(bt);
+                if !cleaned_bt.is_empty() {
+                    query.insert("type".to_string(), json!(cleaned_bt));
+                }
             }
         } else {
-            query.insert("type".to_string(), json!(primary_name));
+            let cleaned_name = clean_base_name(primary_name);
+            query.insert(
+                "type".to_string(),
+                json!(if cleaned_name.is_empty() {
+                    primary_name
+                } else {
+                    cleaned_name
+                }),
+            );
+        }
+    } else if state.item.category == ItemCategory::Waystone {
+        let waystone_type = state
+            .item
+            .base_type
+            .as_deref()
+            .map(clean_base_name)
+            .filter(|s| s.to_ascii_lowercase().starts_with("waystone (tier "))
+            .or_else(|| {
+                let head = state.item.name.split(" — ").next().unwrap_or(&state.item.name);
+                let cleaned = clean_base_name(head);
+                cleaned
+                    .to_ascii_lowercase()
+                    .starts_with("waystone (tier ")
+                    .then_some(cleaned)
+            });
+        if let Some(wt) = waystone_type {
+            query.insert("type".to_string(), json!(wt));
         }
     }
 
@@ -10342,13 +10837,91 @@ pub fn build_trade2_query_json(state: &PriceCheckState) -> Value {
     })
 }
 
+/// Equipment slot context for disambiguating PoE2 Trade2 stats that exist in BOTH
+/// unqualified (global) and `(Local)` / `(Jewel)` / `(Charm)` / `(Flask)` variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatScopeHint {
+    Default,
+    ArmourLocal,
+    ShieldLocal,
+    WeaponLocal,
+    Jewel,
+    Charm,
+    Flask,
+    JewelleryGlobal,
+}
+
+impl StatScopeHint {
+    fn from_item(item: &ParsedPoe2Item) -> Self {
+        match item.slot.as_str() {
+            "Body Armour" | "Helm" | "Gloves" | "Boots" => Self::ArmourLocal,
+            "Shield / Offhand" => Self::ShieldLocal,
+            "Weapon" => Self::WeaponLocal,
+            "Jewel" => Self::Jewel,
+            "Charm" => Self::Charm,
+            "Flask" => Self::Flask,
+            "Ring" | "Amulet" | "Belt" => Self::JewelleryGlobal,
+            _ => Self::Default,
+        }
+    }
+
+    fn from_market_category(cat: MarketCategory) -> Self {
+        if cat.is_weapon() {
+            Self::WeaponLocal
+        } else {
+            match cat {
+                MarketCategory::BodyArmour
+                | MarketCategory::Helm
+                | MarketCategory::Gloves
+                | MarketCategory::Boots => Self::ArmourLocal,
+                MarketCategory::Shield => Self::ShieldLocal,
+                MarketCategory::Jewel => Self::Jewel,
+                MarketCategory::Ring | MarketCategory::Amulet | MarketCategory::Belt => {
+                    Self::JewelleryGlobal
+                }
+                _ => Self::Default,
+            }
+        }
+    }
+
+    fn prefers_local_for_template(self, cand: &str) -> bool {
+        match self {
+            Self::ArmourLocal => {
+                cand.contains("armour")
+                    || cand.contains("evasion")
+                    || cand.contains("energy shield")
+            }
+            Self::ShieldLocal => {
+                cand.contains("armour")
+                    || cand.contains("evasion")
+                    || cand.contains("energy shield")
+                    || cand.contains("block")
+            }
+            Self::WeaponLocal => {
+                cand.contains("attack speed") || cand.contains("accuracy")
+            }
+            _ => false,
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn lookup_trade_stat_id(
     stat_index: &HashMap<String, String>,
     sid: StatId,
     needle: &str,
 ) -> Option<String> {
-    // 1) Prefer pseudo total stats for resists/life/attributes just like EE2!
-    let pseudo_candidates: &[&str] = match sid {
+    lookup_trade_stat_id_for_scope(stat_index, sid, needle, StatScopeHint::Default)
+}
+
+fn lookup_trade_stat_id_for_scope(
+    stat_index: &HashMap<String, String>,
+    sid: StatId,
+    needle: &str,
+    scope: StatScopeHint,
+) -> Option<String> {
+    // 1) Prefer verified PoE2 pseudo total / slot-exact stats first!
+    let direct_candidates: &[&str] = match sid {
         StatId::FireRes => &["pseudo:+#% total to fire resistance"],
         StatId::ColdRes => &["pseudo:+#% total to cold resistance"],
         StatId::LightningRes => &["pseudo:+#% total to lightning resistance"],
@@ -10357,31 +10930,50 @@ fn lookup_trade_stat_id(
         StatId::Strength => &["pseudo:+# total to strength"],
         StatId::Dexterity => &["pseudo:+# total to dexterity"],
         StatId::Intelligence => &["pseudo:+# total to intelligence"],
+        StatId::MovementSpeed => &[
+            "pseudo:#% increased movement speed",
+            "explicit:#% increased movement speed",
+        ],
+        StatId::LifeRegen => &[
+            "explicit:# life regeneration per second",
+            "implicit:# life regeneration per second",
+            "explicit:regenerate # life per second",
+        ],
+        StatId::AttackSpeed if scope == StatScopeHint::WeaponLocal => &[
+            "explicit:#% increased attack speed (local)",
+            "explicit:#% increased attack speed",
+        ],
+        StatId::Accuracy if scope == StatScopeHint::WeaponLocal => &[
+            "explicit:# to accuracy rating (local)",
+            "explicit:# to accuracy rating",
+        ],
         _ => &[],
     };
-    for p in pseudo_candidates {
+    for p in direct_candidates {
         if let Some(id) = stat_index.get(*p) {
             return Some(id.clone());
         }
     }
 
-    // 2) Exact explicit template match (prevents accidentally hitting jewel radius / monster / pen mods!)
+    // 2) Exact explicit template match (prevents accidentally hitting jewel radius / monster / pen / rage mods!)
     let n = needle.to_lowercase();
     for exact in [
         format!("explicit:# {n}"),
         format!("explicit:#% {n}"),
         format!("explicit:+# {n}"),
         format!("explicit:+#% {n}"),
-        "explicit:regenerate # life per second".to_string(),
     ] {
-        if exact.contains(&n) {
-            if let Some(id) = stat_index.get(&exact) {
-                return Some(id.clone());
-            }
+        if let Some(id) = stat_index.get(&exact) {
+            return Some(id.clone());
         }
     }
 
-    // 3) Shortest clean explicit match (filtering out jewel radius / enemy / monster / penetrate variants).
+    // Never allow vague LifeRegen fallback to hit unrelated stats like `Regenerate # Rage per second`!
+    if sid == StatId::LifeRegen {
+        return None;
+    }
+
+    // 3) Shortest clean explicit match (filtering out jewel radius / enemy / monster / rage / socket variants).
     let mut best: Option<(&str, &String)> = None;
     for (k, v) in stat_index {
         if !k.starts_with("explicit:") || !k.contains(&n) {
@@ -10392,6 +10984,10 @@ fn lookup_trade_stat_id(
             || (k.contains("in your presence") && !n.contains("presence"))
             || (k.contains("penetrate") && !n.contains("penetrate"))
             || (k.contains("monster") && !n.contains("monster"))
+            || (k.contains("minion") && !n.contains("minion"))
+            || (k.contains("allies") && !n.contains("allies"))
+            || (k.contains("rage") && !n.contains("rage"))
+            || (k.contains("per socket") && !n.contains("socket"))
             || (k.contains("per equipped") && !n.contains("equipped"))
             || (k.contains("while ") && !n.contains("while"))
         {
@@ -10404,19 +11000,56 @@ fn lookup_trade_stat_id(
     best.map(|(_, v)| v.clone())
 }
 
-/// Exact lookup of any normalized mod template (e.g. `# to stun threshold`, `#% increased armour and evasion`)
-/// against all ~4,053 official Path of Exile 2 Trade2 stats!
-fn find_stat_template_direct(
+/// Exact lookup of any normalized mod template (e.g. `# to stun threshold`, `#% increased armour`)
+/// against all ~4,000+ official Path of Exile 2 Trade2 stats, honoring equipment slot scope so
+/// Armour/Evasion/ES/Block/Weapon local mods resolve to `(Local)` instead of 0-match global stats!
+fn find_stat_template_for_scope(
     stat_index: &HashMap<String, String>,
     cand: &str,
     is_implicit: bool,
+    scope: StatScopeHint,
 ) -> Option<String> {
     let prefixes = if is_implicit {
         ["implicit:", "explicit:"]
     } else {
         ["explicit:", "implicit:"]
     };
+    let prefer_local = !is_implicit && scope.prefers_local_for_template(cand);
+    let slot_quals_before_unqual: &[&str] = match scope {
+        StatScopeHint::ArmourLocal | StatScopeHint::ShieldLocal => {
+            if prefer_local {
+                &["(local)", "(armour)"]
+            } else {
+                &["(armour)"]
+            }
+        }
+        StatScopeHint::WeaponLocal => {
+            if prefer_local {
+                &["(local)", "(weapons)"]
+            } else {
+                &["(weapons)"]
+            }
+        }
+        StatScopeHint::Jewel => &["(jewel)"],
+        StatScopeHint::Charm => &["(charm)"],
+        StatScopeHint::Flask => &["(flask)"],
+        StatScopeHint::JewelleryGlobal | StatScopeHint::Default => &[],
+    };
+
     for pref in prefixes {
+        // 1) Try slot-specific `(Local)` / `(Jewel)` / `(Charm)` / `(Flask)` qualifier FIRST
+        //    when the item's slot guarantees the mod is local/scoped!
+        for qual in slot_quals_before_unqual {
+            let q1 = format!("{pref}{cand} {qual}");
+            if let Some(id) = stat_index.get(&q1) {
+                return Some(id.clone());
+            }
+            let q2 = format!("{pref}+{cand} {qual}");
+            if let Some(id) = stat_index.get(&q2) {
+                return Some(id.clone());
+            }
+        }
+        // 2) Exact unqualified match
         let k1 = format!("{pref}{cand}");
         if let Some(id) = stat_index.get(&k1) {
             return Some(id.clone());
@@ -10425,6 +11058,7 @@ fn find_stat_template_direct(
         if let Some(id) = stat_index.get(&k2) {
             return Some(id.clone());
         }
+        // 3) Remaining qualifiers as fallback
         for qual in [
             "(global)",
             "(local)",
@@ -10493,6 +11127,50 @@ fn invert_mod_polarity(template: &str) -> Option<String> {
     }
 }
 
+fn lookup_exact_mod_template_for_scope_with_sign(
+    stat_index: &HashMap<String, String>,
+    template: &str,
+    is_implicit: bool,
+    scope: StatScopeHint,
+) -> Option<(String, bool)> {
+    if let Some(id) = find_stat_template_for_scope(stat_index, template, is_implicit, scope) {
+        return Some((id, false));
+    }
+    let singular = singularize_mod_template(template);
+    if let Some(ref s) = singular {
+        if let Some(id) = find_stat_template_for_scope(stat_index, s, is_implicit, scope) {
+            return Some((id, false));
+        }
+    }
+    if let Some(inv) = invert_mod_polarity(template) {
+        if let Some(id) = find_stat_template_for_scope(stat_index, &inv, is_implicit, scope) {
+            return Some((id, true));
+        }
+        if let Some(inv_s) = singularize_mod_template(&inv) {
+            if let Some(id) = find_stat_template_for_scope(stat_index, &inv_s, is_implicit, scope) {
+                return Some((id, true));
+            }
+        }
+    }
+    None
+}
+
+/// Slot-aware Trade2 stat template matcher: resolves `(Local)` armour/evasion/ES/block/weapon
+/// mods to their local Trade2 stat IDs on equipment and global IDs on jewellery.
+pub fn lookup_exact_mod_template_for_item_with_sign(
+    stat_index: &HashMap<String, String>,
+    template: &str,
+    is_implicit: bool,
+    item: &ParsedPoe2Item,
+) -> Option<(String, bool)> {
+    lookup_exact_mod_template_for_scope_with_sign(
+        stat_index,
+        template,
+        is_implicit,
+        StatScopeHint::from_item(item),
+    )
+}
+
 /// Match a normalized PoE2 modifier template against the official Trade2 stat index, handling
 /// plural/singular forms (`Has 2 Charm Slots` -> `has # charm slot`), parenthetical qualifiers
 /// (`(global)`, `(local)`, etc.), and polarity-inverted negative rolls (`reduced` <-> `increased`).
@@ -10502,26 +11180,12 @@ pub fn lookup_exact_mod_template_with_sign(
     template: &str,
     is_implicit: bool,
 ) -> Option<(String, bool)> {
-    if let Some(id) = find_stat_template_direct(stat_index, template, is_implicit) {
-        return Some((id, false));
-    }
-    let singular = singularize_mod_template(template);
-    if let Some(ref s) = singular {
-        if let Some(id) = find_stat_template_direct(stat_index, s, is_implicit) {
-            return Some((id, false));
-        }
-    }
-    if let Some(inv) = invert_mod_polarity(template) {
-        if let Some(id) = find_stat_template_direct(stat_index, &inv, is_implicit) {
-            return Some((id, true));
-        }
-        if let Some(inv_s) = singularize_mod_template(&inv) {
-            if let Some(id) = find_stat_template_direct(stat_index, &inv_s, is_implicit) {
-                return Some((id, true));
-            }
-        }
-    }
-    None
+    lookup_exact_mod_template_for_scope_with_sign(
+        stat_index,
+        template,
+        is_implicit,
+        StatScopeHint::Default,
+    )
 }
 
 pub fn lookup_exact_mod_template(
@@ -10582,8 +11246,14 @@ fn extract_raw_item_mod_lines(raw_text: &str) -> Vec<String> {
         {
             continue;
         }
+        let mut cur_block_is_implicit = false;
         for &line in sec {
             let l = line.trim();
+            if l.starts_with('{') && l.ends_with('}') {
+                let low_hdr = l.to_ascii_lowercase();
+                cur_block_is_implicit = low_hdr.contains("implicit");
+                continue;
+            }
             if l.is_empty()
                 || l.eq_ignore_ascii_case("corrupted")
                 || l.eq_ignore_ascii_case("unidentified")
@@ -10594,7 +11264,11 @@ fn extract_raw_item_mod_lines(raw_text: &str) -> Vec<String> {
             {
                 continue;
             }
-            out.push(l.to_string());
+            if cur_block_is_implicit && !l.to_ascii_lowercase().contains("(implicit)") {
+                out.push(format!("{l} (implicit)"));
+            } else {
+                out.push(l.to_string());
+            }
         }
     }
     out
@@ -10770,8 +11444,29 @@ fn save_economy_cache(db: &EconomyDatabase) -> Result<()> {
 }
 
 fn load_stat_index_cache() -> Option<HashMap<String, String>> {
-    let raw = fs::read_to_string(stat_index_cache_path()).ok()?;
-    serde_json::from_str(&raw).ok()
+    let path = stat_index_cache_path();
+    // Expire on-disk Trade2 stat index after 7 days so league patch stat additions/renames
+    // never leave users stuck on a stale stat catalog.
+    if let Ok(meta) = fs::metadata(&path) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(age) = SystemTime::now().duration_since(modified) {
+                if age > Duration::from_secs(7 * 86_400) {
+                    return None;
+                }
+            }
+        }
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let map: HashMap<String, String> = serde_json::from_str(&raw).ok()?;
+    // Verify critical PoE2 local/regen entries exist; otherwise trigger a clean refresh.
+    if map.len() < 100
+        || !map.contains_key("explicit:#% increased armour (local)")
+        || !map.contains_key("explicit:# to armour (local)")
+        || !map.contains_key("explicit:# life regeneration per second")
+    {
+        return None;
+    }
+    Some(map)
 }
 
 fn save_stat_index_cache(map: &HashMap<String, String>) -> Result<()> {
@@ -13376,5 +14071,455 @@ Item Level: 81
             assert!(is_valid_png_bytes(&bytes), "invalid PNG for {name}");
             eprintln!("[LIVE ICON OK] {name} -> key={key} ({} bytes)", bytes.len());
         }
+    }
+
+    #[test]
+    fn woe_wrap_ornate_plate_resolves_local_armour_implicit_regen_and_never_queries_rage_regen() {
+        let mut idx = HashMap::new();
+        // Realistic live PoE2 Trade2 stat catalog entries (both global and (Local) pairs!)
+        idx.insert("pseudo:+# total maximum life".into(), "pseudo.pseudo_total_life".into());
+        idx.insert("pseudo:+#% total elemental resistance".into(), "pseudo.pseudo_total_elemental_resistance".into());
+        idx.insert("pseudo:+#% total to fire resistance".into(), "pseudo.pseudo_total_fire_resistance".into());
+        idx.insert("pseudo:+#% total to lightning resistance".into(), "pseudo.pseudo_total_lightning_resistance".into());
+        idx.insert("pseudo:+# total to strength".into(), "pseudo.pseudo_total_strength".into());
+        idx.insert("explicit:#% increased armour".into(), "explicit.stat_2866361420".into());
+        idx.insert("explicit:#% increased armour (local)".into(), "explicit.stat_1062208444".into());
+        idx.insert("explicit:# to armour".into(), "explicit.stat_809229260".into());
+        idx.insert("explicit:# to armour (local)".into(), "explicit.stat_3484657501".into());
+        idx.insert("explicit:#% increased evasion rating".into(), "explicit.stat_2106365538".into());
+        idx.insert("explicit:#% increased evasion rating (local)".into(), "explicit.stat_124859000".into());
+        idx.insert("explicit:# to evasion rating".into(), "explicit.stat_2144192055".into());
+        idx.insert("explicit:# to evasion rating (local)".into(), "explicit.stat_53045048".into());
+        idx.insert("explicit:# to maximum energy shield".into(), "explicit.stat_3489782002".into());
+        idx.insert("explicit:# to maximum energy shield (local)".into(), "explicit.stat_4052037485".into());
+        idx.insert("explicit:#% increased attack speed".into(), "explicit.stat_681332047".into());
+        idx.insert("explicit:#% increased attack speed (local)".into(), "explicit.stat_210067635".into());
+        idx.insert("explicit:# to accuracy rating".into(), "explicit.stat_803737631".into());
+        idx.insert("explicit:# to accuracy rating (local)".into(), "explicit.stat_691932474".into());
+        idx.insert("explicit:#% increased block chance".into(), "explicit.stat_4147897060".into());
+        idx.insert("explicit:#% increased block chance (local)".into(), "explicit.stat_2481353198".into());
+        idx.insert("explicit:# life regeneration per second".into(), "explicit.stat_3325883026".into());
+        idx.insert("explicit:regenerate # rage per second".into(), "explicit.stat_2853314994".into());
+        idx.insert("explicit:regenerate #% of maximum life per second".into(), "explicit.stat_836936635".into());
+        idx.insert("implicit:regenerate #% of maximum life per second".into(), "implicit.stat_836936635".into());
+        idx.insert("explicit:# to level of all skills".into(), "explicit.stat_4283407333".into());
+        idx.insert("explicit:# to level of all spell skills".into(), "explicit.stat_124131830".into());
+        idx.insert("explicit:# to level of all lightning spell skills".into(), "explicit.stat_1545858329".into());
+        idx.insert("explicit:# to # physical thorns damage".into(), "explicit.stat_2881298780".into());
+
+        // 1) Exact Woe Wrap — Ornate Plate (Ctrl+Alt+C advanced copy with `{ Implicit Modifier }`)
+        let woe_wrap_raw = "\
+Item Class: Body Armours
+Rarity: Rare
+Woe Wrap
+Ornate Plate
+--------
+Quality: +7% (augmented)
+Armour: 840 (augmented)
+--------
+Item Level: 79
+--------
+{ Implicit Modifier — Life }
+Regenerate 1.67(1.5-2.5)% of Maximum Life per second
+--------
+{ Prefix Modifier \"Virile\" (Tier: 6) }
++107(100-119) to maximum Life
+{ Prefix Modifier \"Encased\" (Tier: 5) }
++163(160-190) to Armour
+{ Prefix Modifier \"Thickened\" (Tier: 4) }
+85(80-91)% increased Armour
+{ Suffix Modifier \"of the Gorilla\" (Tier: 2) }
++50(45-50) to Strength
+{ Suffix Modifier \"of the Drake\" (Tier: 4) }
++26(25-29)% to Fire Resistance
+{ Suffix Modifier \"of the Lightning\" (Tier: 4) }
++23(21-25)% to Lightning Resistance";
+
+        let item = parse_poe2_item(woe_wrap_raw, None);
+        assert_eq!(item.effective_life(), 207.0);
+        assert_eq!(item.total_ele_res(), 49.0);
+        let mut pc = PriceCheckState::build(
+            woe_wrap_raw.to_string(),
+            item,
+            "Conquerors of Wraeclast".to_string(),
+            "exalted".to_string(),
+            None,
+            &idx,
+        );
+
+        // Must NEVER emit flat `Life Regen/s` or `Regenerate # Rage per second` (`stat_2853314994`)!
+        assert!(
+            !pc.stat_filters
+                .iter()
+                .any(|f| f.trade_stat_id.as_deref() == Some("explicit.stat_2853314994")
+                    || f.label.contains("Life Regen/s")),
+            "Woe Wrap must never generate Rage regen or flat Life Regen/s: {:?}",
+            pc.stat_filters
+        );
+        // Local armour mods MUST resolve to `(Local)` Trade2 IDs, NEVER global 0-hit IDs!
+        let inc_ar = pc
+            .stat_filters
+            .iter()
+            .find(|f| f.label.contains("85%"))
+            .expect("85% inc Armour filter present");
+        assert_eq!(
+            inc_ar.trade_stat_id.as_deref(),
+            Some("explicit.stat_1062208444"),
+            "Body Armour % Armour must use (Local) stat_1062208444"
+        );
+        assert!(!inc_ar.enabled, "Smart default should not lock local armour affix");
+
+        let flat_ar = pc
+            .stat_filters
+            .iter()
+            .find(|f| f.label.contains("+163"))
+            .expect("+163 to Armour filter present");
+        assert_eq!(
+            flat_ar.trade_stat_id.as_deref(),
+            Some("explicit.stat_3484657501"),
+            "Body Armour flat Armour must use (Local) stat_3484657501"
+        );
+        assert!(!flat_ar.enabled);
+
+        // Ornate Plate implicit MUST resolve to `implicit.stat_836936635` with `[Imp]` label and stay unchecked!
+        let imp_regen = pc
+            .stat_filters
+            .iter()
+            .find(|f| f.trade_stat_id.as_deref() == Some("implicit.stat_836936635"))
+            .expect("Ornate Plate % Max Life regen must resolve to implicit.stat_836936635");
+        assert!(imp_regen.label.starts_with("[Imp]"));
+        assert!(!imp_regen.enabled);
+
+        // Clicking Smart preset must enable ONLY high-value Life + Total Ele Resist, never `[Imp]` or local armour!
+        pc.apply_preset(FilterPreset::Smart);
+        let smart_ids: Vec<&str> = pc
+            .stat_filters
+            .iter()
+            .filter(|f| f.enabled)
+            .filter_map(|f| f.trade_stat_id.as_deref())
+            .collect();
+        assert_eq!(
+            smart_ids,
+            vec![
+                "pseudo.pseudo_total_elemental_resistance",
+                "pseudo.pseudo_total_life"
+            ]
+        );
+
+        // Progressive 1-click `broaden_filters()` relaxes iLvl -> status -> currency -> >2 mods -> mins -> clear!
+        pc.apply_preset(FilterPreset::Strict);
+        pc.status = MarketStatusFilter::InstantBuyout;
+        pc.price_currency = "divine".to_string();
+        assert!(pc.broaden_filters().unwrap().contains("iLvl"));
+        assert!(!pc.filter_ilvl);
+        assert!(pc.broaden_filters().unwrap().contains("Buyout + In Person"));
+        assert_eq!(pc.status, MarketStatusFilter::Available);
+        assert!(pc.broaden_filters().unwrap().contains("currency"));
+        assert_eq!(pc.price_currency, "any");
+        assert!(pc.broaden_filters().unwrap().contains("top 2"));
+        assert_eq!(pc.stat_filters.iter().filter(|f| f.enabled).count(), 2);
+
+        // 2) True flat Life Regeneration per second resolves to `explicit.stat_3325883026`, NEVER Rage regen!
+        let flat_regen_raw = "Item Class: Belts\nRarity: Rare\nVital Bind\nHeavy Belt\n--------\nItem Level: 70\n--------\n18.5 Life Regeneration per second";
+        let pc_regen = PriceCheckState::build(
+            flat_regen_raw.to_string(),
+            parse_poe2_item(flat_regen_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        assert_eq!(
+            pc_regen.stat_filters[0].trade_stat_id.as_deref(),
+            Some("explicit.stat_3325883026")
+        );
+
+        // 3) Jewellery flat Armour resolves to GLOBAL `explicit.stat_809229260`, NOT (Local)!
+        let ring_raw = "Item Class: Rings\nRarity: Rare\nIron Loop\nIron Ring\n--------\nItem Level: 70\n--------\n+120 to Armour";
+        let pc_ring = PriceCheckState::build(
+            ring_raw.to_string(),
+            parse_poe2_item(ring_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        assert!(pc_ring
+            .stat_filters
+            .iter()
+            .any(|f| f.trade_stat_id.as_deref() == Some("explicit.stat_809229260")));
+
+        // 4) Weapon Attack Speed & Accuracy resolve to `(Local)`, whereas Gloves Attack Speed resolves to global!
+        let sword_raw = "Item Class: Two Hand Swords\nRarity: Rare\nEdge\nBroad Greatsword\n--------\nPhysical Damage: 80-120\nAttacks per Second: 1.50\n--------\nItem Level: 75\n--------\n18% increased Attack Speed\n+220 to Accuracy Rating";
+        let pc_sword = PriceCheckState::build(
+            sword_raw.to_string(),
+            parse_poe2_item(sword_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        assert!(pc_sword
+            .stat_filters
+            .iter()
+            .any(|f| f.trade_stat_id.as_deref() == Some("explicit.stat_210067635")));
+        assert!(pc_sword
+            .stat_filters
+            .iter()
+            .any(|f| f.trade_stat_id.as_deref() == Some("explicit.stat_691932474")));
+
+        let gloves_raw = "Item Class: Gloves\nRarity: Rare\nSwift Grip\nVelvet Gloves\n--------\nItem Level: 75\n--------\n14% increased Attack Speed";
+        let pc_gloves = PriceCheckState::build(
+            gloves_raw.to_string(),
+            parse_poe2_item(gloves_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        assert!(pc_gloves
+            .stat_filters
+            .iter()
+            .any(|f| f.trade_stat_id.as_deref() == Some("explicit.stat_681332047")));
+
+        // 5) Wand `+4 to Level of all Lightning Spell Skills` resolves to exact stat ID & auto-enables!
+        let wand_raw = "Item Class: Wands\nRarity: Rare\nStorm Rod\nAttuned Wand\n--------\nItem Level: 81\n--------\n+4 to Level of all Lightning Spell Skills";
+        let pc_wand = PriceCheckState::build(
+            wand_raw.to_string(),
+            parse_poe2_item(wand_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        let wand_skill = pc_wand
+            .stat_filters
+            .iter()
+            .find(|f| f.trade_stat_id.as_deref() == Some("explicit.stat_1545858329"))
+            .expect("Wand must map to exact Lightning Spell Skills ID, NOT All Skills!");
+        assert!(wand_skill.enabled);
+
+        // 6) Shield local Block chance resolves to `(Local)` `explicit.stat_2481353198`!
+        let shield_raw = "Item Class: Shields\nRarity: Rare\nAegis\nTower Shield\n--------\nBlock chance: 32%\n--------\nItem Level: 75\n--------\n25% increased Block chance";
+        let pc_shield = PriceCheckState::build(
+            shield_raw.to_string(),
+            parse_poe2_item(shield_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        assert!(pc_shield
+            .stat_filters
+            .iter()
+            .any(|f| f.trade_stat_id.as_deref() == Some("explicit.stat_2481353198")));
+
+        // 7) Partial `hydrate_missing_stat_ids` preserves user custom stat & fills missing IDs in-place
+        let mut partial_pc = PriceCheckState::build(
+            wand_raw.to_string(),
+            parse_poe2_item(wand_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &HashMap::new(),
+        );
+        partial_pc.add_custom_stat(
+            "pseudo.pseudo_total_life".into(),
+            "PSEUDO",
+            "+# total maximum Life".into(),
+        );
+        assert!(partial_pc.hydrate_missing_stat_ids(&idx));
+        assert!(partial_pc
+            .stat_filters
+            .iter()
+            .any(|f| f.is_custom && f.trade_stat_id.as_deref() == Some("pseudo.pseudo_total_life")));
+        assert!(partial_pc
+            .stat_filters
+            .iter()
+            .any(|f| f.trade_stat_id.as_deref() == Some("explicit.stat_1545858329")));
+
+        // 8) Waystone Tier & `Superior` Unique base_type cleanup in `build_trade2_query_json`
+        let waystone_raw = "Item Class: Waystones\nRarity: Rare\nBlighted Path\nWaystone (Tier 15)\n--------\nItem Level: 80";
+        let pc_ws = PriceCheckState::build(
+            waystone_raw.to_string(),
+            parse_poe2_item(waystone_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        let ws_json = build_trade2_query_json(&pc_ws);
+        assert_eq!(
+            ws_json.pointer("/query/type").and_then(|v| v.as_str()),
+            Some("Waystone (Tier 15)")
+        );
+
+        let sup_uniq_raw = "Item Class: Helmets\nRarity: Unique\nAtziri's Disdain\nSuperior Gold Circlet\n--------\nItem Level: 80";
+        let pc_su = PriceCheckState::build(
+            sup_uniq_raw.to_string(),
+            parse_poe2_item(sup_uniq_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        let su_json = build_trade2_query_json(&pc_su);
+        assert_eq!(
+            su_json.pointer("/query/type").and_then(|v| v.as_str()),
+            Some("Gold Circlet")
+        );
+    }
+
+    #[test]
+    fn shorthand_preserves_real_poe2_item_names_fixes_thorns_and_pigeonholes_weight_lowering() {
+        let mut idx = HashMap::new();
+        idx.insert("explicit:# to # physical thorns damage".into(), "explicit.stat_2881298780".into());
+        idx.insert("explicit:#% increased attack speed (local)".into(), "explicit.stat_210067635".into());
+        idx.insert("explicit:#% increased attack speed".into(), "explicit.stat_681332047".into());
+        idx.insert("pseudo:+# total maximum life".into(), "pseudo.pseudo_total_life".into());
+        idx.insert("pseudo:+# total maximum energy shield".into(), "pseudo.pseudo_total_energy_shield".into());
+
+        // Real PoE2 item names that MUST NOT be mangled even when `catalog == None`!
+        let intact_names = [
+            "Waystone (Tier 15)",
+            "Ring Mail",
+            "Ring Flail",
+            "Body Rune",
+            "Greater Body Rune",
+            "Essence of the Body",
+            "Perfect Essence of the Body",
+            "Shield Charge",
+            "Shield Wall",
+            "Spear of Solaris",
+            "Practical Magic",
+            "Belt of the Deceiver",
+        ];
+        for name in intact_names {
+            let p = parse_market_shorthand(name, &idx, None);
+            assert_eq!(p.leftover_text, name, "item name must stay intact: {name}");
+            assert_eq!(p.category, None, "item name must not set wrong category: {name}");
+            assert_eq!(p.rarity, None, "item name must not set wrong rarity: {name}");
+        }
+
+        // `!thorns` fallback must resolve to Physical Thorns (`stat_2881298780`), NEVER Chill Duration (`stat_3485067555`)!
+        let thorns_empty = parse_market_shorthand("!thorns", &HashMap::new(), None);
+        assert_eq!(thorns_empty.excluded_stats[0].0, "explicit.stat_2881298780");
+
+        // Weapon shorthand `bow as 15` uses `(Local)` Attack Speed (`stat_210067635`),
+        // whereas `gloves as 15` uses global Attack Speed (`stat_681332047`)!
+        let bow_as = parse_market_shorthand("bow as 15", &idx, None);
+        assert_eq!(bow_as.stat_filters[0].0, "explicit.stat_210067635");
+        let gloves_as = parse_market_shorthand("gloves as 15", &idx, None);
+        assert_eq!(gloves_as.stat_filters[0].0, "explicit.stat_681332047");
+
+        // `>=10ex` sets `min_price = 10` and `max_price_currency = exalted` WITHOUT fake `max_price = 0`!
+        let mut mq_min = MarketSearchQuery::default_for("Conquerors of Wraeclast".into(), "exalted".into(), None);
+        mq_min.apply_shorthand_query("belt >=10ex", &idx, None);
+        assert_eq!(mq_min.min_price, Some(10.0));
+        assert_eq!(mq_min.max_price, None);
+        assert_eq!(mq_min.max_price_currency, "exalted");
+
+        // Pigeonhole Principle lossless lower bound on lowered `SmartStatPreset::EffectiveLife` (threshold 100, 2 stats -> >=50 each!)
+        let mut mq_w = MarketSearchQuery::default_for("Conquerors of Wraeclast".into(), "exalted".into(), None);
+        mq_w.apply_smart_stat_preset(SmartStatPreset::EffectiveLife, &idx, Some(100.0), true);
+        let anon_body = build_market_search_json_with_options(&mq_w, &idx, None, false);
+        let count_grp = anon_body
+            .pointer("/query/stats")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .iter()
+            .find(|g| g.get("type").and_then(|t| t.as_str()) == Some("count"))
+            .expect("lowered count group present");
+        assert_eq!(count_grp.pointer("/value/min").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(
+            count_grp.pointer("/filters/0/value/min").and_then(|v| v.as_f64()),
+            Some(50.0)
+        );
+        assert_eq!(
+            count_grp.pointer("/filters/1/value/min").and_then(|v| v.as_f64()),
+            Some(50.0)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn live_trade2_woe_wrap_and_market_search_smoke() {
+        let mut client = TradeClient::new();
+        client.ensure_stat_index();
+        client.ensure_item_catalog();
+        assert!(!client.stat_index.is_empty(), "stat_index must load live");
+
+        // 1) Exact Woe Wrap — Ornate Plate (Smart preset AND full local armour + implicit regen + iLvl 79!)
+        let woe_wrap_raw = "\
+Item Class: Body Armours
+Rarity: Rare
+Woe Wrap
+Ornate Plate
+--------
+Quality: +7% (augmented)
+Armour: 840 (augmented)
+--------
+Item Level: 79
+--------
+{ Implicit Modifier — Life }
+Regenerate 1.67(1.5-2.5)% of Maximum Life per second
+--------
+{ Prefix Modifier \"Encased\" (Tier: 5) }
++163(160-190) to Armour
+{ Prefix Modifier \"Thickened\" (Tier: 4) }
+85(80-91)% increased Armour
+{ Suffix Modifier \"of the Lightning\" (Tier: 4) }
++23(21-25)% to Lightning Resistance";
+
+        let mut pc = PriceCheckState::build(
+            woe_wrap_raw.to_string(),
+            parse_poe2_item(woe_wrap_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &client.stat_index,
+        );
+        // Enable ALL 4 Woe Wrap filters + iLvl 79 (exact screenshot stress test, now with fixed IDs!)
+        pc.filter_ilvl = true;
+        for f in &mut pc.stat_filters {
+            f.enabled = true;
+        }
+        let ww_res = client.search_trade(&pc).expect("Woe Wrap live Price Check must succeed");
+        eprintln!(
+            "[LIVE WOE WRAP] total_matches={}, listings={}, first={:?}",
+            ww_res.total_matches,
+            ww_res.listings.len(),
+            ww_res.listings.first().map(|l| (l.display_title(), l.price_label()))
+        );
+        assert!(ww_res.total_matches > 0 && !ww_res.listings.is_empty());
+
+        // 2) Market Search: Unique (`Ingenuity`)
+        let mut mq_u = MarketSearchQuery::default_for("Conquerors of Wraeclast".into(), "exalted".into(), None);
+        mq_u.apply_shorthand_query("Ingenuity", &client.stat_index, Some(&client.item_catalog));
+        let u_res = client.search_market(&mq_u).expect("Unique Market search must succeed");
+        eprintln!("[LIVE UNIQUE] Ingenuity total={}, listings={}", u_res.total_matches, u_res.listings.len());
+        assert!(u_res.total_matches > 0 && !u_res.listings.is_empty());
+
+        // 3) Market Search: Waystone (Tier 15) (previously mangled by shorthand!)
+        let mut mq_ws = MarketSearchQuery::default_for("Conquerors of Wraeclast".into(), "exalted".into(), None);
+        mq_ws.apply_shorthand_query("Waystone (Tier 15)", &client.stat_index, None);
+        let ws_res = client.search_market(&mq_ws).expect("Waystone Market search must succeed");
+        eprintln!("[LIVE WAYSTONE] total={}, listings={}", ws_res.total_matches, ws_res.listings.len());
+        assert!(ws_res.total_matches > 0 && !ws_res.listings.is_empty());
+
+        // 4) Market Search: Shorthand Rare (`belt life 80 res 60 <=50ex`)
+        let mut mq_sh = MarketSearchQuery::default_for("Conquerors of Wraeclast".into(), "exalted".into(), None);
+        mq_sh.apply_shorthand_query("belt life 80 res 60 <=50ex", &client.stat_index, Some(&client.item_catalog));
+        let sh_res = client.search_market(&mq_sh).expect("Shorthand Market search must succeed");
+        eprintln!("[LIVE SHORTHAND] total={}, listings={}", sh_res.total_matches, sh_res.listings.len());
+        assert!(sh_res.total_matches > 0 && !sh_res.listings.is_empty());
+
+        // 5) Market Search: SmartStatPreset::EffectiveLife (previously wiped to 0 by local filter!)
+        let mut mq_sp = MarketSearchQuery::default_for("Conquerors of Wraeclast".into(), "exalted".into(), None);
+        mq_sp.category = MarketCategory::BodyArmour;
+        mq_sp.apply_smart_stat_preset(SmartStatPreset::EffectiveLife, &client.stat_index, None, true);
+        let sp_res = client.search_market(&mq_sp).expect("SmartStatPreset EffectiveLife must succeed");
+        eprintln!("[LIVE SMART PRESET] total={}, listings={}", sp_res.total_matches, sp_res.listings.len());
+        assert!(sp_res.total_matches > 0 && !sp_res.listings.is_empty());
     }
 }

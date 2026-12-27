@@ -568,6 +568,7 @@ impl WikiDbClient {
     ///    (resolves missing apostrophes like `Atziris Disdain`, renamed items like `Scattershot` -> `Multishot I`,
     ///    and non-item pages like campaign bosses/zones/quests)
     /// 4) Official PoE2 Trade2 `ItemCatalog` fallback if `poe2wiki.net` is temporarily unreachable.
+    ///
     /// Never caches 0-result or degraded/errored responses!
     pub fn search(&mut self, raw_query: &str, filter: InfoDbFilter) -> Result<WikiDbSearchResult> {
         self.search_with_catalog(raw_query, filter, None)
@@ -6766,21 +6767,23 @@ impl StashRegexPreset {
                 crate::map_check::build_safe_waystone_regex(&std::collections::BTreeMap::new(), false)
             }
             StashRegexPreset::SafeJuicedWaystones => {
-                let mut spec = StashRegexSpec::default();
-                spec.include_any = vec![
-                    "pack size: \\+[2-9]\\d".to_string(),
-                    "waystone drop.*\\+[1-9]\\d\\d".to_string(),
-                ];
-                spec.exclude_any = vec![
-                    "maximum player resistances".to_string(),
-                    "penetrate".to_string(),
-                    "less recovery rate".to_string(),
-                    "cannot regenerate".to_string(),
-                    "cannot leech".to_string(),
-                    "extra chaos damage".to_string(),
-                    "critical hit chance".to_string(),
-                    "elemental weakness".to_string(),
-                ];
+                let spec = StashRegexSpec {
+                    include_any: vec![
+                        "pack size: \\+[2-9]\\d".to_string(),
+                        "waystone drop.*\\+[1-9]\\d\\d".to_string(),
+                    ],
+                    exclude_any: vec![
+                        "maximum player resistances".to_string(),
+                        "penetrate".to_string(),
+                        "less recovery rate".to_string(),
+                        "cannot regenerate".to_string(),
+                        "cannot leech".to_string(),
+                        "extra chaos damage".to_string(),
+                        "critical hit chance".to_string(),
+                        "elemental weakness".to_string(),
+                    ],
+                    ..Default::default()
+                };
                 build_poe2_stash_regex(&spec).regex
             }
             StashRegexPreset::HighValuePrecursorTablets => {

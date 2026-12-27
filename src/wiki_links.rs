@@ -342,7 +342,7 @@ impl WikiEntityLinker {
     }
 
     #[inline]
-    fn resolve_exclude<'a>(&self, exclude_id: Option<&'a str>) -> Option<(&'static str, String)> {
+    fn resolve_exclude(&self, exclude_id: Option<&str>) -> Option<(&'static str, String)> {
         let raw = exclude_id?.trim();
         if raw.is_empty() {
             return None;
@@ -366,9 +366,8 @@ impl WikiEntityLinker {
         let mut prev_was_space = false;
 
         let tail = &text[start..];
-        let mut iter = tail.char_indices().peekable();
 
-        while let Some((rel_idx, ch)) = iter.next() {
+        for (rel_idx, ch) in tail.char_indices() {
             let ch_len = ch.len_utf8();
             let end_idx = start + rel_idx + ch_len;
 
@@ -736,14 +735,17 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> BoundedLruCache<K, V> {
     }
 }
 
+type SingleLineLinkCache = Mutex<BoundedLruCache<(String, String), Arc<[OwnedWikiTextSegment]>>>;
+type MultiLineLinkCache =
+    Mutex<BoundedLruCache<(Vec<String>, String), Arc<[Vec<OwnedWikiTextSegment>]>>>;
+
 /// Thread-safe LRU-cached variant of [`link_wiki_text`] returning `Arc<[OwnedWikiTextSegment]>`
 /// so 60 FPS Cairo UI frames perform **zero** string scanning after the first frame!
 pub fn link_wiki_text_cached(
     text: &str,
     exclude_id: Option<&str>,
 ) -> Arc<[OwnedWikiTextSegment]> {
-    static CACHE: OnceLock<Mutex<BoundedLruCache<(String, String), Arc<[OwnedWikiTextSegment]>>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<SingleLineLinkCache> = OnceLock::new();
 
     if text.is_empty() {
         return Arc::from([]);
@@ -791,9 +793,7 @@ pub fn link_wiki_lines_cached(
     lines: &[String],
     exclude_id: Option<&str>,
 ) -> Arc<[Vec<OwnedWikiTextSegment>]> {
-    static BLOCK_CACHE: OnceLock<
-        Mutex<BoundedLruCache<(Vec<String>, String), Arc<[Vec<OwnedWikiTextSegment>]>>>,
-    > = OnceLock::new();
+    static BLOCK_CACHE: OnceLock<MultiLineLinkCache> = OnceLock::new();
 
     if lines.is_empty() {
         return Arc::from([]);

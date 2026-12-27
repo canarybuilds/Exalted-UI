@@ -3952,9 +3952,15 @@ pub struct ParsedShorthandQuery {
     pub listed_age: Option<ListedAgeFilter>,
     pub status: Option<MarketStatusFilter>,
     pub collapse_by_account: Option<bool>,
-    pub stat_filters: Vec<(String, String, String, Option<f64>, Option<f64>)>,
-    pub excluded_stats: Vec<(String, String, Option<f64>, Option<f64>)>,
+    pub stat_filters: Vec<ParsedShorthandStatFilter>,
+    pub excluded_stats: Vec<ParsedShorthandExcludedStat>,
 }
+
+/// `(stat_id, label, short_label, min, max)` parsed from shorthand search syntax.
+pub type ParsedShorthandStatFilter = (String, String, String, Option<f64>, Option<f64>);
+
+/// `(stat_id, label, min, max)` parsed from `!excluded` shorthand syntax.
+pub type ParsedShorthandExcludedStat = (String, String, Option<f64>, Option<f64>);
 
 impl ParsedShorthandQuery {
     pub fn apply_to(&self, q: &mut MarketSearchQuery) {
@@ -13891,14 +13897,18 @@ Item Level: 81
         // 2) Listing-ID cache serves `fetch_listings_batch_with_cache` with ZERO HTTP calls!
         {
             let mut lcache = global_listing_cache().lock().unwrap();
-            let mut l1 = TradeListing::default();
-            l1.id = "cached_listing_alpha".to_string();
-            l1.price_amount = 25.0;
-            l1.price_currency = "ex".to_string();
-            let mut l2 = TradeListing::default();
-            l2.id = "cached_listing_beta".to_string();
-            l2.price_amount = 1.0;
-            l2.price_currency = "div".to_string();
+            let l1 = TradeListing {
+                id: "cached_listing_alpha".to_string(),
+                price_amount: 25.0,
+                price_currency: "ex".to_string(),
+                ..Default::default()
+            };
+            let l2 = TradeListing {
+                id: "cached_listing_beta".to_string(),
+                price_amount: 1.0,
+                price_currency: "div".to_string(),
+                ..Default::default()
+            };
             lcache.insert(l1.id.clone(), l1);
             lcache.insert(l2.id.clone(), l2);
         }

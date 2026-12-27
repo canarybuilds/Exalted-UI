@@ -211,17 +211,57 @@ pub fn anoint_recipes() -> &'static [AnointRecipe] {
 
 /// Search verified 3-Emotion Amulet Anoint recipes by Notable name, stat keyword, OR owned Emotion!
 pub fn search_anoint_recipes(query: &str) -> Vec<&'static AnointRecipe> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query
+        .trim()
+        .replace(['’', '‘'], "'")
+        .to_ascii_lowercase();
     if q.is_empty() {
         return ANOINT_RECIPES.iter().collect();
     }
-    let toks: Vec<&str> = q
-        .split_whitespace()
-        .filter(|t| *t != "anoint" && *t != "anoints" && *t != "distilled" && *t != "liquid")
+    let raw_toks: Vec<&str> = q
+        .split(|c: char| c.is_whitespace() || matches!(c, '—' | '–' | '/' | ',' | '|'))
+        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '+'))
+        .filter(|t| {
+            !t.is_empty()
+                && !matches!(
+                    *t,
+                    "anoint" | "anoints" | "distilled" | "liquid" | "for" | "with" | "the" | "of"
+                )
+        })
         .collect();
-    if toks.is_empty() {
+    if raw_toks.is_empty() {
         return ANOINT_RECIPES.iter().collect();
     }
+    let token_variants: Vec<Vec<String>> = raw_toks
+        .into_iter()
+        .map(|t| {
+            let mut vars: Vec<String> = match t {
+                "ms" => vec!["movement speed".into()],
+                "es" => vec!["energy shield".into()],
+                "hp" => vec!["life".into()],
+                "crit" | "crits" => vec!["critical".into()],
+                "res" | "resist" | "resists" => vec!["resistance".into()],
+                "ele" => vec!["elemental".into()],
+                "phys" => vec!["physical".into()],
+                "str" => vec!["strength".into()],
+                "dex" => vec!["dexterity".into()],
+                "int" => vec!["intelligence".into()],
+                "ias" | "as" => vec!["attack speed".into()],
+                "fcr" | "cs" => vec!["cast speed".into()],
+                "aoe" => vec!["area of effect".into(), "aoe".into()],
+                "cdr" => vec!["cooldown".into()],
+                "mf" | "iir" => vec!["rarity".into()],
+                _ => vec![t.to_string()],
+            };
+            if t.contains('\'') {
+                let stripped = t.replace('\'', "");
+                if !stripped.is_empty() && !vars.contains(&stripped) {
+                    vars.push(stripped);
+                }
+            }
+            vars
+        })
+        .collect();
     ANOINT_RECIPES
         .iter()
         .filter(|r| {
@@ -235,7 +275,11 @@ pub fn search_anoint_recipes(query: &str) -> Vec<&'static AnointRecipe> {
                 r.stats.join(" ")
             )
             .to_ascii_lowercase();
-            toks.iter().all(|t| hay.contains(t))
+            let hay_no_apos = hay.replace('\'', "");
+            token_variants.iter().all(|vars| {
+                vars.iter()
+                    .any(|v| hay.contains(v.as_str()) || hay_no_apos.contains(v.as_str()))
+            })
         })
         .collect()
 }

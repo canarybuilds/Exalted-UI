@@ -4,6 +4,25 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.18] - 2026-12-27
+
+### Added
+- **In-App Clickable Wiki Hyperlinks & Navigation History Across Database and Market (`src/wiki_links.rs`, `src/dashboard.rs`, `src/theme.rs`):**
+  - Added a sub-millisecond word-boundary, longest-match entity linker (`link_wiki_text_cached` / `link_wiki_lines_cached` / `resolve_wiki_link`, ~15–27 µs uncached, `O(1)` cached) with first-occurrence-per-block restraint and anti-self-linking across both Database descriptions/stats/drops/anoints and Market/Price Check item headers and modifier lines.
+  - Added `WikiNavHistory` breadcrumbs (`← Back`, `→`, clickable trail, and one-click `← Back to Market` / `← Back to Price Check` origin restoration) so clicking any game term inside a trade listing or database entry works like an instant in-app wiki without opening a web browser.
+- **Expanded 298-Entry Offline PoE2 1.0 Knowledge Base, Waystone Archetype Safety & Stash Regex Builder (`src/wiki_data.rs`, `src/wiki_db.rs`, `src/dashboard.rs`):**
+  - Expanded the built-in offline index to 298 PoE2 1.0 entries across 10 categories (`Uniques`, `Gems`, `Mechanics`, `Socketables`, `Crafting`, `Passives` [Keystones & Ascendancies], `Quests`, `Rewards`, `Bosses`, `Bases`) plus 21 ordered 3-Emotion Amulet Anoint recipes, instant acronym & reverse-stat search (~0.26 ms), Build-Archetype Waystone lethal combo checker (`HC`, `CI`, `Life`, `Armour`, `EV / Crit`, `MoM`), and 10-preset `<=248`-char PoE2 Stash & Vendor Regex generator.
+- **Next-Gen Trade2 Filtering, Shorthand Search, 0-HTTP Multi-Sort, Price-Fixer Guard & 4-Tier Rate-Limit Pacer (`src/trade.rs`, `src/dashboard.rs`, `src/widgets.rs`):**
+  - Added inline shorthand Market query parsing (`belt life 80 res 60 <=50ex !corrupted ilvl:75+ maxlvl:65`), `AND` / `NOT` / `COUNT` / `WEIGHT` stat groups (with anonymous-safe `count` lowering + local weighted-sum filtering), 1-click Smart Weight Presets (`Eff. Life`, `Ele Res`, `All Res`, `MS+Res`, `Caster`), progressive Offense/Defense/Equippability filters (`pDPS`/`eDPS`/`DPS`/`APS`/`Crit`, `AR`/`EV`/`ES`/`Block`/`Spirit`, `Max Lv/Str/Dex/Int`, `Open P/S`, `Listed Age`, `Collapse Sellers`), `P1`/`S1` mod tier badges, and `<0.1ms` zero-HTTP local re-sorting (`Best Value Score/ex`, `Score`, Exalt-normalized `Price`, `DPS`, `Defense`, `Newest`).
+  - Added Instant-Buyout + log-IQR price-fixer outlier detection (`Low outlier` badge & deprioritization), dynamic 4-tier `X-Rate-Limit-Ip`/`Account` pacing, bounded TTL LRU search/fetch caches + in-flight deduplication, strict `https://` allowlists, bounded HTTP response readers, and credential scrubbing.
+
+### Fixed
+- **Market & Price Check Missing/Zero Results (`src/parser.rs`, `src/trade.rs`, `src/dashboard.rs`):**
+  - Fixed `StatId::LifeRegen` falling back to `"Regenerate # Rage per second"` (`explicit.stat_2853314994`) instead of PoE2 `# Life Regeneration per second` (`explicit.stat_3325883026`), separated `% of Maximum Life per second` from flat Life Regeneration, and stopped `+Spell/+Projectile/... Skills` from collapsing into `AllSkillLevels`.
+  - Fixed `find_stat_template_direct` resolving Global Armour/Evasion/ES/Block/Weapon stat IDs before `(Local)` IDs (which produced 0 matches on rare armour/weapons), preserved `{ Implicit Modifier }` blocks, fixed SkillGem `quality` & `ilvl` filter placement (`type_filters`), protected real PoE2 names (`Waystone (Tier 15)`, `Ring Mail`, `Body Rune`, `Shield Charge`) from shorthand mangling, banned caching 0-match/0-listing responses, stopped swallowing batch-fetch errors, synced obsolete saved leagues against live GGG leagues, and added 1-click zero-match recovery actions (`Broaden search`, `Try Base`, `Loosen filters`, `Retry`).
+- **Database Search Missing Results & Live Wiki Stalls (`src/wiki_db.rs`, `src/dashboard.rs`):**
+  - Fixed `cargo_query_with` silently treating MediaWiki HTTP-200 JSON errors as empty results and caching 0-match/failed searches for 10 minutes; added a 4-stage live fallback chain (Cargo → rare/prefixed base extraction → MediaWiki search + redirects/missing-apostrophe matching → official PoE2 Trade2 `ItemCatalog`), Cloudflare/429 circuit breaker, normal base item coverage (`Ornate Plate`, `Linen Belt`, `Dualstring Bow`), 1–2 char prefix typing indexing, dedicated `exalted-ui-wiki` background worker with request coalescing, non-destructive offline+live result merging, stale-sequence guard, and scroll resets.
+
 ## [0.0.17] - 2026-12-25
 
 ### Fixed

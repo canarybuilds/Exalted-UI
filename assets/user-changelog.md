@@ -1,5 +1,16 @@
 # What's New in Exalted-UI
 
+## [0.0.18] - 2026-12-27
+
+### New
+- **Clickable in-app wiki links across Database and Marketplace:** Recognized skills, mechanics, keystones, runes, soul cores, crafting currencies, bosses, and item bases inside both Database descriptions and Market / Price Check item modifiers are now clickable right inside Exalted-UI. Clicking any linked word opens its Database entry immediately with Back, Forward, breadcrumb history, and a one-click Back to Market / Back to Price Check button.
+- **Complete 298-entry offline PoE2 Database & Inspect tools:** Browse and search Uniques, Gems & Skills, PoE2 Mechanics, Runes & Soul Cores, Omens/Catalysts/Essences/Emotions, 21 Amulet Anoint recipes, Ascendancies & Keystones, Quests, Permanent Campaign Rewards, Bosses, and Item Bases with instant acronym and reverse-stat lookup — plus a Build-Archetype Waystone Safety Checker and one-click Stash & Vendor Search Regex generator inside Database -> Inspect.
+- **Better-than-Trade Market filtering, sorting & price-fixer guard:** Type quick shorthand queries directly in Market Search, use All / Exclude / Count / Weighted stat modes and one-click Smart Presets (Effective Life, Elemental Resistance, All + Chaos Res, MS+Res Boots, Caster Gems), cap item requirements to your character level, collapse duplicate sellers, spot suspicious Low outlier bait listings automatically, and re-sort results instantaneously by Best Value, Score, normalized Exalt Price, DPS, Defense, or Newest without extra server requests.
+
+### Fixed
+- **Fixed Market & Price Check returning zero matches on normal rare items:** Fixed a bug where Life Regeneration modifiers queried Rage Regeneration instead of Life Regeneration, fixed percentage Life Regen and specific Skill Level modifiers being misread, fixed local vs global Armour/Evasion/ES/Weapon stat lookups, stopped caching zero-result or failed searches, and added one-click Broaden search / Loosen filters / Try Base recovery buttons.
+- **Fixed Database searches sometimes showing no results or stalling:** Moved Database lookups to a dedicated background worker so startup tasks never block searches, prevented failed wiki queries from being cached as empty, added missing normal base items and automatic rare-base extraction, fixed 1-2 letter typing glitches and scroll resets, and added resilient live wiki + Trade2 catalog fallbacks.
+
 ## [0.0.17] - 2026-12-25
 
 ### Fixed

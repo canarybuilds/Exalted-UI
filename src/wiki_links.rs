@@ -312,6 +312,13 @@ impl WikiEntityLinker {
             if is_canonical || !self.exact_map.contains_key(norm_str) {
                 self.exact_map.insert(norm_str.to_string(), target);
             }
+            // Also index apostrophe-stripped form (`"giant's blood"` -> `"giants blood"`) for O(1) lookup.
+            if norm_str.contains('\'') {
+                let no_apos = norm_str.replace('\'', "");
+                if !no_apos.is_empty() && !self.exact_map.contains_key(&no_apos) {
+                    self.exact_map.insert(no_apos, target);
+                }
+            }
         }
         if !norm.contains(&b' ') && is_noisy_standalone_word(&norm) {
             return;
@@ -635,10 +642,36 @@ pub fn link_wiki_text<'a>(text: &'a str, exclude_id: Option<&str>) -> Vec<WikiTe
 /// boss drop names, or granted skill headers.
 pub fn resolve_wiki_link(term: &str) -> Option<(&'static str, WikiCategory)> {
     let linker = global_linker();
-    let norm = normalize_phrase_bytes(term);
-    let norm_str = std::str::from_utf8(&norm).ok()?;
-    if let Some(t) = linker.exact_map.get(norm_str) {
-        return Some((t.target_id, t.category));
+    let lookup_exact = |s: &str| -> Option<(&'static str, WikiCategory)> {
+        let norm = normalize_phrase_bytes(s);
+        let norm_str = std::str::from_utf8(&norm).ok()?;
+        if let Some(t) = linker.exact_map.get(norm_str) {
+            return Some((t.target_id, t.category));
+        }
+        if norm_str.contains('\'') {
+            let no_apos = norm_str.replace('\'', "");
+            if let Some(t) = linker.exact_map.get(&no_apos) {
+                return Some((t.target_id, t.category));
+            }
+        }
+        None
+    };
+
+    if let Some(hit) = lookup_exact(term) {
+        return Some(hit);
+    }
+    // Also resolve compound rare/unique headers like `"Ingenuity — Utility Belt"` or `"Woe Wrap — Breach Ring"`.
+    for sep in [" — ", " – ", " - "] {
+        if term.contains(sep) {
+            for seg in term.split(sep) {
+                let s = seg.trim();
+                if !s.is_empty() {
+                    if let Some(hit) = lookup_exact(s) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
     }
     // Also strip common prefix wrappers like `"Grants Skill: Level 14 Herald of Ash"` -> `"Herald of Ash"`
     if let Some(rest) = term.strip_prefix("Grants Skill:") {
@@ -649,11 +682,8 @@ pub fn resolve_wiki_link(term: &str) -> Option<(&'static str, WikiCategory)> {
                 words = trimmed[space_pos + 1..].trim();
             }
         }
-        let sub_norm = normalize_phrase_bytes(words);
-        if let Ok(sub_str) = std::str::from_utf8(&sub_norm) {
-            if let Some(t) = linker.exact_map.get(sub_str) {
-                return Some((t.target_id, t.category));
-            }
+        if let Some(hit) = lookup_exact(words) {
+            return Some(hit);
         }
     }
     None
@@ -1161,6 +1191,19 @@ mod tests {
         assert_eq!(
             resolve_wiki_link("Grants Skill: Level (14-20) Herald of Ash"),
             Some(("herald-of-ash", WikiCategory::Gem))
+        );
+        // Apostrophe-free & compound rare/unique headers resolve cleanly in O(1)
+        assert_eq!(
+            resolve_wiki_link("Giants Blood"),
+            Some(("giants-blood", WikiCategory::Keystone))
+        );
+        assert_eq!(
+            resolve_wiki_link("Woe Wrap — Breach Ring"),
+            Some(("breach-ring", WikiCategory::ItemBase))
+        );
+        assert_eq!(
+            resolve_wiki_link("Ingenuity — Utility Belt"),
+            Some(("ingenuity", WikiCategory::Unique))
         );
 
         // Latency assertion: uncached `link_wiki_text` must average well under 1ms (<250µs debug, <25µs release)

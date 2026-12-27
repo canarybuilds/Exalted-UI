@@ -1241,9 +1241,8 @@ impl WikiDbClient {
         let aug_pages: Vec<String> = entries
             .iter()
             .filter(|e| {
-                e.static_entry().is_none()
-                    && (e.item_class.eq_ignore_ascii_case("Augment")
-                        || e.item_class.eq_ignore_ascii_case("Socketable"))
+                (e.item_class.eq_ignore_ascii_case("Augment")
+                    || e.item_class.eq_ignore_ascii_case("Socketable"))
                     && (e.stat_lines.is_empty()
                         || (e.stat_lines.len() == 1
                             && e.stat_lines[0].eq_ignore_ascii_case("Socket-bound")))
@@ -1334,14 +1333,14 @@ impl WikiDbClient {
             missing_pages.push(page.clone());
         }
 
-        if !missing_pages.is_empty() {
+        if !missing_pages.is_empty() && !self.is_cargo_cooled_down() {
             let in_list = build_cargo_in_list(&missing_pages);
             if !in_list.is_empty() {
                 let where_in = format!("_pageName IN ({in_list})");
                 let where_lv0 = format!("{where_in} AND level=0");
                 let http_ref = &self.http;
 
-                let (f_gem, f_sk, f_lv0) = std::thread::scope(|s| {
+                let (res_gem, res_sk, res_lv0) = std::thread::scope(|s| {
                     let h_gem = s.spawn(|| {
                         cargo_query_with(
                             http_ref,
@@ -1351,7 +1350,6 @@ impl WikiDbClient {
                             &where_in,
                             40,
                         )
-                        .unwrap_or_default()
                     });
                     let h_sk = s.spawn(|| {
                         cargo_query_with(
@@ -1362,7 +1360,6 @@ impl WikiDbClient {
                             &where_in,
                             40,
                         )
-                        .unwrap_or_default()
                     });
                     let h_lv0 = s.spawn(|| {
                         cargo_query_with(
@@ -1373,56 +1370,72 @@ impl WikiDbClient {
                             &where_lv0,
                             40,
                         )
-                        .unwrap_or_default()
                     });
                     (
-                        h_gem.join().unwrap_or_default(),
-                        h_sk.join().unwrap_or_default(),
-                        h_lv0.join().unwrap_or_default(),
+                        h_gem
+                            .join()
+                            .unwrap_or_else(|_| Err(anyhow!("gem enrich thread panicked"))),
+                        h_sk.join()
+                            .unwrap_or_else(|_| Err(anyhow!("skill enrich thread panicked"))),
+                        h_lv0
+                            .join()
+                            .unwrap_or_else(|_| Err(anyhow!("skill_levels enrich thread panicked"))),
                     )
                 });
 
-                if self.gem_enrich_cache.len() >= 180 {
-                    self.gem_enrich_cache.clear();
-                }
-                let now = Instant::now();
-                for page in &missing_pages {
-                    let pk = page.to_ascii_lowercase();
-                    let gr = f_gem
-                        .iter()
-                        .find(|r| {
-                            r.pointer("/title/page")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|p| p.eq_ignore_ascii_case(page))
-                        })
-                        .cloned();
-                    let sr = f_sk
-                        .iter()
-                        .find(|r| {
-                            r.pointer("/title/page")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|p| p.eq_ignore_ascii_case(page))
-                        })
-                        .cloned();
-                    let lr = f_lv0
-                        .iter()
-                        .find(|r| {
-                            r.pointer("/title/page")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|p| p.eq_ignore_ascii_case(page))
-                        })
-                        .cloned();
-                    self.gem_enrich_cache.insert(
-                        pk,
-                        (
-                            now,
-                            GemEnrichRecord {
-                                gem_row: gr,
-                                skill_row: sr,
-                                level0_row: lr,
-                            },
-                        ),
-                    );
+                let res_gem = self.note_cargo_result(res_gem);
+                let res_sk = self.note_cargo_result(res_sk);
+                let res_lv0 = self.note_cargo_result(res_lv0);
+                let all_ok = res_gem.is_ok() && res_sk.is_ok() && res_lv0.is_ok();
+                let f_gem = res_gem.unwrap_or_default();
+                let f_sk = res_sk.unwrap_or_default();
+                let f_lv0 = res_lv0.unwrap_or_default();
+
+                // Only cache gem enrichment when ALL 3 Cargo queries succeeded (never cache
+                // `(None, None, None)` after a transient 429/Cloudflare/network error!).
+                if all_ok {
+                    if self.gem_enrich_cache.len() >= 180 {
+                        self.gem_enrich_cache.clear();
+                    }
+                    let now = Instant::now();
+                    for page in &missing_pages {
+                        let pk = page.to_ascii_lowercase();
+                        let gr = f_gem
+                            .iter()
+                            .find(|r| {
+                                r.pointer("/title/page")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|p| p.eq_ignore_ascii_case(page))
+                            })
+                            .cloned();
+                        let sr = f_sk
+                            .iter()
+                            .find(|r| {
+                                r.pointer("/title/page")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|p| p.eq_ignore_ascii_case(page))
+                            })
+                            .cloned();
+                        let lr = f_lv0
+                            .iter()
+                            .find(|r| {
+                                r.pointer("/title/page")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|p| p.eq_ignore_ascii_case(page))
+                            })
+                            .cloned();
+                        self.gem_enrich_cache.insert(
+                            pk,
+                            (
+                                now,
+                                GemEnrichRecord {
+                                    gem_row: gr,
+                                    skill_row: sr,
+                                    level0_row: lr,
+                                },
+                            ),
+                        );
+                    }
                 }
 
                 gem_rows.extend(f_gem);
@@ -1445,7 +1458,7 @@ impl WikiDbClient {
             .filter(|e| {
                 !e.is_gem_or_skill()
                     && !e.is_local_world_entry()
-                    && e.static_entry().is_none()
+                    && e.granted_skills.is_empty()
                     && is_equipment_item_class(&e.item_class)
             })
             .take(8)
@@ -8279,6 +8292,43 @@ Monsters fire 2 additional Projectiles";
                 .search_cache
                 .contains_key(&("woe wrap — ornate plate".to_string(), InfoDbFilter::All)),
             "degraded catalog-only fallback must NEVER poison the 10-min live search cache!"
+        );
+
+        // 5) `enrich_gem_entries` must NEVER cache empty `(None, None, None)` records during
+        //    Cargo cooldown / error, AND `enrich_equipment_entries` must still target live Cargo
+        //    Uniques whose `granted_skills` is empty even if they also exist in `wiki_data.rs`!
+        let mut live_gem = parse_and_merge_cargo_rows(&[serde_json::json!({
+            "title": {
+                "page": "Hammer of the Gods",
+                "name": "Hammer of the Gods",
+                "class": "Skill Gem",
+                "rarity": "Normal",
+                "drop enabled": "0",
+                "is drop restricted": "0"
+            }
+        })]);
+        client.enrich_gem_entries(&mut live_gem);
+        assert!(
+            !client.gem_enrich_cache.contains_key("hammer of the gods"),
+            "gem_enrich_cache must NEVER poison empty records when Cargo is cooled down / errored!"
+        );
+
+        let live_cm = parse_and_merge_cargo_rows(&[serde_json::json!({
+            "title": {
+                "page": "Candlemaker",
+                "name": "Candlemaker",
+                "class": "Gloves",
+                "rarity": "Unique",
+                "base item": "Sombre Gloves",
+                "drop enabled": "1"
+            }
+        })]);
+        assert!(
+            !live_cm[0].is_gem_or_skill()
+                && !live_cm[0].is_local_world_entry()
+                && live_cm[0].granted_skills.is_empty()
+                && is_equipment_item_class(&live_cm[0].item_class),
+            "live Cargo Candlemaker row must remain eligible for inherent_skills enrichment!"
         );
     }
 

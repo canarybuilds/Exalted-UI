@@ -827,6 +827,7 @@ impl SoundVolume {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
 pub enum PinnedItemAction {
     AlwaysJackpot,
     #[default]

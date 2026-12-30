@@ -8056,9 +8056,10 @@ mod tests {
         }
         let avg_us = t0.elapsed().as_micros() as f64 / runs as f64;
         eprintln!("[bench] search_wiki_instant avg: {avg_us:.1} µs/query");
+        let max_us = if cfg!(debug_assertions) { 5_000.0 } else { 500.0 };
         assert!(
-            avg_us < 500.0,
-            "expected search latency < 0.5ms (500 µs), got {avg_us:.1} µs"
+            avg_us < max_us,
+            "expected search latency < {max_us:.0} µs, got {avg_us:.1} µs"
         );
     }
 

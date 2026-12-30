@@ -4,6 +4,19 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.19] - 2026-12-30
+
+### Added
+- **Built-In Native Path of Exile 2 Loot Filter System (`Filters` Tab — `src/loot_filter.rs`, `src/dashboard.rs`, `src/widgets.rs`, `dev/ui-workbench/`):**
+  - Added a new top-level **Filters** sidebar tab with a persistent **One-Click Install / Update to PoE2** action bar and 4 clean horizontal option tabs (**Templates**, **Customize**, **Style & Sound**, **Preview**).
+  - **5 Predesigned PoE2 1.0 Templates + Optional Build Focus:** *Campaign & Leveling* (Soft), *Early Waystones* (Semi-Strict), *Endgame Mapper* (Strict), *Uber Juice & Speed* (Uber Strict), and *Self-Found & Crafter* (SSF), plus optional 1-click Defense (`Armour`, `Evasion`, `ES`, `Hybrid`) and Weapon (`Bows`, `Wands & Staves`, `Quarterstaves`, `Maces`, `Crossbows`, `Swords & Daggers`, `Sceptres & Spears`) focus, profile duplication, and existing `.filter` file import (wrapping user Pinned Overrides cleanly on top).
+  - **Plain-English Rule Customization & Live Economy Auto-Tiering:** Streamlined single-column controls for Gold cutoffs, Currency tiers, automatic live league economy promotion (using Exalted-UI's cached exchange rates), Runes & Vaal Soul Cores, Omens/Emotions/Catalysts/Essences, Waystone tier cutoff (`1..=15`), Tablets & Trials, PoE2 `UnidentifiedItemTier` tiered rares, Salvage Bench socket/quality toggles, Uncut Gem levels, Uniques, and searchable Pinned Item Overrides.
+  - **6 Visual Themes, Built-In PoE2 Drop Sounds & Live Ground Preview:** *Aperture*, *Classic Wraeclast*, *Stealth Dark*, *Cobalt*, *Vaal Crimson*, and *Zen Minimal* with live mini drop-plate swatches, Label Size, Light Beams, Minimap Icons, and zero-bloat built-in PoE2 `PlayAlertSound 1..=16` presets — plus a live dark Wraeclast ground simulator with *Hold Alt (show hidden)* toggle and *Test Copied Item* clipboard evaluation with 1-click pin buttons.
+  - **Strict PoE2 Syntax Validator & Atomic Cross-Platform Installer:** Compiles in `<2 ms`, validates all 47 live PoE2 1.0 classes, 27 conditions, color/font bounds, and bans legacy PoE1 keywords before writing atomically with `.bak` backup into auto-detected Windows (`Documents` + OneDrive) or Linux / Steam Proton (`compatdata/2694490`) filter folders.
+
+### Fixed
+- **Windows Release CI Migration (`.github/workflows/build.yml`):** Migrated Windows MSYS2 build pipeline from retired `MINGW64` Pango packages to modern `UCRT64` (`mingw-w64-ucrt-x86_64-*` and `/ucrt64/bin` DLL collection).
+
 ## [0.0.18] - 2026-12-27
 
 ### Added

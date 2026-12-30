@@ -10,6 +10,7 @@ mod dashboard;
 mod input;
 mod item_editor;
 mod llm;
+mod loot_filter;
 mod map_check;
 mod ocr;
 mod overlay;

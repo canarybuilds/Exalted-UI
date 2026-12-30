@@ -517,6 +517,10 @@ pub struct WidgetsConfig {
     pub info_history: Vec<ItemHistoryEntry>,
     pub info_db_history: Vec<InfoDbHistoryEntry>,
     pub market_history: Vec<SavedMarketSearch>,
+
+    /// Built-in Path of Exile 2 Loot Filter profiles, overrides, theme, and install state
+    #[serde(default)]
+    pub loot_filters: crate::loot_filter::LootFilterStore,
 }
 
 impl Default for WidgetsConfig {
@@ -575,6 +579,7 @@ impl Default for WidgetsConfig {
             info_history: Vec::new(),
             info_db_history: Vec::new(),
             market_history: Vec::new(),
+            loot_filters: crate::loot_filter::LootFilterStore::default(),
         }
     }
 }

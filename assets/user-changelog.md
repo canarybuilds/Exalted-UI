@@ -1,5 +1,12 @@
 # What's New in Exalted-UI
 
+## [0.0.19] - 2026-12-30
+
+### New
+- **Built-in PoE2 Loot Filter System (new Filters tab with one-click install):** Create, customize, preview, and install Path of Exile 2 loot filters directly inside Exalted-UI without opening a browser or hunting for game folders.
+- **5 predesigned templates + build focus & saved copies:** Start immediately with Campaign & Leveling, Early Waystones, Endgame Mapper, Uber Juice & Speed, or Self-Found & Crafter, optionally tailor drops to your Armor/Evasion/ES defense and weapon type, duplicate any preset into your own saved filter, or import an existing filter from your PoE2 folder to add quick show/hide pins on top.
+- **Simple customization, 6 visual themes & live ground preview:** Adjust Gold cutoffs, Currency tiers, automatic live league economy highlighting, Runes & Soul Cores, Omens/Emotions/Catalysts, Waystone minimum tiers, Tier 3+ unidentified rares, Salvage socket/quality gear, Uncut Gem levels, and pinned items using clean toggles — pick from 6 built-in visual themes and built-in PoE2 drop sounds, test any item copied in-game, and install in one click on Windows (including OneDrive Documents) or Linux Steam Proton.
+
 ## [0.0.18] - 2026-12-27
 
 ### New

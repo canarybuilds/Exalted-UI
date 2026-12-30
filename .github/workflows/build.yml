@@ -63,17 +63,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup MSYS2 MinGW64 (Cairo + Pango)
+      - name: Setup MSYS2 UCRT64 (Cairo + Pango)
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
-          suppress-deprecation-warnings: msystem-mingw64
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-cairo
-            mingw-w64-x86_64-pango
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-cairo
+            mingw-w64-ucrt-x86_64-pango
 
       - name: Install Rust GNU toolchain
         shell: pwsh
@@ -86,8 +85,8 @@ jobs:
 
       - name: Run tests, clippy & build Windows release
         run: |
-          export PATH="/mingw64/bin:$(cygpath -u "$CARGO_BIN_WIN"):$PATH"
-          export PKG_CONFIG_PATH="/mingw64/lib/pkgconfig"
+          export PATH="/ucrt64/bin:$(cygpath -u "$CARGO_BIN_WIN"):$PATH"
+          export PKG_CONFIG_PATH="/ucrt64/lib/pkgconfig"
           cargo --version
           cargo test --locked --target x86_64-pc-windows-gnu
           cargo clippy --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
@@ -99,7 +98,7 @@ jobs:
           cp target/x86_64-pc-windows-gnu/release/exalted-ui.exe dist/Exalted-UI-windows-x86_64/
           cp README.md LICENSE dist/Exalted-UI-windows-x86_64/
           ldd dist/Exalted-UI-windows-x86_64/exalted-ui.exe \
-            | awk '/\/mingw64\/bin\// { print $3 }' \
+            | awk '/\/ucrt64\/bin\// { print $3 }' \
             | xargs -I{} cp -u "{}" dist/Exalted-UI-windows-x86_64/
           ls -la dist/Exalted-UI-windows-x86_64/
 

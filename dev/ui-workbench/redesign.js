@@ -29,6 +29,8 @@
       '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/>',
     swords:
       '<polyline points="14.5 17.5 3 6 3 3 6 3 17.5 14.5"/><line x1="13" y1="19" x2="19" y2="13"/><line x1="16" y1="16" x2="20" y2="20"/><line x1="19" y1="21" x2="21" y2="19"/><polyline points="14.5 6.5 18 3 21 3 21 6 17.5 9.5"/><line x1="5" y1="14" x2="9" y2="18"/><line x1="7" y1="17" x2="4" y2="20"/><line x1="3" y1="19" x2="5" y2="21"/>',
+    funnel:
+      '<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
     notebookPen:
       '<path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4"/><path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/>',
     settings:
@@ -129,6 +131,20 @@
         { id: 'live', label: 'Live Run', icon: 'timer' },
         { id: 'rankings', label: 'Rankings', icon: 'trophy' },
         { id: 'history', label: 'History', icon: 'history' },
+      ],
+    },
+    {
+      id: 'filters',
+      label: 'Filters',
+      shortcut: '',
+      icon: 'funnel',
+      placement: 'top',
+      navStyle: 'tabs',
+      tabs: [
+        { id: 'templates', label: 'Templates' },
+        { id: 'customize', label: 'Customize' },
+        { id: 'style', label: 'Style & Sound' },
+        { id: 'preview', label: 'Preview' },
       ],
     },
     {
@@ -2186,6 +2202,18 @@
     // Database Inspect state
     waystoneArchetype: 'HC',
     stashRegexPreset: 'hc_waystones',
+    // Loot Filters state
+    filterTemplate: 'endgame_mapper',
+    filterDefense: 'All',
+    filterWeapon: 'All',
+    filterGold: '500+',
+    filterWaystoneMin: 11,
+    filterLiveEco: true,
+    filterTheme: 'aperture',
+    filterBeams: 'High & Jackpot',
+    filterSound: 'Crisp',
+    filterShowHidden: true,
+    filterInstalled: false,
     // Dungeons, Notebook, Settings
     runPaused: false,
     runDiscarded: false,
@@ -2252,6 +2280,13 @@
       short: 'PoE2 Database',
       title: 'Self-Contained 10-Category PoE2 Wiki & Inspect',
       description: 'Offline <0.3ms search across 10 categories, Weapon vs Armour Runes/Soul Cores, 3-Emotion Amulet Anoints, inline Wiki links + <- Back to Market nav strip, Archetype Waystone Safety & <=248-char Stash Regex',
+    },
+    {
+      id: 'rd-filters',
+      num: 'R3b',
+      short: 'Loot Filters',
+      title: 'Filters (1-Click PoE2 Install, Templates & Preview)',
+      description: 'Predesigned PoE2 templates, build focus, plain-English rule controls, 6 visual themes, and live Wraeclast ground drop preview',
     },
     {
       id: 'rd-dungeons-notes',
@@ -2516,6 +2551,54 @@
       scope: 'tabs',
       section: 'notebook',
       subtab: 'notes',
+    },
+    {
+      id: 'rd_filters_templates',
+      column: 'rd-filters',
+      name: 'Filters › Templates & Build Focus',
+      filePath: 'Filters / Templates',
+      description: 'Predesigned PoE2 strictness templates with 1-click Install to PoE2 and optional Defense & Weapon build focus.',
+      tag: '1-Click Install',
+      tagTone: 'good',
+      scope: 'tabs',
+      section: 'filters',
+      subtab: 'templates',
+    },
+    {
+      id: 'rd_filters_customize',
+      column: 'rd-filters',
+      name: 'Filters › Plain-English Rule Customization',
+      filePath: 'Filters / Customize',
+      description: 'Simple 4-state priority pills (Jackpot / Highlight / Show / Hide), live economy auto-tiering, Waystone tier cutoff, and Pinned Overrides.',
+      tag: 'Customize',
+      tagTone: 'info',
+      scope: 'tabs',
+      section: 'filters',
+      subtab: 'customize',
+    },
+    {
+      id: 'rd_filters_style',
+      column: 'rd-filters',
+      name: 'Filters › Visual Themes & Built-In Sounds',
+      filePath: 'Filters / Style & Sound',
+      description: '6 built-in visual ground-label themes with live drop-plate swatches, Label Size, Light Beams, Minimap Icons, and zero-bloat PoE2 alert sounds.',
+      tag: 'Style & Sound',
+      tagTone: 'info',
+      scope: 'tabs',
+      section: 'filters',
+      subtab: 'style',
+    },
+    {
+      id: 'rd_filters_preview',
+      column: 'rd-filters',
+      name: 'Filters › Live Ground Preview & Clipboard Tester',
+      filePath: 'Filters / Preview',
+      description: 'Simulated dark Wraeclast ground canvas with Hold Alt toggle, exact compiled drop plates, and 1-click Hide/Show overrides.',
+      tag: 'Simulator',
+      tagTone: 'good',
+      scope: 'tabs',
+      section: 'filters',
+      subtab: 'preview',
     },
     {
       id: 'rd_settings_general',
@@ -3877,6 +3960,204 @@
       `;
     }
 
+    /* ---------- 12b. LOOT FILTERS (4 TABS) ---------- */
+    if (section === 'filters') {
+      const templates = [
+        { id: 'campaign', name: 'Campaign & Leveling', badge: 'Soft', tone: 'good', desc: 'Acts 1-6: leveling gear, flasks, charms, salvage sockets, uncut gems & all currency.' },
+        { id: 'early_waystones', name: 'Early Waystones', badge: 'Semi-Strict', tone: 'info', desc: 'Waystones T1-T10: hides low clutter; highlights orbs, runes, soul cores & good rares.' },
+        { id: 'endgame_mapper', name: 'Endgame Mapper', badge: 'Strict', tone: 'warn', desc: 'Waystones T11-T16: hides small gold; highlights T3-T5 rares, high orbs, omens & tablets.' },
+        { id: 'uber_juice', name: 'Uber Juice & Speed', badge: 'Uber Strict', tone: 'bad', desc: 'Breach & pinnacles: shows only high currency, chase uniques, top waystones & T4-T5 rares.' },
+        { id: 'ssf_crafter', name: 'Self-Found & Crafter', badge: 'SSF', tone: 'neutral', desc: 'Self-found crafting: keeps socket/quality salvage, crafting bases, essences & runes visible.' },
+      ];
+      const activeTpl = templates.find((t) => t.id === proto.filterTemplate) || templates[2];
+      const actionBar = `
+        <div class="rd-setting-list" style="margin-bottom: 12px;" data-el="Filters › Active Profile & 1-Click Install Bar">
+          <div class="rd-setting-row">
+            <div class="rd-setting-copy">
+              <span class="rd-setting-label">${escapeHtml(activeTpl.name)} · ${escapeHtml(activeTpl.badge)}</span>
+              <span class="rd-setting-hint">Exalted-UI.filter · Windows / Steam Proton auto-detected · ${escapeHtml(proto.filterTheme)}</span>
+            </div>
+            <div class="rd-row rd-row--tight">
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-copy-btn="Copied">Copy</button>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">Import</button>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">Folder</button>
+              <button type="button" class="rd-btn rd-btn--sm ${proto.filterInstalled ? 'rd-btn--accent' : 'rd-btn--primary'}" data-rd-filter-install>${proto.filterInstalled ? 'Reinstall to PoE2' : 'Install to PoE2'}</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      if (subtab === 'templates') {
+        const defs = ['All', 'Armour', 'Evasion', 'ES', 'Hybrid'];
+        const weaps = ['All', 'Bows', 'Wands & Staves', 'Quarterstaves', 'Maces', 'Crossbows', 'Swords & Daggers', 'Sceptres & Spears'];
+        return `
+          ${actionBar}
+          <section class="rd-section" data-el="Filters Templates › Predesigned Templates">
+            <h3 class="rd-sec-title">Predesigned templates</h3>
+            <div class="rd-setting-list">
+              ${templates
+                .map(
+                  (t) => `
+                <div class="rd-setting-row${t.id === proto.filterTemplate ? ' is-selected' : ''}">
+                  <div class="rd-setting-copy">
+                    <div class="rd-row rd-row--start rd-row--tight">
+                      <span class="rd-setting-label">${escapeHtml(t.name)}</span>
+                      <span class="rd-chip rd-chip--${t.tone}">${escapeHtml(t.badge)}</span>
+                    </div>
+                    <span class="rd-setting-hint">${escapeHtml(t.desc)}</span>
+                  </div>
+                  <div class="rd-row rd-row--tight">
+                    <button type="button" class="rd-btn rd-btn--xs ${t.id === proto.filterTemplate ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-tpl="${t.id}">${t.id === proto.filterTemplate ? 'Active' : 'Select'}</button>
+                    <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-customize="${t.id}">Customize →</button>
+                  </div>
+                </div>
+              `,
+                )
+                .join('')}
+            </div>
+          </section>
+          <section class="rd-section" data-el="Filters Templates › Build Focus">
+            <h3 class="rd-sec-title">Build focus (optional)</h3>
+            <div class="rd-setting-list">
+              <div class="rd-setting-row">
+                <span class="rd-setting-label">Defense focus</span>
+                <div class="rd-row rd-row--tight">${defs.map((d) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterDefense === d ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-def="${d}">${d}</button>`).join('')}</div>
+              </div>
+              <div class="rd-setting-row">
+                <span class="rd-setting-label">Weapon focus</span>
+                <div class="rd-cat-strip">${weaps.map((w) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterWeapon === w ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-weap="${escapeAttr(w)}">${escapeHtml(w)}</button>`).join('')}</div>
+              </div>
+            </div>
+          </section>
+        `;
+      }
+
+      if (subtab === 'customize') {
+        const goldOpts = ['All', '100+', '500+', '1,000+', '2,000+'];
+        return `
+          ${actionBar}
+          <section class="rd-section" data-el="Filters Customize › Plain-English Rules">
+            <h3 class="rd-sec-title">Currency, socketables, waystones &amp; rares</h3>
+            <div class="rd-setting-list">
+              <div class="rd-setting-row">
+                <span class="rd-setting-label">Minimum gold pile (endgame)</span>
+                <div class="rd-row rd-row--tight">${goldOpts.map((g) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterGold === g ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-gold="${g}">${g}</button>`).join('')}</div>
+              </div>
+              <div class="rd-setting-row">
+                <span class="rd-setting-label">Auto-tier currencies, omens &amp; soul cores by live league prices</span>
+                <button type="button" role="switch" aria-checked="${proto.filterLiveEco}" class="rd-switch${proto.filterLiveEco ? ' is-on' : ''}" data-rd-switch="filterLiveEco"><span class="rd-switch__thumb"></span></button>
+              </div>
+              <div class="rd-setting-row">
+                <span class="rd-setting-label">Minimum Waystone tier to show</span>
+                <div class="rd-row rd-row--tight">
+                  <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-ws="-1">−</button>
+                  <span class="rd-chip rd-chip--info">Tier ${proto.filterWaystoneMin}+</span>
+                  <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-ws="1">+</button>
+                </div>
+              </div>
+              <div class="rd-setting-row">
+                <span class="rd-setting-label">Rare equipment rule</span>
+                <div class="rd-row rd-row--tight">
+                  <span class="rd-chip rd-chip--neutral">All Rares</span>
+                  <span class="rd-chip rd-chip--neutral">Top Bases</span>
+                  <span class="rd-chip rd-chip--info">Tier 3+ Only</span>
+                  <span class="rd-chip rd-chip--neutral">Build Only</span>
+                </div>
+              </div>
+              <div class="rd-setting-row">
+                <span class="rd-setting-label">Pinned overrides</span>
+                <div class="rd-row rd-row--tight">
+                  <span class="rd-chip rd-chip--warn">Stellar Amulet · Jackpot ×</span>
+                  <span class="rd-chip rd-chip--good">Heavy Belt · Show ×</span>
+                </div>
+              </div>
+            </div>
+          </section>
+        `;
+      }
+
+      if (subtab === 'style') {
+        const themes = [
+          { id: 'aperture', name: 'Aperture', sub: 'Crisp dark slate & gold/red jackpots', j: ['#fff', '#f43f5e', '#9f1239'], c: ['#12161e', '#f5c260', '#eab350'], w: ['#fff', '#38bdf8', '#0e2e44'] },
+          { id: 'classic', name: 'Classic Wraeclast', sub: 'Traditional gold & amber ARPG tones', j: ['#f00', '#f00', '#fff'], c: ['#fff', '#fff', '#f05a23'], w: ['#000', '#000', '#ebebeb'] },
+          { id: 'stealth', name: 'Stealth Dark', sub: 'Low-glare dark plates for combat', j: ['#fff5f5', '#f87171', '#60121e'], c: ['#fde047', '#facc15', '#181610'], w: ['#bafaff', '#22d3ee', '#0c1a22'] },
+          { id: 'cobalt', name: 'Cobalt', sub: 'Cool sapphire & cyan high contrast', j: ['#fff', '#60a5fa', '#1d4ed8'], c: ['#0c1426', '#7dd3fc', '#38bdf8'], w: ['#fff', '#22d3ee', '#083344'] },
+          { id: 'vaal', name: 'Vaal Crimson', sub: 'Obsidian & crimson temple accents', j: ['#fff', '#ffe6a0', '#b91c1c'], c: ['#fff1f2', '#fb7185', '#881337'], w: ['#fff5eb', '#f59e0b', '#38140e'] },
+          { id: 'zen', name: 'Zen Minimal', sub: 'Calm muted stone & soft sage plates', j: ['#fff', '#f59e0b', '#b45309'], c: ['#181c18', '#a7f3d0', '#6ee7b7'], w: ['#f0fdfa', '#5eead4', '#143030'] },
+        ];
+        return `
+          ${actionBar}
+          <section class="rd-section" data-el="Filters Style › Visual Color Themes">
+            <h3 class="rd-sec-title">Visual color theme</h3>
+            <div class="rd-filter-theme-grid">
+              ${themes
+                .map(
+                  (th) => `
+                <button type="button" class="rd-filter-theme-card${proto.filterTheme === th.id ? ' is-on' : ''}" data-rd-filter-theme="${th.id}">
+                  <span class="rd-setting-label">${escapeHtml(th.name)}${proto.filterTheme === th.id ? ' ✓' : ''}</span>
+                  <span class="rd-setting-hint">${escapeHtml(th.sub)}</span>
+                  <div class="rd-filter-swatch-well">
+                    <span class="rd-drop-pill" style="color:${th.j[0]};border-color:${th.j[1]};background:${th.j[2]}">Divine</span>
+                    <span class="rd-drop-pill" style="color:${th.c[0]};border-color:${th.c[1]};background:${th.c[2]}">Exalted</span>
+                    <span class="rd-drop-pill" style="color:${th.w[0]};border-color:${th.w[1]};background:${th.w[2]}">Tier 15</span>
+                  </div>
+                </button>
+              `,
+                )
+                .join('')}
+            </div>
+          </section>
+          <section class="rd-section" data-el="Filters Style › Beams & Sound">
+            <h3 class="rd-sec-title">Labels, beams, icons &amp; built-in drop sounds</h3>
+            <div class="rd-setting-list">
+              <div class="rd-setting-row">
+                <span class="rd-setting-label">Ground light beams</span>
+                <div class="rd-row rd-row--tight">${['All Highlights', 'High & Jackpot', 'Jackpot Only', 'Off'].map((b) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterBeams === b ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-beams="${b}">${b}</button>`).join('')}</div>
+              </div>
+              <div class="rd-setting-row">
+                <span class="rd-setting-label">Built-in PoE2 drop sounds</span>
+                <div class="rd-row rd-row--tight">${['Crisp', 'Classic', 'Subtle', 'Muted'].map((s) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterSound === s ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-sound="${s}">${s}</button>`).join('')}</div>
+              </div>
+            </div>
+          </section>
+        `;
+      }
+
+      const drops = [
+        { name: 'Divine Orb', shown: true, rule: 'Jackpot Currency · Red Star · Alert #6', style: 'color:#fff;border-color:#f43f5e;background:#9f1239' },
+        { name: 'Exalted Orb', shown: true, rule: 'Mid Crafting Currency · Yellow Circle · Alert #1', style: 'color:#12161e;border-color:#f5c260;background:#eab350' },
+        { name: 'Waystone (Tier 15)', shown: true, rule: 'Top Endgame Waystone (T15+) · Cyan Square · Alert #1', style: 'color:#fff;border-color:#38bdf8;background:#0e2e44' },
+        { name: 'Ornate Plate (Tier 4)', shown: true, rule: 'Tier 4-5 Unidentified Rare · Yellow Hexagon · Alert #1', style: 'color:#fef3c7;border-color:#facc15;background:#2a2210' },
+        { name: 'Soul Core of Azcapa', shown: true, rule: 'Endgame Runes & Soul Cores · Purple Diamond · Alert #1', style: 'color:#f4eeff;border-color:#c084fc;background:#2e164a' },
+        { name: '340 Gold', shown: false, rule: 'HIDDEN · Gold below 500+ threshold', style: 'color:#e8ce88;border-color:#8c6e30;background:#121418' },
+      ];
+      return `
+        ${actionBar}
+        <section class="rd-section" data-el="Filters Preview › Ground Loot Simulator">
+          <div class="rd-row">
+            <h3 class="rd-sec-title">Live ground preview · 5 shown, 1 hidden</h3>
+            <div class="rd-row rd-row--tight">
+              <span class="rd-setting-hint">Hold Alt (show hidden)</span>
+              <button type="button" role="switch" aria-checked="${proto.filterShowHidden}" class="rd-switch${proto.filterShowHidden ? ' is-on' : ''}" data-rd-switch="filterShowHidden"><span class="rd-switch__thumb"></span></button>
+            </div>
+          </div>
+          <div class="rd-filter-ground">
+            ${drops
+              .filter((d) => d.shown || proto.filterShowHidden)
+              .map(
+                (d) => `
+              <div class="rd-filter-ground-row${d.shown ? '' : ' is-hidden'}">
+                <span class="rd-drop-pill rd-drop-pill--lg" style="${d.style}">${escapeHtml(d.name)}</span>
+                <span class="rd-filter-ground-meta">${escapeHtml(d.rule)}</span>
+              </div>
+            `,
+              )
+              .join('')}
+          </div>
+        </section>
+      `;
+    }
+
     /* ---------- 13. NOTEBOOK ---------- */
     if (section === 'notebook') {
       return `
@@ -4052,7 +4333,7 @@
         <div class="rd-setting-list">
           <div class="rd-setting-row">
             <div class="rd-row rd-row--start rd-row--nowrap">
-              <span class="rd-setting-label rd-kpi-inline">Exalted-UI v0.0.18</span>
+              <span class="rd-setting-label rd-kpi-inline">Exalted-UI v0.0.19</span>
               <span class="rd-chip rd-chip--good">Auto-update on</span>
             </div>
             <div class="rd-row rd-row--tight">
@@ -4335,7 +4616,7 @@
               <span class="rd-foot__item"><span class="rd-foot__key">Ctrl+W</span><span>Database</span></span>
               <span class="rd-foot__item"><span class="rd-foot__key">F7/F8</span><span>Dungeons</span></span>
             </div>
-            <span class="rd-foot__ver">v0.0.18</span>
+            <span class="rd-foot__ver">v0.0.19</span>
           </footer>
         </section>
       </div>
@@ -4564,6 +4845,58 @@
         const noteSize = ev.target.closest('[data-rd-note-size]');
         if (noteSize) {
           onAction({ type: 'protoPatch', patch: { noteSize: noteSize.dataset.rdNoteSize } });
+          return;
+        }
+
+        if (ev.target.closest('[data-rd-filter-install]')) {
+          onAction({ type: 'protoPatch', patch: { filterInstalled: true } });
+          return;
+        }
+        const fTpl = ev.target.closest('[data-rd-filter-tpl]');
+        if (fTpl) {
+          onAction({ type: 'protoPatch', patch: { filterTemplate: fTpl.dataset.rdFilterTpl, filterInstalled: false } });
+          return;
+        }
+        const fCust = ev.target.closest('[data-rd-filter-customize]');
+        if (fCust) {
+          onAction({ type: 'protoPatch', patch: { filterTemplate: fCust.dataset.rdFilterCustomize } });
+          onAction({ type: 'nav', section: 'filters', subtab: 'customize' });
+          return;
+        }
+        const fDef = ev.target.closest('[data-rd-filter-def]');
+        if (fDef) {
+          onAction({ type: 'protoPatch', patch: { filterDefense: fDef.dataset.rdFilterDef, filterInstalled: false } });
+          return;
+        }
+        const fWeap = ev.target.closest('[data-rd-filter-weap]');
+        if (fWeap) {
+          onAction({ type: 'protoPatch', patch: { filterWeapon: fWeap.dataset.rdFilterWeap, filterInstalled: false } });
+          return;
+        }
+        const fGold = ev.target.closest('[data-rd-filter-gold]');
+        if (fGold) {
+          onAction({ type: 'protoPatch', patch: { filterGold: fGold.dataset.rdFilterGold, filterInstalled: false } });
+          return;
+        }
+        const fWs = ev.target.closest('[data-rd-filter-ws]');
+        if (fWs) {
+          const next = Math.max(1, Math.min(15, (proto.filterWaystoneMin || 11) + Number(fWs.dataset.rdFilterWs)));
+          onAction({ type: 'protoPatch', patch: { filterWaystoneMin: next, filterInstalled: false } });
+          return;
+        }
+        const fTheme = ev.target.closest('[data-rd-filter-theme]');
+        if (fTheme) {
+          onAction({ type: 'protoPatch', patch: { filterTheme: fTheme.dataset.rdFilterTheme, filterInstalled: false } });
+          return;
+        }
+        const fBeams = ev.target.closest('[data-rd-filter-beams]');
+        if (fBeams) {
+          onAction({ type: 'protoPatch', patch: { filterBeams: fBeams.dataset.rdFilterBeams, filterInstalled: false } });
+          return;
+        }
+        const fSound = ev.target.closest('[data-rd-filter-sound]');
+        if (fSound) {
+          onAction({ type: 'protoPatch', patch: { filterSound: fSound.dataset.rdFilterSound, filterInstalled: false } });
           return;
         }
 

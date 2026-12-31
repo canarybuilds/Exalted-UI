@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::parser::{ItemCategory, ParsedPoe2Item, StatId};
+use crate::poe2_filter_basetypes::canonical_verified_poe2_basetype;
 use crate::trade::EconomyDatabase;
 
 fn default_true() -> bool {
@@ -2181,31 +2182,40 @@ pub fn extract_economy_promotions(eco: Option<&EconomyDatabase>) -> EconomyTierP
         }
         let low_name = name.to_ascii_lowercase();
 
-        // Aggregate live unique prices per BaseType via static_wiki_entries()
-        if let Some(&base_type) = unique_to_base.get(&low_name) {
+        // Aggregate live unique prices per verified PoE2 BaseType via static_wiki_entries()
+        if let Some(&raw_base_type) = unique_to_base.get(&low_name) {
             if entry.primary_value_div > 0.0 {
-                unique_prices_by_base
-                    .entry(base_type)
-                    .or_default()
-                    .push(entry.primary_value_div);
+                if let Some(verified_base) = canonical_verified_poe2_basetype(raw_base_type) {
+                    unique_prices_by_base
+                        .entry(verified_base)
+                        .or_default()
+                        .push(entry.primary_value_div);
+                }
             }
             continue;
         }
 
-        if !seen.insert(low_name) {
+        // Never treat Unique items (e.g. UniqueTablets like "The Grand Project" or "Visions of Paradise")
+        // or leveled gem rows as raw BaseTypes — PoE2's strict `BaseType ==` parser rejects them!
+        let cat = entry.category.to_ascii_lowercase();
+        if cat.contains("unique") || cat.contains("uncutgem") || cat.contains("supportgem") {
             continue;
         }
-        // Only auto-promote stackable/currency/omen/socketable/emotion/fragment economy items
-        // (unique names are not BaseTypes, so skipping unmapped uniques avoids invalid BaseType lines).
-        let cat = entry.category.to_ascii_lowercase();
         let is_base_currency_like = cat.contains("currenc")
             || cat.contains("omen")
+            || cat.contains("ritual")
             || cat.contains("emotion")
             || cat.contains("delirium")
             || cat.contains("essence")
             || cat.contains("catalyst")
+            || cat.contains("breach")
             || cat.contains("rune")
             || cat.contains("soul")
+            || cat.contains("ultimatum")
+            || cat.contains("abyss")
+            || cat.contains("idol")
+            || cat.contains("forgemark")
+            || cat.contains("verisium")
             || cat.contains("fragment")
             || cat.contains("splinter")
             || cat.contains("tablet")
@@ -2214,11 +2224,18 @@ pub fn extract_economy_promotions(eco: Option<&EconomyDatabase>) -> EconomyTierP
         if !is_base_currency_like {
             continue;
         }
+        // Only emit verified PoE2 BaseTypes so renamed/deprecated economy feed rows can never break filter load.
+        let Some(verified_name) = canonical_verified_poe2_basetype(&name) else {
+            continue;
+        };
+        if !seen.insert(verified_name.to_ascii_lowercase()) {
+            continue;
+        }
         let ex_val = entry.primary_value_div * div_ex;
         if ex_val >= jackpot_ex {
-            out.jackpot_bases.push(name);
+            out.jackpot_bases.push(verified_name.to_string());
         } else if ex_val >= highlight_ex {
-            out.highlight_bases.push(name);
+            out.highlight_bases.push(verified_name.to_string());
         }
     }
 
@@ -2298,20 +2315,23 @@ const POE2_BASIC_CURRENCY: &[&str] = &[
 ];
 
 const POE2_HIGH_EMOTIONS: &[&str] = &[
+    "Ancient Concentrated Liquid Isolation",
+    "Ancient Concentrated Liquid Suffering",
+    "Ancient Concentrated Liquid Fear",
     "Concentrated Liquid Isolation",
     "Concentrated Liquid Suffering",
     "Concentrated Liquid Fear",
-    "Distilled Isolation",
-    "Distilled Suffering",
-    "Distilled Fear",
+    "Ancient Liquid Despair",
+    "Ancient Liquid Disgust",
+    "Ancient Liquid Envy",
+    "Ancient Liquid Paranoia",
     "Liquid Despair",
-    "Distilled Despair",
     "Liquid Disgust",
-    "Distilled Disgust",
     "Liquid Envy",
-    "Distilled Envy",
     "Liquid Paranoia",
-    "Distilled Paranoia",
+    "Ancient Potent Liquid Contempt",
+    "Ancient Potent Liquid Ferocity",
+    "Ancient Potent Liquid Melancholy",
 ];
 
 const POE2_ENDGAME_RUNES_AND_CORES: &[&str] = &[
@@ -2363,8 +2383,10 @@ const POE2_BASIC_RUNES: &[&str] = &[
     "Inspiration Rune",
     "Lesser Stone Rune",
     "Stone Rune",
-    "Lesser Vision Rune",
-    "Vision Rune",
+    "Lesser Charging Rune",
+    "Charging Rune",
+    "Lesser Ward Rune",
+    "Ward Rune",
     "Lesser Adept Rune",
     "Adept Rune",
     "Lesser Robust Rune",
@@ -2416,18 +2438,16 @@ const POE2_TOP_CHANCING_BASES: &[&str] = &[
 const POE2_EXPEDITION_LOGBOOKS: &[&str] = &["Expedition Logbook"];
 
 const POE2_EXPEDITION_CURRENCY_AND_ARTIFACTS: &[&str] = &[
-    "Exotic Coinage",
-    "Astragali",
-    "Scrap Metal",
-    "Burial Medallion",
-    "Sun Artifact",
-    "Broken Circle Artifact",
-    "Black Scythe Artifact",
-    "Order Artifact",
+    "Expedition Tablet",
+    "Blazing Flux",
+    "Chilling Flux",
+    "Crackling Flux",
+    "Void Flux",
+    "Perfect Flux",
 ];
 
-/// Curated PoE2 S/A-tier endgame bases (paired with `"Expert "` prefix matching in `AreaLevel >= 72`
-/// so Act-1 low-tier bases are cleanly hidden in red Waystones while top meta bases remain visible).
+/// Curated PoE2 S/A-tier endgame bases (live-verified against PoE2 base item tables so Act-1
+/// low-tier bases are cleanly hidden in red Waystones while top meta bases remain visible).
 const POE2_ENDGAME_TOP_BASES: &[&str] = &[
     // S/A-tier Weapons
     "Dualstring Bow",
@@ -2435,15 +2455,15 @@ const POE2_ENDGAME_TOP_BASES: &[&str] = &[
     "Warmonger Bow",
     "Zealot Bow",
     "Chieftain Bow",
-    "Cultist Bow",
-    "Bombard Crossbow",
+    "Obliterator Bow",
+    "Guardian Bow",
     "Siege Crossbow",
     "Dyad Crossbow",
     "Desolate Crossbow",
-    "Construct Crossbow",
-    "Cumbrous Crossbow",
+    "Infernal Crossbow",
+    "Intricate Crossbow",
     "Gothic Quarterstaff",
-    "Slicing Quarterstaff",
+    "Razor Quarterstaff",
     "Barrier Quarterstaff",
     "Crescent Quarterstaff",
     "Aeonic Quarterstaff",
@@ -2461,15 +2481,13 @@ const POE2_ENDGAME_TOP_BASES: &[&str] = &[
     "Omen Sceptre",
     "Shrine Sceptre",
     "Stoic Sceptre",
-    "Crossblade Spear",
+    "Soaring Spear",
     "Forked Spear",
     "Seaglass Spear",
-    "Brigand Mace",
+    "Marauding Mace",
     "Construct Hammer",
     "Cultist Greathammer",
     "Crumbling Maul",
-    "Claymore",
-    "Broad Greatsword",
     "Winged Dagger",
     // S/A-tier Armours, Shields, Foci & Quivers
     "Ornate Plate",
@@ -2483,17 +2501,20 @@ const POE2_ENDGAME_TOP_BASES: &[&str] = &[
     "Kamasan Tiara",
     "Ancestral Tiara",
     "Chain Tiara",
-    "Conqueror Helm",
+    "Paragon Greathelm",
+    "Warmonger Greathelm",
+    "Gladiatorial Helm",
     "Grand Manchettes",
     "Spiral Wraps",
     "Intricate Gloves",
     "Grand Cuisses",
-    "Sirenscale Boots",
+    "Lizardscale Boots",
     "Sekhema Sandals",
     "Crucible Tower Shield",
     "Omen Crest Shield",
     "Sacred Focus",
-    "Plumed Focus",
+    "Radiant Focus",
+    "Oracular Focus",
     "Tasalian Focus",
     "Primed Quiver",
     "Visceral Quiver",
@@ -2791,7 +2812,7 @@ fn compile_poe2_filter_inner(
             let mut conds = Vec::with_capacity(2);
             match pin.rarity_scope {
                 PinRarityScope::Any => {}
-                PinRarityScope::NormalChance => conds.push("Rarity == Normal".to_string()),
+                PinRarityScope::NormalChance => conds.push("Rarity Normal".to_string()),
                 PinRarityScope::UniqueOrRare => conds.push("Rarity >= Rare".to_string()),
             }
             conds.push(format!("BaseType == \"{safe}\""));
@@ -2893,14 +2914,14 @@ fn compile_poe2_filter_inner(
 
     // Optional Live Economy Auto-Tier Promotions (from Exalted-UI's cached league rates!)
     if profile.live_economy_auto_tier {
+        let econ_classes = "Class == \"Stackable Currency\" \"Incubators\" \"Omen\" \"Augment\" \"Tablet\" \"Map Fragments\" \"Pinnacle Keys\" \"Vault Keys\"";
         if !promos.jackpot_bases.is_empty() {
             emit(
                 &mut out,
                 "Live Economy Jackpot Auto-Tier",
                 true,
                 &[
-                    "Class == \"Stackable Currency\" \"Omen\" \"Augment\" \"Tablet\" \"Map Fragments\""
-                        .to_string(),
+                    econ_classes.to_string(),
                     format!("BaseType == {}", fmt_owned_quoted_list(&promos.jackpot_bases)),
                 ],
                 pal.jackpot,
@@ -2915,8 +2936,7 @@ fn compile_poe2_filter_inner(
                 "Live Economy High-Value Auto-Tier",
                 true,
                 &[
-                    "Class == \"Stackable Currency\" \"Omen\" \"Augment\" \"Tablet\" \"Map Fragments\""
-                        .to_string(),
+                    econ_classes.to_string(),
                     format!(
                         "BaseType == {}",
                         fmt_owned_quoted_list(&promos.highlight_bases)
@@ -3043,11 +3063,11 @@ fn compile_poe2_filter_inner(
     );
     emit(
         &mut out,
-        "Delirium Liquid & Distilled Emotions",
+        "Delirium Liquid Emotions",
         eff_delirium != RuleTier::Hide,
         &[
             "Class == \"Stackable Currency\"".to_string(),
-            "BaseType \"Liquid \" \"Distilled \"".to_string(),
+            "BaseType \"Liquid \"".to_string(),
         ],
         pal.crafting,
         eff_delirium,
@@ -3109,7 +3129,7 @@ fn compile_poe2_filter_inner(
     );
     emit(
         &mut out,
-        "Expedition Coinage & Artifacts",
+        "Expedition Tablets & Flux",
         eff_expedition != RuleTier::Hide,
         &[format!(
             "BaseType == {}",
@@ -3554,7 +3574,7 @@ fn compile_poe2_filter_inner(
             "Chancing Base",
             true,
             &[
-                "Rarity == Normal".to_string(),
+                "Rarity Normal".to_string(),
                 format!("BaseType == {}", fmt_owned_quoted_list(&chancing_list)),
             ],
             chancing_style,
@@ -3945,21 +3965,6 @@ fn compile_poe2_filter_inner(
             );
         }
         RareGearRule::TopBasesOnly => {
-            emit_gear(
-                &mut out,
-                "Endgame Expert Rare Bases (Area 72+)",
-                true,
-                &[
-                    "Rarity Rare".to_string(),
-                    "AreaLevel >= 72".to_string(),
-                    "ItemLevel >= 78".to_string(),
-                    "BaseType \"Expert \"".to_string(),
-                ],
-                pal.rare_std,
-                RuleTier::Show,
-                false,
-                None,
-            );
             emit_gear(
                 &mut out,
                 "Endgame S/A-Tier Rare Bases (Area 72+)",
@@ -6730,12 +6735,12 @@ Minimal # Minimal Rare Armour
         p.salvage_mode = SalvageMode::Off;
 
         let act1_bow = make_drop("Crude Bow", "Bows", SimRarity::Rare, 80, 79);
-        let expert_bow = make_drop("Expert Composite Bow", "Bows", SimRarity::Rare, 80, 79);
+        let endgame_bow = make_drop("Obliterator Bow", "Bows", SimRarity::Rare, 80, 79);
         let meta_bow = make_drop("Dualstring Bow", "Bows", SimRarity::Rare, 80, 79);
         let campaign_bow = make_drop("Crude Bow", "Bows", SimRarity::Rare, 40, 40);
 
         assert!(!evaluate_drop(&p, &act1_bow, None).shown, "Act-1 base hidden at AreaLevel 79");
-        assert!(evaluate_drop(&p, &expert_bow, None).shown, "Expert base shown at AreaLevel 79");
+        assert!(evaluate_drop(&p, &endgame_bow, None).shown, "Endgame Obliterator Bow shown at AreaLevel 79");
         assert!(evaluate_drop(&p, &meta_bow, None).shown, "S/A-tier Dualstring Bow shown");
         assert!(evaluate_drop(&p, &campaign_bow, None).shown, "Campaign Act-1 base remains shown <= 64");
 
@@ -6855,16 +6860,120 @@ Minimal # Minimal Rare Armour
         mech_p.expedition_logbooks_artifacts = RuleTier::Jackpot;
 
         let omen = make_drop("Omen of Whittling", "Omen", SimRarity::Currency, 80, 79);
-        let emo = make_drop("Distilled Fear", "Stackable Currency", SimRarity::Currency, 80, 79);
+        let emo = make_drop("Concentrated Liquid Fear", "Stackable Currency", SimRarity::Currency, 80, 79);
         let cat = make_drop("Reaver Catalyst", "Stackable Currency", SimRarity::Currency, 80, 79);
         let logbook = make_drop("Expedition Logbook", "Map Fragments", SimRarity::Normal, 80, 79);
-        let coinage = make_drop("Exotic Coinage", "Stackable Currency", SimRarity::Currency, 80, 79);
+        let flux = make_drop("Blazing Flux", "Stackable Currency", SimRarity::Currency, 80, 79);
 
         assert_eq!(evaluate_drop(&mech_p, &omen, None).tier, RuleTier::Jackpot);
         assert!(!evaluate_drop(&mech_p, &emo, None).shown);
         assert!(!evaluate_drop(&mech_p, &cat, None).shown);
         assert_eq!(evaluate_drop(&mech_p, &logbook, None).tier, RuleTier::Jackpot);
-        assert_eq!(evaluate_drop(&mech_p, &coinage, None).tier, RuleTier::Jackpot);
+        assert_eq!(evaluate_drop(&mech_p, &flux, None).tier, RuleTier::Jackpot);
+    }
+
+    #[test]
+    fn all_templates_and_live_economy_emit_only_verified_poe2_basetypes() {
+        use crate::poe2_filter_basetypes::{canonical_verified_poe2_basetype, POE2_VERIFIED_BASETYPES};
+        use crate::trade::{EconomyDatabase, EconomyItem};
+
+        // Ensure sorted invariant for O(log N) binary search
+        for pair in POE2_VERIFIED_BASETYPES.windows(2) {
+            assert!(
+                pair[0].to_ascii_lowercase() < pair[1].to_ascii_lowercase(),
+                "POE2_VERIFIED_BASETYPES must be strictly sorted: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // Poison economy feed with real PoE2 scout edge cases (UniqueTablets, suffixed keys, stale items)
+        let mk = |name: &str, category: &str, div: f64| EconomyItem {
+            name: name.to_string(),
+            category: category.to_string(),
+            variant: None,
+            primary_value_div: div,
+            volume_div: 50.0,
+            max_volume_currency: "div".to_string(),
+            max_volume_rate: div,
+            sparkline_change: 0.0,
+            sparkline: vec![],
+        };
+        let eco = EconomyDatabase {
+            league: "Conquerors of Wraeclast".to_string(),
+            fetched_epoch_s: 1,
+            divine_to_exalted: 300.0,
+            divine_to_chaos: 25.0,
+            items: vec![
+                mk("The Grand Project", "UniqueTablets", 5.0),
+                mk("Visions of Paradise", "UniqueTablets", 8.0),
+                mk("Anoint in Blood", "UniqueTablets", 4.0),
+                mk("Azmeri Reliquary Key", "Fragments", 3.0),
+                mk("Origin Core", "Fragments", 2.0),
+                mk("Zarokh's Reliquary Key: Against the Darkness", "Fragments", 6.0),
+                mk("Omen of Chaotic Effectiveness", "Ritual", 2.0),
+                mk("Omen of Dextral Erasure", "Ritual", 3.5),
+                mk("Divine Orb", "Currency", 1.0),
+                mk("The Adorned", "UniqueJewels", 12.0),
+                mk("Astramentis", "UniqueAccessories", 120.0),
+            ],
+        };
+
+        let promos = extract_economy_promotions(Some(&eco));
+        assert!(promos.jackpot_bases.contains(&"Zarokh's Reliquary Key".to_string()));
+        assert!(promos.jackpot_bases.contains(&"Omen of Dextral Erasure".to_string()));
+        for forbidden in [
+            "The Grand Project",
+            "Visions of Paradise",
+            "Anoint in Blood",
+            "Azmeri Reliquary Key",
+            "Origin Core",
+            "Omen of Chaotic Effectiveness",
+            "Diamond Jewel",
+        ] {
+            assert!(!promos.jackpot_bases.iter().any(|s| s == forbidden));
+            assert!(!promos.highlight_bases.iter().any(|s| s == forbidden));
+            assert!(!promos.guaranteed_jackpot_unique_bases.iter().any(|s| s == forbidden));
+            assert!(!promos.profitable_chancing_bases.iter().any(|s| s == forbidden));
+        }
+
+        // Compile EVERY template + TopBasesOnly + AllProfitable + FrameOnly and verify EVERY BaseType == token!
+        for &tpl in FilterTemplateId::ALL {
+            let mut p = LootFilterProfile::from_template(tpl);
+            p.live_economy_auto_tier = true;
+            p.chancing_bases = ChancingRule::AllProfitable;
+            for &rare_mode in &[RareGearRule::TopBasesOnly, RareGearRule::UnidentifiedTier3Plus] {
+                p.rare_gear = rare_mode;
+                let compiled = compile_poe2_filter(&p, Some(&eco));
+                validate_poe2_filter_text(&compiled).expect("compiled filter must pass syntax validation");
+                assert!(!compiled.contains("\"Distilled"), "must never emit removed Distilled base names");
+                assert!(!compiled.contains("\"Expert \""), "must never emit removed Expert prefix");
+                assert!(!compiled.contains("Rarity == "), "must use canonical `Rarity Normal` syntax");
+                for (ln, line) in compiled.lines().enumerate() {
+                    let s = line.trim();
+                    if let Some(rest) = s.strip_prefix("BaseType ==") {
+                        let mut chars = rest.chars();
+                        while let Some(c) = chars.next() {
+                            if c == '"' {
+                                let mut tok = String::new();
+                                for c2 in chars.by_ref() {
+                                    if c2 == '"' {
+                                        break;
+                                    }
+                                    tok.push(c2);
+                                }
+                                assert!(
+                                    canonical_verified_poe2_basetype(&tok).is_some(),
+                                    "Unverified BaseType == \"{tok}\" at line {} of template {:?}",
+                                    ln + 1,
+                                    tpl
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

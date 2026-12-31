@@ -15,6 +15,7 @@ mod map_check;
 mod ocr;
 mod overlay;
 mod parser;
+mod poe2_filter_basetypes;
 mod poe_auth;
 mod runs;
 mod theme;

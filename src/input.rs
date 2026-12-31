@@ -22,7 +22,125 @@ use x11rb::protocol::xproto::ConnectionExt as _;
 #[cfg(target_os = "linux")]
 use x11rb::rust_connection::RustConnection;
 
-use crate::widgets::{CustomHotkeys, HotkeyAction};
+use crate::widgets::{CustomHotkeys, HotkeyAction, KeyBinding};
+
+/// Type alias matching external hotkey-binding naming conventions (`widgets::KeyBinding`).
+#[allow(dead_code)]
+pub type HotkeyBinding = KeyBinding;
+
+/// Gamepad popup navigation & global loot-filter strictness cycle events.
+/// Face/D-Pad popup events are ONLY emitted while `popup_active` is `true` so normal
+/// Path of Exile 2 combat and inventory controls remain 100% untouched.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupGamepadEvent {
+    ConfirmShopNow,
+    ExpandShowMore,
+    Dismiss,
+    Nav { dx: i8, dy: i8 },
+    CycleFilterStrictness,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PopupGamepadButton {
+    South,
+    West,
+    East,
+    DpadUp,
+    DpadDown,
+    DpadLeft,
+    DpadRight,
+}
+
+/// Gate gamepad face/D-Pad popup navigation strictly behind `popup_active && !lb_held`.
+pub(crate) fn map_popup_gamepad_button(
+    button: PopupGamepadButton,
+    popup_active: bool,
+    lb_held: bool,
+) -> Option<PopupGamepadEvent> {
+    if !popup_active || lb_held {
+        return None;
+    }
+    Some(match button {
+        PopupGamepadButton::South => PopupGamepadEvent::ConfirmShopNow,
+        PopupGamepadButton::West => PopupGamepadEvent::ExpandShowMore,
+        PopupGamepadButton::East => PopupGamepadEvent::Dismiss,
+        PopupGamepadButton::DpadUp => PopupGamepadEvent::Nav { dx: 0, dy: -1 },
+        PopupGamepadButton::DpadDown => PopupGamepadEvent::Nav { dx: 0, dy: 1 },
+        PopupGamepadButton::DpadLeft => PopupGamepadEvent::Nav { dx: -1, dy: 0 },
+        PopupGamepadButton::DpadRight => PopupGamepadEvent::Nav { dx: 1, dy: 0 },
+    })
+}
+
+/// Check whether a keyboard press matches the optional global `cycle_filter_hotkey`.
+pub(crate) fn match_cycle_filter_hotkey(
+    cycle_filter_hotkey: &Arc<RwLock<Option<HotkeyBinding>>>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    key_name: &str,
+) -> bool {
+    cycle_filter_hotkey
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|b| b.matches(ctrl, alt, shift, key_name)))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_xpad_xy_layout(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("xbox")
+        || low.contains("x-box")
+        || low.contains("xinput")
+        || low.contains("xpad")
+        || (low.contains("microsoft") && low.contains("controller"))
+        || low.contains("steam virtual")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn evdev_key_to_popup_button(
+    key: Key,
+    is_xpad_xy: bool,
+) -> Option<PopupGamepadButton> {
+    match key {
+        Key::BTN_SOUTH => Some(PopupGamepadButton::South),
+        Key::BTN_EAST => Some(PopupGamepadButton::East),
+        // Linux kernel `xpad` aliases physical Xbox X (West) to `BTN_X == BTN_NORTH (0x133)`,
+        // whereas modern HID drivers (DualSense/DualShock/Switch) map physical West to `BTN_WEST (0x134)`.
+        Key::BTN_NORTH if is_xpad_xy => Some(PopupGamepadButton::West),
+        Key::BTN_WEST if !is_xpad_xy => Some(PopupGamepadButton::West),
+        Key::BTN_DPAD_UP => Some(PopupGamepadButton::DpadUp),
+        Key::BTN_DPAD_DOWN => Some(PopupGamepadButton::DpadDown),
+        Key::BTN_DPAD_LEFT => Some(PopupGamepadButton::DpadLeft),
+        Key::BTN_DPAD_RIGHT => Some(PopupGamepadButton::DpadRight),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn map_hat_to_popup_nav(
+    prev: i32,
+    cur: i32,
+    is_y: bool,
+    popup_active: bool,
+    lb_held: bool,
+) -> Option<PopupGamepadEvent> {
+    if prev != 0 || cur == 0 || !popup_active || lb_held {
+        return None;
+    }
+    if is_y {
+        Some(PopupGamepadEvent::Nav {
+            dx: 0,
+            dy: if cur < 0 { -1 } else { 1 },
+        })
+    } else {
+        Some(PopupGamepadEvent::Nav {
+            dx: if cur < 0 { -1 } else { 1 },
+            dy: 0,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerEvent {
@@ -527,11 +645,43 @@ pub fn spawn_input_listeners(
     recording_hotkey: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
+    let (popup_tx, _popup_rx) = std::sync::mpsc::channel();
+    spawn_input_listeners_ext(
+        tx,
+        hold_ms,
+        enable_keyboard_hotkeys,
+        hotkeys,
+        recording_hotkey,
+        stop,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(RwLock::new(None)),
+        popup_tx,
+    )
+}
+
+/// Extended input listener spawning gamepad popup navigation (strictly gated on `popup_active`)
+/// and optional global `cycle_filter_hotkey` emission on `popup_tx`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn spawn_input_listeners_ext(
+    tx: Sender<TriggerEvent>,
+    hold_ms: u64,
+    enable_keyboard_hotkeys: bool,
+    hotkeys: Arc<RwLock<CustomHotkeys>>,
+    recording_hotkey: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    popup_active: Arc<AtomicBool>,
+    cycle_filter_hotkey: Arc<RwLock<Option<HotkeyBinding>>>,
+    popup_tx: Sender<PopupGamepadEvent>,
+) -> Result<()> {
     let tx_pad = tx.clone();
     let stop_pad = stop.clone();
+    let popup_active_pad = popup_active;
+    let popup_tx_pad = popup_tx.clone();
     thread::Builder::new()
         .name("poe2-gamepad".to_string())
-        .spawn(move || gamepad_loop(tx_pad, hold_ms, stop_pad))?;
+        .spawn(move || {
+            gamepad_loop(tx_pad, hold_ms, stop_pad, popup_active_pad, popup_tx_pad)
+        })?;
 
     if enable_keyboard_hotkeys {
         // Resolve live X11 modifier keycodes (respects altwin:swap_alt_win, ctrl:swapcaps, etc.)
@@ -562,6 +712,8 @@ pub fn spawn_input_listeners(
                             let stop_kb = stop_sup.clone();
                             let mods_kb = mods.clone();
                             let hotkeys_kb = hotkeys.clone();
+                            let cycle_kb = cycle_filter_hotkey.clone();
+                            let popup_tx_kb = popup_tx.clone();
                             let rec_kb = recording_hotkey.clone();
                             let active_kb = active_keyboards.clone();
                             let path = kb.path.clone();
@@ -584,6 +736,8 @@ pub fn spawn_input_listeners(
                                         tx_kb,
                                         mods_kb,
                                         hotkeys_kb,
+                                        cycle_kb,
+                                        popup_tx_kb,
                                         rec_kb,
                                         stop_kb,
                                     );
@@ -639,7 +793,13 @@ pub fn spawn_input_listeners(
     Ok(())
 }
 
-fn gamepad_loop(tx: Sender<TriggerEvent>, hold_ms: u64, stop: Arc<AtomicBool>) {
+fn gamepad_loop(
+    tx: Sender<TriggerEvent>,
+    hold_ms: u64,
+    stop: Arc<AtomicBool>,
+    popup_active: Arc<AtomicBool>,
+    popup_tx: Sender<PopupGamepadEvent>,
+) {
     let hold_dur = Duration::from_millis(hold_ms.max(150));
     let mut announced_missing = false;
 
@@ -659,6 +819,7 @@ fn gamepad_loop(tx: Sender<TriggerEvent>, hold_ms: u64, stop: Arc<AtomicBool>) {
             thread::sleep(Duration::from_secs(2));
             continue;
         };
+        let is_xpad_xy = is_xpad_xy_layout(&pad_info.name);
         eprintln!(
             "[input] Connected to gamepad: {} ({}) — hold Left Stick {}ms to inspect item (LB + hold Left Stick to save equipped)",
             pad_info.name,
@@ -683,6 +844,7 @@ fn gamepad_loop(tx: Sender<TriggerEvent>, hold_ms: u64, stop: Arc<AtomicBool>) {
                         match ev.kind() {
                             InputEventKind::Key(key) => {
                                 let val = ev.value();
+                                let lb_now = lb_held.load(Ordering::SeqCst);
                                 match key {
                                     Key::BTN_TL => {
                                         lb_held.store(val != 0, Ordering::SeqCst);
@@ -726,49 +888,85 @@ fn gamepad_loop(tx: Sender<TriggerEvent>, hold_ms: u64, stop: Arc<AtomicBool>) {
                                             press_gen.fetch_add(1, Ordering::SeqCst);
                                         }
                                     }
-                                    Key::BTN_DPAD_UP if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                    Key::BTN_DPAD_UP if val == 1 && lb_now => {
                                         let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadUp));
                                     }
-                                    Key::BTN_DPAD_RIGHT if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                    Key::BTN_DPAD_RIGHT if val == 1 && lb_now => {
                                         let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadRight));
                                     }
-                                    Key::BTN_DPAD_DOWN if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                    Key::BTN_DPAD_DOWN if val == 1 && lb_now => {
                                         let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadDown));
                                     }
-                                    Key::BTN_DPAD_LEFT if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                    Key::BTN_DPAD_LEFT if val == 1 && lb_now => {
                                         let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadLeft));
                                     }
-                                    Key::BTN_START if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                    Key::BTN_START if val == 1 && lb_now => {
                                         let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::Start));
                                     }
-                                    Key::BTN_SELECT if val == 1 && lb_held.load(Ordering::SeqCst) => {
+                                    Key::BTN_SELECT if val == 1 && lb_now => {
                                         let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::Select));
                                     }
                                     Key::BTN_EAST if val == 1 => {
+                                        if let Some(pev) = map_popup_gamepad_button(
+                                            PopupGamepadButton::East,
+                                            popup_active.load(Ordering::Relaxed),
+                                            lb_now,
+                                        ) {
+                                            let _ = popup_tx.send(pev);
+                                        }
                                         let _ = tx.send(TriggerEvent::Dismiss);
+                                    }
+                                    other if val == 1 => {
+                                        if let Some(btn) = evdev_key_to_popup_button(other, is_xpad_xy) {
+                                            if let Some(pev) = map_popup_gamepad_button(
+                                                btn,
+                                                popup_active.load(Ordering::Relaxed),
+                                                lb_now,
+                                            ) {
+                                                let _ = popup_tx.send(pev);
+                                            }
+                                        }
                                     }
                                     _ => {}
                                 }
                             }
                             InputEventKind::AbsAxis(AbsoluteAxisType::ABS_HAT0X) => {
                                 let v = ev.value();
-                                if prev_hat_x == 0 && lb_held.load(Ordering::SeqCst) {
+                                let lb_now = lb_held.load(Ordering::SeqCst);
+                                if prev_hat_x == 0 && lb_now {
                                     if v < 0 {
                                         let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadLeft));
                                     } else if v > 0 {
                                         let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadRight));
                                     }
+                                } else if let Some(pev) = map_hat_to_popup_nav(
+                                    prev_hat_x,
+                                    v,
+                                    false,
+                                    popup_active.load(Ordering::Relaxed),
+                                    lb_now,
+                                ) {
+                                    let _ = popup_tx.send(pev);
                                 }
                                 prev_hat_x = v;
                             }
                             InputEventKind::AbsAxis(AbsoluteAxisType::ABS_HAT0Y) => {
                                 let v = ev.value();
-                                if prev_hat_y == 0 && lb_held.load(Ordering::SeqCst) {
+                                let lb_now = lb_held.load(Ordering::SeqCst);
+                                if prev_hat_y == 0 && lb_now {
                                     if v < 0 {
                                         let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadUp));
                                     } else if v > 0 {
                                         let _ = tx.send(map_lb_gamepad_chord(GamepadChordKey::DpadDown));
                                     }
+                                } else if let Some(pev) = map_hat_to_popup_nav(
+                                    prev_hat_y,
+                                    v,
+                                    true,
+                                    popup_active.load(Ordering::Relaxed),
+                                    lb_now,
+                                ) {
+                                    let _ = popup_tx.send(pev);
                                 }
                                 prev_hat_y = v;
                             }
@@ -871,6 +1069,8 @@ fn keyboard_loop(
     tx: Sender<TriggerEvent>,
     mods: Arc<SharedModifiers>,
     hotkeys: Arc<RwLock<CustomHotkeys>>,
+    cycle_filter_hotkey: Arc<RwLock<Option<HotkeyBinding>>>,
+    popup_tx: Sender<PopupGamepadEvent>,
     recording_hotkey: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
@@ -904,6 +1104,15 @@ fn keyboard_loop(
                                     .and_then(|hk| hk.match_action(ctrl, alt, shift, key_name));
                                 if let Some(action) = matched {
                                     let _ = tx.send(trigger_for_hotkey_action(action));
+                                }
+                                if match_cycle_filter_hotkey(
+                                    &cycle_filter_hotkey,
+                                    ctrl,
+                                    alt,
+                                    shift,
+                                    key_name,
+                                ) {
+                                    let _ = popup_tx.send(PopupGamepadEvent::CycleFilterStrictness);
                                 }
                             }
                         }
@@ -960,7 +1169,10 @@ fn mouse_loop(
 } // mod linux_input
 
 #[cfg(target_os = "linux")]
-pub use linux_input::{discover_keyboards, discover_mice, spawn_input_listeners};
+#[allow(unused_imports)]
+pub use linux_input::{
+    discover_keyboards, discover_mice, spawn_input_listeners, spawn_input_listeners_ext,
+};
 
 #[cfg(target_os = "windows")]
 mod windows_input {
@@ -975,10 +1187,10 @@ mod windows_input {
         VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
-        XInputGetState, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN,
-        XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP,
-        XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_SHOULDER,
-        XINPUT_GAMEPAD_START, XINPUT_STATE,
+        XInputGetState, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
+        XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
+        XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
+        XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_X, XINPUT_STATE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW,
@@ -1050,10 +1262,13 @@ mod windows_input {
 
     struct WinHookShared {
         tx: Mutex<Option<Sender<TriggerEvent>>>,
+        popup_tx: Mutex<Option<Sender<PopupGamepadEvent>>>,
         hotkeys: Mutex<Option<Arc<RwLock<CustomHotkeys>>>>,
+        cycle_filter_hotkey: Mutex<Option<Arc<RwLock<Option<HotkeyBinding>>>>>,
         recording: Mutex<Option<Arc<AtomicBool>>>,
         origin: Instant,
         last_ms: [AtomicU64; 10],
+        last_cycle_ms: AtomicU64,
     }
 
     static WIN_HOOK_SHARED: OnceLock<WinHookShared> = OnceLock::new();
@@ -1061,11 +1276,35 @@ mod windows_input {
     fn shared_state() -> &'static WinHookShared {
         WIN_HOOK_SHARED.get_or_init(|| WinHookShared {
             tx: Mutex::new(None),
+            popup_tx: Mutex::new(None),
             hotkeys: Mutex::new(None),
+            cycle_filter_hotkey: Mutex::new(None),
             recording: Mutex::new(None),
             origin: Instant::now(),
             last_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+            last_cycle_ms: AtomicU64::new(0),
         })
+    }
+
+    fn emit_cycle_filter_deduped() {
+        let st = shared_state();
+        let now_ms = st.origin.elapsed().as_millis() as u64 + 1;
+        let prev = st.last_cycle_ms.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < 220 {
+            return;
+        }
+        if st
+            .last_cycle_ms
+            .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(guard) = st.popup_tx.lock() {
+            if let Some(ref ptx) = *guard {
+                let _ = ptx.send(PopupGamepadEvent::CycleFilterStrictness);
+            }
+        }
     }
 
     fn is_recording_paused() -> bool {
@@ -1131,6 +1370,17 @@ mod windows_input {
                     if let Some(action) = matched {
                         emit_deduped(trigger_for_hotkey_action(action));
                     }
+                    let cycle_matched = shared_state()
+                        .cycle_filter_hotkey
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .is_some_and(|arc| {
+                            match_cycle_filter_hotkey(&arc, ctrl, alt, shift, key_name)
+                        });
+                    if cycle_matched {
+                        emit_cycle_filter_deduped();
+                    }
                 }
             }
         }
@@ -1145,20 +1395,52 @@ mod windows_input {
         recording_hotkey: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
     ) -> Result<()> {
-        // 1) XInput gamepad listener (Hold L3 + LB D-Pad/Start/Back shortcuts, 20ms poll)
+        let (popup_tx, _popup_rx) = std::sync::mpsc::channel();
+        spawn_input_listeners_ext(
+            tx,
+            hold_ms,
+            enable_keyboard_hotkeys,
+            hotkeys,
+            recording_hotkey,
+            stop,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(RwLock::new(None)),
+            popup_tx,
+        )
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn spawn_input_listeners_ext(
+        tx: Sender<TriggerEvent>,
+        hold_ms: u64,
+        enable_keyboard_hotkeys: bool,
+        hotkeys: Arc<RwLock<CustomHotkeys>>,
+        recording_hotkey: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        popup_active: Arc<AtomicBool>,
+        cycle_filter_hotkey: Arc<RwLock<Option<HotkeyBinding>>>,
+        popup_tx: Sender<PopupGamepadEvent>,
+    ) -> Result<()> {
+        // 1) XInput gamepad listener (Hold L3 + LB chords + popup-gated A/X/B/D-Pad, 20ms poll)
         let tx_pad = tx.clone();
         let stop_pad = stop.clone();
+        let popup_active_pad = popup_active;
+        let popup_tx_pad = popup_tx.clone();
         thread::Builder::new()
             .name("poe2-win-gamepad".to_string())
             .spawn(move || {
                 let mut l3_since: Option<Instant> = None;
                 let mut l3_fired = false;
+                let mut a_prev = false;
+                let mut x_prev = false;
                 let mut b_prev = false;
                 let mut prev_chord = [false; 6];
                 while !stop_pad.load(Ordering::Relaxed) {
                     let mut any_l3 = false;
                     let mut lb = false;
                     let mut rb = false;
+                    let mut a_now = false;
+                    let mut x_now = false;
                     let mut b_now = false;
                     let mut cur_chord = [false; 6];
                     for idx in 0..4u32 {
@@ -1173,6 +1455,12 @@ mod windows_input {
                             }
                             if (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0 {
                                 rb = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_A) != 0 {
+                                a_now = true;
+                            }
+                            if (btns & XINPUT_GAMEPAD_X) != 0 {
+                                x_now = true;
                             }
                             if (btns & XINPUT_GAMEPAD_B) != 0 {
                                 b_now = true;
@@ -1197,9 +1485,31 @@ mod windows_input {
                             }
                         }
                     }
+                    let active = popup_active_pad.load(Ordering::Relaxed);
+                    if a_now && !a_prev {
+                        if let Some(pev) =
+                            map_popup_gamepad_button(PopupGamepadButton::South, active, lb)
+                        {
+                            let _ = popup_tx_pad.send(pev);
+                        }
+                    }
+                    if x_now && !x_prev {
+                        if let Some(pev) =
+                            map_popup_gamepad_button(PopupGamepadButton::West, active, lb)
+                        {
+                            let _ = popup_tx_pad.send(pev);
+                        }
+                    }
                     if b_now && !b_prev {
+                        if let Some(pev) =
+                            map_popup_gamepad_button(PopupGamepadButton::East, active, lb)
+                        {
+                            let _ = popup_tx_pad.send(pev);
+                        }
                         let _ = tx_pad.send(TriggerEvent::Dismiss);
                     }
+                    a_prev = a_now;
+                    x_prev = x_now;
                     b_prev = b_now;
 
                     if lb {
@@ -1214,6 +1524,20 @@ mod windows_input {
                         for (i, ck) in keys.into_iter().enumerate() {
                             if cur_chord[i] && !prev_chord[i] {
                                 let _ = tx_pad.send(map_lb_gamepad_chord(ck));
+                            }
+                        }
+                    } else if active {
+                        let nav_btns = [
+                            PopupGamepadButton::DpadUp,
+                            PopupGamepadButton::DpadRight,
+                            PopupGamepadButton::DpadDown,
+                            PopupGamepadButton::DpadLeft,
+                        ];
+                        for (i, btn) in nav_btns.into_iter().enumerate() {
+                            if cur_chord[i] && !prev_chord[i] {
+                                if let Some(pev) = map_popup_gamepad_button(btn, true, false) {
+                                    let _ = popup_tx_pad.send(pev);
+                                }
                             }
                         }
                     }
@@ -1247,8 +1571,14 @@ mod windows_input {
             if let Ok(mut guard) = shared_state().tx.lock() {
                 *guard = Some(tx);
             }
+            if let Ok(mut guard) = shared_state().popup_tx.lock() {
+                *guard = Some(popup_tx);
+            }
             if let Ok(mut guard) = shared_state().hotkeys.lock() {
                 *guard = Some(hotkeys.clone());
+            }
+            if let Ok(mut guard) = shared_state().cycle_filter_hotkey.lock() {
+                *guard = Some(cycle_filter_hotkey.clone());
             }
             if let Ok(mut guard) = shared_state().recording.lock() {
                 *guard = Some(recording_hotkey.clone());
@@ -1280,15 +1610,18 @@ mod windows_input {
 
             let stop_kb = stop.clone();
             let hotkeys_poll = hotkeys;
+            let cycle_poll = cycle_filter_hotkey;
             let rec_poll = recording_hotkey;
             thread::Builder::new()
                 .name("poe2-win-hotkeys".to_string())
                 .spawn(move || {
                     let mut prev_actions = [false; 8];
+                    let mut prev_cycle = false;
                     let mut prev_esc = false;
                     while !stop_kb.load(Ordering::Relaxed) {
                         if rec_poll.load(Ordering::Relaxed) {
                             prev_actions = [false; 8];
+                            prev_cycle = false;
                             prev_esc = false;
                             thread::sleep(Duration::from_millis(25));
                             continue;
@@ -1319,6 +1652,21 @@ mod windows_input {
                                 prev_actions[i] = down;
                             }
                         }
+                        let cycle_snap = cycle_poll.read().ok().and_then(|g| g.clone());
+                        if let Some(cb) = cycle_snap {
+                            let down = key_name_to_win_vk(&cb.key).is_some_and(key_down);
+                            if down
+                                && !prev_cycle
+                                && cb.ctrl == ctrl
+                                && cb.alt == alt
+                                && cb.shift == shift
+                            {
+                                emit_cycle_filter_deduped();
+                            }
+                            prev_cycle = down;
+                        } else {
+                            prev_cycle = false;
+                        }
                         thread::sleep(Duration::from_millis(16));
                     }
                 })?;
@@ -1328,8 +1676,10 @@ mod windows_input {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(unused_imports)]
 pub use windows_input::{
     discover_gamepads, discover_keyboards, discover_mice, spawn_input_listeners,
+    spawn_input_listeners_ext,
 };
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1391,5 +1741,107 @@ mod tests {
             map_lb_gamepad_chord(GamepadChordKey::Select),
             TriggerEvent::StopwatchReset
         );
+    }
+
+    #[test]
+    fn gates_popup_gamepad_events_and_cycle_filter_hotkey() {
+        let all_btns = [
+            PopupGamepadButton::South,
+            PopupGamepadButton::West,
+            PopupGamepadButton::East,
+            PopupGamepadButton::DpadUp,
+            PopupGamepadButton::DpadDown,
+            PopupGamepadButton::DpadLeft,
+            PopupGamepadButton::DpadRight,
+        ];
+
+        // 1) When popup_active is FALSE, ZERO popup gamepad events may ever be emitted!
+        for btn in all_btns {
+            assert_eq!(map_popup_gamepad_button(btn, false, false), None);
+            assert_eq!(map_popup_gamepad_button(btn, false, true), None);
+        }
+        assert_eq!(map_hat_to_popup_nav(0, -1, true, false, false), None);
+        assert_eq!(map_hat_to_popup_nav(0, 1, false, false, false), None);
+
+        // 2) When popup_active is TRUE and LB is NOT held, every popup control maps accurately!
+        assert_eq!(
+            map_popup_gamepad_button(PopupGamepadButton::South, true, false),
+            Some(PopupGamepadEvent::ConfirmShopNow)
+        );
+        assert_eq!(
+            map_popup_gamepad_button(PopupGamepadButton::West, true, false),
+            Some(PopupGamepadEvent::ExpandShowMore)
+        );
+        assert_eq!(
+            map_popup_gamepad_button(PopupGamepadButton::East, true, false),
+            Some(PopupGamepadEvent::Dismiss)
+        );
+        assert_eq!(
+            map_popup_gamepad_button(PopupGamepadButton::DpadUp, true, false),
+            Some(PopupGamepadEvent::Nav { dx: 0, dy: -1 })
+        );
+        assert_eq!(
+            map_popup_gamepad_button(PopupGamepadButton::DpadDown, true, false),
+            Some(PopupGamepadEvent::Nav { dx: 0, dy: 1 })
+        );
+        assert_eq!(
+            map_popup_gamepad_button(PopupGamepadButton::DpadLeft, true, false),
+            Some(PopupGamepadEvent::Nav { dx: -1, dy: 0 })
+        );
+        assert_eq!(
+            map_popup_gamepad_button(PopupGamepadButton::DpadRight, true, false),
+            Some(PopupGamepadEvent::Nav { dx: 1, dy: 0 })
+        );
+
+        // 3) Holding LB yields cleanly to LB-chords so they never double-fire popup nav!
+        for btn in all_btns {
+            assert_eq!(map_popup_gamepad_button(btn, true, true), None);
+        }
+        assert_eq!(map_hat_to_popup_nav(0, -1, true, true, true), None);
+
+        // 4) Hat axis rising edge vs held repeat
+        assert_eq!(
+            map_hat_to_popup_nav(0, -1, true, true, false),
+            Some(PopupGamepadEvent::Nav { dx: 0, dy: -1 })
+        );
+        assert_eq!(
+            map_hat_to_popup_nav(0, 1, true, true, false),
+            Some(PopupGamepadEvent::Nav { dx: 0, dy: 1 })
+        );
+        assert_eq!(
+            map_hat_to_popup_nav(0, -1, false, true, false),
+            Some(PopupGamepadEvent::Nav { dx: -1, dy: 0 })
+        );
+        assert_eq!(
+            map_hat_to_popup_nav(0, 1, false, true, false),
+            Some(PopupGamepadEvent::Nav { dx: 1, dy: 0 })
+        );
+        assert_eq!(map_hat_to_popup_nav(-1, -1, true, true, false), None);
+
+        // 5) Linux evdev Xbox xpad (BTN_NORTH == BTN_X) vs DualSense (BTN_WEST) mapping
+        assert!(is_xpad_xy_layout("Microsoft X-Box 360 pad"));
+        assert!(!is_xpad_xy_layout("Sony Interactive Entertainment DualSense Wireless Controller"));
+        assert_eq!(
+            evdev_key_to_popup_button(Key::BTN_NORTH, true),
+            Some(PopupGamepadButton::West)
+        );
+        assert_eq!(evdev_key_to_popup_button(Key::BTN_WEST, true), None);
+        assert_eq!(
+            evdev_key_to_popup_button(Key::BTN_WEST, false),
+            Some(PopupGamepadButton::West)
+        );
+        assert_eq!(evdev_key_to_popup_button(Key::BTN_NORTH, false), None);
+        assert_eq!(
+            evdev_key_to_popup_button(Key::BTN_SOUTH, true),
+            Some(PopupGamepadButton::South)
+        );
+
+        // 6) Global cycle_filter_hotkey matching (None -> false, Some(binding) -> exact match)
+        let cycle = Arc::new(RwLock::new(None));
+        assert!(!match_cycle_filter_hotkey(&cycle, false, true, false, "F"));
+        *cycle.write().unwrap() = Some(HotkeyBinding::new(false, true, false, "F"));
+        assert!(match_cycle_filter_hotkey(&cycle, false, true, false, "F"));
+        assert!(!match_cycle_filter_hotkey(&cycle, true, true, false, "F"));
+        assert!(!match_cycle_filter_hotkey(&cycle, false, true, false, "G"));
     }
 }

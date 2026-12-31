@@ -44,10 +44,13 @@ const MINI_PILL_MIN_W: i32 = 122;
 const MINI_PILL_MAX_W: i32 = 238;
 const MINI_PILL_H: i32 = 28;
 const MINI_STACK_GAP: i32 = 8;
+const WATCH_CARD_W: i32 = 320;
+const WATCH_CARD_H: i32 = 88;
 const MAX_ACTIVE_DEALS: usize = 24;
 
 /// Compute neatly stacked bottom-right coordinates for minimized pills, automatically wrapping
 /// into a second/third column to the left if there are more pills than fit vertically!
+#[cfg_attr(not(test), allow(dead_code))]
 fn compute_minimized_stack_pos(
     anchor: Option<GameWindowInfo>,
     sw: i32,
@@ -75,6 +78,43 @@ fn compute_minimized_stack_pos(
     let x = (right_edge - w - col * col_stride).max(left_bound);
     let y = (bottom_edge - h - row * step_y).max(top_bound);
     (x, y)
+}
+
+/// Compute stacked bottom-right coordinates for mixed-height minimized trade pills (`28px`) and
+/// `[WATCH]` live search sniper cards (`88px`), wrapping columns to the left with zero overlap.
+fn plan_bottom_right_stack(
+    anchor: Option<GameWindowInfo>,
+    sw: i32,
+    sh: i32,
+    items: &[(u64, i32, i32)],
+) -> HashMap<u64, (i32, i32)> {
+    let (left_bound, top_bound, right_edge, bottom_edge) = if let Some(a) = anchor {
+        (
+            a.x as i32 + 8,
+            a.y as i32 + 64,
+            a.x as i32 + a.width as i32 - 18,
+            a.y as i32 + a.height as i32 - 18,
+        )
+    } else {
+        (8, 64, sw - 20, sh - 20)
+    };
+    let mut out = HashMap::with_capacity(items.len());
+    let mut col_right = right_edge;
+    let mut col_max_w = 0i32;
+    let mut cursor_bottom = bottom_edge;
+    for &(id, w, h) in items {
+        if cursor_bottom - h < top_bound && col_max_w > 0 {
+            col_right = (col_right - col_max_w - 10).max(left_bound + w);
+            col_max_w = 0;
+            cursor_bottom = bottom_edge;
+        }
+        let x = (col_right - w).max(left_bound);
+        let y = (cursor_bottom - h).max(top_bound);
+        out.insert(id, (x, y));
+        col_max_w = col_max_w.max(w);
+        cursor_bottom = y - MINI_STACK_GAP;
+    }
+    out
 }
 const MAX_DORMANT_DEALS: usize = 16;
 const MAX_MESSAGES_PER_DEAL: usize = 100;
@@ -200,6 +240,78 @@ fn normalize_ws_lower(s: &str) -> String {
         .to_lowercase()
 }
 
+/// Persistent trade overlay preferences (per-tab `12×12` vs `24×24` Quad stash grid mode).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TradeOverlayState {
+    /// Per-stash-tab Quad (`24×24`) mode overrides keyed by lowercased tab name.
+    pub quad_tabs: HashMap<String, bool>,
+    /// Fallback Quad mode when a trade whisper has no stash tab name.
+    pub default_quad: bool,
+}
+
+impl TradeOverlayState {
+    fn state_path() -> std::path::PathBuf {
+        crate::config::config_dir().join("trade_overlay_state.json")
+    }
+
+    pub fn load_persisted() -> Self {
+        let path = Self::state_path();
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save_persisted(&self) {
+        let _ = crate::config::ensure_dirs();
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(Self::state_path(), json);
+        }
+    }
+
+    pub fn is_quad_for(&self, tab: Option<&str>, pos: Option<(u32, u32)>) -> bool {
+        if let Some(name) = tab.map(str::trim).filter(|s| !s.is_empty()) {
+            let key = name.to_lowercase();
+            if let Some(&saved) = self.quad_tabs.get(&key) {
+                return saved;
+            }
+            if pos.is_some_and(|(x, y)| x > 12 || y > 12) {
+                return true;
+            }
+            if key.contains("quad") {
+                return true;
+            }
+            return self.default_quad;
+        }
+        if pos.is_some_and(|(x, y)| x > 12 || y > 12) {
+            return true;
+        }
+        self.default_quad
+    }
+
+    pub fn toggle_quad_for(&mut self, tab: Option<&str>, pos: Option<(u32, u32)>) -> bool {
+        let next = !self.is_quad_for(tab, pos);
+        if let Some(name) = tab.map(str::trim).filter(|s| !s.is_empty()) {
+            self.quad_tabs.insert(name.to_lowercase(), next);
+        } else {
+            self.default_quad = next;
+        }
+        next
+    }
+}
+
+/// Live Search Sniper watch alert payload rendered directly inside the bottom-right pill stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveWatchHit {
+    pub watch_label: String,
+    pub item_name: String,
+    pub price: String,
+    pub seller: String,
+    pub whisper: Option<String>,
+    pub hideout_token: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TradeDeal {
     pub id: u64,
@@ -216,6 +328,7 @@ pub struct TradeDeal {
     pub last_activity: Instant,
     pub unread_count: u32,
     pub messages: Vec<DealMessage>,
+    pub watch_hit: Option<LiveWatchHit>,
 }
 
 impl TradeDeal {
@@ -380,6 +493,7 @@ pub struct TradeDealBook {
     pub dormant_deals: Vec<TradeDeal>,
     next_id: u64,
     pub last_active_id: Option<u64>,
+    pending_arrived_highlights: Vec<(String, u32, u32)>,
 }
 
 impl TradeDealBook {
@@ -401,7 +515,62 @@ impl TradeDealBook {
     }
 
     pub fn any_expanded(&self) -> bool {
-        self.deals.iter().any(|d| !d.minimized)
+        self.deals.iter().any(|d| d.watch_hit.is_none() && !d.minimized)
+    }
+
+    pub fn drain_arrived_highlights(
+        &mut self,
+        state: &TradeOverlayState,
+    ) -> Vec<TradeOverlayExtraEffect> {
+        self.pending_arrived_highlights
+            .drain(..)
+            .map(|(tab_name, col, row)| {
+                let tab_opt = (!tab_name.trim().is_empty()).then_some(tab_name.as_str());
+                let is_quad = state.is_quad_for(tab_opt, Some((col, row)));
+                TradeOverlayExtraEffect::HighlightStashCell {
+                    tab_name,
+                    col,
+                    row,
+                    is_quad,
+                }
+            })
+            .collect()
+    }
+
+    /// Push or refresh a `[WATCH]` Live Search Sniper alert inside the existing bottom-right stack.
+    pub fn push_live_watch_hit(&mut self, hit: LiveWatchHit) -> u64 {
+        let now = Instant::now();
+        if let Some(existing) = self.deals.iter_mut().find(|d| {
+            d.watch_hit.as_ref().is_some_and(|w| {
+                w.seller.eq_ignore_ascii_case(&hit.seller)
+                    && w.item_name.eq_ignore_ascii_case(&hit.item_name)
+                    && w.price.eq_ignore_ascii_case(&hit.price)
+            })
+        }) {
+            existing.last_activity = now;
+            existing.watch_hit = Some(hit);
+            return existing.id;
+        }
+        let id = self.alloc_id();
+        self.evict_one_for_capacity();
+        self.deals.push(TradeDeal {
+            id,
+            direction: TradeDirection::Buying,
+            player: hit.seller.clone(),
+            item_name: hit.item_name.clone(),
+            price: Some(hit.price.clone()),
+            stash_tab: None,
+            stash_pos: None,
+            status: DealStatus::Pending,
+            presence: PlayerPresence::Online,
+            minimized: true,
+            created_at: now,
+            last_activity: now,
+            unread_count: 0,
+            messages: Vec::new(),
+            watch_hit: Some(hit),
+        });
+        id
     }
 
     #[cfg(test)]
@@ -512,7 +681,7 @@ impl TradeDealBook {
         let existing_pos = self
             .deals
             .iter()
-            .position(|d| player_names_match(&d.player, &direct.player))
+            .position(|d| d.watch_hit.is_none() && player_names_match(&d.player, &direct.player))
             .or_else(|| self.wake_dormant_for_player(&direct.player, false));
 
         if let Some(pos) = existing_pos {
@@ -556,6 +725,7 @@ impl TradeDealBook {
             last_activity: now,
             unread_count: 0,
             messages: Vec::new(),
+            watch_hit: None,
         };
         deal.push_message(msg_kind, initial_line, None, false);
         self.evict_one_for_capacity();
@@ -595,7 +765,7 @@ impl TradeDealBook {
                 let existing_pos = self
                     .deals
                     .iter()
-                    .position(|d| player_names_match(&d.player, &player))
+                    .position(|d| d.watch_hit.is_none() && player_names_match(&d.player, &player))
                     .or_else(|| self.wake_dormant_for_player(&player, false));
 
                 if let Some(pos) = existing_pos {
@@ -645,6 +815,7 @@ impl TradeDealBook {
                     last_activity: now,
                     unread_count: if direction == TradeDirection::Selling { 1 } else { 0 },
                     messages: Vec::new(),
+                    watch_hit: None,
                 };
                 deal.push_message(msg_kind, raw_message, timestamp, false);
                 self.evict_one_for_capacity();
@@ -662,7 +833,7 @@ impl TradeDealBook {
                 let pos = match self
                     .deals
                     .iter()
-                    .rposition(|d| player_names_match(&d.player, &player))
+                    .rposition(|d| d.watch_hit.is_none() && player_names_match(&d.player, &player))
                     .or_else(|| self.wake_dormant_for_player(&player, false))
                 {
                     Some(p) => p,
@@ -696,7 +867,7 @@ impl TradeDealBook {
                 let pos = match self
                     .deals
                     .iter()
-                    .rposition(|d| player_names_match(&d.player, &player))
+                    .rposition(|d| d.watch_hit.is_none() && player_names_match(&d.player, &player))
                     .or_else(|| self.wake_dormant_for_player(&player, false))
                 {
                     Some(p) => p,
@@ -725,7 +896,7 @@ impl TradeDealBook {
                 let pos = match self
                     .deals
                     .iter()
-                    .rposition(|d| player_names_match(&d.player, &player))
+                    .rposition(|d| d.watch_hit.is_none() && player_names_match(&d.player, &player))
                     .or_else(|| self.wake_dormant_for_player(&player, false))
                 {
                     Some(p) => p,
@@ -743,9 +914,11 @@ impl TradeDealBook {
             TradeLogEvent::PlayerJoinedArea { player, timestamp } => {
                 let mut changed = false;
                 for deal in &mut self.deals {
-                    if player_names_match(&deal.player, &player)
+                    if deal.watch_hit.is_none()
+                        && player_names_match(&deal.player, &player)
                         && deal.status != DealStatus::Traded
                     {
+                        let was_arrived = deal.status == DealStatus::Arrived;
                         deal.status = DealStatus::Arrived;
                         deal.presence = PlayerPresence::Online;
                         deal.last_activity = now;
@@ -755,6 +928,15 @@ impl TradeDealBook {
                             timestamp.clone(),
                             false,
                         );
+                        if !was_arrived && deal.direction == TradeDirection::Selling {
+                            if let Some((col, row)) = deal.stash_pos {
+                                self.pending_arrived_highlights.push((
+                                    deal.stash_tab.clone().unwrap_or_default(),
+                                    col,
+                                    row,
+                                ));
+                            }
+                        }
                         changed = true;
                     }
                 }
@@ -763,7 +945,8 @@ impl TradeDealBook {
             TradeLogEvent::PlayerLeftArea { player, timestamp } => {
                 let mut changed = false;
                 for deal in &mut self.deals {
-                    if player_names_match(&deal.player, &player)
+                    if deal.watch_hit.is_none()
+                        && player_names_match(&deal.player, &player)
                         && matches!(
                             deal.status,
                             DealStatus::Arrived
@@ -789,12 +972,15 @@ impl TradeDealBook {
                 let target = self
                     .deals
                     .iter()
-                    .rposition(|d| d.status == DealStatus::Arrived)
+                    .rposition(|d| d.watch_hit.is_none() && d.status == DealStatus::Arrived)
                     .or_else(|| {
-                        self.last_active_id
-                            .and_then(|lid| self.deals.iter().position(|d| d.id == lid))
+                        self.last_active_id.and_then(|lid| {
+                            self.deals
+                                .iter()
+                                .position(|d| d.watch_hit.is_none() && d.id == lid)
+                        })
                     })
-                    .or_else(|| self.deals.len().checked_sub(1));
+                    .or_else(|| self.deals.iter().rposition(|d| d.watch_hit.is_none()));
                 if let Some(pos) = target {
                     let deal = &mut self.deals[pos];
                     if deal.status != DealStatus::Traded {
@@ -815,10 +1001,16 @@ impl TradeDealBook {
                 let target = self
                     .deals
                     .iter()
-                    .rposition(|d| matches!(d.status, DealStatus::Arrived | DealStatus::PartyInvite))
+                    .rposition(|d| {
+                        d.watch_hit.is_none()
+                            && matches!(d.status, DealStatus::Arrived | DealStatus::PartyInvite)
+                    })
                     .or_else(|| {
-                        self.last_active_id
-                            .and_then(|lid| self.deals.iter().position(|d| d.id == lid))
+                        self.last_active_id.and_then(|lid| {
+                            self.deals
+                                .iter()
+                                .position(|d| d.watch_hit.is_none() && d.id == lid)
+                        })
                     });
                 if let Some(pos) = target {
                     let deal = &mut self.deals[pos];
@@ -841,11 +1033,15 @@ impl TradeDealBook {
                 let target_pos = if let Some(ref p) = player {
                     self.deals
                         .iter()
-                        .rposition(|d| d.player.eq_ignore_ascii_case(p))
+                        .rposition(|d| d.watch_hit.is_none() && d.player.eq_ignore_ascii_case(p))
                 } else {
                     self.last_active_id
-                        .and_then(|lid| self.deals.iter().position(|d| d.id == lid))
-                        .or_else(|| self.deals.len().checked_sub(1))
+                        .and_then(|lid| {
+                            self.deals
+                                .iter()
+                                .position(|d| d.watch_hit.is_none() && d.id == lid)
+                        })
+                        .or_else(|| self.deals.iter().rposition(|d| d.watch_hit.is_none()))
                         .filter(|&i| self.deals[i].last_activity.elapsed() < Duration::from_secs(12))
                 };
                 if let Some(pos) = target_pos {
@@ -879,9 +1075,16 @@ impl TradeDealBook {
     pub fn dismiss_by_id(&mut self, id: u64) {
         if let Some(idx) = self.deals.iter().position(|d| d.id == id) {
             let removed = self.deals.remove(idx);
-            self.store_dormant(removed);
+            if removed.watch_hit.is_none() {
+                self.store_dormant(removed);
+            }
             if self.last_active_id == Some(id) {
-                self.last_active_id = self.deals.last().map(|d| d.id);
+                self.last_active_id = self
+                    .deals
+                    .iter()
+                    .rev()
+                    .find(|d| d.watch_hit.is_none())
+                    .map(|d| d.id);
             }
         }
     }
@@ -939,6 +1142,7 @@ impl TradeDealBook {
                     at: now - Duration::from_secs(4),
                 },
             ],
+            watch_hit: None,
         });
         let id2 = self.alloc_id();
         self.deals.push(TradeDeal {
@@ -975,6 +1179,7 @@ impl TradeDealBook {
                     at: now - Duration::from_secs(6),
                 },
             ],
+            watch_hit: None,
         });
         let id3 = self.alloc_id();
         self.deals.push(TradeDeal {
@@ -1005,6 +1210,7 @@ impl TradeDealBook {
                     at: now - Duration::from_secs(94),
                 },
             ],
+            watch_hit: None,
         });
         self.last_active_id = Some(id1);
     }
@@ -1552,6 +1758,24 @@ pub enum TradeOverlayEffect {
     RunStashSearch(String),
 }
 
+/// Optional extended effects delivered via [`TradeOverlayHandle::spawn_with_extras`] for stash cell
+/// highlighting (`12×12` / `24×24` Quad) and 1-click Live Search Watch hideout teleports.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TradeOverlayExtraEffect {
+    HighlightStashCell {
+        tab_name: String,
+        col: u32,
+        row: u32,
+        is_quad: bool,
+    },
+    TeleportWatchHideout {
+        hideout_token: String,
+        item_name: String,
+        seller: String,
+    },
+}
+
 pub enum TradeOverlayCommand {
     /// Silently index recent trade whispers from startup `Client.txt` tail (never opens window!).
     SeedHistory {
@@ -1565,6 +1789,17 @@ pub enum TradeOverlayCommand {
     /// Directly open a deal card when clicking `Whisper Seller (In-Game)` (100% language-proof!).
     OpenDeal {
         deal: DirectTradeDeal,
+        anchor: Option<GameWindowInfo>,
+    },
+    /// Surface a `[WATCH]` Live Search Sniper hit card directly in the bottom-right pill stack.
+    #[allow(dead_code)]
+    ShowLiveWatchHit {
+        watch_label: String,
+        item_name: String,
+        price: String,
+        seller: String,
+        whisper: Option<String>,
+        hideout_token: Option<String>,
         anchor: Option<GameWindowInfo>,
     },
     /// Enable or disable the floating trade deal popup.
@@ -1598,6 +1833,27 @@ impl TradeOverlayHandle {
         accent: crate::theme::ThemeAccent,
         effect_tx: mpsc::Sender<TradeOverlayEffect>,
     ) -> Result<Self> {
+        Self::spawn_with_extras(
+            game_window_title,
+            opacity,
+            enabled,
+            dark_mode,
+            accent,
+            effect_tx,
+            None,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn spawn_with_extras(
+        game_window_title: String,
+        opacity: f64,
+        enabled: bool,
+        dark_mode: bool,
+        accent: crate::theme::ThemeAccent,
+        effect_tx: mpsc::Sender<TradeOverlayEffect>,
+        extra_eff_tx: Option<mpsc::Sender<TradeOverlayExtraEffect>>,
+    ) -> Result<Self> {
         let mut pipe_fds = [0i32; 2];
         if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
             return Err(anyhow!("failed creating trade overlay wakeup pipe"));
@@ -1624,6 +1880,7 @@ impl TradeOverlayHandle {
                     dark_mode,
                     accent,
                     effect_tx,
+                    extra_eff_tx,
                 ) {
                     Ok(mut rt) => {
                         let _ = ready_tx.send(Ok(()));
@@ -1686,6 +1943,21 @@ enum TradeButtonAction {
     SendReply,
     ScrollToBottom,
     StashSearch(String),
+    HighlightStashCell {
+        tab_name: String,
+        col: u32,
+        row: u32,
+    },
+    ToggleQuadStash {
+        tab_name: Option<String>,
+        col: u32,
+        row: u32,
+    },
+    TeleportWatchHideout {
+        hideout_token: String,
+        item_name: String,
+        seller: String,
+    },
     ChatAction {
         text: String,
         send: bool,
@@ -1753,8 +2025,10 @@ struct TradeOverlayRuntime {
     dark_mode: bool,
     accent: crate::theme::ThemeAccent,
     effect_tx: mpsc::Sender<TradeOverlayEffect>,
+    extra_eff_tx: Option<mpsc::Sender<TradeOverlayExtraEffect>>,
 
     book: TradeDealBook,
+    overlay_state: TradeOverlayState,
     windows: HashMap<u64, DealWindow>,
     keymap: HashMap<u8, (u32, u32)>,
     anchor: Option<GameWindowInfo>,
@@ -1769,6 +2043,7 @@ impl TradeOverlayRuntime {
         dark_mode: bool,
         accent: crate::theme::ThemeAccent,
         effect_tx: mpsc::Sender<TradeOverlayEffect>,
+        extra_eff_tx: Option<mpsc::Sender<TradeOverlayExtraEffect>>,
     ) -> Result<Self> {
         let (conn, screen_num) = RustConnection::connect(None)
             .context("cannot connect to X11 DISPLAY for trade alerts")?;
@@ -1801,11 +2076,19 @@ impl TradeOverlayRuntime {
             dark_mode,
             accent,
             effect_tx,
+            extra_eff_tx,
             book: TradeDealBook::new(),
+            overlay_state: TradeOverlayState::load_persisted(),
             windows: HashMap::new(),
             keymap,
             anchor: None,
         })
+    }
+
+    fn emit_extra_effect(&self, eff: TradeOverlayExtraEffect) {
+        if let Some(ref tx) = self.extra_eff_tx {
+            let _ = tx.send(eff);
+        }
     }
 
     fn create_deal_window(&self) -> Result<DealWindow> {
@@ -1945,21 +2228,23 @@ impl TradeOverlayRuntime {
         dw: &DealWindow,
         w: i32,
         h: i32,
-        min_stack_idx: usize,
+        stack_pos: Option<(i32, i32)>,
         exp_stack_idx: usize,
     ) -> (i32, i32) {
         let screen = &self.conn.setup().roots[self.screen_num];
         let sw = screen.width_in_pixels as i32;
         let sh = screen.height_in_pixels as i32;
-        if deal.minimized {
+        if deal.watch_hit.is_some() || deal.minimized {
             if let Some((mx, my)) = dw.min_pos {
                 return (
                     mx.clamp(8, (sw - w - 8).max(8)),
                     my.clamp(8, (sh - h - 8).max(8)),
                 );
             }
-            // Stack independent minimized pills cleanly from bottom-right, auto-wrapping columns!
-            return compute_minimized_stack_pos(self.anchor, sw, sh, w, h, min_stack_idx);
+            if let Some((sx, sy)) = stack_pos {
+                return (sx, sy);
+            }
+            return compute_minimized_stack_pos(self.anchor, sw, sh, w, h, 0);
         }
         if let Some((cx, cy)) = dw.custom_pos {
             return (
@@ -1987,13 +2272,19 @@ impl TradeOverlayRuntime {
     }
 
     fn sync_and_redraw_all(&mut self) {
-        if !self.enabled || self.book.deals.is_empty() {
+        let active_ids: Vec<u64> = self
+            .book
+            .deals
+            .iter()
+            .filter(|d| self.enabled || d.watch_hit.is_some())
+            .map(|d| d.id)
+            .collect();
+        if active_ids.is_empty() {
             self.hide_all();
             return;
         }
 
-        // 1) Destroy windows for any dismissed/evicted deals
-        let active_ids: Vec<u64> = self.book.deals.iter().map(|d| d.id).collect();
+        // 1) Destroy windows for any dismissed/evicted/hidden deals
         let stale_ids: Vec<u64> = self
             .windows
             .keys()
@@ -2006,7 +2297,7 @@ impl TradeOverlayRuntime {
             }
         }
 
-        // 2) Create independent X11 windows for any newly opened user deals
+        // 2) Create independent X11 windows for any newly opened user deals / watch hits
         for &id in &active_ids {
             if !self.windows.contains_key(&id) {
                 if let Ok(dw) = self.create_deal_window() {
@@ -2015,46 +2306,56 @@ impl TradeOverlayRuntime {
             }
         }
 
-        // 3) Compute vertical stack slot for minimized pills & cascade index for expanded windows
-        let mut min_stack_idx = 0usize;
+        // 3) Plan unified bottom-right stack for minimized pills + [WATCH] cards, plus cascade for expanded deals
+        let screen = &self.conn.setup().roots[self.screen_num];
+        let sw = screen.width_in_pixels as i32;
+        let sh = screen.height_in_pixels as i32;
+        let mut stack_items: Vec<(u64, i32, i32)> = Vec::new();
         let mut exp_stack_idx = 0usize;
-        let plan: Vec<(u64, usize, usize)> = self
+        let mut exp_slots: HashMap<u64, usize> = HashMap::new();
+        for d in self
             .book
             .deals
             .iter()
-            .map(|d| {
-                if d.minimized {
-                    let has_custom = self
-                        .windows
-                        .get(&d.id)
-                        .and_then(|dw| dw.min_pos)
-                        .is_some();
-                    let slot = min_stack_idx;
-                    if !has_custom {
-                        min_stack_idx += 1;
-                    }
-                    (d.id, slot, 0)
-                } else {
-                    let has_custom = self
-                        .windows
-                        .get(&d.id)
-                        .and_then(|dw| dw.custom_pos)
-                        .is_some();
-                    let slot = exp_stack_idx;
-                    if !has_custom {
-                        exp_stack_idx += 1;
-                    }
-                    (d.id, 0, slot)
+            .filter(|d| self.enabled || d.watch_hit.is_some())
+        {
+            if d.watch_hit.is_some() || d.minimized {
+                let has_custom = self
+                    .windows
+                    .get(&d.id)
+                    .and_then(|dw| dw.min_pos)
+                    .is_some();
+                if !has_custom {
+                    let (pw, ph) = measure_trade_window_size(d);
+                    stack_items.push((d.id, pw, ph));
                 }
-            })
-            .collect();
+            } else {
+                let has_custom = self
+                    .windows
+                    .get(&d.id)
+                    .and_then(|dw| dw.custom_pos)
+                    .is_some();
+                exp_slots.insert(d.id, exp_stack_idx);
+                if !has_custom {
+                    exp_stack_idx += 1;
+                }
+            }
+        }
+        let stack_positions = plan_bottom_right_stack(self.anchor, sw, sh, &stack_items);
 
-        for (id, m_slot, e_slot) in plan {
-            self.redraw_deal_window(id, m_slot, e_slot);
+        for id in active_ids {
+            let s_pos = stack_positions.get(&id).copied();
+            let e_slot = exp_slots.get(&id).copied().unwrap_or(0);
+            self.redraw_deal_window(id, s_pos, e_slot);
         }
     }
 
-    fn redraw_deal_window(&mut self, deal_id: u64, min_stack_idx: usize, exp_stack_idx: usize) {
+    fn redraw_deal_window(
+        &mut self,
+        deal_id: u64,
+        stack_pos: Option<(i32, i32)>,
+        exp_stack_idx: usize,
+    ) {
         let Some(deal) = self.book.deal_by_id(deal_id).cloned() else {
             return;
         };
@@ -2062,15 +2363,14 @@ impl TradeOverlayRuntime {
             return;
         };
 
-        let (desired_w, desired_h) = if deal.minimized {
+        let (desired_w, desired_h) = if deal.watch_hit.is_some() || deal.minimized {
             measure_trade_window_size(&deal)
         } else if let Some((cw, ch)) = dw.custom_size {
             (cw.clamp(310, 560), ch.clamp(210, 540))
         } else {
             measure_trade_window_size(&deal)
         };
-        let (x, y) =
-            self.compute_position_for(&deal, &dw, desired_w, desired_h, min_stack_idx, exp_stack_idx);
+        let (x, y) = self.compute_position_for(&deal, &dw, desired_w, desired_h, stack_pos, exp_stack_idx);
 
         let was_visible = dw.visible;
         let size_changed = dw.win_w != desired_w || dw.win_h != desired_h;
@@ -2127,6 +2427,9 @@ impl TradeOverlayRuntime {
 
         let mut hits = Vec::with_capacity(20);
         let mut max_scroll = 0.0f64;
+        let is_quad = self
+            .overlay_state
+            .is_quad_for(deal.stash_tab.as_deref(), deal.stash_pos);
         let render_ok = render_trade_surface_themed(
             &surface,
             &deal,
@@ -2140,6 +2443,7 @@ impl TradeOverlayRuntime {
             self.opacity,
             self.dark_mode,
             self.accent,
+            is_quad,
             dw.hover_pos,
             &mut hits,
             &mut max_scroll,
@@ -2303,9 +2607,57 @@ impl TradeOverlayRuntime {
         root_x: i32,
         root_y: i32,
     ) {
-        let Some(is_min) = self.book.deal_by_id(deal_id).map(|d| d.minimized) else {
+        let Some((is_min, is_watch)) = self
+            .book
+            .deal_by_id(deal_id)
+            .map(|d| (d.minimized, d.watch_hit.is_some()))
+        else {
             return;
         };
+        if is_watch {
+            let clicked = self.windows.get(&deal_id).and_then(|dw| {
+                dw.hitboxes
+                    .iter()
+                    .rev()
+                    .find(|h| h.contains(px, py))
+                    .map(|h| h.action.clone())
+            });
+            if let Some(action) = clicked {
+                match action {
+                    TradeButtonAction::DismissDeal => {
+                        self.book.dismiss_by_id(deal_id);
+                        if let Some(dw) = self.windows.remove(&deal_id) {
+                            self.destroy_deal_window(dw);
+                        }
+                        self.sync_and_redraw_all();
+                    }
+                    TradeButtonAction::TeleportWatchHideout {
+                        hideout_token,
+                        item_name,
+                        seller,
+                    } => {
+                        self.focus_game_window();
+                        self.emit_extra_effect(TradeOverlayExtraEffect::TeleportWatchHideout {
+                            hideout_token,
+                            item_name,
+                            seller,
+                        });
+                    }
+                    TradeButtonAction::ChatAction { text, send, .. } => {
+                        self.focus_game_window();
+                        let _ = self
+                            .effect_tx
+                            .send(TradeOverlayEffect::RunChatCommand { text, send });
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if let Some(dw) = self.windows.get_mut(&deal_id) {
+                dw.min_drag = Some((root_x, root_y, dw.win_x, dw.win_y, false));
+            }
+            return;
+        }
         if is_min {
             let clicked_dismiss = self.windows.get(&deal_id).is_some_and(|dw| {
                 dw.hitboxes
@@ -2420,6 +2772,48 @@ impl TradeOverlayRuntime {
                         .effect_tx
                         .send(TradeOverlayEffect::RunStashSearch(query));
                 }
+                TradeButtonAction::HighlightStashCell { tab_name, col, row } => {
+                    if let Some(dw) = self.windows.get_mut(&deal_id) {
+                        dw.reply_focused = false;
+                    }
+                    let tab_opt = (!tab_name.trim().is_empty()).then_some(tab_name.as_str());
+                    let is_quad = self.overlay_state.is_quad_for(tab_opt, Some((col, row)));
+                    self.focus_game_window();
+                    self.emit_extra_effect(TradeOverlayExtraEffect::HighlightStashCell {
+                        tab_name,
+                        col,
+                        row,
+                        is_quad,
+                    });
+                }
+                TradeButtonAction::ToggleQuadStash { tab_name, col, row } => {
+                    if let Some(dw) = self.windows.get_mut(&deal_id) {
+                        dw.reply_focused = false;
+                    }
+                    let is_quad = self
+                        .overlay_state
+                        .toggle_quad_for(tab_name.as_deref(), Some((col, row)));
+                    self.overlay_state.save_persisted();
+                    self.sync_and_redraw_all();
+                    self.emit_extra_effect(TradeOverlayExtraEffect::HighlightStashCell {
+                        tab_name: tab_name.unwrap_or_default(),
+                        col,
+                        row,
+                        is_quad,
+                    });
+                }
+                TradeButtonAction::TeleportWatchHideout {
+                    hideout_token,
+                    item_name,
+                    seller,
+                } => {
+                    self.focus_game_window();
+                    self.emit_extra_effect(TradeOverlayExtraEffect::TeleportWatchHideout {
+                        hideout_token,
+                        item_name,
+                        seller,
+                    });
+                }
                 TradeButtonAction::ChatAction {
                     text,
                     send,
@@ -2502,11 +2896,7 @@ impl TradeOverlayRuntime {
                     }
                     TradeOverlayCommand::SetEnabled(en) => {
                         self.enabled = en;
-                        if !en {
-                            self.hide_all();
-                        } else if !self.book.deals.is_empty() {
-                            need_redraw = true;
-                        }
+                        need_redraw = true;
                     }
                     TradeOverlayCommand::SetTheme { dark, accent } => {
                         if self.dark_mode != dark || self.accent != accent {
@@ -2542,6 +2932,28 @@ impl TradeOverlayRuntime {
                             need_redraw = true;
                         }
                     }
+                    TradeOverlayCommand::ShowLiveWatchHit {
+                        watch_label,
+                        item_name,
+                        price,
+                        seller,
+                        whisper,
+                        hideout_token,
+                        anchor,
+                    } => {
+                        if anchor.is_some() {
+                            self.anchor = anchor;
+                        }
+                        self.book.push_live_watch_hit(LiveWatchHit {
+                            watch_label,
+                            item_name,
+                            price,
+                            seller,
+                            whisper,
+                            hideout_token,
+                        });
+                        need_redraw = true;
+                    }
                     TradeOverlayCommand::LogLines { lines, anchor } => {
                         if anchor.is_some() {
                             self.anchor = anchor;
@@ -2552,6 +2964,9 @@ impl TradeOverlayRuntime {
                                 if self.book.ingest_log_line(l) {
                                     changed = true;
                                 }
+                            }
+                            for eff in self.book.drain_arrived_highlights(&self.overlay_state) {
+                                self.emit_extra_effect(eff);
                             }
                             if changed {
                                 need_redraw = true;
@@ -2647,7 +3062,12 @@ impl TradeOverlayRuntime {
                                         need_redraw = true;
                                     }
                                 }
-                                if expand_this {
+                                if expand_this
+                                    && self
+                                        .book
+                                        .deal_by_id(did)
+                                        .is_some_and(|d| d.watch_hit.is_none())
+                                {
                                     self.book.set_minimized(did, false);
                                     if let Some(dw) = self.windows.get_mut(&did) {
                                         dw.reply_focused = false;
@@ -2962,6 +3382,9 @@ fn measure_minimized_pill_width(deal: &TradeDeal) -> i32 {
 }
 
 fn measure_trade_window_size(deal: &TradeDeal) -> (i32, i32) {
+    if deal.watch_hit.is_some() {
+        return (WATCH_CARD_W, WATCH_CARD_H);
+    }
     if deal.minimized {
         return (measure_minimized_pill_width(deal), MINI_PILL_H);
     }
@@ -2974,10 +3397,13 @@ fn measure_trade_window_size(deal: &TradeDeal) -> (i32, i32) {
 
     let mut h = 30.0; // compact title bar + divider (independent per-user window, ZERO tabs!)
     h += 23.0; // item name + price badge + optional Stash btn
+    if deal.direction == TradeDirection::Selling && deal.stash_pos.is_some() {
+        h += 22.0; // clickable stash cell highlight badge + 12x12 / 24x24 Quad toggle pill
+    }
     h += CHAT_SECTION_HEADER_H + chat_view_h + 6.0; // formatted scrollable chat history box
     h += 23.0 + 6.0; // direct reply input box + Send
     h += 23.0 + 10.0; // compact 1-click legal action bar + bottom pad
-    (DIALOG_W, (h.ceil() as i32).clamp(210, 410))
+    (DIALOG_W, (h.ceil() as i32).clamp(210, 432))
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]
@@ -3010,10 +3436,173 @@ fn render_trade_surface(
         opacity,
         dark_mode,
         crate::theme::ThemeAccent::Blue,
+        false,
         hover,
         hits,
         out_max_scroll,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_live_watch_card(
+    cr: &CairoCtx,
+    hit: &LiveWatchHit,
+    width: i32,
+    height: i32,
+    opacity: f64,
+    pal: &ThemePalette,
+    hover: (f64, f64),
+    hits: &mut Vec<HitRect>,
+) -> Result<()> {
+    let w = width as f64;
+    let h = height as f64;
+    let pad = 8.0;
+    let cw = w - pad * 2.0;
+
+    // Clean opaque elevated sniper hit card with crisp teal perimeter (no thick side bar).
+    rounded_rect(cr, 1.0, 1.0, w - 2.0, h - 2.0, 4.0);
+    cr.set_source_rgba(
+        pal.surface.0,
+        pal.surface.1,
+        pal.surface.2,
+        opacity.clamp(0.95, 0.99),
+    );
+    cr.fill_preserve()?;
+    cr.set_source_rgba(pal.teal.0, pal.teal.1, pal.teal.2, 0.95);
+    cr.set_line_width(1.25);
+    cr.stroke()?;
+
+    // Row 1: `[WATCH]` badge + watch label + dismiss `×`
+    let y1 = 8.0;
+    let row1_h = 18.0;
+    let watch_w = draw_pill(
+        cr,
+        pad,
+        y1,
+        row1_h,
+        "WATCH",
+        pal.teal_soft,
+        pal.teal,
+        pal.teal,
+    )?;
+    let close_w = 18.0;
+    draw_mini_button(
+        cr,
+        w - pad - close_w,
+        y1,
+        close_w,
+        row1_h,
+        "×",
+        ButtonTone::BadSoft,
+        pal,
+        hover,
+        TradeButtonAction::DismissDeal,
+        hits,
+    )?;
+    let label_x = pad + watch_w + 6.0;
+    let label_max_w = (w - pad - close_w - 6.0 - label_x).max(40.0);
+    draw_text_ellipsized(
+        cr,
+        label_x,
+        y1 + 2.0,
+        label_max_w,
+        &hit.watch_label,
+        "Cantarell Bold 8.0",
+        pal.ink_2,
+    );
+
+    // Row 2: Focal item name + right-aligned tabular price pill
+    let y2 = 31.0;
+    let price_w = measure_pill_width(cr, &hit.price, "JetBrains Mono Bold 8.0").max(44.0);
+    draw_pill_fixed(
+        cr,
+        w - pad - price_w,
+        y2,
+        price_w,
+        20.0,
+        &hit.price,
+        pal.warn_soft,
+        pal.warn_line,
+        pal.warn,
+        "JetBrains Mono Bold 8.0",
+    )?;
+    draw_text_ellipsized(
+        cr,
+        pad,
+        y2 + 1.5,
+        (cw - price_w - 8.0).max(60.0),
+        &hit.item_name,
+        "Cantarell Bold 9.2",
+        pal.ink,
+    );
+
+    // Row 3: Seller handle + 1-click Hideout (primary) and/or Whisper action button(s)
+    let y3 = 57.0;
+    let btn_h = 22.0;
+    let mut right_used = 0.0;
+    if let Some(ref token) = hit.hideout_token {
+        let bw = 66.0;
+        draw_mini_button(
+            cr,
+            w - pad - bw,
+            y3,
+            bw,
+            btn_h,
+            "Hideout",
+            ButtonTone::GoodSolid,
+            pal,
+            hover,
+            TradeButtonAction::TeleportWatchHideout {
+                hideout_token: token.clone(),
+                item_name: hit.item_name.clone(),
+                seller: hit.seller.clone(),
+            },
+            hits,
+        )?;
+        right_used += bw + 6.0;
+    }
+    if let Some(ref whisper) = hit.whisper {
+        let bw = 66.0;
+        let tone = if hit.hideout_token.is_some() {
+            ButtonTone::Neutral
+        } else {
+            ButtonTone::GoodSolid
+        };
+        draw_mini_button(
+            cr,
+            w - pad - right_used - bw,
+            y3,
+            bw,
+            btn_h,
+            "Whisper",
+            tone,
+            pal,
+            hover,
+            TradeButtonAction::ChatAction {
+                text: whisper.clone(),
+                send: true,
+                mark_invited: false,
+            },
+            hits,
+        )?;
+        right_used += bw + 6.0;
+    }
+    let seller_lbl = if hit.seller.starts_with('@') {
+        hit.seller.clone()
+    } else {
+        format!("@{}", hit.seller)
+    };
+    draw_text_ellipsized(
+        cr,
+        pad,
+        y3 + 4.0,
+        (cw - right_used).max(48.0),
+        &seller_lbl,
+        "Cantarell 8.0",
+        pal.ink_2,
+    );
+
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3030,6 +3619,7 @@ fn render_trade_surface_themed(
     opacity: f64,
     dark_mode: bool,
     accent: crate::theme::ThemeAccent,
+    is_quad: bool,
     hover: (f64, f64),
     hits: &mut Vec<HitRect>,
     out_max_scroll: &mut f64,
@@ -3041,6 +3631,11 @@ fn render_trade_surface_themed(
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
     cr.paint()?;
     cr.set_operator(cairo::Operator::Over);
+
+    // ── LIVE SEARCH SNIPER `[WATCH]` HIT CARD (Reuses Bottom-Right Stack!) ──
+    if let Some(ref hit) = deal.watch_hit {
+        return render_live_watch_card(&cr, hit, width, height, opacity, &pal, hover, hits);
+    }
 
     // ── MINIMIZED MODE: Independent Stacked Corner Pill `[B] ● PlayerName [On]` ──
     if deal.minimized {
@@ -3634,11 +4229,16 @@ fn render_trade_surface_themed(
         )?;
         right_used += pw + 6.0;
     }
-    let item_title = match (&deal.stash_tab, deal.stash_pos) {
-        (Some(tab), Some((gx, gy))) if deal.direction == TradeDirection::Selling => {
-            format!("{} · \"{tab}\"({gx},{gy})", deal.item_name)
+    let has_stash_locator = deal.direction == TradeDirection::Selling && deal.stash_pos.is_some();
+    let item_title = if has_stash_locator {
+        deal.item_name.clone()
+    } else {
+        match (&deal.stash_tab, deal.stash_pos) {
+            (Some(tab), Some((gx, gy))) if deal.direction == TradeDirection::Selling => {
+                format!("{} · \"{tab}\"({gx},{gy})", deal.item_name)
+            }
+            _ => deal.item_name.clone(),
         }
-        _ => deal.item_name.clone(),
     };
     draw_text_ellipsized(
         &cr,
@@ -3650,6 +4250,63 @@ fn render_trade_surface_themed(
         pal.ink,
     );
     y += 23.0;
+
+    // ── Clickable Stash Cell Locator Badge + Compact `12×12` / `24×24` Quad Toggle (Selling) ──
+    if deal.direction == TradeDirection::Selling {
+        if let Some((gx, gy)) = deal.stash_pos {
+            let quad_w = 52.0;
+            let quad_lbl = if is_quad { "24×24" } else { "12×12" };
+            let quad_tone = if is_quad {
+                ButtonTone::AccentSoft
+            } else {
+                ButtonTone::Neutral
+            };
+            draw_mini_button(
+                &cr,
+                w - pad - quad_w,
+                y,
+                quad_w,
+                18.0,
+                quad_lbl,
+                quad_tone,
+                &pal,
+                hover,
+                TradeButtonAction::ToggleQuadStash {
+                    tab_name: deal.stash_tab.clone(),
+                    col: gx,
+                    row: gy,
+                },
+                hits,
+            )?;
+
+            let tab_raw = deal.stash_tab.clone().unwrap_or_default();
+            let pos_lbl = if tab_raw.trim().is_empty() {
+                format!("Locate Stash ({gx}, {gy})")
+            } else {
+                format!("Locate \"{}\" ({gx}, {gy})", truncate_chars(tab_raw.trim(), 18))
+            };
+            let max_pos_w = (cw - quad_w - 6.0).max(96.0);
+            let pos_w = measure_pill_width(&cr, &pos_lbl, "Cantarell Bold 8.0").clamp(96.0, max_pos_w);
+            draw_mini_button(
+                &cr,
+                pad,
+                y,
+                pos_w,
+                18.0,
+                &pos_lbl,
+                ButtonTone::WarnSoft,
+                &pal,
+                hover,
+                TradeButtonAction::HighlightStashCell {
+                    tab_name: tab_raw,
+                    col: gx,
+                    row: gy,
+                },
+                hits,
+            )?;
+            y += 22.0;
+        }
+    }
 
     // ── Formatted Scrollable Trade Chat History Area (expands cleanly when window is resized!) ──
     let reserved_below = 6.0 + 23.0 + 6.0 + 23.0 + 10.0;
@@ -4374,6 +5031,27 @@ mod windows_trade_overlay {
             accent: crate::theme::ThemeAccent,
             effect_tx: mpsc::Sender<TradeOverlayEffect>,
         ) -> Result<Self> {
+            Self::spawn_with_extras(
+                game_window_title,
+                opacity,
+                enabled,
+                dark_mode,
+                accent,
+                effect_tx,
+                None,
+            )
+        }
+
+        #[allow(dead_code)]
+        pub fn spawn_with_extras(
+            game_window_title: String,
+            opacity: f64,
+            enabled: bool,
+            dark_mode: bool,
+            accent: crate::theme::ThemeAccent,
+            effect_tx: mpsc::Sender<TradeOverlayEffect>,
+            extra_eff_tx: Option<mpsc::Sender<TradeOverlayExtraEffect>>,
+        ) -> Result<Self> {
             let (tx, rx) = mpsc::channel::<TradeOverlayCommand>();
             let (ready_tx, ready_rx) = mpsc::channel::<Result<u32>>();
             let join = thread::Builder::new()
@@ -4387,7 +5065,9 @@ mod windows_trade_overlay {
                         dark_mode,
                         accent,
                         effect_tx,
+                        extra_eff_tx,
                         book: TradeDealBook::new(),
+                        overlay_state: TradeOverlayState::load_persisted(),
                         windows: HashMap::new(),
                         anchor: None,
                     };
@@ -4449,12 +5129,20 @@ mod windows_trade_overlay {
         dark_mode: bool,
         accent: crate::theme::ThemeAccent,
         effect_tx: mpsc::Sender<TradeOverlayEffect>,
+        extra_eff_tx: Option<mpsc::Sender<TradeOverlayExtraEffect>>,
         book: TradeDealBook,
+        overlay_state: TradeOverlayState,
         windows: HashMap<u64, Win32DealWindow>,
         anchor: Option<GameWindowInfo>,
     }
 
     impl Win32TradeRuntime {
+        fn emit_extra_effect(&self, eff: TradeOverlayExtraEffect) {
+            if let Some(ref tx) = self.extra_eff_tx {
+                let _ = tx.send(eff);
+            }
+        }
+
         fn hide_all(&mut self) {
             self.windows.clear();
         }
@@ -4477,15 +5165,18 @@ mod windows_trade_overlay {
             dw: &Win32DealWindow,
             w: i32,
             h: i32,
-            min_stack_idx: usize,
+            stack_pos: Option<(i32, i32)>,
             exp_stack_idx: usize,
         ) -> (i32, i32) {
             let (sw, sh) = screen_size();
-            if deal.minimized {
+            if deal.watch_hit.is_some() || deal.minimized {
                 if let Some((mx, my)) = dw.min_pos {
                     return (mx.clamp(8, (sw - w - 8).max(8)), my.clamp(8, (sh - h - 8).max(8)));
                 }
-                return compute_minimized_stack_pos(self.anchor, sw, sh, w, h, min_stack_idx);
+                if let Some((sx, sy)) = stack_pos {
+                    return (sx, sy);
+                }
+                return compute_minimized_stack_pos(self.anchor, sw, sh, w, h, 0);
             }
             if let Some((cx, cy)) = dw.custom_pos {
                 return (cx.clamp(8, (sw - w - 8).max(8)), cy.clamp(8, (sh - h - 8).max(8)));
@@ -4506,11 +5197,17 @@ mod windows_trade_overlay {
         }
 
         fn sync_and_redraw_all(&mut self) {
-            if !self.enabled || self.book.deals.is_empty() {
+            let active_ids: Vec<u64> = self
+                .book
+                .deals
+                .iter()
+                .filter(|d| self.enabled || d.watch_hit.is_some())
+                .map(|d| d.id)
+                .collect();
+            if active_ids.is_empty() {
                 self.hide_all();
                 return;
             }
-            let active_ids: Vec<u64> = self.book.deals.iter().map(|d| d.id).collect();
             self.windows.retain(|id, _| active_ids.contains(id));
             for &id in &active_ids {
                 if let std::collections::hash_map::Entry::Vacant(slot) = self.windows.entry(id) {
@@ -4542,49 +5239,52 @@ mod windows_trade_overlay {
                     }
                 }
             }
-            let mut min_idx = 0usize;
+            let (sw, sh) = screen_size();
+            let mut stack_items: Vec<(u64, i32, i32)> = Vec::new();
             let mut exp_idx = 0usize;
-            let plan: Vec<(u64, usize, usize)> = self
+            let mut exp_slots: HashMap<u64, usize> = HashMap::new();
+            for d in self
                 .book
                 .deals
                 .iter()
-                .map(|d| {
-                    if d.minimized {
-                        let has_custom =
-                            self.windows.get(&d.id).and_then(|dw| dw.min_pos).is_some();
-                        let s = min_idx;
-                        if !has_custom {
-                            min_idx += 1;
-                        }
-                        (d.id, s, 0)
-                    } else {
-                        let has_custom =
-                            self.windows.get(&d.id).and_then(|dw| dw.custom_pos).is_some();
-                        let s = exp_idx;
-                        if !has_custom {
-                            exp_idx += 1;
-                        }
-                        (d.id, 0, s)
+                .filter(|d| self.enabled || d.watch_hit.is_some())
+            {
+                if d.watch_hit.is_some() || d.minimized {
+                    let has_custom =
+                        self.windows.get(&d.id).and_then(|dw| dw.min_pos).is_some();
+                    if !has_custom {
+                        let (pw, ph) = measure_trade_window_size(d);
+                        stack_items.push((d.id, pw, ph));
                     }
-                })
-                .collect();
+                } else {
+                    let has_custom =
+                        self.windows.get(&d.id).and_then(|dw| dw.custom_pos).is_some();
+                    exp_slots.insert(d.id, exp_idx);
+                    if !has_custom {
+                        exp_idx += 1;
+                    }
+                }
+            }
+            let stack_positions = plan_bottom_right_stack(self.anchor, sw, sh, &stack_items);
 
-            for (deal_id, m_slot, e_slot) in plan {
+            for deal_id in active_ids {
                 let Some(deal) = self.book.deal_by_id(deal_id).cloned() else {
                     continue;
                 };
                 let Some(mut dw) = self.windows.remove(&deal_id) else {
                     continue;
                 };
-                let (desired_w, desired_h) = if deal.minimized {
+                let (desired_w, desired_h) = if deal.watch_hit.is_some() || deal.minimized {
                     measure_trade_window_size(&deal)
                 } else if let Some((cw, ch)) = dw.custom_size {
                     (cw.clamp(310, 560), ch.clamp(210, 540))
                 } else {
                     measure_trade_window_size(&deal)
                 };
+                let s_pos = stack_positions.get(&deal_id).copied();
+                let e_slot = exp_slots.get(&deal_id).copied().unwrap_or(0);
                 let (x, y) =
-                    self.compute_position_for(&deal, &dw, desired_w, desired_h, m_slot, e_slot);
+                    self.compute_position_for(&deal, &dw, desired_w, desired_h, s_pos, e_slot);
                 let mut surface = match dw.cached_surface.take() {
                     Some((cw, ch, s)) if cw == desired_w && ch == desired_h => s,
                     _ => match ImageSurface::create(Format::ARgb32, desired_w, desired_h) {
@@ -4597,6 +5297,9 @@ mod windows_trade_overlay {
                 };
                 let mut hits = Vec::with_capacity(20);
                 let mut max_scroll = 0.0f64;
+                let is_quad = self
+                    .overlay_state
+                    .is_quad_for(deal.stash_tab.as_deref(), deal.stash_pos);
                 if render_trade_surface_themed(
                     &surface,
                     &deal,
@@ -4610,6 +5313,7 @@ mod windows_trade_overlay {
                     self.opacity,
                     self.dark_mode,
                     self.accent,
+                    is_quad,
                     dw.hover_pos,
                     &mut hits,
                     &mut max_scroll,
@@ -4741,9 +5445,55 @@ mod windows_trade_overlay {
             root_x: i32,
             root_y: i32,
         ) {
-            let Some(is_min) = self.book.deal_by_id(deal_id).map(|d| d.minimized) else {
+            let Some((is_min, is_watch)) = self
+                .book
+                .deal_by_id(deal_id)
+                .map(|d| (d.minimized, d.watch_hit.is_some()))
+            else {
                 return;
             };
+            if is_watch {
+                let clicked = self.windows.get(&deal_id).and_then(|dw| {
+                    dw.hitboxes
+                        .iter()
+                        .rev()
+                        .find(|h| h.contains(px, py))
+                        .map(|h| h.action.clone())
+                });
+                if let Some(action) = clicked {
+                    match action {
+                        TradeButtonAction::DismissDeal => {
+                            self.book.dismiss_by_id(deal_id);
+                            self.windows.remove(&deal_id);
+                            self.sync_and_redraw_all();
+                        }
+                        TradeButtonAction::TeleportWatchHideout {
+                            hideout_token,
+                            item_name,
+                            seller,
+                        } => {
+                            self.focus_game_window();
+                            self.emit_extra_effect(TradeOverlayExtraEffect::TeleportWatchHideout {
+                                hideout_token,
+                                item_name,
+                                seller,
+                            });
+                        }
+                        TradeButtonAction::ChatAction { text, send, .. } => {
+                            self.focus_game_window();
+                            let _ = self
+                                .effect_tx
+                                .send(TradeOverlayEffect::RunChatCommand { text, send });
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if let Some(dw) = self.windows.get_mut(&deal_id) {
+                    dw.min_drag = Some((root_x, root_y, dw.win.x, dw.win.y, false));
+                }
+                return;
+            }
             if is_min {
                 let clicked_dismiss = self.windows.get(&deal_id).is_some_and(|dw| {
                     dw.hitboxes
@@ -4842,6 +5592,48 @@ mod windows_trade_overlay {
                         self.focus_game_window();
                         let _ = self.effect_tx.send(TradeOverlayEffect::RunStashSearch(q));
                     }
+                    TradeButtonAction::HighlightStashCell { tab_name, col, row } => {
+                        if let Some(dw) = self.windows.get_mut(&deal_id) {
+                            dw.reply_focused = false;
+                        }
+                        let tab_opt = (!tab_name.trim().is_empty()).then_some(tab_name.as_str());
+                        let is_quad = self.overlay_state.is_quad_for(tab_opt, Some((col, row)));
+                        self.focus_game_window();
+                        self.emit_extra_effect(TradeOverlayExtraEffect::HighlightStashCell {
+                            tab_name,
+                            col,
+                            row,
+                            is_quad,
+                        });
+                    }
+                    TradeButtonAction::ToggleQuadStash { tab_name, col, row } => {
+                        if let Some(dw) = self.windows.get_mut(&deal_id) {
+                            dw.reply_focused = false;
+                        }
+                        let is_quad = self
+                            .overlay_state
+                            .toggle_quad_for(tab_name.as_deref(), Some((col, row)));
+                        self.overlay_state.save_persisted();
+                        self.sync_and_redraw_all();
+                        self.emit_extra_effect(TradeOverlayExtraEffect::HighlightStashCell {
+                            tab_name: tab_name.unwrap_or_default(),
+                            col,
+                            row,
+                            is_quad,
+                        });
+                    }
+                    TradeButtonAction::TeleportWatchHideout {
+                        hideout_token,
+                        item_name,
+                        seller,
+                    } => {
+                        self.focus_game_window();
+                        self.emit_extra_effect(TradeOverlayExtraEffect::TeleportWatchHideout {
+                            hideout_token,
+                            item_name,
+                            seller,
+                        });
+                    }
                     TradeButtonAction::ChatAction {
                         text,
                         send,
@@ -4916,11 +5708,7 @@ mod windows_trade_overlay {
                         }
                         TradeOverlayCommand::SetEnabled(en) => {
                             self.enabled = en;
-                            if !en {
-                                self.hide_all();
-                            } else if !self.book.deals.is_empty() {
-                                need_redraw = true;
-                            }
+                            need_redraw = true;
                         }
                         TradeOverlayCommand::SetTheme { dark, accent } => {
                             if self.dark_mode != dark || self.accent != accent {
@@ -4956,6 +5744,28 @@ mod windows_trade_overlay {
                                 need_redraw = true;
                             }
                         }
+                        TradeOverlayCommand::ShowLiveWatchHit {
+                            watch_label,
+                            item_name,
+                            price,
+                            seller,
+                            whisper,
+                            hideout_token,
+                            anchor,
+                        } => {
+                            if anchor.is_some() {
+                                self.anchor = anchor;
+                            }
+                            self.book.push_live_watch_hit(LiveWatchHit {
+                                watch_label,
+                                item_name,
+                                price,
+                                seller,
+                                whisper,
+                                hideout_token,
+                            });
+                            need_redraw = true;
+                        }
                         TradeOverlayCommand::LogLines { lines, anchor } => {
                             if anchor.is_some() {
                                 self.anchor = anchor;
@@ -4966,6 +5776,9 @@ mod windows_trade_overlay {
                                     if self.book.ingest_log_line(l) {
                                         changed = true;
                                     }
+                                }
+                                for eff in self.book.drain_arrived_highlights(&self.overlay_state) {
+                                    self.emit_extra_effect(eff);
                                 }
                                 if changed {
                                     need_redraw = true;
@@ -5008,7 +5821,12 @@ mod windows_trade_overlay {
                                     need_redraw = true;
                                 }
                             }
-                            if expand_this {
+                            if expand_this
+                                && self
+                                    .book
+                                    .deal_by_id(did)
+                                    .is_some_and(|d| d.watch_hit.is_none())
+                            {
                                 self.book.set_minimized(did, false);
                                 if let Some(dw) = self.windows.get_mut(&did) {
                                     dw.reply_focused = false;
@@ -6146,5 +6964,202 @@ mod tests {
                 sc_surf.write_to_png(&mut f_sc).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn selling_stash_highlight_quad_toggle_and_arrived_auto_emit() {
+        let mut book = TradeDealBook::new();
+        let mut state = TradeOverlayState::default();
+
+        // 1) Selling whisper with stash pos (4, 2) starts pending (no auto-highlight yet).
+        assert!(book.ingest_log_line(
+            r#"2026/05/10 14:22:18 1 1 [INFO Client 9] @From BuyerFast: Hi, I would like to buy your Grim Edge Greatsword listed for 70 exalted in Standard (stash tab "Sell 1"; position: left 4, top 2)"#
+        ));
+        assert!(book.drain_arrived_highlights(&state).is_empty());
+        assert!(!state.is_quad_for(Some("Sell 1"), Some((4, 2))));
+
+        // 2) Toggle `12x12` -> `24x24` Quad mode persists per tab in TradeOverlayState.
+        assert!(state.toggle_quad_for(Some("Sell 1"), Some((4, 2))));
+        assert!(state.is_quad_for(Some("Sell 1"), Some((4, 2))));
+        assert!(state.is_quad_for(Some("sell 1"), Some((1, 1))));
+        // Coordinates > 12 auto-detect Quad even before explicit toggle!
+        assert!(state.is_quad_for(Some("Other Tab"), Some((18, 5))));
+
+        // 3) Buyer joins area -> status transitions to Arrived -> auto-emits HighlightStashCell!
+        assert!(book.ingest_log_line(
+            "2026/05/10 14:22:30 2 2 [INFO Client 9] : BuyerFast has joined the area."
+        ));
+        assert_eq!(book.deals[0].status, DealStatus::Arrived);
+        let emitted = book.drain_arrived_highlights(&state);
+        assert_eq!(
+            emitted,
+            vec![TradeOverlayExtraEffect::HighlightStashCell {
+                tab_name: "Sell 1".to_string(),
+                col: 4,
+                row: 2,
+                is_quad: true,
+            }]
+        );
+
+        // Duplicate area join while already Arrived MUST NOT spam duplicate highlights!
+        assert!(book.ingest_log_line(
+            "2026/05/10 14:22:35 3 3 [INFO Client 9] : BuyerFast has joined the area."
+        ));
+        assert!(book.drain_arrived_highlights(&state).is_empty());
+
+        // 4) Rendered Selling deal card exposes BOTH clickable Stash Cell Highlight badge AND Quad toggle pill!
+        let deal = &book.deals[0];
+        let (w, h) = measure_trade_window_size(deal);
+        let surf = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+        let mut hits = Vec::new();
+        let mut max_scroll = 0.0;
+        render_trade_surface_themed(
+            &surf,
+            deal,
+            "",
+            false,
+            false,
+            true,
+            0.0,
+            w,
+            h,
+            0.96,
+            true,
+            crate::theme::ThemeAccent::Blue,
+            true,
+            (-1.0, -1.0),
+            &mut hits,
+            &mut max_scroll,
+        )
+        .unwrap();
+        assert!(
+            hits.iter().any(|h| matches!(
+                &h.action,
+                TradeButtonAction::HighlightStashCell { tab_name, col: 4, row: 2 } if tab_name == "Sell 1"
+            )),
+            "Selling deal with stash_pos must have clickable HighlightStashCell badge"
+        );
+        assert!(
+            hits.iter().any(|h| matches!(
+                &h.action,
+                TradeButtonAction::ToggleQuadStash { tab_name: Some(t), col: 4, row: 2 } if t == "Sell 1"
+            )),
+            "Selling deal with stash_pos must have clickable 12x12/24x24 Quad toggle pill"
+        );
+    }
+
+    #[test]
+    fn renders_live_watch_hit_card_actions_and_stacks_cleanly_without_overlap() {
+        let mut book = TradeDealBook::new();
+        book.load_demo_deals();
+        let pill_id = book.deals[1].id;
+        book.set_minimized(pill_id, true);
+
+        let watch_id = book.push_live_watch_hit(LiveWatchHit {
+            watch_label: "Headhunter < 40 div".to_string(),
+            item_name: "Headhunter Heavy Belt".to_string(),
+            price: "38 div".to_string(),
+            seller: "FastFlipper".to_string(),
+            whisper: Some("@FastFlipper Hi, I would like to buy your Headhunter".to_string()),
+            hideout_token: Some("tok_abc123".to_string()),
+        });
+
+        // Deduplicates identical sniper hit without creating duplicate cards.
+        let watch_id_dup = book.push_live_watch_hit(LiveWatchHit {
+            watch_label: "Headhunter < 40 div".to_string(),
+            item_name: "Headhunter Heavy Belt".to_string(),
+            price: "38 div".to_string(),
+            seller: "FastFlipper".to_string(),
+            whisper: Some("@FastFlipper Hi, I would like to buy your Headhunter".to_string()),
+            hideout_token: Some("tok_abc123".to_string()),
+        });
+        assert_eq!(watch_id, watch_id_dup);
+
+        // Render watch hit card in both Dark and Light themes & verify Hideout + Whisper + Dismiss hitboxes.
+        let watch_deal = book.deal_by_id(watch_id).unwrap().clone();
+        let (ww, wh) = measure_trade_window_size(&watch_deal);
+        assert_eq!((ww, wh), (WATCH_CARD_W, WATCH_CARD_H));
+        for &dark in &[true, false] {
+            let mut surf = ImageSurface::create(Format::ARgb32, ww, wh).unwrap();
+            let mut hits = Vec::new();
+            let mut max_scroll = 0.0;
+            render_trade_surface_themed(
+                &surf,
+                &watch_deal,
+                "",
+                false,
+                false,
+                true,
+                0.0,
+                ww,
+                wh,
+                0.97,
+                dark,
+                crate::theme::ThemeAccent::Blue,
+                false,
+                (-1.0, -1.0),
+                &mut hits,
+                &mut max_scroll,
+            )
+            .unwrap();
+            assert!(
+                hits.iter().any(|h| matches!(
+                    &h.action,
+                    TradeButtonAction::TeleportWatchHideout { hideout_token, item_name, seller }
+                        if hideout_token == "tok_abc123"
+                            && item_name == "Headhunter Heavy Belt"
+                            && seller == "FastFlipper"
+                )),
+                "Watch hit with hideout_token must expose 1-click Hideout action"
+            );
+            assert!(
+                hits.iter().any(|h| matches!(
+                    &h.action,
+                    TradeButtonAction::ChatAction { text, send: true, .. }
+                        if text.starts_with("@FastFlipper")
+                )),
+                "Watch hit with whisper must expose 1-click Whisper action"
+            );
+            assert!(
+                hits.iter()
+                    .any(|h| matches!(h.action, TradeButtonAction::DismissDeal)),
+                "Watch hit must expose dismiss X button"
+            );
+            surf.flush();
+            assert!(surf.data().unwrap().iter().any(|&b| b != 0));
+            if let Ok(dir) = std::env::var("EXALTED_UI_TRADE_PREVIEW_DIR") {
+                let _ = std::fs::create_dir_all(&dir);
+                let tag = if dark { "dark" } else { "light" };
+                let mut f =
+                    std::fs::File::create(format!("{dir}/{tag}_live_watch_hit.png")).unwrap();
+                surf.write_to_png(&mut f).unwrap();
+            }
+        }
+
+        // Mixed-height bottom-right stack places watch card & minimized pill with zero vertical overlap!
+        let (pw, ph) = measure_trade_window_size(book.deal_by_id(pill_id).unwrap());
+        let anchor = GameWindowInfo {
+            window: 1,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            focused: true,
+        };
+        let pos = plan_bottom_right_stack(Some(anchor), 1920, 1080, &[(pill_id, pw, ph), (watch_id, ww, wh)]);
+        let (_, py) = pos[&pill_id];
+        let (_, wy) = pos[&watch_id];
+        assert!(
+            wy + wh + MINI_STACK_GAP <= py,
+            "watch card ({wy}..{}) must sit cleanly above minimized pill ({py}..{}) with gap",
+            wy + wh,
+            py + ph
+        );
+
+        // Dismissing a watch hit drops it cleanly without polluting dormant whisper history!
+        let dormant_before = book.dormant_deals.len();
+        book.dismiss_by_id(watch_id);
+        assert!(book.deal_by_id(watch_id).is_none());
+        assert_eq!(book.dormant_deals.len(), dormant_before);
     }
 }

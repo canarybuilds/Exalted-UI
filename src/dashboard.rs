@@ -4279,9 +4279,9 @@ enum ResizeEdge {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForegroundContext {
-    Poe2Focused,
-    OurAppFocused,
-    OtherAppFocused,
+    Poe2,
+    OurApp,
+    OtherApp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4308,16 +4308,16 @@ fn resolve_window_z_policy(
     }
     if !interactive {
         return match fg {
-            ForegroundContext::Poe2Focused | ForegroundContext::OurAppFocused => {
+            ForegroundContext::Poe2 | ForegroundContext::OurApp => {
                 WindowZPolicy::Topmost
             }
-            ForegroundContext::OtherAppFocused => WindowZPolicy::HiddenBehindOtherApp,
+            ForegroundContext::OtherApp => WindowZPolicy::HiddenBehindOtherApp,
         };
     }
     match fg {
-        ForegroundContext::Poe2Focused => WindowZPolicy::Topmost,
-        ForegroundContext::OurAppFocused if opened_over_poe => WindowZPolicy::Topmost,
-        ForegroundContext::OurAppFocused | ForegroundContext::OtherAppFocused => {
+        ForegroundContext::Poe2 => WindowZPolicy::Topmost,
+        ForegroundContext::OurApp if opened_over_poe => WindowZPolicy::Topmost,
+        ForegroundContext::OurApp | ForegroundContext::OtherApp => {
             WindowZPolicy::Normal
         }
     }
@@ -12513,38 +12513,38 @@ impl DashboardRuntime {
                 .map(|r| r.focus)
                 .unwrap_or(0);
             if cur_focus == self.win {
-                return (ForegroundContext::OurAppFocused, cur_focus as isize);
+                return (ForegroundContext::OurApp, cur_focus as isize);
             }
             if find_game_window_x11(&self.conn, self.screen_num, &self.game_window_title)
                 .ok()
                 .flatten()
                 .is_some_and(|gw| gw.focused)
             {
-                return (ForegroundContext::Poe2Focused, cur_focus as isize);
+                return (ForegroundContext::Poe2, cur_focus as isize);
             }
-            (ForegroundContext::OtherAppFocused, cur_focus as isize)
+            (ForegroundContext::OtherApp, cur_focus as isize)
         }
         #[cfg(target_os = "windows")]
         {
             let fg = crate::win32_overlay::foreground_hwnd();
             if crate::win32_overlay::is_foreground_our_process() {
-                return (ForegroundContext::OurAppFocused, fg);
+                return (ForegroundContext::OurApp, fg);
             }
             if find_game_window_win32(&self.game_window_title)
                 .ok()
                 .flatten()
                 .is_some_and(|gw| gw.focused)
             {
-                return (ForegroundContext::Poe2Focused, fg);
+                return (ForegroundContext::Poe2, fg);
             }
-            (ForegroundContext::OtherAppFocused, fg)
+            (ForegroundContext::OtherApp, fg)
         }
     }
 
     fn sync_window_z_order(&mut self, force_pop_to_front: bool) {
         self.last_z_sync = Instant::now();
         let (fg, _fg_hwnd) = self.detect_foreground_context();
-        if fg == ForegroundContext::Poe2Focused {
+        if fg == ForegroundContext::Poe2 {
             self.opened_over_poe = true;
         }
         let policy = resolve_window_z_policy(
@@ -12611,7 +12611,7 @@ impl DashboardRuntime {
                 }
             }
             WindowZPolicy::Normal => {
-                if fg == ForegroundContext::OtherAppFocused {
+                if fg == ForegroundContext::OtherApp {
                     if !self.obscured_by_other_app
                         || self.last_applied_z_policy != Some(WindowZPolicy::Normal)
                     {
@@ -12676,7 +12676,7 @@ impl DashboardRuntime {
 
         let pop_to_front = std::mem::take(&mut self.pending_pop_to_front);
         let (fg_ctx, fg_hwnd) = self.detect_foreground_context();
-        if fg_ctx == ForegroundContext::Poe2Focused {
+        if fg_ctx == ForegroundContext::Poe2 {
             self.opened_over_poe = true;
         }
         let z_policy = resolve_window_z_policy(
@@ -12857,7 +12857,7 @@ impl DashboardRuntime {
                 .height(h as u32);
             if z_policy == WindowZPolicy::Topmost || pop_to_front {
                 cfg_aux = cfg_aux.stack_mode(StackMode::ABOVE);
-            } else if fg_ctx == ForegroundContext::OtherAppFocused {
+            } else if fg_ctx == ForegroundContext::OtherApp {
                 cfg_aux = cfg_aux.stack_mode(StackMode::BELOW);
             }
             self.conn.configure_window(self.win, &cfg_aux)?;
@@ -12901,7 +12901,7 @@ impl DashboardRuntime {
             if show_interactive && pop_to_front {
                 self.obscured_by_other_app = false;
                 self.focus_overlay_window();
-            } else if z_policy == WindowZPolicy::Normal && fg_ctx == ForegroundContext::OtherAppFocused {
+            } else if z_policy == WindowZPolicy::Normal && fg_ctx == ForegroundContext::OtherApp {
                 self.obscured_by_other_app = true;
             } else {
                 self.obscured_by_other_app = false;
@@ -12931,7 +12931,7 @@ impl DashboardRuntime {
                 self.obscured_by_other_app = false;
                 self.win.bring_to_front(want_topmost);
             } else if z_policy == WindowZPolicy::Normal
-                && fg_ctx == ForegroundContext::OtherAppFocused
+                && fg_ctx == ForegroundContext::OtherApp
             {
                 self.obscured_by_other_app = true;
                 self.win.demote_behind(fg_hwnd);
@@ -41401,35 +41401,35 @@ Item Level: 75
 
         // 3) Smart Z-order policy: PoE2-only unless Pin-on-Top is active; drops behind other apps otherwise
         assert_eq!(
-            resolve_window_z_policy(true, true, ForegroundContext::OtherAppFocused, false),
+            resolve_window_z_policy(true, true, ForegroundContext::OtherApp, false),
             WindowZPolicy::Topmost
         );
         assert_eq!(
-            resolve_window_z_policy(true, false, ForegroundContext::OtherAppFocused, false),
+            resolve_window_z_policy(true, false, ForegroundContext::OtherApp, false),
             WindowZPolicy::Topmost
         );
         assert_eq!(
-            resolve_window_z_policy(false, true, ForegroundContext::Poe2Focused, false),
+            resolve_window_z_policy(false, true, ForegroundContext::Poe2, false),
             WindowZPolicy::Topmost
         );
         assert_eq!(
-            resolve_window_z_policy(false, true, ForegroundContext::OurAppFocused, true),
+            resolve_window_z_policy(false, true, ForegroundContext::OurApp, true),
             WindowZPolicy::Topmost
         );
         assert_eq!(
-            resolve_window_z_policy(false, true, ForegroundContext::OurAppFocused, false),
+            resolve_window_z_policy(false, true, ForegroundContext::OurApp, false),
             WindowZPolicy::Normal
         );
         assert_eq!(
-            resolve_window_z_policy(false, true, ForegroundContext::OtherAppFocused, true),
+            resolve_window_z_policy(false, true, ForegroundContext::OtherApp, true),
             WindowZPolicy::Normal
         );
         assert_eq!(
-            resolve_window_z_policy(false, false, ForegroundContext::Poe2Focused, true),
+            resolve_window_z_policy(false, false, ForegroundContext::Poe2, true),
             WindowZPolicy::Topmost
         );
         assert_eq!(
-            resolve_window_z_policy(false, false, ForegroundContext::OtherAppFocused, true),
+            resolve_window_z_policy(false, false, ForegroundContext::OtherApp, true),
             WindowZPolicy::HiddenBehindOtherApp
         );
     }

@@ -296,12 +296,12 @@
   function getActiveCatalog() {
     if (state.mode === 'redesign') {
       return {
-        version: state.manifest?.version || '0.0.19',
+        version: window.ExaltedRedesign?.VERSION || '0.0.20',
         columns: window.ExaltedRedesign.COLUMNS,
         specimens: window.ExaltedRedesign.SPECIMENS,
       };
     }
-    return state.manifest || { version: '0.0.19', columns: [], specimens: [] };
+    return state.manifest || { version: '0.0.20', columns: [], specimens: [] };
   }
 
   function getVisibleSpecimens() {
@@ -531,6 +531,9 @@
     } else if (act.type === 'marketQueryLive') {
       p.marketQuery = act.value;
       return; // handled incrementally inside input listener without losing cursor
+    } else if (act.type === 'filterQueryLive') {
+      p.filterSearchQuery = act.value;
+      return; // handled incrementally inside input listener without losing cursor
     } else if (act.type === 'eqSet') {
       p.eqFilters = Object.assign({}, p.eqFilters, { [act.key]: act.value });
       return;
@@ -538,24 +541,39 @@
       Object.assign(p, act.patch);
     } else if (act.type === 'pricePreset') {
       p.pricePreset = act.value;
+      const isBow = p.priceCheckItem === 'stormstring_bow';
       if (act.value === 'strict') {
-        p.stats = [
-          { id: 'life', label: '+# to maximum Life (94)', min: 85, step: 5, on: true },
-          { id: 'fire', label: '+#% to Fire Resistance (42%)', min: 38, step: 2, on: true },
-          { id: 'cold', label: '+#% to Cold Resistance (26%)', min: 22, step: 2, on: true },
-          { id: 'spirit', label: '+# to Spirit (34)', min: 30, step: 2, on: true },
-        ];
+        p.stats = isBow
+          ? [
+              { id: 'phys_pct', label: '#% increased Physical Damage (154%)', min: 145, step: 5, on: true, tier: 'P1', rollPct: 94 },
+              { id: 'flat_phys', label: 'Adds # to # Physical Damage (28–51)', min: 36, step: 2, on: true, tier: 'P2', rollPct: 81 },
+              { id: 'aps', label: '#% increased Attack Speed (21%)', min: 19, step: 1, on: true, tier: 'S1', rollPct: 100 },
+              { id: 'crit', label: '+#% to Critical Damage Bonus (38%)', min: 34, step: 2, on: true, tier: 'S2', rollPct: 78 },
+            ]
+          : [
+              { id: 'life', label: '+# to maximum Life (94)', min: 85, step: 5, on: true, tier: 'P1', rollPct: 94 },
+              { id: 'fire', label: '+#% to Fire Resistance (42%)', min: 38, step: 2, on: true, tier: 'S1', rollPct: 100 },
+              { id: 'cold', label: '+#% to Cold Resistance (26%)', min: 22, step: 2, on: true, tier: 'S2', rollPct: 81 },
+              { id: 'spirit', label: '+# to Spirit (34)', min: 30, step: 2, on: true, tier: 'P2', rollPct: 84 },
+            ];
       } else if (act.value === 'base') {
         p.stats.forEach((s) => {
           s.on = false;
         });
       } else {
-        p.stats = [
-          { id: 'life', label: '+# to maximum Life (94)', min: 80, step: 5, on: true },
-          { id: 'eleres', label: '+#% Total Elemental Resistance (Pseudo, 68%)', min: 55, step: 5, on: true },
-          { id: 'spirit', label: '+# to Spirit (34)', min: 28, step: 2, on: true },
-          { id: 'stun', label: '#% increased Stun Threshold against Heavy Stun (28%)', min: 22, step: 2, on: false },
-        ];
+        p.stats = isBow
+          ? [
+              { id: 'phys_pct', label: '#% increased Physical Damage (154%)', min: 135, step: 5, on: true, tier: 'P1', rollPct: 94 },
+              { id: 'aps', label: '#% increased Attack Speed (21%)', min: 17, step: 1, on: true, tier: 'S1', rollPct: 100 },
+              { id: 'flat_phys', label: 'Adds # to # Physical Damage (28–51)', min: 30, step: 2, on: true, tier: 'P2', rollPct: 81 },
+              { id: 'crit', label: '+#% to Critical Damage Bonus (38%)', min: 30, step: 2, on: false, tier: 'S2', rollPct: 78 },
+            ]
+          : [
+              { id: 'life', label: '+# to maximum Life (94)', min: 80, step: 5, on: true, tier: 'P1', rollPct: 94 },
+              { id: 'eleres', label: '+#% Total Elemental Resistance (Pseudo, 68%)', min: 55, step: 5, on: true, tier: 'S1', rollPct: 100 },
+              { id: 'spirit', label: '+# to Spirit (34)', min: 28, step: 2, on: true, tier: 'P2', rollPct: 81 },
+              { id: 'stun', label: '#% increased Stun Threshold against Heavy Stun (28%)', min: 22, step: 2, on: false, tier: 'S3', rollPct: 64 },
+            ];
       }
     } else if (act.type === 'statToggle') {
       const st = p.stats.find((s) => s.id === act.id);
@@ -574,7 +592,14 @@
       if (existing) {
         existing.qty += 1;
       } else {
-        p.runDrops.unshift({ kind: act.kind, tone: act.tone, name: act.name, qty: 1, each: act.each });
+        p.runDrops.unshift({
+          kind: act.kind,
+          tone: act.tone,
+          name: act.name,
+          qty: 1,
+          each: act.each,
+          liquid: act.liquid !== false,
+        });
       }
     } else if (act.type === 'toggleRunPause') {
       p.runPaused = !p.runPaused;
@@ -622,7 +647,7 @@
       if (dimsEl) {
         const sp = getSpecimenState(first.specimen);
         dimsEl.textContent =
-          sp.proto?.pricePopupMode && first.specimen.dims
+          (sp.proto?.pricePopupMode || sp.proto?.watchPopupMode) && first.specimen.dims
             ? first.specimen.dims
             : state.sizeMode === 'compact'
               ? '680×520'
@@ -741,7 +766,7 @@
           dimLabel = pv ? `${pv.width}×${pv.height}${hbCount ? ` · ${hbCount} hits` : ''}` : '';
         } else if (spec.dims) {
           const sp = getSpecimenState(spec);
-          if (sp.proto?.pricePopupMode) {
+          if (sp.proto?.pricePopupMode || sp.proto?.watchPopupMode) {
             dimLabel = spec.dims;
           }
         }

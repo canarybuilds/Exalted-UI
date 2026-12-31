@@ -528,6 +528,9 @@ pub struct WidgetsConfig {
     pub minimize_to_tray: bool,
     /// When true, always keep Exalted-UI visible in the taskbar even when the main window is hidden (default: false = only show in taskbar while window is open)
     pub show_in_taskbar_always: bool,
+    /// When true, keep Exalted-UI pinned on top of all windows; when false (default), stay above Path of Exile 2 only and drop behind other apps until popped up by a hotkey
+    #[serde(default)]
+    pub pin_on_top: bool,
     /// User-customizable global keyboard shortcuts (hot-reloaded live with zero restart)
     pub hotkeys: CustomHotkeys,
     /// Show clickable floating launcher bar at the top of PoE2 (no keyboard needed!)
@@ -623,6 +626,7 @@ impl Default for WidgetsConfig {
             auto_update_enabled: true,
             minimize_to_tray: false,
             show_in_taskbar_always: false,
+            pin_on_top: false,
             hotkeys: CustomHotkeys::default(),
             floating_tab_enabled: true,
             floating_bar_hidden: false,

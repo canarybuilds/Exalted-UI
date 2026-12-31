@@ -1328,7 +1328,10 @@ impl DashboardHandle {
 #[derive(Debug, Clone)]
 enum UiAction {
     MinimizeWindow,
+    TogglePinOnTop,
+    #[allow(dead_code)]
     ToggleMaximizeWindow,
+    #[allow(dead_code)]
     MinimizeToTray,
     SetMinimizeToTray(bool),
     ToggleShowInTaskbarAlways,
@@ -4274,6 +4277,52 @@ enum ResizeEdge {
     BottomRight,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForegroundContext {
+    Poe2Focused,
+    OurAppFocused,
+    OtherAppFocused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowZPolicy {
+    /// Stays topmost (`HWND_TOPMOST` / X11 `StackMode::ABOVE`) — active when Pin-on-Top is ON
+    /// or while Path of Exile 2 is focused so the overlay sits cleanly over the game.
+    Topmost,
+    /// Normal desktop Z-order (`HWND_NOTOPMOST` / X11 `StackMode::BELOW` behind focused apps) —
+    /// active when Pin-on-Top is OFF and another non-PoE2 desktop app is focused, or when
+    /// popped up via hotkey over a non-PoE2 app so clicking any other window covers Exalted-UI.
+    Normal,
+    /// Floating Top Bar / pinned HUD hidden while a non-PoE2 app is focused and Pin-on-Top is OFF.
+    HiddenBehindOtherApp,
+}
+
+fn resolve_window_z_policy(
+    pin_on_top: bool,
+    interactive: bool,
+    fg: ForegroundContext,
+    opened_over_poe: bool,
+) -> WindowZPolicy {
+    if pin_on_top {
+        return WindowZPolicy::Topmost;
+    }
+    if !interactive {
+        return match fg {
+            ForegroundContext::Poe2Focused | ForegroundContext::OurAppFocused => {
+                WindowZPolicy::Topmost
+            }
+            ForegroundContext::OtherAppFocused => WindowZPolicy::HiddenBehindOtherApp,
+        };
+    }
+    match fg {
+        ForegroundContext::Poe2Focused => WindowZPolicy::Topmost,
+        ForegroundContext::OurAppFocused if opened_over_poe => WindowZPolicy::Topmost,
+        ForegroundContext::OurAppFocused | ForegroundContext::OtherAppFocused => {
+            WindowZPolicy::Normal
+        }
+    }
+}
+
 struct DashboardRuntime {
     #[cfg(target_os = "linux")]
     conn: RustConnection,
@@ -4312,6 +4361,11 @@ struct DashboardRuntime {
     in_tray: bool,
     minimized_to_taskbar: bool,
     pre_maximize_size: Option<(i32, i32)>,
+    opened_over_poe: bool,
+    pending_pop_to_front: bool,
+    obscured_by_other_app: bool,
+    last_z_sync: Instant,
+    last_applied_z_policy: Option<WindowZPolicy>,
     mapped: bool,
     input_shape: InputShape,
     width: u16,
@@ -4372,11 +4426,12 @@ impl DashboardRuntime {
         let widgets = load_widgets_config();
         let width = widgets.window_width.clamp(680, 1440) as u16;
         let height = widgets.window_height.clamp(520, 980) as u16;
-        let win = crate::win32_overlay::Win32LayeredWindow::create(
+        let mut win = crate::win32_overlay::Win32LayeredWindow::create(
             width as i32,
             height as i32,
             crate::win32_overlay::Win32InputMode::ClickThrough,
         )?;
+        win.set_topmost(widgets.pin_on_top);
         let taskbar_host = crate::win32_overlay::Win32TaskbarTrayHost::create(
             widgets.show_in_taskbar_always && !widgets.minimize_to_tray,
             widgets.show_in_taskbar_always,
@@ -4412,6 +4467,11 @@ impl DashboardRuntime {
             in_tray: false,
             minimized_to_taskbar: false,
             pre_maximize_size: None,
+            opened_over_poe: false,
+            pending_pop_to_front: just_updated,
+            obscured_by_other_app: false,
+            last_z_sync: Instant::now() - Duration::from_secs(1),
+            last_applied_z_policy: None,
             mapped: false,
             input_shape: InputShape::ClickThrough,
             width,
@@ -4608,6 +4668,11 @@ impl DashboardRuntime {
             in_tray: false,
             minimized_to_taskbar: false,
             pre_maximize_size: None,
+            opened_over_poe: false,
+            pending_pop_to_front: just_updated,
+            obscured_by_other_app: false,
+            last_z_sync: Instant::now() - Duration::from_secs(1),
+            last_applied_z_policy: None,
             dirty: just_updated,
             last_hud_tick: Instant::now(),
             last_cursor_blink: Instant::now(),
@@ -4771,6 +4836,11 @@ impl DashboardRuntime {
                 }
             }
             self.tick_v20_timers();
+            let watch_z = !self.state.widgets.pin_on_top
+                && (self.state.interactive || self.state.has_any_pinned_hud());
+            if watch_z && self.last_z_sync.elapsed() >= Duration::from_millis(250) {
+                self.sync_window_z_order(false);
+            }
             if self.state.widgets.auto_update_enabled
                 && !self.auto_update_attempted
                 && self.last_auto_update_check.elapsed() >= Duration::from_secs(1800)
@@ -4788,6 +4858,8 @@ impl DashboardRuntime {
                 && (self.state.interactive || self.state.widgets.stopwatch_pinned)
             {
                 200
+            } else if watch_z {
+                250
             } else if loading_active {
                 280
             } else if blink_active {
@@ -4871,6 +4943,11 @@ impl DashboardRuntime {
                 }
             }
             self.tick_v20_timers();
+            let watch_z = !self.state.widgets.pin_on_top
+                && (self.state.interactive || self.state.has_any_pinned_hud());
+            if watch_z && self.last_z_sync.elapsed() >= Duration::from_millis(250) {
+                self.sync_window_z_order(false);
+            }
             if self.state.widgets.auto_update_enabled
                 && !self.auto_update_attempted
                 && self.last_auto_update_check.elapsed() >= Duration::from_secs(1800)
@@ -4889,6 +4966,8 @@ impl DashboardRuntime {
                 && (self.state.interactive || self.state.widgets.stopwatch_pinned)
             {
                 200
+            } else if watch_z {
+                250
             } else if loading_active {
                 280
             } else if blink_active {
@@ -5184,6 +5263,9 @@ impl DashboardRuntime {
         self.minimized_to_taskbar = false;
         self.user_opened_once = true;
         self.anchor_stale = true;
+        self.opened_over_poe = self.is_game_window_focused();
+        self.pending_pop_to_front = true;
+        self.obscured_by_other_app = false;
         self.state.price_popup_mode = false;
         self.state.interactive = true;
         self.state.hover_pos = None;
@@ -6667,9 +6749,18 @@ impl DashboardRuntime {
                 }
                 self.anchor_stale = true;
                 self.user_opened_once = true;
+                let poe_focused = anchor.is_some_and(|w| w.focused) || self.is_game_window_focused();
                 if self.state.interactive && self.state.price_popup_mode {
                     // Expanding from minimal popup into full Dashboard on ToggleMenu shortcut
                     self.state.price_popup_mode = false;
+                    self.pending_pop_to_front = true;
+                    self.obscured_by_other_app = false;
+                } else if self.state.interactive && self.obscured_by_other_app {
+                    // Window is open behind another app (Pin on Top is off): keystroke pops it right back up!
+                    self.state.price_popup_mode = false;
+                    self.opened_over_poe = poe_focused;
+                    self.pending_pop_to_front = true;
+                    self.obscured_by_other_app = false;
                 } else {
                     self.state.price_popup_mode = false;
                     self.state.interactive = !self.state.interactive;
@@ -6677,6 +6768,9 @@ impl DashboardRuntime {
                 if self.state.interactive {
                     self.in_tray = false;
                     self.minimized_to_taskbar = false;
+                    self.opened_over_poe = poe_focused;
+                    self.pending_pop_to_front = true;
+                    self.obscured_by_other_app = false;
                     self.state.equipped_store = load_equipped_store();
                     self.ensure_economy_loaded(false);
                     // Never auto-steal focus into Notes; only stay focused if explicitly clicked!
@@ -6691,10 +6785,15 @@ impl DashboardRuntime {
                     self.close_status_popover();
                     self.state.note_editor.clear_selection();
                     self.state.text_focus = TextFocus::None;
-                    self.restore_game_focus();
-                    self.minimized_to_taskbar = false;
+                    if self.opened_over_poe {
+                        self.restore_game_focus();
+                    }
                     if self.state.widgets.minimize_to_tray {
+                        self.minimized_to_taskbar = false;
                         self.in_tray = true;
+                    } else {
+                        self.in_tray = false;
+                        self.minimized_to_taskbar = true;
                     }
                 }
                 self.sync_taskbar_visibility();
@@ -6706,6 +6805,10 @@ impl DashboardRuntime {
                 }
                 self.anchor_stale = true;
                 self.user_opened_once = true;
+                self.opened_over_poe =
+                    anchor.is_some_and(|w| w.focused) || self.is_game_window_focused();
+                self.pending_pop_to_front = true;
+                self.obscured_by_other_app = false;
                 self.in_tray = false;
                 self.minimized_to_taskbar = false;
                 self.state.price_popup_mode = false;
@@ -6822,6 +6925,10 @@ impl DashboardRuntime {
                 }
                 self.state.price_check = Some(pc);
                 self.state.tab = DashboardTab::PriceCheck;
+                self.opened_over_poe =
+                    anchor.is_some_and(|w| w.focused) || self.is_game_window_focused();
+                self.pending_pop_to_front = true;
+                self.obscured_by_other_app = false;
                 self.in_tray = false;
                 self.minimized_to_taskbar = false;
                 self.state.interactive = true;
@@ -6898,6 +7005,10 @@ impl DashboardRuntime {
                 self.state.tab = DashboardTab::ItemInfo;
                 self.state.price_popup_mode = false;
                 self.close_status_popover();
+                self.opened_over_poe =
+                    anchor.is_some_and(|w| w.focused) || self.is_game_window_focused();
+                self.pending_pop_to_front = true;
+                self.obscured_by_other_app = false;
                 self.in_tray = false;
                 self.minimized_to_taskbar = false;
                 self.state.interactive = true;
@@ -7384,6 +7495,9 @@ impl DashboardRuntime {
             }
             self.state.text_focus = TextFocus::None;
             self.dirty = true;
+        }
+        if !self.state.widgets.pin_on_top {
+            self.sync_window_z_order(false);
         }
     }
 
@@ -9361,15 +9475,30 @@ impl DashboardRuntime {
             UiAction::MinimizeWindow => {
                 self.user_opened_once = true;
                 self.state.interactive = false;
+                self.state.price_popup_mode = false;
                 self.state.hover_pos = None;
                 self.close_market_sort_popover();
                 self.close_status_popover();
                 self.state.note_editor.clear_selection();
                 self.state.text_focus = TextFocus::None;
-                self.restore_game_focus();
+                if self.opened_over_poe {
+                    self.restore_game_focus();
+                }
                 self.in_tray = false;
                 self.minimized_to_taskbar = true;
+                self.obscured_by_other_app = false;
                 self.sync_taskbar_visibility();
+            }
+            UiAction::TogglePinOnTop => {
+                self.state.widgets.pin_on_top = !self.state.widgets.pin_on_top;
+                let _ = save_widgets_config(&self.state.widgets);
+                self.last_applied_z_policy = None;
+                self.sync_window_z_order(false);
+                self.state.status_banner = Some(if self.state.widgets.pin_on_top {
+                    "Pinned on top — Exalted-UI stays above all windows".to_string()
+                } else {
+                    "Unpinned — stays over Path of Exile 2 only and pops up on hotkeys".to_string()
+                });
             }
             UiAction::ToggleMaximizeWindow => {
                 if self.state.window_maximized {
@@ -9447,6 +9576,9 @@ impl DashboardRuntime {
                 self.in_tray = false;
                 self.minimized_to_taskbar = false;
                 self.user_opened_once = true;
+                self.opened_over_poe = self.is_game_window_focused();
+                self.pending_pop_to_front = true;
+                self.obscured_by_other_app = false;
                 self.state.price_popup_mode = false;
                 self.state.interactive = true;
                 self.sync_taskbar_visibility();
@@ -12370,6 +12502,150 @@ impl DashboardRuntime {
         Ok(())
     }
 
+    fn detect_foreground_context(&self) -> (ForegroundContext, isize) {
+        #[cfg(target_os = "linux")]
+        {
+            let cur_focus = self
+                .conn
+                .get_input_focus()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.focus)
+                .unwrap_or(0);
+            if cur_focus == self.win {
+                return (ForegroundContext::OurAppFocused, cur_focus as isize);
+            }
+            if find_game_window_x11(&self.conn, self.screen_num, &self.game_window_title)
+                .ok()
+                .flatten()
+                .is_some_and(|gw| gw.focused)
+            {
+                return (ForegroundContext::Poe2Focused, cur_focus as isize);
+            }
+            (ForegroundContext::OtherAppFocused, cur_focus as isize)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let fg = crate::win32_overlay::foreground_hwnd();
+            if crate::win32_overlay::is_foreground_our_process() {
+                return (ForegroundContext::OurAppFocused, fg);
+            }
+            if find_game_window_win32(&self.game_window_title)
+                .ok()
+                .flatten()
+                .is_some_and(|gw| gw.focused)
+            {
+                return (ForegroundContext::Poe2Focused, fg);
+            }
+            (ForegroundContext::OtherAppFocused, fg)
+        }
+    }
+
+    fn sync_window_z_order(&mut self, force_pop_to_front: bool) {
+        self.last_z_sync = Instant::now();
+        let (fg, _fg_hwnd) = self.detect_foreground_context();
+        if fg == ForegroundContext::Poe2Focused {
+            self.opened_over_poe = true;
+        }
+        let policy = resolve_window_z_policy(
+            self.state.widgets.pin_on_top,
+            self.state.interactive,
+            fg,
+            self.opened_over_poe,
+        );
+
+        // Floating HUD / Top Bar: hide cleanly when user focuses a non-PoE2 app (unless Pin-on-Top is active!)
+        if !self.state.interactive && self.state.has_any_pinned_hud() {
+            if policy == WindowZPolicy::HiddenBehindOtherApp {
+                if self.mapped {
+                    self.unmap();
+                }
+                self.last_applied_z_policy = Some(policy);
+                return;
+            }
+            if !self.mapped {
+                self.dirty = true;
+            }
+        }
+
+        if !self.mapped {
+            self.last_applied_z_policy = Some(policy);
+            return;
+        }
+
+        if self.state.interactive && force_pop_to_front {
+            self.obscured_by_other_app = false;
+            #[cfg(target_os = "windows")]
+            {
+                self.win.bring_to_front(policy == WindowZPolicy::Topmost);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = self.conn.configure_window(
+                    self.win,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                );
+                let _ = self.conn.flush();
+                self.focus_overlay_window();
+            }
+            self.last_applied_z_policy = Some(policy);
+            return;
+        }
+
+        match policy {
+            WindowZPolicy::Topmost => {
+                self.obscured_by_other_app = false;
+                if self.last_applied_z_policy != Some(WindowZPolicy::Topmost) {
+                    #[cfg(target_os = "windows")]
+                    {
+                        self.win.set_topmost(true);
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = self.conn.configure_window(
+                            self.win,
+                            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                        );
+                        let _ = self.conn.flush();
+                    }
+                }
+            }
+            WindowZPolicy::Normal => {
+                if fg == ForegroundContext::OtherAppFocused {
+                    if !self.obscured_by_other_app
+                        || self.last_applied_z_policy != Some(WindowZPolicy::Normal)
+                    {
+                        #[cfg(target_os = "windows")]
+                        {
+                            self.win.demote_behind(_fg_hwnd);
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            let _ = self.conn.configure_window(
+                                self.win,
+                                &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
+                            );
+                            let _ = self.conn.flush();
+                        }
+                    }
+                    self.obscured_by_other_app = true;
+                } else {
+                    self.obscured_by_other_app = false;
+                    #[cfg(target_os = "windows")]
+                    if self.last_applied_z_policy != Some(WindowZPolicy::Normal) {
+                        self.win.set_topmost(false);
+                    }
+                }
+            }
+            WindowZPolicy::HiddenBehindOtherApp => {
+                if self.mapped {
+                    self.unmap();
+                }
+            }
+        }
+        self.last_applied_z_policy = Some(policy);
+    }
+
     fn unmap(&mut self) {
         self.sync_popup_active();
         self.hide_live_preview();
@@ -12393,6 +12669,24 @@ impl DashboardRuntime {
         let show_hud = !show_interactive && self.state.has_any_pinned_hud();
 
         if !show_interactive && !show_hud {
+            self.pending_pop_to_front = false;
+            self.unmap();
+            return Ok(());
+        }
+
+        let pop_to_front = std::mem::take(&mut self.pending_pop_to_front);
+        let (fg_ctx, fg_hwnd) = self.detect_foreground_context();
+        if fg_ctx == ForegroundContext::Poe2Focused {
+            self.opened_over_poe = true;
+        }
+        let z_policy = resolve_window_z_policy(
+            self.state.widgets.pin_on_top,
+            show_interactive,
+            fg_ctx,
+            self.opened_over_poe,
+        );
+        if show_hud && z_policy == WindowZPolicy::HiddenBehindOtherApp {
+            self.last_applied_z_policy = Some(z_policy);
             self.unmap();
             return Ok(());
         }
@@ -12545,6 +12839,7 @@ impl DashboardRuntime {
 
         #[cfg(target_os = "linux")]
         {
+            let _ = fg_hwnd;
             if size_changed
                 && self.mapped
                 && self.resize_drag.is_none()
@@ -12555,15 +12850,17 @@ impl DashboardRuntime {
             }
             self.width = w;
             self.height = h;
-            self.conn.configure_window(
-                self.win,
-                &ConfigureWindowAux::new()
-                    .x(x)
-                    .y(y)
-                    .width(w as u32)
-                    .height(h as u32)
-                    .stack_mode(StackMode::ABOVE),
-            )?;
+            let mut cfg_aux = ConfigureWindowAux::new()
+                .x(x)
+                .y(y)
+                .width(w as u32)
+                .height(h as u32);
+            if z_policy == WindowZPolicy::Topmost || pop_to_front {
+                cfg_aux = cfg_aux.stack_mode(StackMode::ABOVE);
+            } else if fg_ctx == ForegroundContext::OtherAppFocused {
+                cfg_aux = cfg_aux.stack_mode(StackMode::BELOW);
+            }
+            self.conn.configure_window(self.win, &cfg_aux)?;
             if !self.mapped {
                 self.conn.map_window(self.win)?;
                 self.mapped = true;
@@ -12601,6 +12898,16 @@ impl DashboardRuntime {
                 }
             }
             self.conn.flush()?;
+            if show_interactive && pop_to_front {
+                self.obscured_by_other_app = false;
+                self.focus_overlay_window();
+            } else if z_policy == WindowZPolicy::Normal && fg_ctx == ForegroundContext::OtherAppFocused {
+                self.obscured_by_other_app = true;
+            } else {
+                self.obscured_by_other_app = false;
+            }
+            self.last_applied_z_policy = Some(z_policy);
+            self.last_z_sync = Instant::now();
         }
 
         #[cfg(target_os = "windows")]
@@ -12610,6 +12917,8 @@ impl DashboardRuntime {
             if !was_mapped || size_changed || self.input_shape != want_shape {
                 self.apply_input_shape(want_shape);
             }
+            let want_topmost = z_policy == WindowZPolicy::Topmost;
+            self.win.set_topmost(want_topmost);
             surface.flush();
             {
                 let data = surface
@@ -12618,9 +12927,23 @@ impl DashboardRuntime {
                 self.win.blit_argb32(x, y, w as i32, h as i32, &data)?;
             }
             self.mapped = true;
+            if show_interactive && pop_to_front {
+                self.obscured_by_other_app = false;
+                self.win.bring_to_front(want_topmost);
+            } else if z_policy == WindowZPolicy::Normal
+                && fg_ctx == ForegroundContext::OtherAppFocused
+            {
+                self.obscured_by_other_app = true;
+                self.win.demote_behind(fg_hwnd);
+            } else {
+                self.obscured_by_other_app = false;
+            }
+            self.last_applied_z_policy = Some(z_policy);
+            self.last_z_sync = Instant::now();
         }
 
-        if show_interactive && (!was_mapped || prev_shape != InputShape::FullWindow) {
+        if show_interactive && !pop_to_front && (!was_mapped || prev_shape != InputShape::FullWindow)
+        {
             self.claim_focus_from_game_if_needed();
         }
 
@@ -15564,13 +15887,19 @@ fn render_interactive_dashboard_into(
         UpdateCheckStatus::ReadyToRestart(s) => Some(s.tag_name.as_str()),
         _ => None,
     };
-    let win_btn_w = 28.0;
-    let win_btn_gap = 2.0;
-    let close_x = wf - win_btn_w - 10.0;
-    let max_x = close_x - win_btn_w - win_btn_gap;
-    let min_x = max_x - win_btn_w - win_btn_gap;
+    let ctrl_y = 6.5;
+    let ctrl_h = 25.0;
+    let hide_lbl = "Hide";
+    let hide_w = (measure_single_line_width(&cr, hide_lbl, "Cantarell Bold 8.3") + 22.0).max(52.0);
+    let hide_x = wf - hide_w - 10.0;
+
+    let pinned_on_top = state.widgets.pin_on_top;
+    let pin_lbl = if pinned_on_top { "Pinned" } else { "Pin" };
+    let pin_w = (measure_single_line_width(&cr, pin_lbl, "Cantarell Bold 8.3") + 32.0).max(56.0);
+    let pin_x = hide_x - pin_w - 6.0;
+
     let refresh_w = 26.0;
-    let refresh_x = min_x - refresh_w - 6.0;
+    let refresh_x = pin_x - refresh_w - 6.0;
 
     let mut refresh_hovered = false;
     if staged_update_ver.is_some() {
@@ -15579,52 +15908,102 @@ fn render_interactive_dashboard_into(
             &mut hitboxes,
             state.hover_pos,
             refresh_x,
-            6.5,
+            ctrl_y,
             refresh_w,
-            25.0,
+            ctrl_h,
             &pal,
         )?;
     }
 
-    // Quiet borderless Aperture window control buttons (hover fill only; red hover on Close)
-    let draw_win_ctrl = |hitboxes: &mut Vec<HitBox>, bx: f64, sym: &str, is_close: bool, action: UiAction| -> Result<()> {
-        let by = 6.0;
-        let bh = 26.0;
-        let hov = state
-            .hover_pos
-            .is_some_and(|(mx, my)| mx >= bx && mx <= bx + win_btn_w && my >= by && my <= by + bh);
-        if hov {
-            rounded_rect(&cr, bx, by, win_btn_w, bh, 6.0);
-            let hbg = if is_close { pal.bad_soft } else { pal.hover };
-            cr.set_source_rgba(hbg.0, hbg.1, hbg.2, 0.96);
-            cr.fill()?;
-        }
-        let lay = pangocairo::functions::create_layout(&cr);
-        lay.set_font_description(Some(&cached_font_desc("Cantarell Bold 9.2")));
-        lay.set_text(sym);
-        let (tw, th) = lay.pixel_size();
-        let col = if hov && is_close {
-            pal.bad
-        } else if hov {
-            pal.ink
+    // Pin-on-Top button beside Hide (active accent state when pinned on top of all windows)
+    let pin_hov = state.hover_pos.is_some_and(|(mx, my)| {
+        mx >= pin_x && mx <= pin_x + pin_w && my >= ctrl_y && my <= ctrl_y + ctrl_h
+    });
+    if pinned_on_top || pin_hov {
+        rounded_rect(&cr, pin_x, ctrl_y, pin_w, ctrl_h, 6.0);
+        let bg = if pinned_on_top {
+            pal.accent_soft
         } else {
-            pal.ink_3
+            pal.hover
         };
-        cr.move_to(bx + (win_btn_w - tw as f64) / 2.0, by + (bh - th as f64) / 2.0);
-        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
-        pangocairo::functions::show_layout(&cr, &lay);
-        hitboxes.push(HitBox { x: bx, y: by, w: win_btn_w, h: bh, action });
-        Ok(())
+        cr.set_source_rgba(bg.0, bg.1, bg.2, 0.96);
+        cr.fill_preserve()?;
+        if pinned_on_top {
+            cr.set_source_rgba(pal.accent_line.0, pal.accent_line.1, pal.accent_line.2, 1.0);
+            cr.set_line_width(1.0);
+            cr.stroke()?;
+        } else {
+            cr.new_path();
+        }
+    }
+    let pin_col = if pinned_on_top {
+        pal.accent_strong
+    } else if pin_hov {
+        pal.ink
+    } else {
+        pal.ink_2
     };
-    draw_win_ctrl(&mut hitboxes, min_x, "−", false, UiAction::MinimizeWindow)?;
-    draw_win_ctrl(
+    // Crisp vector pushpin glyph (tilted 35° when off, upright filled when pinned on top)
+    {
+        cr.save()?;
+        let icx = pin_x + 12.5;
+        let icy = ctrl_y + ctrl_h / 2.0;
+        cr.translate(icx, icy);
+        if !pinned_on_top {
+            cr.rotate(0.58);
+        }
+        cr.set_source_rgba(pin_col.0, pin_col.1, pin_col.2, 1.0);
+        cr.set_line_width(1.25);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_join(cairo::LineJoin::Round);
+        // Pin cap + body
+        cr.move_to(-2.6, -4.6);
+        cr.line_to(2.6, -4.6);
+        cr.line_to(2.0, -0.6);
+        cr.line_to(4.0, 1.2);
+        cr.line_to(-4.0, 1.2);
+        cr.line_to(-2.0, -0.6);
+        cr.close_path();
+        if pinned_on_top {
+            cr.fill_preserve()?;
+        }
+        cr.stroke()?;
+        // Needle
+        cr.move_to(0.0, 1.2);
+        cr.line_to(0.0, 5.2);
+        cr.stroke()?;
+        cr.restore()?;
+    }
+    draw_text_single_line(
+        &cr,
+        pin_x + 22.0,
+        ctrl_y + 5.5,
+        pin_w - 26.0,
+        pin_lbl,
+        "Cantarell Bold 8.3",
+        pin_col,
+    );
+    hitboxes.push(HitBox {
+        x: pin_x,
+        y: ctrl_y,
+        w: pin_w,
+        h: ctrl_h,
+        action: UiAction::TogglePinOnTop,
+    });
+
+    // Hide button (minimizes Exalted-UI straight to the taskbar)
+    draw_toned_button(
+        &cr,
         &mut hitboxes,
-        max_x,
-        if state.window_maximized { "❐" } else { "□" },
-        false,
-        UiAction::ToggleMaximizeWindow,
-    )?;
-    draw_win_ctrl(&mut hitboxes, close_x, "×", true, UiAction::MinimizeToTray)?;
+        state.hover_pos,
+        hide_x,
+        ctrl_y,
+        hide_w,
+        ctrl_h,
+        hide_lbl,
+        ButtonTone::Neutral,
+        UiAction::MinimizeWindow,
+    );
     draw_divider(&cr, side_w + 1.0, wf - 1.0, hdr_h, &pal)?;
 
     let body_x = side_w + 18.0;
@@ -15688,13 +16067,22 @@ fn render_interactive_dashboard_into(
                 && matches!(h.action, UiAction::StashSearch(_))
         })
     });
-    let hovering_tray = state.hover_pos.is_some_and(|(mx, my)| {
+    let hovering_pin_top = state.hover_pos.is_some_and(|(mx, my)| {
         hitboxes.iter().rev().any(|h| {
             mx >= h.x
                 && mx <= h.x + h.w
                 && my >= h.y
                 && my <= h.y + h.h
-                && matches!(h.action, UiAction::MinimizeToTray)
+                && matches!(h.action, UiAction::TogglePinOnTop)
+        })
+    });
+    let hovering_hide = state.hover_pos.is_some_and(|(mx, my)| {
+        hitboxes.iter().rev().any(|h| {
+            mx >= h.x
+                && mx <= h.x + h.w
+                && my >= h.y
+                && my <= h.y + h.h
+                && matches!(h.action, UiAction::MinimizeWindow)
         })
     });
     let hovered_wiki_msg: Option<String> = state.hover_pos.and_then(|(mx, my)| {
@@ -15760,8 +16148,14 @@ fn render_interactive_dashboard_into(
         tip
     } else if let Some(ref wmsg) = hovered_wiki_msg {
         wmsg.as_str()
-    } else if hovering_tray {
-        "Close to system tray (hides taskbar indicator until restored)"
+    } else if hovering_pin_top {
+        if state.widgets.pin_on_top {
+            "Pin on top: ON — stays above all windows (click to show over Path of Exile 2 only)"
+        } else {
+            "Pin on top: OFF — stays over Path of Exile 2 only (click to pin above all windows)"
+        }
+    } else if hovering_hide {
+        "Hide — minimizes Exalted-UI to the taskbar"
     } else if hovering_stash {
         "Requires Stash open in Path of Exile 2 — focuses Stash filter (Ctrl+F) and highlights matching items"
     } else if let Some(ref rl_msg) = rl_pacing_msg {
@@ -34849,7 +35243,9 @@ mod tests {
                         let mut f = File::create(format!("{d}/{tag}_campaign_rewards.png")).unwrap();
                         surf.write_to_png(&mut f).unwrap();
                     } else if tab == DashboardTab::Settings {
-                        assert!(hbs.iter().any(|h| matches!(h.action, UiAction::MinimizeToTray)));
+                        assert!(hbs.iter().any(|h| matches!(h.action, UiAction::TogglePinOnTop)));
+                        assert!(hbs.iter().any(|h| matches!(h.action, UiAction::MinimizeWindow)));
+                        assert!(!hbs.iter().any(|h| matches!(h.action, UiAction::ToggleMaximizeWindow | UiAction::MinimizeToTray)));
                         assert!(hbs
                             .iter()
                             .any(|h| matches!(h.action, UiAction::SetMinimizeToTray(true))));
@@ -35128,9 +35524,10 @@ mod tests {
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::InstallUpdate)));
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::ToggleAutoUpdate)));
                 assert!(!hbs_ab.iter().any(|h| matches!(h.action, UiAction::ExitApp)));
+                assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::TogglePinOnTop)));
                 assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::MinimizeWindow)));
-                assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::ToggleMaximizeWindow)));
-                assert!(hbs_ab.iter().any(|h| matches!(h.action, UiAction::MinimizeToTray)));
+                assert!(!hbs_ab.iter().any(|h| matches!(h.action, UiAction::ToggleMaximizeWindow)));
+                assert!(!hbs_ab.iter().any(|h| matches!(h.action, UiAction::MinimizeToTray)));
                 for &acc in ThemeAccent::ALL {
                     assert!(
                         hbs_ab.iter().any(|h| matches!(h.action, UiAction::SetAccent(a) if a == acc)),
@@ -35990,9 +36387,10 @@ mod tests {
         let wide_hbs = render_interactive_dashboard_into(&mut wide_surf, &state, 0.93).unwrap();
         assert!(wide_hbs.iter().any(|h| matches!(h.action, UiAction::OpenMarketSubTab(SearchSubTab::Filters))), "Expanded Market tree missing Search leaf");
         assert!(wide_hbs.iter().any(|h| matches!(h.action, UiAction::OpenMarketSubTab(SearchSubTab::Catalog))), "Expanded Market tree missing Catalog leaf");
-        assert!(base_hbs.iter().any(|h| matches!(h.action, UiAction::MinimizeWindow)), "Missing Minimize window button");
-        assert!(base_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleMaximizeWindow)), "Missing Maximize window button");
-        assert!(base_hbs.iter().any(|h| matches!(h.action, UiAction::MinimizeToTray)), "Missing Close-to-tray button");
+        assert!(base_hbs.iter().any(|h| matches!(h.action, UiAction::TogglePinOnTop)), "Missing Pin on Top button beside Hide");
+        assert!(base_hbs.iter().any(|h| matches!(h.action, UiAction::MinimizeWindow)), "Missing Hide-to-taskbar button");
+        assert!(!base_hbs.iter().any(|h| matches!(h.action, UiAction::ToggleMaximizeWindow)), "Restore/Maximize button must be removed from top header");
+        assert!(!base_hbs.iter().any(|h| matches!(h.action, UiAction::MinimizeToTray)), "Close button must be removed from top header");
         assert!(
             !base_hbs.iter().any(|h| matches!(h.action, UiAction::ExitApp)),
             "Exit button must live ONLY inside Settings -> General, not in the global footer"
@@ -40944,5 +41342,95 @@ Item Level: 75
                 .iter()
                 .any(|h| matches!(h.action, UiAction::ShopNowFromPricePopup)));
         }
+    }
+
+    #[test]
+    fn window_header_hide_pin_on_top_and_z_order_policy() {
+        // 1) pin_on_top defaults to false and roundtrips WidgetsConfig cleanly
+        let def_w = WidgetsConfig::default();
+        assert!(!def_w.pin_on_top, "pin_on_top must default to false");
+        let mut pinned_w = def_w.clone();
+        pinned_w.pin_on_top = true;
+        let json = serde_json::to_string(&pinned_w).unwrap();
+        let parsed: WidgetsConfig = serde_json::from_str(&json).unwrap();
+        assert!(parsed.pin_on_top);
+
+        // 2) Top-right header exposes Pin-on-Top beside Hide and omits min/max/close across themes & sizes
+        for &dark in &[true, false] {
+            for &pin in &[false, true] {
+                for &(w, h) in &[(960, 620), (680, 520)] {
+                    let wcfg = WidgetsConfig {
+                        dark_mode: dark,
+                        pin_on_top: pin,
+                        ..Default::default()
+                    };
+                    let mut state = DashboardState::new(
+                        wcfg,
+                        vec!["Conquerors of Wraeclast".into()],
+                        None,
+                    );
+                    state.interactive = true;
+                    let mut surf = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+                    let hbs = render_interactive_dashboard_into(&mut surf, &state, 0.94).unwrap();
+                    let pin_hb = hbs
+                        .iter()
+                        .find(|hb| matches!(hb.action, UiAction::TogglePinOnTop))
+                        .expect("Pin on Top button must exist");
+                    let hide_hb = hbs
+                        .iter()
+                        .find(|hb| matches!(hb.action, UiAction::MinimizeWindow))
+                        .expect("Hide button must exist");
+                    assert!(
+                        pin_hb.x + pin_hb.w < hide_hb.x,
+                        "Pin on Top must sit cleanly to the left of Hide without overlap"
+                    );
+                    assert!(
+                        hide_hb.x + hide_hb.w <= w as f64 - 8.0,
+                        "Hide button must stay inside window right margin"
+                    );
+                    assert!(
+                        !hbs.iter().any(|hb| matches!(
+                            hb.action,
+                            UiAction::ToggleMaximizeWindow | UiAction::MinimizeToTray
+                        )),
+                        "Minimize/Maximize/Close buttons must not be rendered in header"
+                    );
+                }
+            }
+        }
+
+        // 3) Smart Z-order policy: PoE2-only unless Pin-on-Top is active; drops behind other apps otherwise
+        assert_eq!(
+            resolve_window_z_policy(true, true, ForegroundContext::OtherAppFocused, false),
+            WindowZPolicy::Topmost
+        );
+        assert_eq!(
+            resolve_window_z_policy(true, false, ForegroundContext::OtherAppFocused, false),
+            WindowZPolicy::Topmost
+        );
+        assert_eq!(
+            resolve_window_z_policy(false, true, ForegroundContext::Poe2Focused, false),
+            WindowZPolicy::Topmost
+        );
+        assert_eq!(
+            resolve_window_z_policy(false, true, ForegroundContext::OurAppFocused, true),
+            WindowZPolicy::Topmost
+        );
+        assert_eq!(
+            resolve_window_z_policy(false, true, ForegroundContext::OurAppFocused, false),
+            WindowZPolicy::Normal
+        );
+        assert_eq!(
+            resolve_window_z_policy(false, true, ForegroundContext::OtherAppFocused, true),
+            WindowZPolicy::Normal
+        );
+        assert_eq!(
+            resolve_window_z_policy(false, false, ForegroundContext::Poe2Focused, true),
+            WindowZPolicy::Topmost
+        );
+        assert_eq!(
+            resolve_window_z_policy(false, false, ForegroundContext::OtherAppFocused, true),
+            WindowZPolicy::HiddenBehindOtherApp
+        );
     }
 }

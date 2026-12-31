@@ -1092,7 +1092,12 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                         let game_win = find_game_window(&xconn, &cfg.game_window_title)
                             .ok()
                             .flatten();
+                        #[cfg(target_os = "windows")]
+                        let our_app_focused = crate::win32_overlay::is_foreground_our_process();
+                        #[cfg(not(target_os = "windows"))]
+                        let our_app_focused = false;
                         if !cfg.only_when_game_focused
+                            || our_app_focused
                             || game_win.map(|w| w.focused).unwrap_or(false)
                         {
                             dashboard.send(DashboardCommand::OpenTab {

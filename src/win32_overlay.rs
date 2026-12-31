@@ -39,7 +39,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadIconW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostThreadMessageW,
     RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, GWL_EXSTYLE, GWL_USERDATA, HICON, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    CS_VREDRAW, GWL_EXSTYLE, GWL_USERDATA, HICON, HTCLIENT, HTTRANSPARENT, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST,
     IDC_ARROW, IDI_APPLICATION, MA_ACTIVATE, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SC_MAXIMIZE, SC_RESTORE, SM_CXSCREEN, SM_CYSCREEN,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
@@ -189,6 +190,11 @@ pub fn is_foreground_our_process() -> bool {
         GetWindowThreadProcessId(fg, &mut pid);
         pid != 0 && pid == std::process::id()
     }
+}
+
+/// Returns the currently focused foreground window handle (or `0` if none).
+pub fn foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow() as isize }
 }
 
 /// True when `hwnd_id` belongs to a higher-privilege (Administrator) process that blocks
@@ -510,6 +516,7 @@ pub struct Win32LayeredWindow {
     pub w: i32,
     pub h: i32,
     input_mode: Win32InputMode,
+    topmost: bool,
 }
 
 impl Win32LayeredWindow {
@@ -567,6 +574,7 @@ impl Win32LayeredWindow {
             w: w.max(16),
             h: h.max(16),
             input_mode,
+            topmost: true,
         };
         win.set_input_mode(input_mode);
         Ok(win)
@@ -603,9 +611,10 @@ impl Win32LayeredWindow {
             }
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
             // Required by Win32 so cached GWL_EXSTYLE changes (WS_EX_TRANSPARENT/NOACTIVATE) take effect immediately!
+            let z_after = if self.topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
             SetWindowPos(
                 self.hwnd,
-                HWND_TOPMOST,
+                z_after,
                 0,
                 0,
                 0,
@@ -704,15 +713,17 @@ impl Win32LayeredWindow {
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 self.visible = true;
             }
-            SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
+            if self.topmost {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
         }
         self.x = x;
         self.y = y;
@@ -721,13 +732,96 @@ impl Win32LayeredWindow {
         Ok(())
     }
 
+    pub fn set_topmost(&mut self, topmost: bool) {
+        self.topmost = topmost;
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn demote_behind(&mut self, fg_hwnd: isize) {
+        self.topmost = false;
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            if fg_hwnd != 0 && fg_hwnd != self.hwnd as isize {
+                SetWindowPos(
+                    self.hwnd,
+                    fg_hwnd as HWND,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    pub fn bring_to_front(&mut self, topmost: bool) {
+        self.topmost = topmost;
+        unsafe {
+            if !self.visible {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.visible = true;
+            }
+            if topmost {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            } else {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            self.grab_keyboard_focus();
+        }
+    }
+
     pub fn move_to(&mut self, x: i32, y: i32) {
         self.x = x;
         self.y = y;
         unsafe {
+            let z_after = if self.topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
             SetWindowPos(
                 self.hwnd,
-                HWND_TOPMOST,
+                z_after,
                 x,
                 y,
                 0,
@@ -741,7 +835,7 @@ impl Win32LayeredWindow {
         unsafe {
             SetWindowPos(
                 self.hwnd,
-                HWND_TOPMOST,
+                if self.topmost { HWND_TOPMOST } else { HWND_TOP },
                 0,
                 0,
                 0,
@@ -753,12 +847,13 @@ impl Win32LayeredWindow {
 
     pub fn grab_keyboard_focus(&self) {
         unsafe {
+            let z_after = if self.topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
             if (ex & WS_EX_NOACTIVATE) != 0 {
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex & !WS_EX_NOACTIVATE) as isize);
                 SetWindowPos(
                     self.hwnd,
-                    HWND_TOPMOST,
+                    z_after,
                     0,
                     0,
                     0,
@@ -772,7 +867,7 @@ impl Win32LayeredWindow {
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, (ex | WS_EX_NOACTIVATE) as isize);
                 SetWindowPos(
                     self.hwnd,
-                    HWND_TOPMOST,
+                    z_after,
                     0,
                     0,
                     0,

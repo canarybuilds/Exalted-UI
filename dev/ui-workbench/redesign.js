@@ -2680,6 +2680,7 @@
     noteSize: 'md',
     stashWheel: true,
     pinTopBar: false,
+    pinOnTop: false,
     barOrient: 'horizontal',
     showTaskbar: false,
     liveOverlay: null,
@@ -6067,9 +6068,24 @@
         <section class="rd-main" data-el="Workspace Main Pane">
           <div class="rd-topbar" data-el="Window Header Bar">
             <div class="rd-topbar__right" data-el="Header › Window Controls">
-              <button type="button" class="rd-win-btn" title="Minimize" aria-label="Minimize window">${svg('winMin', 'rd-svg rd-svg--xs')}</button>
-              <button type="button" class="rd-win-btn" title="Maximize" aria-label="Maximize window">${svg('winMax', 'rd-svg rd-svg--xs')}</button>
-              <button type="button" class="rd-win-btn rd-win-btn--close" title="Close to tray (hides taskbar indicator)" aria-label="Close to tray">${svg('winClose', 'rd-svg rd-svg--xs')}</button>
+              <button
+                type="button"
+                class="rd-win-pill${proto.pinOnTop ? ' is-pinned' : ''}"
+                data-rd-toggle-pin-top
+                aria-pressed="${Boolean(proto.pinOnTop)}"
+                title="${proto.pinOnTop ? 'Pinned on top of all windows (click to show over PoE2 only)' : 'Pin on top of all windows (off: stays over PoE2 only and pops up on keystrokes)'}"
+              >
+                ${svg('pin', 'rd-svg rd-svg--xs')}
+                <span>${proto.pinOnTop ? 'Pinned' : 'Pin'}</span>
+              </button>
+              <button
+                type="button"
+                class="rd-win-pill rd-win-pill--hide"
+                title="Hide — minimizes Exalted-UI to the taskbar"
+                aria-label="Hide window to taskbar"
+              >
+                <span>Hide</span>
+              </button>
             </div>
           </div>
 
@@ -6758,6 +6774,12 @@
         const orientBtn = ev.target.closest('[data-rd-orient]');
         if (orientBtn) {
           onAction({ type: 'protoPatch', patch: { barOrient: orientBtn.dataset.rdOrient } });
+          return;
+        }
+
+        const togglePinTop = ev.target.closest('[data-rd-toggle-pin-top]');
+        if (togglePinTop) {
+          onAction({ type: 'protoPatch', patch: { pinOnTop: !proto.pinOnTop } });
           return;
         }
 

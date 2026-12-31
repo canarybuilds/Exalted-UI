@@ -14,11 +14,13 @@ use x11rb::protocol::shape::SK as ShapeKind;
 use x11rb::protocol::xfixes::ConnectionExt as XFixesExt;
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{
-    ColormapAlloc, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, ImageFormat,
-    StackMode, VisualClass, Window, WindowClass,
+    AtomEnum, ColormapAlloc, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux,
+    ImageFormat, PropMode, StackMode, VisualClass, Window, WindowClass,
 };
 #[cfg(target_os = "linux")]
 use x11rb::rust_connection::RustConnection;
+#[cfg(target_os = "linux")]
+use x11rb::wrapper::ConnectionExt as _;
 
 #[cfg(target_os = "linux")]
 use crate::capture::find_game_window_x11;
@@ -54,6 +56,17 @@ pub enum OverlayCommand {
         anchor: Option<GameWindowInfo>,
         tooltip_rect: Option<Rect>,
         ttl: Option<Duration>,
+    },
+    /// Click-through Path of Exile 2 stash cell beacon (`12×12` Standard or `24×24` Quad)
+    /// with a compact `"Tab (col, row)"` pill floating above the highlighted cell.
+    #[allow(dead_code)]
+    ShowStashCellHighlight {
+        tab_name: String,
+        col: u32,
+        row: u32,
+        is_quad: bool,
+        anchor: Option<GameWindowInfo>,
+        ttl: Duration,
     },
     SetTheme {
         dark: bool,
@@ -204,6 +217,10 @@ impl NativeOverlayWindow {
             }
         }
 
+        // Best-effort EWMH & SteamOS Gamescope overlay hints so compositors keep click-through
+        // overlays above Path of Exile 2 without ever stealing keyboard/controller focus.
+        apply_overlay_wm_hints(&conn, win);
+
         let gc = conn.generate_id()?;
         conn.create_gc(gc, win, &CreateGCAux::new())?;
         conn.flush()?;
@@ -219,21 +236,18 @@ impl NativeOverlayWindow {
         })
     }
 
-    fn compute_position(
+    fn resolve_window_bounds(
         &self,
         cfg: &AppConfig,
-        card_w: u16,
-        card_h: u16,
         anchor: Option<GameWindowInfo>,
-        tooltip_rect: Option<Rect>,
-    ) -> (i32, i32) {
+    ) -> (i32, i32, i32, i32) {
         let resolved = anchor.or_else(|| {
             find_game_window_x11(&self.conn, self.screen_num, &cfg.game_window_title)
                 .ok()
                 .flatten()
         });
 
-        let (bx, by, bw, bh) = if let Some(g) = resolved {
+        if let Some(g) = resolved {
             (g.x as i32, g.y as i32, g.width as i32, g.height as i32)
         } else {
             let screen = &self.conn.setup().roots[self.screen_num];
@@ -243,11 +257,21 @@ impl NativeOverlayWindow {
                 screen.width_in_pixels as i32,
                 screen.height_in_pixels as i32,
             )
-        };
+        }
+    }
 
+    fn compute_position(
+        &self,
+        cfg: &AppConfig,
+        card_w: u16,
+        card_h: u16,
+        anchor: Option<GameWindowInfo>,
+        tooltip_rect: Option<Rect>,
+    ) -> (i32, i32) {
+        let bounds = self.resolve_window_bounds(cfg, anchor);
         compute_card_xy(
             &cfg.overlay_position,
-            (bx, by, bw, bh),
+            bounds,
             card_w as i32,
             card_h as i32,
             tooltip_rect,
@@ -264,6 +288,17 @@ impl NativeOverlayWindow {
         let w = surface.width() as u16;
         let h = surface.height() as u16;
         let (x, y) = self.compute_position(cfg, w, h, anchor, tooltip_rect);
+        self.show_surface_at(surface, x, y)
+    }
+
+    fn show_surface_at(
+        &mut self,
+        surface: &mut ImageSurface,
+        x: i32,
+        y: i32,
+    ) -> Result<()> {
+        let w = surface.width() as u16;
+        let h = surface.height() as u16;
 
         let resized = self.width != w || self.height != h;
         // CRITICAL for GNOME Mutter X11 compositor: when growing an already-mapped override-redirect
@@ -349,6 +384,67 @@ impl NativeOverlayWindow {
     }
 }
 
+/// Apply best-effort EWMH (`_NET_WM_WINDOW_TYPE_NOTIFICATION`, `_NET_WM_STATE_ABOVE`,
+/// `_NET_WM_STATE_SKIP_TASKBAR`, `_NET_WM_STATE_SKIP_PAGER`) and SteamOS Gamescope
+/// (`STEAM_OVERLAY`, `GAMESCOPE_EXTERNAL_OVERLAY`) X11 atom hints to the click-through overlay.
+#[cfg(target_os = "linux")]
+fn apply_overlay_wm_hints(conn: &RustConnection, win: Window) {
+    let intern = |name: &[u8]| -> Option<u32> {
+        conn.intern_atom(false, name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+            .filter(|&a| a != x11rb::NONE)
+    };
+
+    if let (Some(prop_type), Some(val_notif)) = (
+        intern(b"_NET_WM_WINDOW_TYPE"),
+        intern(b"_NET_WM_WINDOW_TYPE_NOTIFICATION"),
+    ) {
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            prop_type,
+            AtomEnum::ATOM,
+            &[val_notif],
+        );
+    }
+
+    if let Some(prop_state) = intern(b"_NET_WM_STATE") {
+        let mut states = Vec::with_capacity(3);
+        if let Some(a) = intern(b"_NET_WM_STATE_ABOVE") {
+            states.push(a);
+        }
+        if let Some(a) = intern(b"_NET_WM_STATE_SKIP_TASKBAR") {
+            states.push(a);
+        }
+        if let Some(a) = intern(b"_NET_WM_STATE_SKIP_PAGER") {
+            states.push(a);
+        }
+        if !states.is_empty() {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                win,
+                prop_state,
+                AtomEnum::ATOM,
+                &states,
+            );
+        }
+    }
+
+    for atom_name in [b"STEAM_OVERLAY".as_slice(), b"GAMESCOPE_EXTERNAL_OVERLAY".as_slice()] {
+        if let Some(atom) = intern(atom_name) {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                win,
+                atom,
+                AtomEnum::CARDINAL,
+                &[1u32],
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 struct NativeOverlayWindow {
     win: crate::win32_overlay::Win32LayeredWindow,
@@ -365,6 +461,22 @@ impl NativeOverlayWindow {
         Ok(Self { win })
     }
 
+    fn resolve_window_bounds(
+        &self,
+        cfg: &AppConfig,
+        anchor: Option<GameWindowInfo>,
+    ) -> (i32, i32, i32, i32) {
+        let resolved = anchor.or_else(|| {
+            find_game_window_win32(&cfg.game_window_title).ok().flatten()
+        });
+        if let Some(g) = resolved {
+            (g.x as i32, g.y as i32, g.width as i32, g.height as i32)
+        } else {
+            let (sw, sh) = crate::win32_overlay::screen_size();
+            (0, 0, sw, sh)
+        }
+    }
+
     fn show_surface(
         &mut self,
         cfg: &AppConfig,
@@ -374,16 +486,19 @@ impl NativeOverlayWindow {
     ) -> Result<()> {
         let w = surface.width();
         let h = surface.height();
-        let resolved = anchor.or_else(|| {
-            find_game_window_win32(&cfg.game_window_title).ok().flatten()
-        });
-        let (bx, by, bw, bh) = if let Some(g) = resolved {
-            (g.x as i32, g.y as i32, g.width as i32, g.height as i32)
-        } else {
-            let (sw, sh) = crate::win32_overlay::screen_size();
-            (0, 0, sw, sh)
-        };
-        let (x, y) = compute_card_xy(&cfg.overlay_position, (bx, by, bw, bh), w, h, tooltip_rect);
+        let bounds = self.resolve_window_bounds(cfg, anchor);
+        let (x, y) = compute_card_xy(&cfg.overlay_position, bounds, w, h, tooltip_rect);
+        self.show_surface_at(surface, x, y)
+    }
+
+    fn show_surface_at(
+        &mut self,
+        surface: &mut ImageSurface,
+        x: i32,
+        y: i32,
+    ) -> Result<()> {
+        let w = surface.width();
+        let h = surface.height();
         surface.flush();
         let data = surface.data()?;
         self.win.blit_argb32(x, y, w, h, &data)
@@ -472,6 +587,35 @@ fn handle_overlay_command(
             ) {
                 let _ = win.show_surface(cfg, &mut surf, anchor, tooltip_rect);
                 *hide_at = ttl.map(|d| Instant::now() + d);
+            }
+        }
+        OverlayCommand::ShowStashCellHighlight {
+            tab_name,
+            col,
+            row,
+            is_quad,
+            anchor,
+            ttl,
+        } => {
+            let bounds = win.resolve_window_bounds(cfg, anchor);
+            let cell_rect = compute_poe2_stash_cell_rect(bounds, col, row, is_quad);
+            if let Ok((mut surf, sx, sy)) = render_stash_cell_highlight(
+                &tab_name,
+                col,
+                row,
+                is_quad,
+                cell_rect,
+                bounds,
+                *dark_mode,
+                *accent,
+            ) {
+                let _ = win.show_surface_at(&mut surf, sx, sy);
+                let effective_ttl = if ttl.is_zero() {
+                    Duration::from_secs(8)
+                } else {
+                    ttl
+                };
+                *hide_at = Some(Instant::now() + effective_ttl);
             }
         }
     }
@@ -1289,6 +1433,217 @@ fn render_compact_card(
     Ok(surface)
 }
 
+/// Compute the screen-space `(x, y, w, h)` pixel rectangle of a single Path of Exile 2 stash cell.
+///
+/// Path of Exile 2 anchors the stash panel to the left edge of the game window and scales the
+/// square `12×12` Standard / `24×24` Quad grid proportionally with window height `bh`
+/// (`1080p` baseline: left origin `+16px`, top origin `+161px`, grid size `633×633px`), so cell
+/// coordinates stay aligned on 1080p, 1440p, 4K, and 21:9 ultrawide monitors.
+/// `col` and `row` are 1-indexed (`1..=12` Standard, `1..=24` Quad) and clamped safely.
+#[allow(dead_code)]
+pub(crate) fn compute_poe2_stash_cell_rect(
+    win: (i32, i32, i32, i32),
+    col: u32,
+    row: u32,
+    is_quad: bool,
+) -> (i32, i32, i32, i32) {
+    let (bx, by, bw, bh) = win;
+    let safe_bh = bh.max(1) as f64;
+    let safe_bw = bw.max(1) as f64;
+    let scale = safe_bh / 1080.0;
+
+    let grid_left = 16.0 * scale;
+    let grid_top = 161.0 * scale;
+    let max_grid_w = (safe_bw - grid_left - 8.0).max(24.0);
+    let max_grid_h = (safe_bh - grid_top - 8.0).max(24.0);
+    let grid_size = (633.0 * scale).min(max_grid_w).min(max_grid_h);
+
+    let cells = if is_quad { 24u32 } else { 12u32 };
+    let c_idx = col.clamp(1, cells) - 1;
+    let r_idx = row.clamp(1, cells) - 1;
+
+    let cell_f = grid_size / (cells as f64);
+    let x0 = (bx as f64 + grid_left + (c_idx as f64) * cell_f).round() as i32;
+    let y0 = (by as f64 + grid_top + (r_idx as f64) * cell_f).round() as i32;
+    let x1 = (bx as f64 + grid_left + ((c_idx + 1) as f64) * cell_f).round() as i32;
+    let y1 = (by as f64 + grid_top + ((r_idx + 1) as f64) * cell_f).round() as i32;
+
+    (x0, y0, (x1 - x0).max(4), (y1 - y0).max(4))
+}
+
+/// Render a 100% click-through Cairo ARGB32 stash cell beacon with corner brackets, subtle luminous
+/// perimeter, and a compact `"Tab (col, row)"` floating pill positioned above (or below near top
+/// edge) the exact stash cell. Returns `(surface, screen_x, screen_y)`.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn render_stash_cell_highlight(
+    tab_name: &str,
+    col: u32,
+    row: u32,
+    is_quad: bool,
+    cell_rect: (i32, i32, i32, i32),
+    win_bounds: (i32, i32, i32, i32),
+    dark_mode: bool,
+    accent: crate::theme::ThemeAccent,
+) -> Result<(ImageSurface, i32, i32)> {
+    let pal = ThemePalette::for_theme(dark_mode, accent);
+    let (cx, cy, cw_i, ch_i) = cell_rect;
+    let cw = cw_i.max(12);
+    let ch = ch_i.max(12);
+    let (bx, by, bw, bh) = win_bounds;
+
+    let clean_tab: String = {
+        let trimmed = tab_name.trim();
+        let base = if trimmed.is_empty() { "Stash" } else { trimmed };
+        let chars: Vec<char> = base.chars().collect();
+        if chars.len() > 22 {
+            let mut s: String = chars[..21].iter().collect();
+            s.push('…');
+            s
+        } else {
+            base.to_string()
+        }
+    };
+    let coords_text = if is_quad {
+        format!("({col}, {row}) 24×24")
+    } else {
+        format!("({col}, {row})")
+    };
+
+    // Measure compact pill text dimensions on a scratch Cairo context.
+    let scratch = ImageSurface::create(Format::ARgb32, 16, 16)?;
+    let scr = CairoCtx::new(&scratch)?;
+    let tab_lay = make_pango_layout(&scr, &clean_tab, "Cantarell Bold 8.6", 200);
+    let coord_lay = make_pango_layout(&scr, &coords_text, "JetBrains Mono Bold 8.2", 140);
+    let (tab_w, tab_h) = tab_lay.pixel_size();
+    let (coord_w, coord_h) = coord_lay.pixel_size();
+
+    let pill_pad_x = 8i32;
+    let pill_gap_txt = 6i32;
+    let pill_w = (pill_pad_x * 2 + tab_w + pill_gap_txt + coord_w).clamp(84, 300);
+    let pill_h = (tab_h.max(coord_h) + 8).clamp(22, 28);
+    let pill_cell_gap = 6i32;
+    let halo = 8i32;
+
+    // Prefer floating pill directly above the cell; flip below only if clipped at top of window.
+    let pill_above_y = cy - pill_cell_gap - pill_h;
+    let pill_y_screen = if pill_above_y >= by + 4 {
+        pill_above_y
+    } else {
+        (cy + ch + pill_cell_gap).min((by + bh - pill_h - 4).max(by + 4))
+    };
+    let ideal_pill_x = cx + (cw - pill_w) / 2;
+    let max_pill_x = (bx + bw - pill_w - 4).max(bx + 4);
+    let pill_x_screen = ideal_pill_x.clamp(bx + 4, max_pill_x);
+
+    // Union surface bounds of padded cell + floating pill so cell lands pixel-exact on screen.
+    let min_x = (cx - halo).min(pill_x_screen - 2);
+    let min_y = (cy - halo).min(pill_y_screen - 2);
+    let max_x = (cx + cw + halo).max(pill_x_screen + pill_w + 2);
+    let max_y = (cy + ch + halo).max(pill_y_screen + pill_h + 2);
+
+    let surf_w = (max_x - min_x).max(32);
+    let surf_h = (max_y - min_y).max(32);
+
+    let surface = ImageSurface::create(Format::ARgb32, surf_w, surf_h)?;
+    let cr = CairoCtx::new(&surface)?;
+    cr.set_operator(cairo::Operator::Clear);
+    cr.paint()?;
+    cr.set_operator(cairo::Operator::Over);
+
+    // Local coordinates inside the transparent ARGB32 surface.
+    let lx = (cx - min_x) as f64;
+    let ly = (cy - min_y) as f64;
+    let lw = cw as f64;
+    let lh = ch as f64;
+
+    // High-contrast beacon color (luminous amber-gold on dark PoE2 stash UI, deep amber on light).
+    let beacon: Rgb = if pal.is_dark() {
+        (1.00, 0.78, 0.24)
+    } else {
+        (0.84, 0.48, 0.04)
+    };
+    let keyline: Rgb = if pal.is_dark() {
+        (0.05, 0.06, 0.07)
+    } else {
+        (0.98, 0.98, 0.99)
+    };
+
+    // 1) Subtle interior wash so the target slot stands out immediately without hiding item art.
+    rounded_rect(&cr, lx + 1.0, ly + 1.0, lw - 2.0, lh - 2.0, 2.0);
+    cr.set_source_rgba(beacon.0, beacon.1, beacon.2, 0.14);
+    cr.fill()?;
+
+    // 2) Crisp two-ring soft outer halo for instant peripheral visibility over dense Quad tabs.
+    rounded_rect(&cr, lx - 2.0, ly - 2.0, lw + 4.0, lh + 4.0, 4.0);
+    cr.set_source_rgba(beacon.0, beacon.1, beacon.2, 0.24);
+    cr.set_line_width(4.5);
+    cr.stroke()?;
+
+    rounded_rect(&cr, lx - 0.5, ly - 0.5, lw + 1.0, lh + 1.0, 3.0);
+    cr.set_source_rgba(beacon.0, beacon.1, beacon.2, 0.62);
+    cr.set_line_width(1.5);
+    cr.stroke()?;
+
+    // 3) Four crisp L-shaped corner brackets with dark keyline backing (>= 4.5:1 on any item art).
+    let arm = (lw.min(lh) * 0.30).clamp(6.0, 15.0);
+    let draw_brackets = |cr: &CairoCtx, line_w: f64, col_rgb: Rgb, alpha: f64| -> Result<()> {
+        cr.set_source_rgba(col_rgb.0, col_rgb.1, col_rgb.2, alpha);
+        cr.set_line_width(line_w);
+        cr.set_line_cap(cairo::LineCap::Square);
+        cr.set_line_join(cairo::LineJoin::Miter);
+        // Top-left
+        cr.move_to(lx, ly + arm);
+        cr.line_to(lx, ly);
+        cr.line_to(lx + arm, ly);
+        // Top-right
+        cr.move_to(lx + lw - arm, ly);
+        cr.line_to(lx + lw, ly);
+        cr.line_to(lx + lw, ly + arm);
+        // Bottom-right
+        cr.move_to(lx + lw, ly + lh - arm);
+        cr.line_to(lx + lw, ly + lh);
+        cr.line_to(lx + lw - arm, ly + lh);
+        // Bottom-left
+        cr.move_to(lx + arm, ly + lh);
+        cr.line_to(lx, ly + lh);
+        cr.line_to(lx, ly + lh - arm);
+        cr.stroke()?;
+        Ok(())
+    };
+    draw_brackets(&cr, 4.4, keyline, 0.86)?;
+    draw_brackets(&cr, 2.4, beacon, 1.0)?;
+
+    // 4) Compact opaque floating pill `"Tab (col, row)"` above the cell.
+    let px = (pill_x_screen - min_x) as f64;
+    let py = (pill_y_screen - min_y) as f64;
+    let pw = pill_w as f64;
+    let ph = pill_h as f64;
+    rounded_rect(&cr, px, py, pw, ph, 4.0);
+    cr.set_source_rgba(pal.surface.0, pal.surface.1, pal.surface.2, 0.97);
+    cr.fill_preserve()?;
+    cr.set_source_rgba(beacon.0, beacon.1, beacon.2, 0.95);
+    cr.set_line_width(1.2);
+    cr.stroke()?;
+
+    let t_lay = make_pango_layout(&cr, &clean_tab, "Cantarell Bold 8.6", tab_w + 4);
+    let (_, th) = t_lay.pixel_size();
+    cr.move_to(px + pill_pad_x as f64, py + ((ph - th as f64) / 2.0).max(1.0));
+    cr.set_source_rgba(pal.ink.0, pal.ink.1, pal.ink.2, 1.0);
+    pangocairo::functions::show_layout(&cr, &t_lay);
+
+    let c_lay = make_pango_layout(&cr, &coords_text, "JetBrains Mono Bold 8.2", coord_w + 4);
+    let (_, ch_t) = c_lay.pixel_size();
+    let coord_col = if pal.is_dark() { pal.warn_icon } else { pal.warn };
+    cr.move_to(
+        px + (pill_pad_x + tab_w + pill_gap_txt) as f64,
+        py + ((ph - ch_t as f64) / 2.0).max(1.0),
+    );
+    cr.set_source_rgba(coord_col.0, coord_col.1, coord_col.2, 1.0);
+    pangocairo::functions::show_layout(&cr, &c_lay);
+
+    Ok((surface, min_x, min_y))
+}
+
 /// Compute the exact X11 (x, y) screen coordinate for the overlay card.
 /// In "beside-item" mode, places the card right beside the detected PoE2 item tooltip
 /// (right side if it fits, automatically flipping to the left side near the right edge)
@@ -1677,6 +2032,110 @@ mod tests {
         if let Ok(dir) = std::env::var("EXALTED_UI_PREVIEW_DIR") {
             let mut f3 = std::fs::File::create(format!("{dir}/light_verdict_nfb.png")).unwrap();
             surf2.write_to_png(&mut f3).unwrap();
+        }
+    }
+
+    #[test]
+    fn computes_poe2_stash_cell_rects_across_resolutions_and_quad_tabs() {
+        // 1080p 12x12 Standard cell (1,1) vs (12,12)
+        let win_1080 = (0, 0, 1920, 1080);
+        let (x1, y1, w1, h1) = compute_poe2_stash_cell_rect(win_1080, 1, 1, false);
+        assert_eq!((x1, y1), (16, 161));
+        assert!((52..=54).contains(&w1) && (52..=54).contains(&h1));
+
+        let (x12, y12, w12, h12) = compute_poe2_stash_cell_rect(win_1080, 12, 12, false);
+        assert!(x12 > x1 + 500 && y12 > y1 + 500);
+        assert!((52..=54).contains(&w12) && (52..=54).contains(&h12));
+
+        // 1080p 24x24 Quad cells are half the width/height of 12x12 cells within the exact same outer grid!
+        let (qx1, qy1, qw1, qh1) = compute_poe2_stash_cell_rect(win_1080, 1, 1, true);
+        assert_eq!((qx1, qy1), (x1, y1));
+        assert!((25..=28).contains(&qw1) && (25..=28).contains(&qh1));
+        let (qx24, qy24, qw24, qh24) = compute_poe2_stash_cell_rect(win_1080, 24, 24, true);
+        assert_eq!(
+            qx24 + qw24,
+            x12 + w12,
+            "quad grid right edge must match standard grid right edge"
+        );
+        assert_eq!(
+            qy24 + qh24,
+            y12 + h12,
+            "quad grid bottom edge must match standard grid bottom edge"
+        );
+
+        // 1440p scales proportionally by 4/3 vs 1080p
+        let win_1440 = (0, 0, 2560, 1440);
+        let r_1440 = compute_poe2_stash_cell_rect(win_1440, 4, 2, false);
+        assert!((69..=72).contains(&r_1440.2) && (69..=72).contains(&r_1440.3));
+
+        // 21:9 ultrawide (3440x1440) MUST stay left-anchored identically to 16:9 1440p!
+        let win_21_9 = (0, 0, 3440, 1440);
+        let r_21_9 = compute_poe2_stash_cell_rect(win_21_9, 4, 2, false);
+        assert_eq!(
+            r_21_9, r_1440,
+            "21:9 ultrawide stash must align identically to 16:9 of same height"
+        );
+
+        // 4K (3840x2160) scales cleanly 2x vs 1080p + non-zero window origin shifts cleanly
+        let win_4k_off = (120, 40, 3840, 2160);
+        let (x4k, y4k, w4k, h4k) = compute_poe2_stash_cell_rect(win_4k_off, 1, 1, false);
+        assert_eq!((x4k, y4k), (120 + 32, 40 + 322));
+        assert!((104..=107).contains(&w4k) && (104..=107).contains(&h4k));
+
+        // Out-of-bounds indices clamp cleanly instead of panicking or escaping grid
+        assert_eq!(
+            compute_poe2_stash_cell_rect(win_1080, 0, 0, false),
+            compute_poe2_stash_cell_rect(win_1080, 1, 1, false)
+        );
+        assert_eq!(
+            compute_poe2_stash_cell_rect(win_1080, 99, 99, false),
+            compute_poe2_stash_cell_rect(win_1080, 12, 12, false)
+        );
+    }
+
+    #[test]
+    fn renders_stash_cell_highlight_without_x11() {
+        let win = (100, 50, 2560, 1440);
+        for &(is_quad, col, row, dark) in &[
+            (false, 4, 2, true),
+            (true, 18, 14, true),
+            (false, 1, 1, false),
+            (true, 24, 24, false),
+        ] {
+            let cell = compute_poe2_stash_cell_rect(win, col, row, is_quad);
+            let (mut surf, sx, sy) = render_stash_cell_highlight(
+                "Sell Quad",
+                col,
+                row,
+                is_quad,
+                cell,
+                win,
+                dark,
+                crate::theme::ThemeAccent::Blue,
+            )
+            .expect("stash cell highlight should render cleanly without X11");
+            assert!(surf.width() >= cell.2 + 16);
+            assert!(surf.height() >= cell.3 + 28);
+            // Cell must lie completely inside the rendered surface bounds at exact screen coords.
+            assert!(sx <= cell.0 && sx + surf.width() >= cell.0 + cell.2);
+            assert!(sy <= cell.1 && sy + surf.height() >= cell.1 + cell.3);
+            surf.flush();
+            let bytes = surf.data().unwrap();
+            assert!(
+                bytes.iter().any(|&b| b != 0),
+                "rendered stash highlight surface must contain visible non-zero pixels"
+            );
+            drop(bytes);
+            if let Ok(dir) = std::env::var("EXALTED_UI_PREVIEW_DIR") {
+                let _ = std::fs::create_dir_all(&dir);
+                let tag = if dark { "dark" } else { "light" };
+                let kind = if is_quad { "quad" } else { "std" };
+                let mut f = std::fs::File::create(format!(
+                    "{dir}/{tag}_stash_highlight_{kind}_{col}_{row}.png"
+                ))
+                .unwrap();
+                surf.write_to_png(&mut f).unwrap();
+            }
         }
     }
 }

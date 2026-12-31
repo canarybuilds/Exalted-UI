@@ -12,8 +12,17 @@ use ureq::Agent;
 
 use crate::actions::{trade_site_url, url_encode};
 use crate::config::{config_dir, ensure_dirs};
-use crate::item_editor::ItemEditorState;
-use crate::parser::{parse_poe2_item, ItemCategory, ParsedPoe2Item, StatId};
+use crate::item_editor::{
+    compute_normalized_potential, ItemEditorState, NormalizedItemPotential,
+};
+use crate::parser::{
+    compute_roll_percentile, extract_alt_inspect_roll_bounds, parse_poe2_item, ItemCategory,
+    ParsedPoe2Item, StatId,
+};
+
+/// Official PoE2 Trade2 stat lookup index (`"<group>:<normalized template>" -> "<trade2 stat id>"`).
+#[allow(dead_code)]
+pub type StatIndex = HashMap<String, String>;
 
 const USER_AGENT: &str = "exalted-ui/0.1 (native-rust-poe2)";
 
@@ -24,6 +33,7 @@ pub const MAX_CATALOG_JSON_BYTES: usize = 12 * 1024 * 1024;
 const META_OUTLIER_FLAG: &str = "_meta.outlier_flag";
 const META_OUTLIER_REASON: &str = "_meta.outlier_code";
 const META_OUTLIER_DISCOUNT_PCT: &str = "_meta.outlier_discount_pct";
+const META_OUTLIER_CLUSTER_COUNT: &str = "_meta.outlier_cluster_count";
 const META_OPEN_PREFIXES: &str = "_meta.open_prefixes";
 const META_OPEN_SUFFIXES: &str = "_meta.open_suffixes";
 const META_REQ_STR: &str = "_meta.req_str";
@@ -31,6 +41,12 @@ const META_REQ_DEX: &str = "_meta.req_dex";
 const META_REQ_INT: &str = "_meta.req_int";
 const META_DIV_TO_EX: &str = "_meta.div_to_ex";
 const META_DIV_TO_CHAOS: &str = "_meta.div_to_chaos";
+const META_ROLL_MIN_PREFIX: &str = "_meta.roll_min.";
+const META_ROLL_MAX_PREFIX: &str = "_meta.roll_max.";
+const META_ROLL_PCT_PREFIX: &str = "_meta.roll_pct.";
+const META_MOD_ROLL_MIN_PREFIX: &str = "_meta.mod_roll_min.";
+const META_MOD_ROLL_MAX_PREFIX: &str = "_meta.mod_roll_max.";
+const META_MOD_ROLL_PCT_PREFIX: &str = "_meta.mod_roll_pct.";
 
 /// Strict `https://` + Path of Exile / PoE2 economy / CDN domain allowlist validator.
 /// Rejects `http://`, userinfo (`@`), control bytes, backslashes, path traversal (`..`),
@@ -577,6 +593,7 @@ impl EconomyDatabase {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct TradeStatFilter {
     pub label: String,
     pub trade_stat_id: Option<String>,
@@ -585,6 +602,25 @@ pub struct TradeStatFilter {
     pub max_value: Option<f64>,
     pub enabled: bool,
     pub is_custom: bool,
+    /// Optional rolled tier lower bound parsed from `Ctrl+Alt+C` or Alt-Inspect OCR (`38(30-40)%`).
+    pub roll_min: Option<f64>,
+    /// Optional rolled tier upper bound parsed from `Ctrl+Alt+C` or Alt-Inspect OCR (`38(30-40)%`).
+    pub roll_max: Option<f64>,
+    /// Clamped `0..=100` roll-perfection percentile when `(min-max)` bounds are present.
+    pub roll_pct: Option<u8>,
+}
+
+#[allow(dead_code)]
+impl TradeStatFilter {
+    /// Quiet perfection badge (e.g. `"94%"`) when roll bounds were captured on the hovered item.
+    pub fn roll_perfection_badge(&self) -> Option<String> {
+        self.roll_pct.map(|p| format!("{p}%"))
+    }
+
+    /// True when the hovered affix sits in the top 10% (`>= 90%`) of its roll bracket.
+    pub fn is_top_roll(&self) -> bool {
+        self.roll_pct.is_some_and(|p| p >= 90)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,12 +690,65 @@ pub struct PriceEstimate {
     pub outliers: Vec<ListingOutlier>,
 }
 
+/// Parsed roll bounds & clamped `0..=100` roll-perfection percentile for a fetched Trade2 affix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub struct ModRollMeta {
+    pub roll_min: Option<f64>,
+    pub roll_max: Option<f64>,
+    pub roll_pct: Option<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListingMod {
     pub text: String,
     pub tier: Option<String>,
     #[allow(dead_code)]
     pub stat_id: Option<String>,
+}
+
+#[allow(dead_code)]
+impl ListingMod {
+    /// True when Trade2's normalized rank is top-tier (`P1` or `S1`).
+    pub fn is_top_tier(&self) -> bool {
+        self.tier
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| t.eq_ignore_ascii_case("P1") || t.eq_ignore_ascii_case("S1"))
+    }
+
+    /// True when the modifier is top-tier (`P1`/`S1`). Use `is_top_roll_with_pct` or
+    /// `TradeListing::is_mod_top_roll` when checking roll-range percentiles (`>= 90%`).
+    pub fn is_top_roll(&self) -> bool {
+        self.is_top_tier()
+    }
+
+    /// True when top-tier (`P1`/`S1`) OR roll perfection is `>= 90%`.
+    pub fn is_top_roll_with_pct(&self, roll_pct: Option<u8>) -> bool {
+        self.is_top_tier() || roll_pct.is_some_and(|p| p >= 90)
+    }
+
+    /// Normalized tier badge (e.g. `"P1"`, `"S2"`). Combine with roll percentile via
+    /// `tier_perfection_badge_with_roll` or `TradeListing::mod_tier_perfection_badge`.
+    pub fn tier_perfection_badge(&self) -> Option<String> {
+        self.tier_perfection_badge_with_roll(None)
+    }
+
+    /// Format a quiet normalized tier + roll-perfection badge:
+    /// `"P1 · 94%"`, `"S1 · 100%"`, `"92%"` (roll bounds without tier), or `"P2"` (tier only).
+    pub fn tier_perfection_badge_with_roll(&self, roll_pct: Option<u8>) -> Option<String> {
+        let tier_clean = self
+            .tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (tier_clean, roll_pct) {
+            (Some(t), Some(pct)) => Some(format!("{} · {}%", t.to_ascii_uppercase(), pct.min(100))),
+            (Some(t), None) => Some(t.to_ascii_uppercase()),
+            (None, Some(pct)) => Some(format!("{}%", pct.min(100))),
+            (None, None) => None,
+        }
+    }
 }
 
 type WeightedEval = (f64, Vec<(String, f64)>, Vec<f64>);
@@ -911,6 +1000,12 @@ impl TradeListing {
         if !self.is_price_outlier() {
             return None;
         }
+        let cluster_cnt = self
+            .stat_values
+            .get(META_OUTLIER_CLUSTER_COUNT)
+            .copied()
+            .unwrap_or(0.0)
+            .round() as usize;
         let code = self
             .stat_values
             .get(META_OUTLIER_REASON)
@@ -924,7 +1019,7 @@ impl TradeListing {
             .unwrap_or(0.0)
             .round()
             .clamp(1.0, 99.0);
-        Some(match code {
+        let base = match code {
             1 => format!(
                 "Whisper-only listing {pct:.0}% below Instant Buyout floor (likely price-fixer)"
             ),
@@ -942,8 +1037,18 @@ impl TradeListing {
             4 => format!(
                 "Deeply underpriced Instant Buyout ({pct:.0}% below cluster — snipe candidate or low roll)"
             ),
+            5 => format!(
+                "{cluster_cnt}x lowball listings from 1 acct ({pct:.0}% below fair floor)"
+            ),
             _ => format!("Lowball price outlier ({pct:.0}% below market median)"),
-        })
+        };
+        if cluster_cnt >= 2 && code != 5 {
+            Some(format!(
+                "{cluster_cnt}x lowball listings from 1 acct · {base}"
+            ))
+        } else {
+            Some(base)
+        }
     }
 
     pub fn set_outlier_marker(&mut self, is_outlier: bool, code: u8, discount_pct: f64) {
@@ -957,7 +1062,88 @@ impl TradeListing {
             self.stat_values.remove(META_OUTLIER_FLAG);
             self.stat_values.remove(META_OUTLIER_REASON);
             self.stat_values.remove(META_OUTLIER_DISCOUNT_PCT);
+            self.stat_values.remove(META_OUTLIER_CLUSTER_COUNT);
         }
+    }
+
+    /// Look up parsed `(roll_min, roll_max, roll_pct)` metadata for a modifier by domain & index
+    /// (populated with zero extra HTTP calls from `/api/trade2/fetch`'s `extended.mods.magnitudes`).
+    #[allow(dead_code)]
+    pub fn mod_roll_meta_at(&self, domain: &str, idx: usize) -> Option<ModRollMeta> {
+        let min_key = format!("{META_MOD_ROLL_MIN_PREFIX}{domain}.{idx}");
+        let max_key = format!("{META_MOD_ROLL_MAX_PREFIX}{domain}.{idx}");
+        let pct_key = format!("{META_MOD_ROLL_PCT_PREFIX}{domain}.{idx}");
+        let roll_min = self.stat_values.get(&min_key).copied();
+        let roll_max = self.stat_values.get(&max_key).copied();
+        let roll_pct = self
+            .stat_values
+            .get(&pct_key)
+            .map(|v| v.round().clamp(0.0, 100.0) as u8);
+        if roll_min.is_some() || roll_max.is_some() || roll_pct.is_some() {
+            Some(ModRollMeta {
+                roll_min,
+                roll_max,
+                roll_pct,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Look up parsed `(roll_min, roll_max, roll_pct)` metadata for any `ListingMod` on this listing.
+    #[allow(dead_code)]
+    pub fn mod_roll_meta(&self, lm: &ListingMod) -> Option<ModRollMeta> {
+        if let Some(ref sid) = lm.stat_id {
+            let roll_min = self
+                .stat_values
+                .get(&format!("{META_ROLL_MIN_PREFIX}{sid}"))
+                .copied();
+            let roll_max = self
+                .stat_values
+                .get(&format!("{META_ROLL_MAX_PREFIX}{sid}"))
+                .copied();
+            let roll_pct = self
+                .stat_values
+                .get(&format!("{META_ROLL_PCT_PREFIX}{sid}"))
+                .map(|v| v.round().clamp(0.0, 100.0) as u8);
+            if roll_min.is_some() || roll_max.is_some() || roll_pct.is_some() {
+                return Some(ModRollMeta {
+                    roll_min,
+                    roll_max,
+                    roll_pct,
+                });
+            }
+        }
+        let domains: [(&str, &[ListingMod]); 5] = [
+            ("explicit", &self.explicit_mods),
+            ("fractured", &self.fractured_mods),
+            ("implicit", &self.implicit_mods),
+            ("enchant", &self.enchant_mods),
+            ("rune", &self.rune_mods),
+        ];
+        for (domain, list) in domains {
+            if let Some(idx) = list.iter().position(|m| m == lm) {
+                if let Some(meta) = self.mod_roll_meta_at(domain, idx) {
+                    return Some(meta);
+                }
+            }
+        }
+        None
+    }
+
+    /// Quiet normalized tier + roll-perfection badge for a listing affix
+    /// (e.g. `"P1 · 94%"`, `"S1 · 100%"`, `"92%"`, or `"P2"`).
+    #[allow(dead_code)]
+    pub fn mod_tier_perfection_badge(&self, lm: &ListingMod) -> Option<String> {
+        let pct = self.mod_roll_meta(lm).and_then(|m| m.roll_pct);
+        lm.tier_perfection_badge_with_roll(pct)
+    }
+
+    /// True when this listing affix is top-tier (`P1`/`S1`) or rolled `>= 90%` of its range.
+    #[allow(dead_code)]
+    pub fn is_mod_top_roll(&self, lm: &ListingMod) -> bool {
+        let pct = self.mod_roll_meta(lm).and_then(|m| m.roll_pct);
+        lm.is_top_roll_with_pct(pct)
     }
 
     /// Open prefix slots remaining on an identified Rare (`max 3`) or Magic (`max 1`) item.
@@ -1203,6 +1389,12 @@ impl TradeListing {
                 .stats
                 .entry(StatId::EnergyShield)
                 .or_insert(es as f64);
+        }
+        if parsed.quality.is_none() {
+            parsed.quality = self.quality;
+        }
+        if parsed.sockets.is_none() {
+            parsed.sockets = self.sockets;
         }
         parsed
     }
@@ -5180,6 +5372,90 @@ pub fn default_market_quick_stats() -> Vec<MarketQuickStat> {
     ]
 }
 
+/// Alva / Faustus Currency Exchange dual-quote, stack multiplier & Gold-fee summary for stackables.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct AlvaQuoteSummary {
+    pub unit_value_div: f64,
+    pub stack_qty: u32,
+    pub total_price_label: String,
+    pub est_gold_fee: u64,
+    pub liquidity_label: &'static str,
+    pub is_high_liquidity: bool,
+    pub bulk_note: Option<String>,
+}
+
+/// Compact Path of Exile 2 Alva Currency Exchange Gold-fee-per-unit estimator by category & tier.
+#[allow(dead_code)]
+pub fn estimate_alva_gold_fee_per_unit(name: &str, category: &str, unit_value_div: f64) -> u64 {
+    let n = name.to_ascii_lowercase();
+    let c = category.to_ascii_lowercase();
+    if n.contains("mirror of kalandra") {
+        return 5000;
+    }
+    if n.contains("mirror shard") || n.contains("hinekora") {
+        return 2500;
+    }
+    if n.contains("divine orb") || n.contains("fracturing orb") {
+        return 800;
+    }
+    if n.contains("annulment") || n.contains("perfect ") {
+        return 600;
+    }
+    if n.contains("greater ") || n.contains("chance") || n.contains("chaos orb") {
+        return 350;
+    }
+    if n.contains("exalted orb") || n.contains("vaal orb") || n.contains("regal orb") || n.contains("alchemy") {
+        return 250;
+    }
+    if n.contains("splinter") || n.contains("shard") || n.contains("scroll") {
+        return 60;
+    }
+    if c.contains("omen") || n.contains("omen of ") {
+        return if unit_value_div >= 1.0 { 1200 } else { 650 };
+    }
+    if c.contains("soul core") || n.contains("soul core") {
+        return if unit_value_div >= 0.5 { 750 } else { 450 };
+    }
+    if c.contains("emotion") || n.contains("distilled ") || n.contains("liquid ") {
+        return if unit_value_div >= 0.5 { 900 } else { 400 };
+    }
+    if c.contains("essence") || n.contains("essence of ") {
+        return if n.contains("greater") || n.contains("perfect") { 450 } else { 250 };
+    }
+    if c.contains("catalyst") || n.contains("catalyst") {
+        return 220;
+    }
+    if c.contains("rune") || n.contains("rune") {
+        return 180;
+    }
+    if c.contains("fragment") || c.contains("breachstone") || c.contains("simulacrum") || n.contains("fragment") {
+        return if unit_value_div >= 0.5 { 1000 } else { 450 };
+    }
+    if unit_value_div >= 1.0 {
+        800
+    } else if unit_value_div >= 0.1 {
+        400
+    } else {
+        200
+    }
+}
+
+/// True if a parsed item is a PoE2 Waystone or Precursor Tablet.
+pub fn is_waystone_or_tablet_item(item: &ParsedPoe2Item) -> bool {
+    if item.category == ItemCategory::Waystone {
+        return true;
+    }
+    let check = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("waystone") || low.contains("tablet")
+    };
+    check(&item.slot)
+        || check(&item.name)
+        || item.item_class.as_deref().is_some_and(check)
+        || item.base_type.as_deref().is_some_and(check)
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct PriceCheckState {
@@ -5191,12 +5467,25 @@ pub struct PriceCheckState {
     pub divine_to_chaos: f64,
     pub economy_match: Option<EconomyItem>,
     pub editor: ItemEditorState,
+    pub normalized_potential: Option<NormalizedItemPotential>,
+    pub match_potential_dps: bool,
     pub filter_ilvl: bool,
     pub min_ilvl: Option<u32>,
     pub filter_sockets: bool,
     pub min_sockets: Option<u32>,
     pub filter_dps: bool,
     pub min_dps: Option<f64>,
+    pub filter_armour: bool,
+    pub min_armour: Option<u32>,
+    pub filter_evasion: bool,
+    pub min_evasion: Option<u32>,
+    pub filter_es: bool,
+    pub min_es: Option<u32>,
+    pub filter_waystone_tier: bool,
+    pub waystone_tier: Option<u32>,
+    /// Selected stack multiplier for Alva Currency Exchange dual-quote (default `1`; cycles `1`, `10`, `20`, or stack size).
+    pub alva_stack_qty: u32,
+    pub item_stack_size: Option<u32>,
     pub corrupted_filter: CorruptedFilter,
     pub price_currency: String,
     pub status: MarketStatusFilter,
@@ -5218,6 +5507,9 @@ impl PriceCheckState {
         stat_index: &HashMap<String, String>,
     ) -> Self {
         let editor = ItemEditorState::from_item(&item);
+        let normalized_potential = compute_normalized_potential(&item);
+        let item_stack_size = item.stack_size;
+        let waystone_tier = item.waystone_tier;
         let unid_non_currency = is_unidentified_non_currency_item(&item);
         let economy_match = if unid_non_currency || !is_fixed_identity_tradeable_parsed(&item) {
             None
@@ -5252,6 +5544,16 @@ impl PriceCheckState {
                 filter_sockets: false,
                 filter_dps: false,
                 min_dps: None,
+                filter_armour: false,
+                min_armour: None,
+                filter_evasion: false,
+                min_evasion: None,
+                filter_es: false,
+                min_es: None,
+                filter_waystone_tier: waystone_tier.is_some(),
+                waystone_tier,
+                alva_stack_qty: 1,
+                item_stack_size,
                 corrupted_filter: default_corrupted,
                 price_currency: "any".to_string(),
                 status: MarketStatusFilter::Available,
@@ -5263,6 +5565,8 @@ impl PriceCheckState {
                 divine_to_chaos: div_c,
                 economy_match: None,
                 editor,
+                normalized_potential,
+                match_potential_dps: false,
                 stat_filters: Vec::new(),
                 trade_result: None,
                 is_searching: false,
@@ -5270,6 +5574,28 @@ impl PriceCheckState {
                 error_message: None,
             };
         }
+
+        // Pre-scan raw modifier lines for Alt-Inspect / Ctrl+Alt+C `(min-max)` roll bounds
+        // so both priority stats and raw explicit/implicit mod filters display exact percentiles.
+        let raw_mod_lines = extract_raw_item_mod_lines(&raw_text);
+        let raw_bounds_by_lower: Vec<(String, f64, f64, u8)> = raw_mod_lines
+            .iter()
+            .filter_map(|raw_mod| {
+                let (val, lo, hi) = extract_alt_inspect_roll_bounds(raw_mod)?;
+                let pct = compute_roll_percentile(val, lo, hi);
+                Some((raw_mod.to_ascii_lowercase(), lo, hi, pct))
+            })
+            .collect();
+        let find_bounds_for_needle = |needle: &str| -> (Option<f64>, Option<f64>, Option<u8>) {
+            if let Some((_, lo, hi, pct)) = raw_bounds_by_lower
+                .iter()
+                .find(|(low, _, _, _)| low.contains(needle))
+            {
+                (Some(*lo), Some(*hi), Some(*pct))
+            } else {
+                (None, None, None)
+            }
+        };
 
         let mut stat_filters = Vec::new();
         let mut seen_stat_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -5310,6 +5636,9 @@ impl PriceCheckState {
                 max_value: None,
                 enabled: true,
                 is_custom: false,
+                roll_min: None,
+                roll_max: None,
+                roll_pct: None,
             });
         }
 
@@ -5354,6 +5683,7 @@ impl PriceCheckState {
                     seen_templates.insert(needle.to_string());
                     // Default stat range: -20% below rolled value (rounded down).
                     let min_v = ((val * 0.80).floor()).max(1.0);
+                    let (roll_min, roll_max, roll_pct) = find_bounds_for_needle(needle);
                     stat_filters.push(TradeStatFilter {
                         label: format!("{}: {}", sid.label(), sid.format_val(val)),
                         trade_stat_id: trade_id,
@@ -5362,6 +5692,9 @@ impl PriceCheckState {
                         max_value: None,
                         enabled: default_on && stat_filters.len() < 4,
                         is_custom: false,
+                        roll_min,
+                        roll_max,
+                        roll_pct,
                     });
                 }
             }
@@ -5371,7 +5704,8 @@ impl PriceCheckState {
         //    and match directly against all ~4,000+ official Path of Exile 2 Trade2 stats using
         //    slot-aware `(Local)` vs global resolution so Armour/Evasion/ES/Weapon local mods
         //    never resolve to 0-match global stat IDs!
-        for raw_mod in extract_raw_item_mod_lines(&raw_text) {
+        for raw_mod in raw_mod_lines {
+            let line_roll_bounds = extract_alt_inspect_roll_bounds(&raw_mod);
             let (clean_line, is_implicit) = strip_mod_line_tags(&raw_mod);
             if clean_line.is_empty() {
                 continue;
@@ -5443,6 +5777,10 @@ impl PriceCheckState {
                 && template.contains("to level of all ")
                 && template.contains(" skill")
                 && stat_filters.iter().filter(|f| f.enabled).count() < 4;
+            let (roll_min, roll_max, roll_pct) = match line_roll_bounds {
+                Some((v, lo, hi)) => (Some(lo), Some(hi), Some(compute_roll_percentile(v, lo, hi))),
+                None => (None, None, None),
+            };
             stat_filters.push(TradeStatFilter {
                 label,
                 trade_stat_id: trade_id,
@@ -5451,6 +5789,9 @@ impl PriceCheckState {
                 max_value: None,
                 enabled: auto_enable_skill_lvl,
                 is_custom: false,
+                roll_min,
+                roll_max,
+                roll_pct,
             });
         }
 
@@ -5491,6 +5832,9 @@ impl PriceCheckState {
                                 max_value: None,
                                 enabled: false,
                                 is_custom: false,
+                                roll_min: None,
+                                roll_max: None,
+                                roll_pct: None,
                             });
                         }
                     }
@@ -5551,6 +5895,29 @@ impl PriceCheckState {
             }
         }
 
+        // Precursor Tablet & Waystone smart mod-value presets: auto-enable high-value endgame
+        // mapping modifiers (Breach, Delirium, Ritual, Expedition, Irradiated, Quantity, Rarity,
+        // Rare Monsters, Waystone Drop Chance, Pack Size) at -15% min roll!
+        let is_ws_or_tablet = is_waystone_or_tablet_item(&item);
+        if is_ws_or_tablet && !item.rarity.eq_ignore_ascii_case("unique") {
+            let mut enabled_map_mods = 0usize;
+            for f in &mut stat_filters {
+                if enabled_map_mods >= 4 {
+                    f.enabled = false;
+                    continue;
+                }
+                if is_smart_tablet_or_waystone_filter(f) {
+                    if f.rolled_value > 0.0 {
+                        f.min_value = Some((f.rolled_value * 0.85).floor().max(1.0));
+                    }
+                    f.enabled = true;
+                    enabled_map_mods += 1;
+                } else {
+                    f.enabled = false;
+                }
+            }
+        }
+
         let dps = item.stats.get(&StatId::TotalDps).copied();
         let filter_dps = item.slot == "Weapon" && dps.map(|d| d > 20.0).unwrap_or(false);
         let min_dps = dps.map(|d| (d * 0.85).floor());
@@ -5574,6 +5941,16 @@ impl PriceCheckState {
             filter_sockets: false,
             filter_dps,
             min_dps,
+            filter_armour: false,
+            min_armour: None,
+            filter_evasion: false,
+            min_evasion: None,
+            filter_es: false,
+            min_es: None,
+            filter_waystone_tier: is_ws_or_tablet && waystone_tier.is_some(),
+            waystone_tier,
+            alva_stack_qty: 1,
+            item_stack_size,
             corrupted_filter: default_corrupted,
             price_currency: "any".to_string(),
             status: MarketStatusFilter::Available,
@@ -5585,12 +5962,191 @@ impl PriceCheckState {
             divine_to_chaos: div_c,
             economy_match,
             editor,
+            normalized_potential,
+            match_potential_dps: false,
             stat_filters,
             trade_result: None,
             is_searching: false,
             request_id: 0,
             error_message: None,
         }
+    }
+
+    /// Toggle "Match Potential" mode on weapons & armour:
+    /// - When ON: shifts the active DPS or Armour/Evasion/ES minimum filter to `85%` of `Q20 + max Iron Runes` potential.
+    /// - When OFF: restores current-stat DPS / clears synthetic potential defense floors.
+    #[allow(dead_code)]
+    pub fn toggle_match_potential_dps(&mut self) -> bool {
+        self.match_potential_dps = !self.match_potential_dps;
+        if self.match_potential_dps {
+            if let Some(ref pot) = self.normalized_potential {
+                if pot.max_potential_dps > 1.0 {
+                    self.filter_dps = true;
+                    self.min_dps = Some((pot.max_potential_dps * 0.85).floor().max(1.0));
+                } else if pot.max_potential_def > 1.0 && pot.current_def > 0.0 {
+                    let scale = pot.max_potential_def / pot.current_def;
+                    let ar = self.item.stats.get(&StatId::Armour).copied().unwrap_or(0.0);
+                    let ev = self.item.stats.get(&StatId::Evasion).copied().unwrap_or(0.0);
+                    let es = self
+                        .item
+                        .stats
+                        .get(&StatId::EnergyShield)
+                        .copied()
+                        .unwrap_or(0.0);
+                    if ar > 1.0 {
+                        self.filter_armour = true;
+                        self.min_armour = Some(((ar * scale) * 0.85).floor().max(1.0) as u32);
+                    }
+                    if ev > 1.0 {
+                        self.filter_evasion = true;
+                        self.min_evasion = Some(((ev * scale) * 0.85).floor().max(1.0) as u32);
+                    }
+                    if es > 1.0 {
+                        self.filter_es = true;
+                        self.min_es = Some(((es * scale) * 0.85).floor().max(1.0) as u32);
+                    }
+                }
+            }
+        } else {
+            let dps = self.item.stats.get(&StatId::TotalDps).copied();
+            self.filter_dps = self.item.slot == "Weapon" && dps.map(|d| d > 20.0).unwrap_or(false);
+            self.min_dps = dps.map(|d| (d * 0.85).floor());
+            self.filter_armour = false;
+            self.min_armour = None;
+            self.filter_evasion = false;
+            self.min_evasion = None;
+            self.filter_es = false;
+            self.min_es = None;
+        }
+        self.match_potential_dps
+    }
+
+    /// Available Alva Currency Exchange stack multiplier choices (`1`, `10`, `20`, plus hovered stack size if > 1).
+    #[allow(dead_code)]
+    pub fn alva_stack_presets(&self) -> Vec<u32> {
+        let mut opts = vec![1u32, 10, 20];
+        if let Some(sz) = self.item_stack_size.filter(|&n| n > 1) {
+            if !opts.contains(&sz) {
+                opts.push(sz);
+            }
+        }
+        opts.sort_unstable();
+        opts
+    }
+
+    /// Cycle `alva_stack_qty` cleanly across `1`, `10`, `20`, and the hovered item's stack size.
+    #[allow(dead_code)]
+    pub fn cycle_alva_stack_qty(&mut self) -> u32 {
+        let opts = self.alva_stack_presets();
+        let next = match opts.iter().position(|&q| q == self.alva_stack_qty) {
+            Some(pos) => opts[(pos + 1) % opts.len()],
+            None => opts[0],
+        };
+        self.alva_stack_qty = next;
+        next
+    }
+
+    #[allow(dead_code)]
+    pub fn set_alva_stack_qty(&mut self, qty: u32) {
+        self.alva_stack_qty = qty.max(1);
+    }
+
+    /// Compute an Alva / Faustus Currency Exchange dual-quote (stack total, estimated Gold fee,
+    /// market liquidity tier, and bulk premium hint) for stackable currencies/materials.
+    #[allow(dead_code)]
+    pub fn alva_quote(&self, eco: Option<&EconomyDatabase>) -> Option<AlvaQuoteSummary> {
+        if is_unidentified_non_currency_item(&self.item) {
+            return None;
+        }
+        let eco_item = self.economy_match.as_ref().or_else(|| {
+            let primary = self
+                .item
+                .name
+                .split(" — ")
+                .next()
+                .unwrap_or(&self.item.name)
+                .trim();
+            let allow_uniques = self.item.rarity.eq_ignore_ascii_case("Unique");
+            eco.and_then(|db| {
+                db.find_fixed_identity(primary, self.item.base_type.as_deref(), allow_uniques)
+            })
+        })?;
+        // Only surface Alva Currency Exchange quotes for stackable / exchange-traded categories
+        let cat_low = eco_item.category.to_ascii_lowercase();
+        let is_exchange_cat = self.item.category == ItemCategory::Currency
+            || self.item_stack_size.is_some()
+            || cat_low.contains("currency")
+            || cat_low.contains("rune")
+            || cat_low.contains("soul core")
+            || cat_low.contains("omen")
+            || cat_low.contains("emotion")
+            || cat_low.contains("essence")
+            || cat_low.contains("catalyst")
+            || cat_low.contains("fragment")
+            || cat_low.contains("splinter")
+            || cat_low.contains("breach")
+            || cat_low.contains("delirium")
+            || cat_low.contains("expedition")
+            || cat_low.contains("ritual");
+        if !is_exchange_cat || !eco_item.primary_value_div.is_finite() || eco_item.primary_value_div <= 0.0 {
+            return None;
+        }
+
+        let div_to_ex = eco
+            .map(|db| db.divine_to_exalted)
+            .filter(|v| v.is_finite() && *v > 1.0)
+            .unwrap_or(self.divine_to_exalted);
+        let div_to_chaos = eco
+            .map(|db| db.divine_to_chaos)
+            .filter(|v| v.is_finite() && *v > 1.0)
+            .unwrap_or(self.divine_to_chaos);
+
+        let qty = self.alva_stack_qty.max(1);
+        let unit_value_div = eco_item.primary_value_div;
+        let total_div = unit_value_div * qty as f64;
+        let formatted_total =
+            format_div_value(total_div, &self.core_currency, div_to_ex, div_to_chaos);
+        let total_price_label = if qty > 1 {
+            format!("{qty}× = {formatted_total}")
+        } else {
+            formatted_total
+        };
+
+        let fee_per_unit =
+            estimate_alva_gold_fee_per_unit(&eco_item.name, &eco_item.category, unit_value_div);
+        let est_gold_fee = fee_per_unit.saturating_mul(qty as u64);
+
+        let (liquidity_label, is_high_liquidity) = if eco_item.volume_div >= 100.0 {
+            ("High Liquidity", true)
+        } else if eco_item.volume_div >= 15.0 {
+            ("Moderate Liquidity", true)
+        } else {
+            ("Thin Book — Check Trade2", false)
+        };
+
+        let bulk_note = if qty >= 10 {
+            Some(format!(
+                "Alva instant swap (~{} Gold) · Bulk {qty}× lots often carry +10–20% on Trade2",
+                est_gold_fee
+            ))
+        } else if eco_item.max_volume_rate > 0.0 && !eco_item.max_volume_currency.is_empty() {
+            Some(format!(
+                "Top Alva pair: {:.2} {}/ea · ~{} Gold fee",
+                eco_item.max_volume_rate, eco_item.max_volume_currency, est_gold_fee
+            ))
+        } else {
+            Some(format!("Est. Alva swap fee: ~{} Gold", est_gold_fee))
+        };
+
+        Some(AlvaQuoteSummary {
+            unit_value_div,
+            stack_qty: qty,
+            total_price_label,
+            est_gold_fee,
+            liquidity_label,
+            is_high_liquidity,
+            bulk_note,
+        })
     }
 
     /// Rebuild stat filters when `stat_index` finishes loading after an early Ctrl+D check,
@@ -5715,6 +6271,9 @@ impl PriceCheckState {
                 max_value: None,
                 enabled: true,
                 is_custom: true,
+                roll_min: None,
+                roll_max: None,
+                roll_pct: None,
             },
         );
         0
@@ -5730,6 +6289,7 @@ impl PriceCheckState {
     pub fn apply_preset(&mut self, preset: FilterPreset) {
         self.active_preset = Some(preset);
         let is_unique = self.item.rarity.eq_ignore_ascii_case("unique");
+        let is_ws_or_tablet = is_waystone_or_tablet_item(&self.item);
         let has_ele_rollup = self.stat_filters.iter().any(|f| {
             f.trade_stat_id.as_deref() == Some("pseudo.pseudo_total_elemental_resistance")
                 && !f.is_custom
@@ -5738,9 +6298,16 @@ impl PriceCheckState {
             FilterPreset::Smart => {
                 self.filter_ilvl = false;
                 self.filter_sockets = false;
+                self.filter_waystone_tier = is_ws_or_tablet && self.waystone_tier.is_some();
                 self.filter_dps =
                     self.item.slot == "Weapon" && self.min_dps.map(|d| d > 20.0).unwrap_or(false);
-                let mult = if is_unique { 0.90 } else { 0.80 };
+                let mult = if is_unique {
+                    0.90
+                } else if is_ws_or_tablet {
+                    0.85
+                } else {
+                    0.80
+                };
                 let mut enabled_non_custom = 0usize;
                 for f in self.stat_filters.iter_mut() {
                     if !f.is_custom && f.rolled_value > 0.0 {
@@ -5757,6 +6324,13 @@ impl PriceCheckState {
                         );
                     if f.is_custom {
                         f.enabled = true;
+                    } else if is_ws_or_tablet && !is_unique {
+                        if enabled_non_custom < 4 && is_smart_tablet_or_waystone_filter(f) {
+                            f.enabled = true;
+                            enabled_non_custom += 1;
+                        } else {
+                            f.enabled = false;
+                        }
                     } else if is_unique {
                         let is_charm_slot = f.label.to_ascii_lowercase().contains("charm slot");
                         let is_drawback = f.rolled_value < 0.0
@@ -6012,6 +6586,23 @@ fn is_smart_high_value_filter(f: &TradeStatFilter) -> bool {
     low.contains("level of all ") && low.contains(" skill")
 }
 
+/// High-value Precursor Tablet & Waystone modifiers auto-selected at -15% min roll in Smart mode.
+fn is_smart_tablet_or_waystone_filter(f: &TradeStatFilter) -> bool {
+    let low = f.label.to_ascii_lowercase();
+    low.contains("additional breach")
+        || low.contains("breach")
+        || low.contains("delirium")
+        || low.contains("ritual")
+        || low.contains("expedition")
+        || low.contains("irradiated")
+        || low.contains("quantity of items")
+        || low.contains("rarity of items")
+        || low.contains("rare monsters")
+        || low.contains("waystone drop chance")
+        || low.contains("waystones found")
+        || low.contains("pack size")
+}
+
 fn build_empty_price_check_note(state: &PriceCheckState) -> String {
     let enabled_stats = state.stat_filters.iter().filter(|f| f.enabled).count();
     let mut parts: Vec<String> = Vec::new();
@@ -6134,8 +6725,33 @@ fn seller_dedup_key(l: &TradeListing) -> String {
     }
 }
 
+/// Filter out listings belonging to any locally muted seller account or IGN (case-insensitive).
+#[allow(dead_code)]
+pub fn filter_muted_listings(
+    listings: &[TradeListing],
+    muted_sellers: &[String],
+) -> Vec<TradeListing> {
+    if muted_sellers.is_empty() {
+        return listings.to_vec();
+    }
+    listings
+        .iter()
+        .filter(|l| {
+            let acct = l.seller_account.trim();
+            let ign = l.seller_ign.trim();
+            !muted_sellers.iter().any(|m| {
+                let mt = m.trim();
+                !mt.is_empty()
+                    && (acct.eq_ignore_ascii_case(mt) || ign.eq_ignore_ascii_case(mt))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Analyze a slice of listings for price-fixer / whisper-bait lowball outliers using seller collapse,
-/// Instant Buyout floor anchoring, staleness (`>24h` unsold whisper discount), and log-space IQR.
+/// Instant Buyout floor anchoring, staleness (`>24h` unsold whisper discount), log-space IQR, AND
+/// single-account multi-listing lowball cluster detection (`>= 2` lowballs from 1 seller).
 pub fn analyze_price_outliers(
     listings: &[TradeListing],
     div_to_ex: f64,
@@ -6246,6 +6862,22 @@ pub fn analyze_price_outliers(
         None
     };
 
+    // Detect single-account lowball clusters: count listings per seller priced strictly below fair floor.
+    let cluster_floor = buyout_floor
+        .map(|bf| bf * 0.65)
+        .unwrap_or(median_ex * 0.62)
+        .max(log_iqr_floor);
+    let mut seller_lowball_counts: HashMap<String, usize> = HashMap::new();
+    for l in listings {
+        let pex = price_ex_of(l);
+        if pex > 0.0 && pex < cluster_floor {
+            let key = seller_dedup_key(l);
+            if !key.is_empty() {
+                *seller_lowball_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+
     let now_ts = now_epoch_s() as i64;
     listings
         .iter()
@@ -6266,6 +6898,13 @@ pub fn analyze_price_outliers(
                 .map(|ts| (now_ts - ts).max(0))
                 .unwrap_or_else(|| parse_indexed_ago_approx_secs(&l.indexed_ago));
 
+            let key = seller_dedup_key(l);
+            let cluster_cnt = if pex < cluster_floor && !key.is_empty() {
+                seller_lowball_counts.get(&key).copied().unwrap_or(0)
+            } else {
+                0
+            };
+
             let mut code: u8 = 0;
             if !l.instant_buyout {
                 if let Some(bf) = buyout_floor {
@@ -6279,13 +6918,23 @@ pub fn analyze_price_outliers(
                 if code == 0 && pex < log_iqr_floor && pex < median_ex * 0.52 {
                     code = 3;
                 }
+                if code == 0 && cluster_cnt >= 2 {
+                    code = 5;
+                }
             } else if pex < log_iqr_floor && pex < median_ex * 0.35 {
                 code = 4;
+            } else if cluster_cnt >= 2 && pex < median_ex * 0.60 {
+                code = 5;
             }
 
             if code > 0 {
                 let mut probe = l.clone();
                 probe.set_outlier_marker(true, code, discount_pct);
+                if cluster_cnt >= 2 {
+                    probe
+                        .stat_values
+                        .insert(META_OUTLIER_CLUSTER_COUNT.to_string(), cluster_cnt as f64);
+                }
                 ListingOutlier {
                     listing_id: l.id.clone(),
                     is_price_outlier: true,
@@ -6319,21 +6968,31 @@ pub fn annotate_price_outliers(
     let reports = analyze_price_outliers(listings, div_to_ex, div_to_chaos);
     for (listing, rep) in listings.iter_mut().zip(reports.iter()) {
         if rep.is_price_outlier {
-            let reason_low = rep
-                .outlier_reason
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let reason_raw = rep.outlier_reason.as_deref().unwrap_or("");
+            let reason_low = reason_raw.to_ascii_lowercase();
+            let cluster_n = reason_low
+                .split("x lowball listings from 1 acct")
+                .next()
+                .and_then(|head| head.split_whitespace().last())
+                .and_then(|num| num.parse::<usize>().ok())
+                .filter(|&n| n >= 2);
             let code = if reason_low.contains("instant buyout floor") {
                 1
             } else if reason_low.contains("stale") {
                 2
             } else if reason_low.contains("snipe candidate") {
                 4
+            } else if cluster_n.is_some() && !reason_low.contains("severe lowball") {
+                5
             } else {
                 3
             };
             listing.set_outlier_marker(true, code, rep.discount_pct);
+            if let Some(cn) = cluster_n {
+                listing
+                    .stat_values
+                    .insert(META_OUTLIER_CLUSTER_COUNT.to_string(), cn as f64);
+            }
         } else {
             listing.set_outlier_marker(false, 0, 0.0);
         }
@@ -8355,6 +9014,371 @@ impl TradeClient {
         fetch_listings_batch_with_cache(&self.http, query_id, ids, div_to_ex, div_to_chaos)
             .map_err(|msg| anyhow!(sanitize_trade_error_text(&msg)))
     }
+
+    /// Poll a budgeted Live Search Watch safely through `GlobalTradeRateLimiter`:
+    /// - Checks rate-limiter cooldown & search bucket utilization (`<= 35%`) BEFORE firing any HTTP request!
+    /// - Caps fetched listings to at most 5 newest unseen IDs per poll.
+    /// - Deduplicates against `watch.last_seen_ids`, updates `hit_count` & `last_checked_epoch_s`,
+    ///   and returns ONLY brand-new matching listings.
+    #[allow(dead_code)]
+    pub fn poll_live_watch_rate_safe(
+        &self,
+        watch: &mut crate::widgets::LiveSearchWatch,
+        stat_index: &StatIndex,
+        eco: Option<&EconomyDatabase>,
+    ) -> Result<Vec<TradeListing>> {
+        if !watch.enabled {
+            return Ok(Vec::new());
+        }
+        if !can_poll_live_watch_rate_safe() {
+            return Ok(Vec::new());
+        }
+        let league_raw = eco
+            .map(|db| db.league.as_str())
+            .or_else(|| self.leagues.first().map(String::as_str))
+            .unwrap_or("Conquerors of Wraeclast");
+        let league = map_ssf_to_trade_league(league_raw);
+        let (div_to_ex, div_to_chaos) = eco
+            .map(|db| (db.divine_to_exalted, db.divine_to_chaos))
+            .unwrap_or((300.0, 25.0));
+
+        let mut mq = market_query_from_saved(&watch.query, &league, "exalted", eco);
+        mq.sort = MarketSort::Newest;
+        let query_body = build_market_search_json_with_catalog(&mq, stat_index, Some(&self.item_catalog));
+
+        let enc_league = url_encode(&league);
+        let search_url = format!("https://www.pathofexile.com/api/trade2/search/poe2/{enc_league}");
+        validate_outbound_trade_url(&search_url)?;
+
+        if acquire_trade_slot(RateBucketKind::Search, true).is_err() {
+            return Ok(Vec::new());
+        }
+
+        let resp = match self
+            .http
+            .post(&search_url)
+            .set("Content-Type", "application/json")
+            .send_json(query_body)
+        {
+            Ok(r) => {
+                update_trade_rate_headers_from_response(RateBucketKind::Search, Some(200), &r);
+                r
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let retry_s =
+                    update_trade_rate_headers_from_response(RateBucketKind::Search, Some(code), &r);
+                let body = read_bounded_utf8(r, MAX_TRADE_JSON_BYTES).unwrap_or_default();
+                return Err(anyhow!(format_friendly_trade_error(Some(code), retry_s, &body)));
+            }
+            Err(ureq::Error::Transport(t)) => {
+                return Err(anyhow!(format_friendly_trade_error(None, None, &t.to_string())));
+            }
+        };
+
+        let root: Value = read_bounded_json(resp, MAX_TRADE_JSON_BYTES)?;
+        watch.last_checked_epoch_s = now_epoch_s();
+
+        let query_id = root.get("id").and_then(|s| s.as_str()).unwrap_or("");
+        let candidate_ids: Vec<String> = root
+            .get("result")
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(15)
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let fresh_ids = dedup_live_watch_ids(watch, &candidate_ids, 5);
+        if fresh_ids.is_empty() || query_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !can_poll_live_watch_rate_safe() {
+            return Ok(Vec::new());
+        }
+
+        let fetched = fetch_listings_batch_with_cache(
+            &self.http,
+            query_id,
+            &fresh_ids,
+            div_to_ex,
+            div_to_chaos,
+        )
+        .map_err(|msg| anyhow!(sanitize_trade_error_text(&msg)))?;
+
+        watch.hit_count = watch.hit_count.saturating_add(fetched.len() as u32);
+        Ok(fetched)
+    }
+
+    /// Extension-free Merchant/Public Tab valuation: runs 1 single Trade2 search query for
+    /// `seller = account_name` (sorted descending by price) + 1 batch fetch (up to 10 items) to
+    /// snapshot listed tab value in Exalted & Divine Orbs.
+    #[allow(dead_code)]
+    pub fn value_seller_merchant_tabs(
+        &self,
+        account_name: &str,
+        league: &str,
+        eco: Option<&EconomyDatabase>,
+    ) -> Result<MerchantTabValuation> {
+        let account = account_name.trim();
+        if account.is_empty() {
+            return Err(anyhow!("Enter a Path of Exile 2 account name first"));
+        }
+        let trade_league = map_ssf_to_trade_league(league);
+        let (div_to_ex, div_to_chaos) = eco
+            .map(|db| (db.divine_to_exalted, db.divine_to_chaos))
+            .unwrap_or((300.0, 25.0));
+
+        let enc_league = url_encode(&trade_league);
+        let search_url = format!("https://www.pathofexile.com/api/trade2/search/poe2/{enc_league}");
+        validate_outbound_trade_url(&search_url)?;
+
+        if let Err(wait_s) = acquire_trade_slot(RateBucketKind::Search, false) {
+            return Err(anyhow!(format_friendly_trade_error(Some(429), Some(wait_s), "")));
+        }
+
+        let query_body = build_seller_merchant_query_json(account);
+        let resp = match self
+            .http
+            .post(&search_url)
+            .set("Content-Type", "application/json")
+            .send_json(query_body)
+        {
+            Ok(r) => {
+                update_trade_rate_headers_from_response(RateBucketKind::Search, Some(200), &r);
+                r
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let retry_s =
+                    update_trade_rate_headers_from_response(RateBucketKind::Search, Some(code), &r);
+                let body = read_bounded_utf8(r, MAX_TRADE_JSON_BYTES).unwrap_or_default();
+                return Err(anyhow!(format_friendly_trade_error(Some(code), retry_s, &body)));
+            }
+            Err(ureq::Error::Transport(t)) => {
+                return Err(anyhow!(format_friendly_trade_error(None, None, &t.to_string())));
+            }
+        };
+
+        let root: Value = read_bounded_json(resp, MAX_TRADE_JSON_BYTES)?;
+        let query_id = root.get("id").and_then(|s| s.as_str()).unwrap_or("");
+        let total_matches = root.get("total").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+        let ids: Vec<String> = root
+            .get("result")
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(10)
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if ids.is_empty() || query_id.is_empty() {
+            return Ok(summarize_merchant_tab_valuation(
+                account,
+                total_matches,
+                &[],
+                div_to_ex,
+                div_to_chaos,
+            ));
+        }
+
+        let listings = fetch_listings_batch_with_cache(
+            &self.http,
+            query_id,
+            &ids,
+            div_to_ex,
+            div_to_chaos,
+        )
+        .map_err(|msg| anyhow!(sanitize_trade_error_text(&msg)))?;
+
+        Ok(summarize_merchant_tab_valuation(
+            account,
+            total_matches,
+            &listings,
+            div_to_ex,
+            div_to_chaos,
+        ))
+    }
+}
+
+/// Extension-free Merchant/Public tab valuation snapshot for a seller account.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct MerchantTabValuation {
+    pub account: String,
+    pub listed_count: usize,
+    pub total_matches: usize,
+    pub total_ex: f64,
+    pub total_div: f64,
+    pub top_items: Vec<(String, String)>,
+}
+
+/// Build the single Trade2 search JSON payload querying all listed items for `account_name`.
+#[allow(dead_code)]
+pub fn build_seller_merchant_query_json(account_name: &str) -> Value {
+    json!({
+        "query": {
+            "status": { "option": "any" },
+            "filters": {
+                "trade_filters": {
+                    "filters": {
+                        "account": { "input": account_name.trim() }
+                    }
+                }
+            }
+        },
+        "sort": { "price": "desc" }
+    })
+}
+
+/// Summarize fetched seller listings into a `MerchantTabValuation` snapshot.
+#[allow(dead_code)]
+pub fn summarize_merchant_tab_valuation(
+    account: &str,
+    total_matches: usize,
+    listings: &[TradeListing],
+    div_to_ex: f64,
+    div_to_chaos: f64,
+) -> MerchantTabValuation {
+    let ex_rate = div_to_ex.max(1.0);
+    let c_rate = div_to_chaos.max(1.0);
+    let mut priced: Vec<(&TradeListing, f64)> = listings
+        .iter()
+        .map(|l| (l, l.normalized_exalt_price(ex_rate, c_rate).max(0.0)))
+        .collect();
+    let total_ex: f64 = priced.iter().map(|(_, ex)| *ex).sum();
+    let total_div = total_ex / ex_rate;
+    priced.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let top_items: Vec<(String, String)> = priced
+        .into_iter()
+        .take(5)
+        .map(|(l, _)| (l.display_title(), l.price_label()))
+        .collect();
+
+    MerchantTabValuation {
+        account: account.trim().to_string(),
+        listed_count: listings.len(),
+        total_matches: total_matches.max(listings.len()),
+        total_ex: (total_ex * 100.0).round() / 100.0,
+        total_div: (total_div * 100.0).round() / 100.0,
+        top_items,
+    }
+}
+
+/// Check `GlobalTradeRateLimiter` BEFORE firing any background Live Search Watch request:
+/// returns `false` whenever a cooldown is active OR search bucket utilization exceeds `35%`.
+#[allow(dead_code)]
+pub fn can_poll_live_watch_rate_safe() -> bool {
+    let st = current_trade_rate_limit_status();
+    st.cooldown_secs == 0 && st.search_utilization_pct <= 35
+}
+
+/// Pure helper that caps candidate listing IDs to `max_new` unseen IDs, updates `watch.last_seen_ids`
+/// (bounded to the 100 most recent IDs), and returns ONLY the brand-new IDs to fetch.
+#[allow(dead_code)]
+pub fn dedup_live_watch_ids(
+    watch: &mut crate::widgets::LiveSearchWatch,
+    candidate_ids: &[String],
+    max_new: usize,
+) -> Vec<String> {
+    let cap = max_new.max(1);
+    let mut fresh = Vec::new();
+    for id in candidate_ids {
+        if fresh.len() >= cap {
+            break;
+        }
+        if !id.is_empty() && !watch.last_seen_ids.iter().any(|seen| seen == id) {
+            fresh.push(id.clone());
+        }
+    }
+    for id in fresh.iter().rev() {
+        watch.last_seen_ids.insert(0, id.clone());
+    }
+    watch.last_seen_ids.truncate(100);
+    fresh
+}
+
+/// Convert a persisted `SavedMarketSearch` into a live `MarketSearchQuery`.
+#[allow(dead_code)]
+pub fn market_query_from_saved(
+    saved: &crate::widgets::SavedMarketSearch,
+    league: &str,
+    core_currency: &str,
+    eco: Option<&EconomyDatabase>,
+) -> MarketSearchQuery {
+    let mut q = MarketSearchQuery::default_for(
+        league.to_string(),
+        core_currency.to_string(),
+        saved.max_req_level,
+    );
+    if let Some(db) = eco {
+        q.divine_to_exalted = db.divine_to_exalted;
+        q.divine_to_chaos = db.divine_to_chaos;
+    }
+    q.name_query = saved.name_query.clone();
+    q.category = MarketCategory::from_id(&saved.category_id);
+    q.rarity = MarketRarityFilter::from_id(&saved.rarity);
+    if let Some(mp) = saved.max_price.filter(|&v| v > 0.0) {
+        let cur = if saved.max_price_currency.trim().is_empty() {
+            "exalted".to_string()
+        } else {
+            saved.max_price_currency.clone()
+        };
+        q.max_price = Some((mp, cur.clone()));
+        q.max_price_currency = cur;
+    }
+    q.use_my_level = saved.use_my_level;
+    q.max_req_level = saved.max_req_level;
+    q.min_ilvl = saved.min_ilvl;
+    q.min_sockets = saved.min_sockets;
+    q.min_dps = saved.min_dps;
+    q.min_pdps = saved.min_pdps;
+    q.min_edps = saved.min_edps;
+    q.min_aps = saved.min_aps;
+    q.min_crit = saved.min_crit;
+    q.min_armour = saved.min_armour;
+    q.min_evasion = saved.min_evasion;
+    q.min_es = saved.min_es;
+    q.min_block = saved.min_block;
+    q.min_spirit = saved.min_spirit;
+    q.max_str = saved.max_str;
+    q.max_dex = saved.max_dex;
+    q.max_int = saved.max_int;
+    q.min_open_prefixes = saved.min_open_prefixes;
+    q.min_open_suffixes = saved.min_open_suffixes;
+    q.listed_age = saved
+        .listed_age_id
+        .as_deref()
+        .and_then(ListedAgeFilter::from_id)
+        .unwrap_or(ListedAgeFilter::Any);
+    if let Some(col) = saved.collapse_by_account {
+        q.collapse_by_account = col;
+    }
+    q.status = saved.resolved_status();
+    q.sort = saved.resolved_sort();
+    for (tid, grp, lbl, mn, mx) in &saved.custom_stats {
+        q.custom_stats.push(MarketStatEntry {
+            trade_stat_id: tid.clone(),
+            group: grp.clone(),
+            label: lbl.clone(),
+            min_value: *mn,
+            max_value: *mx,
+            enabled: true,
+        });
+    }
+    for (tid, grp, lbl, mn, mx) in &saved.excluded_stats {
+        q.excluded_stats.push(MarketStatEntry {
+            trade_stat_id: tid.clone(),
+            group: grp.clone(),
+            label: lbl.clone(),
+            min_value: *mn,
+            max_value: *mx,
+            enabled: true,
+        });
+    }
+    q
 }
 
 fn parse_ee2_economy_overview_json(league: &str, v: &Value) -> EconomyDatabase {
@@ -9077,63 +10101,167 @@ fn compute_pseudo_stat_totals(stat_values: &mut HashMap<String, f64>) {
     set_nz("pseudo.pseudo_increased_movement_speed", inc_ms);
 }
 
-/// Extract `P#`/`S#` modifier tiers from `item.extended.mods.{explicit, fractured}` (matching by
-/// `magnitudes[].hash` or positional index when GGG returns plain string `explicitMods`) and compute
-/// open prefix/suffix counts (`pseudo_number_of_empty_prefix_mods` / `pseudo_number_of_empty_suffix_mods`).
+fn parse_json_number_or_str(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_f64() {
+        return n.is_finite().then_some(n);
+    }
+    v.as_str()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+}
+
+/// Extract `P#`/`S#` modifier tiers AND `magnitudes[].min`/`max` roll-perfection percentiles from
+/// `item.extended.mods.{explicit, fractured, implicit, enchant, rune}` (zero extra HTTP calls!)
+/// and compute open prefix/suffix counts (`pseudo_number_of_empty_prefix_mods` / `suffix_mods`).
+#[allow(clippy::too_many_arguments)]
 fn hydrate_extended_mod_tiers_and_open_affixes(
     item: &Value,
     rarity: &str,
     identified: bool,
     explicit_mods: &mut [ListingMod],
     fractured_mods: &mut [ListingMod],
+    implicit_mods: &mut [ListingMod],
+    enchant_mods: &mut [ListingMod],
+    rune_mods: &mut [ListingMod],
     stat_values: &mut HashMap<String, f64>,
 ) {
     let mut tier_by_hash: HashMap<String, String> = HashMap::new();
+    let mut bounds_by_hash: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+    let mut domain_mod_bounds: HashMap<(&'static str, usize), (f64, f64)> = HashMap::new();
     let mut prefix_count = 0usize;
     let mut suffix_count = 0usize;
     let mut saw_extended_mods = false;
 
-    for domain in ["explicit", "fractured"] {
+    for domain in ["explicit", "fractured", "implicit", "enchant", "rune"] {
         if let Some(arr) = item
             .pointer(&format!("/extended/mods/{domain}"))
             .and_then(|v| v.as_array())
         {
-            saw_extended_mods = true;
-            for mod_obj in arr {
-                let Some(tier) = mod_obj
+            if domain == "explicit" || domain == "fractured" {
+                saw_extended_mods = true;
+            }
+            for (mod_idx, mod_obj) in arr.iter().enumerate() {
+                let tier_opt = mod_obj
                     .get("tier")
                     .and_then(|t| t.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let upper = tier.to_ascii_uppercase();
-                if upper.starts_with('P') {
-                    prefix_count += 1;
-                } else if upper.starts_with('S') {
-                    suffix_count += 1;
+                    .filter(|s| !s.is_empty());
+                if let Some(tier) = tier_opt {
+                    if domain == "explicit" || domain == "fractured" {
+                        let upper = tier.to_ascii_uppercase();
+                        if upper.starts_with('P') {
+                            prefix_count += 1;
+                        } else if upper.starts_with('S') {
+                            suffix_count += 1;
+                        }
+                    }
                 }
                 if let Some(mags) = mod_obj.get("magnitudes").and_then(|m| m.as_array()) {
+                    let mut mod_lo_sum = 0.0;
+                    let mut mod_hi_sum = 0.0;
+                    let mut mod_mag_cnt = 0usize;
                     for mag in mags {
-                        if let Some(h) = mag
+                        let hash_opt = mag
                             .get("hash")
                             .and_then(|s| s.as_str())
-                            .and_then(normalize_fetch_stat_hash)
-                        {
-                            tier_by_hash.entry(h).or_insert_with(|| tier.to_string());
+                            .and_then(normalize_fetch_stat_hash);
+                        if let (Some(tier), Some(ref h)) = (tier_opt, &hash_opt) {
+                            tier_by_hash
+                                .entry(h.clone())
+                                .or_insert_with(|| tier.to_string());
                         }
+                        if let (Some(lo), Some(hi)) = (
+                            mag.get("min").and_then(parse_json_number_or_str),
+                            mag.get("max").and_then(parse_json_number_or_str),
+                        ) {
+                            let (lo, hi) = (lo.min(hi), lo.max(hi));
+                            mod_lo_sum += lo;
+                            mod_hi_sum += hi;
+                            mod_mag_cnt += 1;
+                            if let Some(h) = hash_opt {
+                                bounds_by_hash.entry(h).or_default().push((lo, hi));
+                            }
+                        }
+                    }
+                    if mod_mag_cnt > 0 {
+                        domain_mod_bounds.insert(
+                            (domain, mod_idx),
+                            (
+                                mod_lo_sum / mod_mag_cnt as f64,
+                                mod_hi_sum / mod_mag_cnt as f64,
+                            ),
+                        );
                     }
                 }
             }
         }
     }
 
-    for lm in explicit_mods.iter_mut().chain(fractured_mods.iter_mut()) {
-        if lm.tier.is_none() {
-            if let Some(ref sid) = lm.stat_id {
-                if let Some(t) = tier_by_hash.get(sid) {
-                    lm.tier = Some(t.clone());
+    // Store roll bounds & clamped 0..=100 percentiles by stat hash
+    for (hash, pairs) in &bounds_by_hash {
+        if pairs.is_empty() {
+            continue;
+        }
+        let n = pairs.len() as f64;
+        let lo = pairs.iter().map(|p| p.0).sum::<f64>() / n;
+        let hi = pairs.iter().map(|p| p.1).sum::<f64>() / n;
+        stat_values.insert(format!("{META_ROLL_MIN_PREFIX}{hash}"), lo);
+        stat_values.insert(format!("{META_ROLL_MAX_PREFIX}{hash}"), hi);
+        if let Some(&rolled) = stat_values.get(hash) {
+            let pct = compute_roll_percentile(rolled, lo, hi);
+            stat_values.insert(format!("{META_ROLL_PCT_PREFIX}{hash}"), pct as f64);
+        }
+    }
+
+    // Backfill tier & positional roll bounds/percentiles onto every mod domain
+    let mut domain_lists: [(&'static str, &mut [ListingMod]); 5] = [
+        ("explicit", explicit_mods),
+        ("fractured", fractured_mods),
+        ("implicit", implicit_mods),
+        ("enchant", enchant_mods),
+        ("rune", rune_mods),
+    ];
+    for (domain, list) in &mut domain_lists {
+        for (idx, lm) in list.iter_mut().enumerate() {
+            if lm.tier.is_none() {
+                if let Some(ref sid) = lm.stat_id {
+                    if let Some(t) = tier_by_hash.get(sid) {
+                        lm.tier = Some(t.clone());
+                    }
+                }
+            }
+            let bounds = lm
+                .stat_id
+                .as_ref()
+                .and_then(|sid| bounds_by_hash.get(sid))
+                .filter(|v| !v.is_empty())
+                .map(|pairs| {
+                    let n = pairs.len() as f64;
+                    (
+                        pairs.iter().map(|p| p.0).sum::<f64>() / n,
+                        pairs.iter().map(|p| p.1).sum::<f64>() / n,
+                    )
+                })
+                .or_else(|| domain_mod_bounds.get(&(*domain, idx)).copied());
+            if let Some((lo, hi)) = bounds {
+                stat_values.insert(format!("{META_MOD_ROLL_MIN_PREFIX}{domain}.{idx}"), lo);
+                stat_values.insert(format!("{META_MOD_ROLL_MAX_PREFIX}{domain}.{idx}"), hi);
+                let rolled_opt = lm
+                    .stat_id
+                    .as_ref()
+                    .and_then(|sid| stat_values.get(sid).copied())
+                    .or_else(|| extract_mod_numeric_value(&lm.text));
+                if let Some(rolled) = rolled_opt {
+                    let pct = compute_roll_percentile(rolled, lo, hi);
+                    stat_values.insert(
+                        format!("{META_MOD_ROLL_PCT_PREFIX}{domain}.{idx}"),
+                        pct as f64,
+                    );
+                    if let Some(ref sid) = lm.stat_id {
+                        stat_values
+                            .entry(format!("{META_ROLL_PCT_PREFIX}{sid}"))
+                            .or_insert(pct as f64);
+                    }
                 }
             }
         }
@@ -9141,7 +10269,11 @@ fn hydrate_extended_mod_tiers_and_open_affixes(
 
     // If inline object mods carried tiers without `extended.mods`, count P*/S* tiers directly from `ListingMod`.
     if !saw_extended_mods {
-        for lm in explicit_mods.iter().chain(fractured_mods.iter()) {
+        for lm in domain_lists[0]
+            .1
+            .iter()
+            .chain(domain_lists[1].1.iter())
+        {
             if let Some(ref t) = lm.tier {
                 let upper = t.trim().to_ascii_uppercase();
                 if upper.starts_with('P') {
@@ -9396,17 +10528,17 @@ pub fn parse_trade2_fetch_entry(
     let explicit_hashes = extract_domain_hashes(item, "explicit");
     let desecrated_hashes = extract_domain_hashes(item, "desecrated");
 
-    let (enchant_mods, _) = parse_mod_array_with_hashes(
+    let (mut enchant_mods, _) = parse_mod_array_with_hashes(
         item.get("enchantMods").and_then(|a| a.as_array()),
         &enchant_hashes,
         &mut stat_values,
     );
-    let (rune_mods, _) = parse_mod_array_with_hashes(
+    let (mut rune_mods, _) = parse_mod_array_with_hashes(
         item.get("runeMods").and_then(|a| a.as_array()),
         &rune_hashes,
         &mut stat_values,
     );
-    let (implicit_mods, _) = parse_mod_array_with_hashes(
+    let (mut implicit_mods, _) = parse_mod_array_with_hashes(
         item.get("implicitMods").and_then(|a| a.as_array()),
         &implicit_hashes,
         &mut stat_values,
@@ -9427,14 +10559,17 @@ pub fn parse_trade2_fetch_entry(
         &desecrated_hashes,
         &mut stat_values,
     );
-    // Backfill modifier tiers (`P1`/`S2`) and count open prefixes/suffixes from `item.extended.mods`
-    // when GGG returns plain string `explicitMods` / `fracturedMods`!
+    // Backfill modifier tiers (`P1`/`S2`), roll-range percentiles (`magnitudes[].min/max`), and
+    // open prefixes/suffixes from `item.extended.mods` (zero extra HTTP calls)!
     hydrate_extended_mod_tiers_and_open_affixes(
         item,
         &rarity,
         identified,
         &mut explicit_mods,
         &mut fractured_mods,
+        &mut implicit_mods,
+        &mut enchant_mods,
+        &mut rune_mods,
         &mut stat_values,
     );
     if let Some(rs) = req_str {
@@ -10847,6 +11982,21 @@ pub fn build_trade2_query_json(state: &PriceCheckState) -> Value {
             equip_filters.insert("dps".to_string(), json!({ "min": dps }));
         }
     }
+    if state.filter_armour {
+        if let Some(ar) = state.min_armour.filter(|&v| v > 0) {
+            equip_filters.insert("ar".to_string(), json!({ "min": ar }));
+        }
+    }
+    if state.filter_evasion {
+        if let Some(ev) = state.min_evasion.filter(|&v| v > 0) {
+            equip_filters.insert("ev".to_string(), json!({ "min": ev }));
+        }
+    }
+    if state.filter_es {
+        if let Some(es) = state.min_es.filter(|&v| v > 0) {
+            equip_filters.insert("es".to_string(), json!({ "min": es }));
+        }
+    }
     if state.filter_sockets {
         if let Some(s) = state.min_sockets {
             equip_filters.insert("rune_sockets".to_string(), json!({ "min": s }));
@@ -10857,6 +12007,15 @@ pub fn build_trade2_query_json(state: &PriceCheckState) -> Value {
             "equipment_filters".to_string(),
             json!({ "filters": equip_filters }),
         );
+    }
+
+    if state.filter_waystone_tier {
+        if let Some(tier) = state.waystone_tier.filter(|&t| t > 0) {
+            filters.insert(
+                "map_filters".to_string(),
+                json!({ "filters": { "map_tier": { "min": tier } } }),
+            );
+        }
     }
 
     let mut misc_filters = serde_json::Map::new();
@@ -11536,9 +12695,12 @@ fn has_unidentified_marker(text: &str) -> bool {
     if low.is_empty() {
         return false;
     }
-    crate::ocr::detect_unidentified(&low)
-        || low.contains("unidentified")
-        || low.contains("(tier ")
+    if crate::ocr::detect_unidentified(&low) || low.contains("unidentified") {
+        return true;
+    }
+    // PoE2 unidentified tiered gear drops carry `(Tier 1..5)` in their tooltip label
+    // (e.g. `"Ornate Plate (Tier 4)"`), whereas `"Waystone (Tier 15)"` is an official Waystone base name.
+    low.contains("(tier ") && !low.contains("waystone (tier ")
 }
 
 fn is_gold_item_name(name: &str) -> bool {
@@ -14946,5 +16108,314 @@ Regenerate 1.67(1.5-2.5)% of Maximum Life per second
         let sp_res = client.search_market(&mq_sp).expect("SmartStatPreset EffectiveLife must succeed");
         eprintln!("[LIVE SMART PRESET] total={}, listings={}", sp_res.total_matches, sp_res.listings.len());
         assert!(sp_res.total_matches > 0 && !sp_res.listings.is_empty());
+    }
+
+    #[test]
+    fn hydrates_roll_range_percentiles_and_tier_perfection_badges_from_fetch_magnitudes() {
+        let entry = json!({
+            "id": "roll_test_1",
+            "listing": {
+                "indexed": "2026-12-30T10:00:00Z",
+                "price": { "amount": 25.0, "currency": "exalted" },
+                "account": { "name": "Crafter#111", "lastCharacterName": "CrafterIGN", "online": {} },
+                "fee": 4200
+            },
+            "item": {
+                "name": "Storm Band",
+                "baseType": "Ruby Ring",
+                "rarity": "Rare",
+                "ilvl": 82,
+                "identified": true,
+                "explicitMods": [
+                    "+78 to maximum Life",
+                    "+45% to Fire Resistance"
+                ],
+                "implicitMods": [
+                    "+29% to Fire Resistance"
+                ],
+                "extended": {
+                    "hashes": {
+                        "explicit": [
+                            ["explicit.stat_3299347043", [0]],
+                            ["explicit.stat_3372524247", [1]]
+                        ],
+                        "implicit": [
+                            ["implicit.stat_3372524247", [0]]
+                        ]
+                    },
+                    "mods": {
+                        "explicit": [
+                            {
+                                "tier": "P1",
+                                "magnitudes": [{ "hash": "explicit.stat_3299347043", "min": "70", "max": "79" }]
+                            },
+                            {
+                                "tier": "S1",
+                                "magnitudes": [{ "hash": "explicit.stat_3372524247", "min": 41, "max": 45 }]
+                            }
+                        ],
+                        "implicit": [
+                            {
+                                "magnitudes": [{ "hash": "implicit.stat_3372524247", "min": "20", "max": "30" }]
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let listing = parse_trade2_fetch_entry(&entry, 300.0, 25.0).expect("parsed listing");
+        assert_eq!(listing.explicit_mods.len(), 2);
+
+        // Life: 78 in [70, 79] -> 8/9 = 89%, P1 -> "P1 · 89%" & is_top_roll = true (P1!)
+        let life_mod = &listing.explicit_mods[0];
+        let life_meta = listing.mod_roll_meta(life_mod).expect("life roll meta");
+        assert_eq!(life_meta.roll_min, Some(70.0));
+        assert_eq!(life_meta.roll_max, Some(79.0));
+        assert_eq!(life_meta.roll_pct, Some(89));
+        assert_eq!(
+            listing.mod_tier_perfection_badge(life_mod).as_deref(),
+            Some("P1 · 89%")
+        );
+        assert!(listing.is_mod_top_roll(life_mod));
+
+        // Fire Res: 45 in [41, 45] (numeric min/max!) -> 100%, S1 -> "S1 · 100%"
+        let fire_mod = &listing.explicit_mods[1];
+        let fire_meta = listing.mod_roll_meta(fire_mod).expect("fire roll meta");
+        assert_eq!(fire_meta.roll_pct, Some(100));
+        assert_eq!(
+            listing.mod_tier_perfection_badge(fire_mod).as_deref(),
+            Some("S1 · 100%")
+        );
+        assert!(listing.is_mod_top_roll(fire_mod));
+
+        // Implicit without tier: 29 in [20, 30] -> 90% -> "90%" & is_top_roll = true!
+        let imp_mod = &listing.implicit_mods[0];
+        assert_eq!(
+            listing.mod_tier_perfection_badge(imp_mod).as_deref(),
+            Some("90%")
+        );
+        assert!(listing.is_mod_top_roll(imp_mod));
+    }
+
+    #[test]
+    fn price_check_potential_toggle_tablet_presets_and_alva_quote() {
+        let mut idx = StatIndex::new();
+        idx.insert("implicit:# maps in range are irradiated".into(), "implicit.stat_irrad".into());
+        idx.insert("explicit:#% increased quantity of items found in your maps".into(), "explicit.stat_quant".into());
+        idx.insert("explicit:maps in range contain # additional breach".into(), "explicit.stat_breach".into());
+        idx.insert("explicit:#% increased rarity of items found in your maps".into(), "explicit.stat_rarity".into());
+        idx.insert("explicit:#% increased pack size".into(), "explicit.stat_pack".into());
+        idx.insert("explicit:#% increased physical damage".into(), "explicit.stat_phys".into());
+
+        // 1) Toggle Match Potential DPS shifts weapon filter from current 85% to potential 85% & restores
+        let sword_raw = "\
+Item Class: Two Hand Swords
+Rarity: Rare
+Doom Edge
+Broad Greatsword
+--------
+Physical Damage: 200-333.33
+Attacks per Second: 1.20
+--------
+Item Level: 78
+--------
+100% increased Physical Damage";
+        let mut pc_sword = PriceCheckState::build(
+            sword_raw.into(),
+            parse_poe2_item(sword_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        let pot = pc_sword.normalized_potential.as_ref().expect("potential");
+        assert!(pot.has_headroom);
+        let base_min = pc_sword.min_dps.expect("base min dps");
+        assert!(base_min < 280.0);
+        assert!(pc_sword.toggle_match_potential_dps());
+        let pot_min = pc_sword.min_dps.expect("potential min dps");
+        assert!(pot_min >= 380.0, "expected ~391 min DPS, got {pot_min}");
+        assert!(!pc_sword.toggle_match_potential_dps());
+        assert_eq!(pc_sword.min_dps, Some(base_min));
+
+        // 2) Precursor Tablet smart presets auto-enable Breach, Irradiated, Quantity at -15% min roll!
+        let tablet_raw = "\
+Item Class: Tablets
+Rarity: Magic
+Breach Precursor Tablet
+--------
+Item Level: 79
+--------
+6 Maps in Range are Irradiated (implicit)
+--------
+Maps in Range contain 2 additional Breaches
+20% increased Quantity of Items found in your Maps";
+        let pc_tab = PriceCheckState::build(
+            tablet_raw.into(),
+            parse_poe2_item(tablet_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        let enabled_tabs: Vec<&TradeStatFilter> =
+            pc_tab.stat_filters.iter().filter(|f| f.enabled).collect();
+        assert!(
+            enabled_tabs.len() >= 2,
+            "Tablet mods must auto-enable in Smart mode, got {:?}",
+            pc_tab.stat_filters
+        );
+        let quant = pc_tab
+            .stat_filters
+            .iter()
+            .find(|f| f.label.to_ascii_lowercase().contains("quantity"))
+            .expect("quantity filter");
+        assert!(quant.enabled);
+        assert_eq!(quant.min_value, Some(17.0)); // 20 * 0.85 = 17
+
+        // Waystone tier filter serialized into map_filters.map_tier.min
+        let ws_raw = "\
+Item Class: Waystones
+Rarity: Rare
+Grim Path
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+Item Level: 80
+--------
+30% increased Pack Size
+80% increased Rarity of Items found in your Maps";
+        let pc_ws = PriceCheckState::build(
+            ws_raw.into(),
+            parse_poe2_item(ws_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &idx,
+        );
+        assert_eq!(pc_ws.waystone_tier, Some(15));
+        assert!(pc_ws.filter_waystone_tier);
+        let ws_q = build_trade2_query_json(&pc_ws);
+        assert_eq!(
+            ws_q.pointer("/query/filters/map_filters/filters/map_tier/min")
+                .and_then(|v| v.as_u64()),
+            Some(15)
+        );
+        assert!(pc_ws
+            .stat_filters
+            .iter()
+            .any(|f| f.enabled && f.label.to_ascii_lowercase().contains("pack size")));
+
+        // 3) Alva Currency Exchange dual-quote, stack multipliers (1, 10, 14, 20) & Gold fee
+        let eco = EconomyDatabase {
+            league: "Conquerors of Wraeclast".into(),
+            fetched_epoch_s: now_epoch_s(),
+            divine_to_exalted: 300.0,
+            divine_to_chaos: 25.0,
+            items: vec![EconomyItem {
+                name: "Chaos Orb".into(),
+                category: "Currency".into(),
+                variant: None,
+                primary_value_div: 0.04, // 12 ex
+                volume_div: 450.0,
+                max_volume_currency: "exalted".into(),
+                max_volume_rate: 12.0,
+                sparkline_change: 4.5,
+                sparkline: vec![1.0, 1.04],
+            }],
+        };
+        let chaos_raw = "Item Class: Stackable Currency\nRarity: Currency\nChaos Orb\n--------\nStack Size: 14/20";
+        let mut pc_cur = PriceCheckState::build(
+            chaos_raw.into(),
+            parse_poe2_item(chaos_raw, None),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            Some(&eco),
+            &idx,
+        );
+        assert_eq!(pc_cur.alva_stack_qty, 1);
+        assert_eq!(pc_cur.alva_stack_presets(), vec![1, 10, 14, 20]);
+        let q1 = pc_cur.alva_quote(Some(&eco)).expect("alva quote 1x");
+        assert!(q1.is_high_liquidity);
+        assert_eq!(q1.est_gold_fee, 350);
+        assert_eq!(pc_cur.cycle_alva_stack_qty(), 10);
+        let q10 = pc_cur.alva_quote(Some(&eco)).expect("alva quote 10x");
+        assert_eq!(q10.stack_qty, 10);
+        assert_eq!(q10.est_gold_fee, 3500);
+        assert!(q10.total_price_label.starts_with("10× ="));
+        assert_eq!(pc_cur.cycle_alva_stack_qty(), 14);
+        pc_cur.set_alva_stack_qty(20);
+        assert_eq!(pc_cur.alva_stack_qty, 20);
+    }
+
+    #[test]
+    fn multi_listing_lowball_cluster_muted_sellers_live_watch_dedup_and_merchant_valuation() {
+        let make = |id: &str, acct: &str, price_ex: f64, buyout: bool| TradeListing {
+            id: id.into(),
+            price_amount: price_ex,
+            price_currency: "ex".into(),
+            price_div: price_ex / 300.0,
+            seller_account: acct.into(),
+            seller_ign: acct.into(),
+            instant_buyout: buyout,
+            item_name: format!("Item {id}"),
+            ..Default::default()
+        };
+        let mut listings = vec![
+            make("b1", "PriceFixer#1", 10.0, false),
+            make("b2", "PriceFixer#1", 11.0, false),
+            make("b3", "PriceFixer#1", 12.0, false),
+            make("ok1", "FairSellerA#1", 50.0, true),
+            make("ok2", "FairSellerB#2", 52.0, true),
+            make("ok3", "FairSellerC#3", 55.0, true),
+            make("ok4", "FairSellerD#4", 58.0, true),
+        ];
+        let outliers = annotate_price_outliers(&mut listings, 300.0, 25.0);
+        assert!(outliers[0].is_price_outlier);
+        let reason = outliers[0].outlier_reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("3x lowball listings from 1 acct"),
+            "expected cluster warning, got: {reason}"
+        );
+        assert!(listings[0]
+            .outlier_reason()
+            .unwrap_or_default()
+            .contains("3x lowball listings from 1 acct"));
+        assert!(!outliers[3].is_price_outlier);
+
+        // Local seller mute filters out all PriceFixer#1 listings case-insensitively
+        let filtered = filter_muted_listings(&listings, &["pricefixer#1".to_string()]);
+        assert_eq!(filtered.len(), 4);
+
+        // Live watch ID dedup caps at 5 newest and returns only unseen IDs
+        let mut watch = crate::widgets::LiveSearchWatch {
+            id: "w1".into(),
+            label: "Boots".into(),
+            query: crate::widgets::SavedMarketSearch::default(),
+            enabled: true,
+            last_seen_ids: vec!["id2".into()],
+            hit_count: 0,
+            last_checked_epoch_s: 0,
+        };
+        let candidates: Vec<String> = (1..=10).map(|i| format!("id{i}")).collect();
+        let fresh = dedup_live_watch_ids(&mut watch, &candidates, 5);
+        assert_eq!(fresh, vec!["id1", "id3", "id4", "id5", "id6"]);
+        let fresh_again = dedup_live_watch_ids(&mut watch, &candidates[..6], 5);
+        assert!(fresh_again.is_empty());
+
+        // Merchant tab query & valuation summary
+        let mq_json = build_seller_merchant_query_json("MyAccount#42");
+        assert_eq!(
+            mq_json
+                .pointer("/query/filters/trade_filters/filters/account/input")
+                .and_then(|v| v.as_str()),
+            Some("MyAccount#42")
+        );
+        let val = summarize_merchant_tab_valuation("MyAccount#42", 14, &filtered, 300.0, 25.0);
+        assert_eq!(val.listed_count, 4);
+        assert_eq!(val.total_matches, 14);
+        assert!((val.total_ex - 215.0).abs() < 0.01);
+        assert_eq!(val.top_items.len(), 4);
+        assert_eq!(val.top_items[0].0, "Item ok4");
     }
 }

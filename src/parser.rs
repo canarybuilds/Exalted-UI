@@ -1,5 +1,5 @@
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use crate::llm::{ComparisonStatDiff, ItemComparison};
@@ -293,6 +293,15 @@ pub struct ParsedPoe2Item {
     pub stats: BTreeMap<StatId, f64>,
     pub display_lines: Vec<String>,
     pub extra_mod_lines: Vec<String>,
+    /// Optional parsed `(min, max)` roll bounds keyed by `display_lines` index when captured from
+    /// `Ctrl+Alt+C` or Alt-Inspect OCR notation like `38(30-40)%`.
+    pub mod_roll_bounds: HashMap<usize, (f64, f64)>,
+    /// Cleaned socketed rune modifier lines `(rune)` / `(added rune)` preserved for base normalization.
+    pub rune_mod_lines: Vec<String>,
+    /// Parsed Waystone tier (`1..=16`) when the item is a PoE2 Waystone.
+    pub waystone_tier: Option<u32>,
+    /// Parsed current stack size (`14` from `Stack Size: 14/20`) for stackable currencies/items.
+    pub stack_size: Option<u32>,
 }
 
 impl ParsedPoe2Item {
@@ -323,6 +332,18 @@ impl ParsedPoe2Item {
         let c = self.stats.get(&StatId::ColdRes).copied().unwrap_or(0.0);
         let l = self.stats.get(&StatId::LightningRes).copied().unwrap_or(0.0);
         f + c + l
+    }
+
+    /// Compute the clamped `0..=100` roll percentile for a `display_lines` entry when `(min-max)`
+    /// roll bounds were captured via `Ctrl+Alt+C` or Alt-Inspect OCR.
+    #[allow(dead_code)]
+    pub fn mod_roll_percentile(&self, display_idx: usize) -> Option<u8> {
+        let &(lo, hi) = self.mod_roll_bounds.get(&display_idx)?;
+        let line = self.display_lines.get(display_idx)?;
+        static NUM_RE: OnceLock<Regex> = OnceLock::new();
+        let re = NUM_RE.get_or_init(|| Regex::new(r"([+-]?\d+(?:\.\d+)?)").unwrap());
+        let val = extract_first_f64(line, re)?;
+        Some(compute_roll_percentile(val, lo, hi))
     }
 
     /// Concise crafting openness badge for identified Magic/Rare equipment (e.g. "2 open affixes").
@@ -540,12 +561,16 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
     let mut stats: BTreeMap<StatId, f64> = BTreeMap::new();
     let mut display_lines: Vec<String> = Vec::new();
     let mut extra_mod_lines: Vec<String> = Vec::new();
+    let mut raw_mod_roll_bounds: HashMap<usize, (f64, f64)> = HashMap::new();
+    let mut rune_mod_lines: Vec<String> = Vec::new();
 
     let mut item_level = None;
     let mut req_level = None;
     let mut gem_level = None;
     let mut sockets = None;
     let mut quality = None;
+    let mut waystone_tier = extract_waystone_tier_from_title(&name, base_type.as_deref());
+    let mut stack_size = None;
     let mut explicit_mod_count = 0usize;
     let mut phys_range: Option<(f64, f64)> = None;
     let mut ele_total_avg: f64 = 0.0;
@@ -561,6 +586,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
     // Track `Ctrl+Alt+C` advanced header blocks (`{ Implicit Modifier }`, `{ Enchant }`, etc.)
     // so implicits/enchants/runes/fractured mods aren't miscounted as open/filled explicit affixes.
     let mut header_non_explicit = false;
+    let mut header_is_rune = false;
 
     static ILVL_RE: OnceLock<Regex> = OnceLock::new();
     static REQLVL_RE: OnceLock<Regex> = OnceLock::new();
@@ -600,9 +626,10 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
 
         // Track & skip Ctrl+Alt+C advanced modifier header lines like `{ Prefix Modifier "Hale" (Tier: 10) }`
         if raw_line.starts_with('{') && raw_line.ends_with('}') {
+            header_is_rune = ll.contains("rune");
             header_non_explicit = ll.contains("implicit")
                 || ll.contains("enchant")
-                || ll.contains("rune")
+                || header_is_rune
                 || ll.contains("fractured");
             continue;
         }
@@ -627,6 +654,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
         {
             in_requirements_block = false;
             header_non_explicit = false;
+            header_is_rune = false;
             continue;
         }
 
@@ -689,7 +717,29 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             }
             continue;
         }
-        if ll.starts_with("stack size:") || ll.starts_with("grants skill:") {
+        if ll.starts_with("waystone tier:") {
+            if let Some(v) = extract_first_f64(raw_line, first_num_re) {
+                let t = v.round() as u32;
+                if (1..=20).contains(&t) {
+                    waystone_tier = Some(t);
+                }
+            }
+            display_lines.push(strip_clipboard_mod_tags(raw_line));
+            continue;
+        }
+        if ll.starts_with("stack size:") {
+            if let Some((_, rest)) = raw_line.split_once(':') {
+                let qty_part = rest.split('/').next().unwrap_or("").replace(',', "");
+                if let Ok(q) = qty_part.trim().parse::<u32>() {
+                    if q > 0 {
+                        stack_size = Some(q);
+                    }
+                }
+            }
+            display_lines.push(strip_clipboard_mod_tags(raw_line));
+            continue;
+        }
+        if ll.starts_with("grants skill:") {
             display_lines.push(strip_clipboard_mod_tags(raw_line));
             continue;
         }
@@ -697,9 +747,19 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
         // Strip PoE2 Alt-Inspect column labels (`PREFIX `, `SUFFIX `, `IMPLICIT `),
         // clipboard tags like `(implicit)`, `(rune)`, `(augmented)`, AND heal any
         // OCR Alt-Inspect roll notation like `+11(10-19)` or `8(30-40)%`.
+        let is_rune_line =
+            header_is_rune || ll.contains("(rune)") || ll.contains("(added rune)");
         let decol = strip_inspect_column_prefix(raw_line);
         let detagged = strip_clipboard_mod_tags(&decol);
+        let line_roll_bounds = extract_alt_inspect_roll_bounds_with_re(&detagged, roll_range_re);
         let norm_line = heal_alt_inspect_rolls(&detagged, roll_range_re);
+        if is_rune_line {
+            let cleaned_rune = strip_trailing_tier(&norm_line);
+            if !cleaned_rune.is_empty() {
+                rune_mod_lines.push(cleaned_rune);
+            }
+        }
+        let pre_display_len = display_lines.len();
         let nl = norm_line.to_lowercase();
 
         // Base weapon Critical Hit Chance (`Critical Hit Chance: 5.00%`)
@@ -1210,6 +1270,14 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 extra_mod_lines.push(cleaned);
             }
         }
+
+        if let Some((_, lo, hi)) = line_roll_bounds {
+            if display_lines.len() > pre_display_len {
+                for idx in pre_display_len..display_lines.len() {
+                    raw_mod_roll_bounds.insert(idx, (lo, hi));
+                }
+            }
+        }
     }
 
     // Derived deterministic weapon DPS calculations (supports Physical, Elemental, AND pure Chaos weapons!):
@@ -1247,9 +1315,20 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
         display_lines.push("Has 1 Charm Slot (Belt base)".to_string());
     }
 
-    // Deduplicate display lines while keeping order.
+    // Deduplicate display lines while keeping order and remapping `mod_roll_bounds` indices.
     let mut seen = std::collections::HashSet::new();
-    display_lines.retain(|l| seen.insert(l.clone()));
+    let mut dedup_display: Vec<String> = Vec::with_capacity(display_lines.len());
+    let mut mod_roll_bounds: HashMap<usize, (f64, f64)> = HashMap::new();
+    for (old_idx, line) in display_lines.into_iter().enumerate() {
+        if seen.insert(line.clone()) {
+            let new_idx = dedup_display.len();
+            if let Some(&bounds) = raw_mod_roll_bounds.get(&old_idx) {
+                mod_roll_bounds.insert(new_idx, bounds);
+            }
+            dedup_display.push(line);
+        }
+    }
+    let mut display_lines = dedup_display;
     if display_lines.is_empty() {
         display_lines.extend(extra_mod_lines.iter().take(4).cloned());
     }
@@ -1275,6 +1354,10 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
         stats,
         display_lines,
         extra_mod_lines,
+        mod_roll_bounds,
+        rune_mod_lines,
+        waystone_tier,
+        stack_size,
     }
 }
 
@@ -1784,6 +1867,84 @@ fn map_poe2_item_class(raw_class: &str) -> Option<(ItemCategory, String, Option<
         _ => return None,
     };
     Some((res.0, res.1.to_string(), res.2.map(|w| w.to_string())))
+}
+
+/// Compute a clamped `0..=100` roll-perfection percentile for `val` inside `[min, max]`.
+pub fn compute_roll_percentile(val: f64, min: f64, max: f64) -> u8 {
+    let lo = min.min(max);
+    let hi = min.max(max);
+    let span = hi - lo;
+    if !val.is_finite() || !lo.is_finite() || !hi.is_finite() {
+        return 0;
+    }
+    if span.abs() < 1e-6 {
+        return 100;
+    }
+    (((val - lo) / span) * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+/// Extract `(healed_value, min, max)` from PoE2 `Ctrl+Alt+C` / Alt-Inspect roll notation such as
+/// `+38(30-40)% to Fire Resistance` or clipped OCR `8(30-40)%` (`-> (38.0, 30.0, 40.0)`).
+/// When a line carries two ranges (e.g. `Adds 12(10-15) to 28(20-30)`), returns their averages.
+pub fn extract_alt_inspect_roll_bounds(line: &str) -> Option<(f64, f64, f64)> {
+    static ROLL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ROLL_RE.get_or_init(|| {
+        Regex::new(r"([+-]?\d+(?:\.\d+)?)\s*\(\s*(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*\)")
+            .unwrap()
+    });
+    extract_alt_inspect_roll_bounds_with_re(line, re)
+}
+
+fn extract_alt_inspect_roll_bounds_with_re(line: &str, re: &Regex) -> Option<(f64, f64, f64)> {
+    let mut vals: Vec<(f64, f64, f64)> = Vec::new();
+    for caps in re.captures_iter(line) {
+        let raw_val = &caps[1];
+        let lo: f64 = caps[2].parse().ok()?;
+        let hi: f64 = caps[3].parse().ok()?;
+        let mut val: f64 = raw_val.parse().ok()?;
+        if val.abs() < lo || val.abs() > hi {
+            if (0.0..10.0).contains(&val) && lo >= 10.0 && hi < 100.0 {
+                let tens_lo = (lo / 10.0).floor() * 10.0;
+                let cand1 = tens_lo + val;
+                if cand1 >= lo && cand1 <= hi {
+                    val = cand1;
+                } else {
+                    let tens_hi = (hi / 10.0).floor() * 10.0;
+                    let cand2 = tens_hi + val;
+                    if cand2 >= lo && cand2 <= hi {
+                        val = cand2;
+                    }
+                }
+            }
+        }
+        vals.push((val.abs(), lo.min(hi), lo.max(hi)));
+    }
+    match vals.len() {
+        0 => None,
+        1 => Some(vals[0]),
+        _ => {
+            let n = vals.len() as f64;
+            let avg_v = vals.iter().map(|x| x.0).sum::<f64>() / n;
+            let avg_lo = vals.iter().map(|x| x.1).sum::<f64>() / n;
+            let avg_hi = vals.iter().map(|x| x.2).sum::<f64>() / n;
+            Some((avg_v, avg_lo, avg_hi))
+        }
+    }
+}
+
+fn extract_waystone_tier_from_title(name: &str, base_type: Option<&str>) -> Option<u32> {
+    static TIER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TIER_RE.get_or_init(|| Regex::new(r"(?i)waystone\s*\(\s*tier\s+(\d+)\s*\)").unwrap());
+    for hay in base_type.into_iter().chain(std::iter::once(name)) {
+        if let Some(c) = re.captures(hay) {
+            if let Ok(t) = c[1].parse::<u32>() {
+                if (1..=20).contains(&t) {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Convert PoE2 Alt-Inspect roll notation like `+11(10-19)` -> `+11`,
@@ -2591,5 +2752,68 @@ Item Level: 82
             None,
             "% increased Stun Threshold must not collide with flat +Stun Threshold"
         );
+    }
+
+    #[test]
+    fn preserves_alt_inspect_roll_bounds_rune_lines_waystone_tier_and_stack_size() {
+        let clip = "\
+Item Class: Boots
+Rarity: Rare
+Storm Tread
+Iron Greaves
+--------
+Quality: +12% (augmented)
+Armour: 140 (augmented)
+--------
+Sockets: S
+--------
+Item Level: 78
+--------
++12% to Fire Resistance (rune)
+--------
++38(30-40)% to Cold Resistance
++8(30-40)% to Lightning Resistance
++25(20-25)% increased Movement Speed";
+        let item = parse_poe2_item(clip, None);
+        assert_eq!(item.rune_mod_lines.len(), 1);
+        assert!(item.rune_mod_lines[0].contains("Fire Resistance"));
+
+        // Verify exact roll bounds preserved on display_lines entries
+        let cold_idx = item
+            .display_lines
+            .iter()
+            .position(|l| l.contains("Cold Resistance"))
+            .expect("cold res line");
+        assert_eq!(item.mod_roll_bounds.get(&cold_idx), Some(&(30.0, 40.0)));
+        assert_eq!(item.mod_roll_percentile(cold_idx), Some(80));
+
+        // Clipped `8(30-40)` self-heals to 38 and preserves bounds (30, 40) -> 80%
+        let light_idx = item
+            .display_lines
+            .iter()
+            .position(|l| l.contains("Lightning Resistance"))
+            .expect("lightning res line");
+        assert_eq!(item.mod_roll_bounds.get(&light_idx), Some(&(30.0, 40.0)));
+        assert_eq!(item.mod_roll_percentile(light_idx), Some(80));
+
+        let ms_idx = item
+            .display_lines
+            .iter()
+            .position(|l| l.contains("Movement Speed"))
+            .expect("move speed line");
+        assert_eq!(item.mod_roll_bounds.get(&ms_idx), Some(&(20.0, 25.0)));
+        assert_eq!(item.mod_roll_percentile(ms_idx), Some(100));
+
+        let ws = parse_poe2_item(
+            "Item Class: Waystones\nRarity: Rare\nDoom Path\nWaystone (Tier 15)\n--------\nWaystone Tier: 15\nItem Level: 80",
+            None,
+        );
+        assert_eq!(ws.waystone_tier, Some(15));
+
+        let cur = parse_poe2_item(
+            "Item Class: Stackable Currency\nRarity: Currency\nExalted Orb\n--------\nStack Size: 14/20",
+            None,
+        );
+        assert_eq!(cur.stack_size, Some(14));
     }
 }

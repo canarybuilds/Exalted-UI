@@ -359,6 +359,25 @@ pub struct DetectedDevice {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn is_evdev_gamepad_caps(
+    has_thumbl: bool,
+    has_stick_axes: bool,
+    has_full_keyboard: bool,
+) -> bool {
+    has_thumbl && has_stick_axes && !has_full_keyboard
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_evdev_keyboard_caps(
+    has_f9: bool,
+    has_esc: bool,
+    has_a: bool,
+    has_z: bool,
+) -> bool {
+    has_f9 && has_esc && has_a && has_z
+}
+
+#[cfg(target_os = "linux")]
 pub fn discover_gamepads() -> Vec<DetectedDevice> {
     let mut found = Vec::new();
     let Ok(entries) = fs::read_dir("/dev/input") else {
@@ -374,7 +393,15 @@ pub fn discover_gamepads() -> Vec<DetectedDevice> {
         }
         if let Ok(dev) = Device::open(&path) {
             if let Some(keys) = dev.supported_keys() {
-                if keys.contains(Key::BTN_THUMBL) {
+                let has_thumbl = keys.contains(Key::BTN_THUMBL);
+                let has_full_keyboard = keys.contains(Key::KEY_A)
+                    && keys.contains(Key::KEY_Z)
+                    && keys.contains(Key::KEY_ESC);
+                let has_stick_axes = dev.supported_absolute_axes().is_some_and(|axes| {
+                    axes.contains(AbsoluteAxisType::ABS_X)
+                        && axes.contains(AbsoluteAxisType::ABS_Y)
+                });
+                if is_evdev_gamepad_caps(has_thumbl, has_stick_axes, has_full_keyboard) {
                     let name = dev.name().unwrap_or("Unknown Gamepad").to_string();
                     found.push(DetectedDevice {
                         path,
@@ -408,12 +435,14 @@ pub fn discover_keyboards() -> Vec<DetectedDevice> {
         }
         if let Ok(dev) = Device::open(&path) {
             if let Some(keys) = dev.supported_keys() {
-                // Real keyboard: has F9, Escape, and A key, and is NOT a gamepad.
-                if keys.contains(Key::KEY_F9)
-                    && keys.contains(Key::KEY_ESC)
-                    && keys.contains(Key::KEY_A)
-                    && !keys.contains(Key::BTN_THUMBL)
-                {
+                // Real or virtual keyboard (including Sunshine/libvirtualhid & uinput keyboards
+                // that expose the full evdev key bitmask including BTN_THUMBL).
+                if is_evdev_keyboard_caps(
+                    keys.contains(Key::KEY_F9),
+                    keys.contains(Key::KEY_ESC),
+                    keys.contains(Key::KEY_A),
+                    keys.contains(Key::KEY_Z),
+                ) {
                     let name = dev.name().unwrap_or("Keyboard").to_string();
                     found.push(DetectedDevice {
                         path,
@@ -1843,5 +1872,16 @@ mod tests {
         assert!(match_cycle_filter_hotkey(&cycle, false, true, false, "F"));
         assert!(!match_cycle_filter_hotkey(&cycle, true, true, false, "F"));
         assert!(!match_cycle_filter_hotkey(&cycle, false, true, false, "G"));
+
+        // 7) Sunshine / uinput virtual keyboards (full keymask incl. BTN_THUMBL, no stick axes)
+        // must classify as keyboards and never hijack gamepad detection
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!is_evdev_gamepad_caps(true, false, true));
+            assert!(!is_evdev_gamepad_caps(true, true, true));
+            assert!(is_evdev_gamepad_caps(true, true, false));
+            assert!(is_evdev_keyboard_caps(true, true, true, true));
+            assert!(!is_evdev_keyboard_caps(false, true, false, false));
+        }
     }
 }

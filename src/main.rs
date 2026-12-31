@@ -314,6 +314,7 @@ fn cmd_test_overlay(
         ],
         tip: "Equip immediately; socket a Desert Rune if it has an open socket.".to_string(),
         comparison: None,
+        inline_price: None,
         latency_ms: 390,
     };
 
@@ -533,7 +534,7 @@ fn cmd_check_item(
         return Ok(());
     }
 
-    let verdict = if let Some(api_key) = load_api_key() {
+    let mut verdict = if let Some(api_key) = load_api_key() {
         llm.evaluate_item(
             &api_key,
             &item,
@@ -546,6 +547,7 @@ fn cmd_check_item(
     } else {
         build_offline_verdict(&parsed_cand, rust_cmp, &profile)
     };
+    attach_smart_inline_price_to_verdict(&mut verdict, &parsed_cand);
     println!("{}", serde_json::to_string_pretty(&verdict)?);
 
     if show_overlay {
@@ -1038,8 +1040,30 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                             overlay.send(OverlayCommand::Hide);
                             thread::sleep(Duration::from_millis(18));
                         }
-                        // Fast clipboard-first path for Ctrl+D / Ctrl+W: skips full-screen BitBlt/OCR
-                        // before sending Ctrl+C (~25-50ms instead of ~250-450ms on Windows 1440p/4K).
+                        let is_price_hotkey = matches!(event, TriggerEvent::PriceCheck { .. });
+                        // Fast-detect hovered item's screen anchor BEFORE/DURING capture so the minimal
+                        // beside-item Price Check popup sits neatly beside the PoE2 item tooltip without covering it!
+                        let mut detected_tip_rect: Option<Rect> = None;
+                        if is_price_hotkey {
+                            if let Some(ref win) = game_win {
+                                let cursor_pos = query_pointer_in_window(&xconn, win);
+                                let box_rect = capture_window_rgb(&xconn, win)
+                                    .ok()
+                                    .and_then(|frame| {
+                                        let crops = detect_tooltips(&frame);
+                                        union_tooltip_rect(&crops)
+                                    });
+                                detected_tip_rect = box_rect.or_else(|| {
+                                    cursor_pos.map(|(cx, cy)| Rect {
+                                        x: (cx.max(0) as u32).saturating_sub(12),
+                                        y: (cy.max(0) as u32).saturating_sub(12),
+                                        w: 24,
+                                        h: 24,
+                                    })
+                                });
+                            }
+                        }
+                        // Fast clipboard-first path for Ctrl+D / Ctrl+W (~25-50ms).
                         let fast_pair: Option<(String, Option<String>)> =
                             if cfg.capture_mode != "ocr" {
                                 clipboard
@@ -1056,7 +1080,7 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                         let item_pair = if let Some(pair) = fast_pair {
                             Some(pair)
                         } else {
-                            let (_, _, _, captured_res) = capture_and_ocr_with_early_status(
+                            let (ocr_rect, _, _, captured_res) = capture_and_ocr_with_early_status(
                                 &xconn,
                                 &cfg,
                                 game_win,
@@ -1064,19 +1088,29 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                                 &clipboard,
                                 false,
                             );
+                            if detected_tip_rect.is_none() {
+                                detected_tip_rect = ocr_rect;
+                            }
                             overlay.send(OverlayCommand::Hide);
                             captured_res
                                 .ok()
                                 .flatten()
-                                .map(|c| (c.primary_text, c.rarity_hint))
+                                .map(|c| {
+                                    if detected_tip_rect.is_none() {
+                                        detected_tip_rect = c.tooltip_rect;
+                                    }
+                                    (c.primary_text, c.rarity_hint)
+                                })
                         };
                         if let Some((raw_text, rarity_hint)) = item_pair {
                             let parsed = parse_poe2_item(&raw_text, rarity_hint.as_deref());
-                            if matches!(event, TriggerEvent::PriceCheck { .. }) {
+                            if is_price_hotkey {
                                 dashboard.send(DashboardCommand::ShowPriceCheck {
                                     raw_text,
                                     item: parsed,
                                     anchor: game_win,
+                                    tooltip_rect: detected_tip_rect,
+                                    minimal_popup: true,
                                 });
                             } else {
                                 dashboard.send(DashboardCommand::ShowItemOrWaystone {
@@ -1244,7 +1278,8 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                     };
 
                     match verdict_res {
-                        Ok(verdict) => {
+                        Ok(mut verdict) => {
+                            attach_smart_inline_price_to_verdict(&mut verdict, &parsed_cand);
                             let total_ms = t_total.elapsed().as_millis() as u64;
                             let footer = format_footer(&snap, &profile, total_ms, captured.source);
                             eprintln!(
@@ -1663,6 +1698,7 @@ fn build_offline_verdict(
             ],
             tip: "Press Ctrl+W for quick Wiki / PoE2DB links.".to_string(),
             comparison: None,
+            inline_price: None,
             latency_ms: 0,
         };
     }
@@ -1680,6 +1716,7 @@ fn build_offline_verdict(
             ],
             tip: "Identify first, then press F9 / Hold Left Stick again to compare.".to_string(),
             comparison: None,
+            inline_price: None,
             latency_ms: 0,
         };
     }
@@ -1694,6 +1731,7 @@ fn build_offline_verdict(
             reasons: vec![reason],
             tip: "Salvage if socketed/quality, or disenchant Rare items for Regal Shards.".to_string(),
             comparison: None,
+            inline_price: None,
             latency_ms: 0,
         };
     }
@@ -1720,6 +1758,7 @@ fn build_offline_verdict(
             reasons: Vec::new(),
             tip: "Press F10 on worn gear to update baseline, or run `exalted-ui set-key` for optional AI build ratings.".to_string(),
             comparison: Some(c),
+            inline_price: None,
             latency_ms: 0,
         };
     }
@@ -1737,7 +1776,26 @@ fn build_offline_verdict(
         reasons,
         tip: "Press Ctrl+D for live PoE2 Trade2 price check or Ctrl+W for Info & Waystone danger check.".to_string(),
         comparison: None,
+        inline_price: None,
         latency_ms: 0,
+    }
+}
+
+fn attach_smart_inline_price_to_verdict(
+    verdict: &mut ItemVerdict,
+    parsed_cand: &ParsedPoe2Item,
+) {
+    let wcfg = load_widgets_config();
+    if wcfg.show_inline_item_prices && parsed_cand.identified {
+        let eco = crate::trade::load_cached_economy_snapshot();
+        verdict.inline_price = crate::trade::smart_inline_price_for_parsed_item(
+            parsed_cand,
+            None,
+            eco.as_ref(),
+            &wcfg.core_currency,
+        );
+    } else {
+        verdict.inline_price = None;
     }
 }
 

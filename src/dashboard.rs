@@ -1063,6 +1063,8 @@ pub enum DashboardCommand {
         raw_text: String,
         item: ParsedPoe2Item,
         anchor: Option<GameWindowInfo>,
+        tooltip_rect: Option<crate::capture::Rect>,
+        minimal_popup: bool,
     },
     ShowItemOrWaystone {
         raw_text: String,
@@ -1225,6 +1227,9 @@ enum UiAction {
     OpenMarketSubTab(SearchSubTab),
     OpenNotebook,
     // Price Check & History actions
+    ClosePricePopup,
+    ExpandPricePopupToFull,
+    ShopNowFromPricePopup,
     OpenPriceHistoryItem(usize),
     DeletePriceHistoryItem(usize),
     ClearPriceHistory,
@@ -1444,6 +1449,7 @@ enum UiAction {
     CycleLeague,
     ToggleStashScroll,
     ToggleTradeWhispers,
+    ToggleShowInlineItemPrices,
     ToggleFloatingTab,
     SetFloatingTab(bool),
     SetHudOrientation(HudOrientation),
@@ -2453,6 +2459,8 @@ pub struct DashboardState {
     pub filter_import_open: bool,
     pub filter_last_install_notice: Option<String>,
     pub filter_preview_clipboard_pending: bool,
+    pub price_popup_mode: bool,
+    pub price_popup_tooltip_rect: Option<crate::capture::Rect>,
 }
 
 impl DashboardState {
@@ -2609,7 +2617,129 @@ impl DashboardState {
             filter_import_open: false,
             filter_last_install_notice: None,
             filter_preview_clipboard_pending: false,
+            price_popup_mode: false,
+            price_popup_tooltip_rect: None,
         }
+    }
+
+    pub fn smart_inline_price_for_active_pc(&self, pc: &PriceCheckState) -> Option<String> {
+        if !self.widgets.show_inline_item_prices {
+            return None;
+        }
+        let est = pc.trade_result.as_ref().and_then(|r| r.estimate.as_ref());
+        crate::trade::smart_inline_price_for_parsed_item(
+            &pc.item,
+            est,
+            self.economy.as_ref(),
+            &pc.core_currency,
+        )
+        .map(|s| compact_inline_price_label(&s))
+    }
+
+    pub fn smart_inline_price_for_wiki_entry(&self, entry: &WikiDbEntry) -> Option<String> {
+        if !self.widgets.show_inline_item_prices || !entry.buyable {
+            return None;
+        }
+        if entry.quest_details.is_some() || entry.boss_details.is_some() {
+            return None;
+        }
+        if matches!(
+            entry.entry_kind,
+            DbEntryKind::Quest
+                | DbEntryKind::Boss
+                | DbEntryKind::Reward
+                | DbEntryKind::GrantedSkill
+        ) {
+            return None;
+        }
+        if matches!(
+            entry.wiki_category(),
+            WikiCategory::Quest
+                | WikiCategory::Boss
+                | WikiCategory::Mechanic
+                | WikiCategory::Keystone
+                | WikiCategory::Ascendancy
+                | WikiCategory::ItemBase
+        ) {
+            return None;
+        }
+        crate::trade::smart_inline_price_for_name(
+            &entry.name,
+            self.economy.as_ref(),
+            &self.widgets.core_currency,
+        )
+    }
+
+    pub fn smart_inline_price_for_filter_name(&self, label_or_name: &str) -> Option<String> {
+        if !self.widgets.show_inline_item_prices {
+            return None;
+        }
+        crate::trade::smart_inline_price_for_name(
+            label_or_name,
+            self.economy.as_ref(),
+            &self.widgets.core_currency,
+        )
+    }
+
+    pub fn smart_inline_price_for_history_entry(&self, entry: &ItemHistoryEntry) -> Option<String> {
+        if !self.widgets.show_inline_item_prices {
+            return None;
+        }
+        if crate::ocr::detect_unidentified(&entry.raw_text)
+            || crate::ocr::detect_unidentified(&entry.title)
+            || entry.title.to_ascii_lowercase().contains("unidentified")
+        {
+            return None;
+        }
+        if !entry.raw_text.trim().is_empty() {
+            let parsed = crate::parser::parse_poe2_item(&entry.raw_text, Some(&entry.rarity));
+            if !parsed.identified || crate::trade::is_unidentified_non_currency_item(&parsed) {
+                return None;
+            }
+            if let Some(est_lbl) = extract_history_est_price(&entry.summary) {
+                return Some(est_lbl);
+            }
+            return crate::trade::smart_inline_price_for_parsed_item(
+                &parsed,
+                None,
+                self.economy.as_ref(),
+                &self.widgets.core_currency,
+            );
+        }
+        if let Some(est_lbl) = extract_history_est_price(&entry.summary) {
+            return Some(est_lbl);
+        }
+        crate::trade::smart_inline_price_for_name(
+            &entry.title,
+            self.economy.as_ref(),
+            &self.widgets.core_currency,
+        )
+    }
+
+    pub fn smart_inline_price_for_market_history(
+        &self,
+        entry: &SavedMarketSearch,
+    ) -> Option<String> {
+        if !self.widgets.show_inline_item_prices {
+            return None;
+        }
+        if crate::ocr::detect_unidentified(&entry.label)
+            || crate::ocr::detect_unidentified(&entry.name_query)
+            || entry.label.to_ascii_lowercase().contains("unidentified")
+            || entry.name_query.to_ascii_lowercase().contains("unidentified")
+        {
+            return None;
+        }
+        let target = if !entry.name_query.trim().is_empty() {
+            entry.name_query.trim()
+        } else {
+            entry.label.trim()
+        };
+        crate::trade::smart_inline_price_for_name(
+            target,
+            self.economy.as_ref(),
+            &self.widgets.core_currency,
+        )
     }
 
     /// Execute `<0.5ms` browser-free offline search across all 10 PoE2 Database categories + 3-Emotion Anoints.
@@ -4634,6 +4764,7 @@ impl DashboardRuntime {
         self.minimized_to_taskbar = false;
         self.user_opened_once = true;
         self.anchor_stale = true;
+        self.state.price_popup_mode = false;
         self.state.interactive = true;
         self.state.hover_pos = None;
         self.state.text_focus = TextFocus::None;
@@ -4762,27 +4893,29 @@ impl DashboardRuntime {
                                 let item_clone_for_run = pc.item.clone();
                                 pc.trade_result = Some(res);
                                 pc.error_message = None;
-                                if let Some(val_ex) = est_ex.filter(|&v| v > 0.0) {
-                                    self.state.runs.update_auto_logged_item_value(
-                                        &item_raw_for_hist,
-                                        val_ex,
-                                    );
-                                    let _ = self.state.runs.maybe_auto_log_price_checked_item(
-                                        &item_raw_for_hist,
-                                        &item_clone_for_run,
-                                        val_ex,
-                                    );
-                                }
-                                if let Some(summary) = est_summary {
-                                    if let Some(h) = self
-                                        .state
-                                        .widgets
-                                        .price_history
-                                        .iter_mut()
-                                        .find(|h| h.raw_text == item_raw_for_hist)
-                                    {
-                                        h.summary = summary;
-                                        let _ = save_widgets_config(&self.state.widgets);
+                                if !crate::trade::is_unidentified_non_currency_item(&item_clone_for_run) {
+                                    if let Some(val_ex) = est_ex.filter(|&v| v > 0.0) {
+                                        self.state.runs.update_auto_logged_item_value(
+                                            &item_raw_for_hist,
+                                            val_ex,
+                                        );
+                                        let _ = self.state.runs.maybe_auto_log_price_checked_item(
+                                            &item_raw_for_hist,
+                                            &item_clone_for_run,
+                                            val_ex,
+                                        );
+                                    }
+                                    if let Some(summary) = est_summary {
+                                        if let Some(h) = self
+                                            .state
+                                            .widgets
+                                            .price_history
+                                            .iter_mut()
+                                            .find(|h| h.raw_text == item_raw_for_hist)
+                                        {
+                                            h.summary = summary;
+                                            let _ = save_widgets_config(&self.state.widgets);
+                                        }
                                     }
                                 }
                             }
@@ -6017,7 +6150,13 @@ impl DashboardRuntime {
                 }
                 self.anchor_stale = true;
                 self.user_opened_once = true;
-                self.state.interactive = !self.state.interactive;
+                if self.state.interactive && self.state.price_popup_mode {
+                    // Expanding from minimal popup into full Dashboard on ToggleMenu shortcut
+                    self.state.price_popup_mode = false;
+                } else {
+                    self.state.price_popup_mode = false;
+                    self.state.interactive = !self.state.interactive;
+                }
                 if self.state.interactive {
                     self.in_tray = false;
                     self.minimized_to_taskbar = false;
@@ -6052,6 +6191,7 @@ impl DashboardRuntime {
                 self.user_opened_once = true;
                 self.in_tray = false;
                 self.minimized_to_taskbar = false;
+                self.state.price_popup_mode = false;
                 self.state.interactive = true;
                 self.sync_taskbar_visibility();
                 self.state.equipped_store = load_equipped_store();
@@ -6079,12 +6219,16 @@ impl DashboardRuntime {
                 raw_text,
                 item,
                 anchor,
+                tooltip_rect,
+                minimal_popup,
             } => {
                 if anchor.is_some() {
                     self.last_anchor = anchor;
                 }
                 self.anchor_stale = true;
                 self.user_opened_once = true;
+                self.state.price_popup_mode = minimal_popup;
+                self.state.price_popup_tooltip_rect = tooltip_rect;
                 self.state.price_scroll = 0;
                 self.state.price_listing_scroll = 0;
                 self.state.price_loading_more = false;
@@ -6107,14 +6251,22 @@ impl DashboardRuntime {
                 } else {
                     self.state.touch_icon(&key);
                 }
+                let unid_non_currency = crate::trade::is_unidentified_non_currency_item(&item);
                 // INSTANT (<5ms!) UI presentation with cached economy/sparkline + async Trade2 search!
-                let hist_summary = format!(
-                    "{}{}",
-                    item.slot,
-                    item.item_level
-                        .map(|lv| format!(" · iLvl {lv}"))
-                        .unwrap_or_default()
-                );
+                let hist_summary = if unid_non_currency {
+                    format!(
+                        "{} · Unidentified",
+                        item.slot
+                    )
+                } else {
+                    format!(
+                        "{}{}",
+                        item.slot,
+                        item.item_level
+                            .map(|lv| format!(" · iLvl {lv}"))
+                            .unwrap_or_default()
+                    )
+                };
                 let hist_entry = ItemHistoryEntry {
                     title: item.display_title(),
                     base_type: item.base_type.clone().unwrap_or_else(|| item.name.clone()),
@@ -6140,15 +6292,17 @@ impl DashboardRuntime {
                     self.state.economy.as_ref(),
                     &self.stat_index,
                 );
-                let eco_ex = pc
-                    .economy_match
-                    .as_ref()
-                    .map(|m| m.primary_value_div * pc.divine_to_exalted.max(1.0))
-                    .unwrap_or(0.0);
-                let _ = self
-                    .state
-                    .runs
-                    .maybe_auto_log_price_checked_item(&raw_text, &item, eco_ex);
+                if !unid_non_currency {
+                    let eco_ex = pc
+                        .economy_match
+                        .as_ref()
+                        .map(|m| m.primary_value_div * pc.divine_to_exalted.max(1.0))
+                        .unwrap_or(0.0);
+                    let _ = self
+                        .state
+                        .runs
+                        .maybe_auto_log_price_checked_item(&raw_text, &item, eco_ex);
+                }
                 self.state.price_check = Some(pc);
                 self.state.tab = DashboardTab::PriceCheck;
                 self.in_tray = false;
@@ -6156,7 +6310,9 @@ impl DashboardRuntime {
                 self.state.interactive = true;
                 self.sync_taskbar_visibility();
                 self.state.text_focus = TextFocus::None;
-                self.dispatch_trade_search();
+                if !unid_non_currency {
+                    self.dispatch_trade_search();
+                }
                 self.dirty = true;
             }
             DashboardCommand::ShowItemOrWaystone {
@@ -6223,6 +6379,7 @@ impl DashboardRuntime {
                 self.state.item_info_parsed = Some(item);
                 self.state.info_subtab = InfoSubTab::Inspect;
                 self.state.tab = DashboardTab::ItemInfo;
+                self.state.price_popup_mode = false;
                 self.close_status_popover();
                 self.in_tray = false;
                 self.minimized_to_taskbar = false;
@@ -6861,7 +7018,7 @@ impl DashboardRuntime {
 
     fn on_mouse_up(&mut self) {
         self.state.note_editor.mouse_selecting = false;
-        if self.drag_offset.take().is_some() {
+        if self.drag_offset.take().is_some() && !self.state.price_popup_mode {
             if let Some((cx, cy)) = self.custom_pos {
                 self.state.widgets.window_pos_x = Some(cx);
                 self.state.widgets.window_pos_y = Some(cy);
@@ -7348,9 +7505,9 @@ impl DashboardRuntime {
             }
             return;
         }
-        let in_corner = mx >= wf - 20.0 && my >= hf - 20.0;
-        let on_right = mx >= wf - 6.0 && my > 35.0;
-        let on_bottom = my >= hf - 6.0;
+        let in_corner = !self.state.price_popup_mode && mx >= wf - 20.0 && my >= hf - 20.0;
+        let on_right = !self.state.price_popup_mode && mx >= wf - 6.0 && my > 35.0;
+        let on_bottom = !self.state.price_popup_mode && my >= hf - 6.0;
         if in_corner || on_right || on_bottom {
             let now = Instant::now();
             if in_corner
@@ -7406,7 +7563,7 @@ impl DashboardRuntime {
             }
             self.execute_action(hb.action);
             self.dirty = true;
-        } else if my <= 35.0 {
+        } else if my <= 35.0 && !self.state.price_popup_mode {
             let now = Instant::now();
             if self
                 .last_title_click
@@ -7738,6 +7895,11 @@ impl DashboardRuntime {
             }
             if self.state.text_focus != TextFocus::None {
                 self.state.text_focus = TextFocus::None;
+                return;
+            }
+            if self.state.price_popup_mode {
+                self.execute_action(UiAction::ClosePricePopup);
+                self.dirty = true;
                 return;
             }
             // Never auto-hide the Dashboard window on Esc — click `Hide` or press Shift+Space!
@@ -8439,6 +8601,7 @@ impl DashboardRuntime {
                 self.in_tray = false;
                 self.minimized_to_taskbar = false;
                 self.user_opened_once = true;
+                self.state.price_popup_mode = false;
                 self.state.interactive = true;
                 self.sync_taskbar_visibility();
                 self.state.hover_pos = None;
@@ -8502,6 +8665,31 @@ impl DashboardRuntime {
                         .reset_for_external_load(&self.state.widgets.notepad_text);
                 }
             }
+            UiAction::ClosePricePopup => {
+                self.state.price_popup_mode = false;
+                self.state.interactive = false;
+                self.state.hover_pos = None;
+                self.drag_offset = None;
+                self.resize_drag = None;
+                self.close_status_popover();
+                self.state.text_focus = TextFocus::None;
+                self.restore_game_focus();
+                self.sync_taskbar_visibility();
+            }
+            UiAction::ExpandPricePopupToFull => {
+                self.state.price_popup_mode = false;
+                self.state.interactive = true;
+                self.state.tab = DashboardTab::PriceCheck;
+                self.state.hover_pos = None;
+                self.sync_taskbar_visibility();
+            }
+            UiAction::ShopNowFromPricePopup => {
+                self.state.price_popup_mode = false;
+                self.state.interactive = true;
+                self.state.hover_pos = None;
+                self.sync_taskbar_visibility();
+                self.execute_action(UiAction::ShopPriceCheckInMarket);
+            }
             UiAction::OpenPriceHistoryItem(idx) => {
                 if let Some(entry) = self.state.widgets.price_history.get(idx).cloned() {
                     let parsed = crate::parser::parse_poe2_item(&entry.raw_text, None);
@@ -8510,6 +8698,8 @@ impl DashboardRuntime {
                         raw_text: entry.raw_text,
                         item: parsed,
                         anchor,
+                        tooltip_rect: None,
+                        minimal_popup: false,
                     });
                 }
             }
@@ -9638,6 +9828,8 @@ impl DashboardRuntime {
                         raw_text: raw,
                         item,
                         anchor,
+                        tooltip_rect: None,
+                        minimal_popup: false,
                     });
                 }
             }
@@ -10177,6 +10369,11 @@ impl DashboardRuntime {
                 } else {
                     "Floating Trade Whisper overlay paused".to_string()
                 });
+            }
+            UiAction::ToggleShowInlineItemPrices => {
+                self.state.widgets.show_inline_item_prices =
+                    !self.state.widgets.show_inline_item_prices;
+                let _ = save_widgets_config(&self.state.widgets);
             }
             UiAction::ToggleFloatingTab => {
                 self.state.widgets.floating_tab_enabled = !self.state.widgets.floating_tab_enabled;
@@ -10951,7 +11148,11 @@ impl DashboardRuntime {
         }
         self.last_anchor = anchor;
 
-        let (target_w, target_h, hud_bar_w, hud_bar_h) = if show_interactive {
+        let is_price_popup =
+            show_interactive && self.state.price_popup_mode && self.state.price_check.is_some();
+        let (target_w, target_h, hud_bar_w, hud_bar_h) = if is_price_popup {
+            (MINIMAL_PRICE_POPUP_W, MINIMAL_PRICE_POPUP_H, 0i32, 0i32)
+        } else if show_interactive {
             (
                 self.state.widgets.window_width.clamp(680, 1440),
                 self.state.widgets.window_height.clamp(520, 980),
@@ -10984,7 +11185,21 @@ impl DashboardRuntime {
         let (sw, sh) = self.screen_dims();
         let max_x = (sw - w as i32).max(0);
         let max_y = (sh - 32).max(0);
-        let (x, y) = if show_interactive {
+        let (x, y) = if is_price_popup {
+            let win_bounds = if let Some(gw) = anchor {
+                (gw.x as i32, gw.y as i32, gw.width as i32, gw.height as i32)
+            } else {
+                (0, 0, sw, sh)
+            };
+            let (px, py) = crate::overlay::compute_card_xy(
+                "beside-item",
+                win_bounds,
+                w as i32,
+                h as i32,
+                self.state.price_popup_tooltip_rect,
+            );
+            (px.clamp(0, max_x), py.clamp(0, (sh - h as i32).max(0)))
+        } else if show_interactive {
             if let Some((cx, cy)) = self.custom_pos {
                 (cx.clamp(0, max_x), cy.clamp(0, max_y))
             } else if let Some(gw) = anchor {
@@ -13118,11 +13333,438 @@ fn draw_sidebar_icon(cr: &CairoCtx, icon: SidebarIcon, x: f64, y: f64, size: f64
     Ok(())
 }
 
+pub const MINIMAL_PRICE_POPUP_W: i32 = 396;
+pub const MINIMAL_PRICE_POPUP_H: i32 = 244;
+
+/// Compact beside-item floating Price Check popup (`396 × 244` px, `Operate` mode, 1 focal point,
+/// max 1 filled primary CTA `Shop Now` + secondary neutral `Show More` + `×` / `Esc` close).
+fn render_minimal_price_popup(
+    surface: &mut ImageSurface,
+    state: &DashboardState,
+    _opacity: f64,
+    pc: &PriceCheckState,
+) -> Result<Vec<HitBox>> {
+    let pal = ThemePalette::for_theme(state.widgets.dark_mode, state.widgets.accent);
+    ACTIVE_PALETTE.with(|p| p.set(pal));
+    ACTIVE_ANIM_TICK.with(|t| t.set(state.loading_anim_tick));
+
+    let width = surface.width();
+    let height = surface.height();
+    let wf = width as f64;
+    let hf = height as f64;
+    let cr = CairoCtx::new(&*surface)?;
+    cr.set_operator(cairo::Operator::Clear);
+    cr.paint()?;
+    cr.set_operator(cairo::Operator::Over);
+
+    let mut hitboxes: Vec<HitBox> = Vec::new();
+
+    // Solid opaque floating popover frame (`AS-C07`: 100% opaque, zero game-text bleed, single depth edge)
+    draw_window_frame(&cr, width, height, 0.99, &pal, Some(pal.line_2), false)?;
+
+    let (_rar_bg, _rar_bd, rar_accent, rar_title) = pal.rarity_palette(&pc.item.rarity);
+    // Subtle clipped rarity top accent strip inside the outer rounded popover edge
+    cr.save()?;
+    rounded_rect(&cr, 0.75, 0.75, wf - 1.5, hf - 1.5, 9.25);
+    cr.clip();
+    cr.rectangle(0.0, 0.0, wf, 2.5);
+    cr.set_source_rgba(rar_accent.0, rar_accent.1, rar_accent.2, 0.88);
+    cr.fill()?;
+    cr.restore()?;
+
+    let pad = 12.0;
+    let inner_w = (wf - pad * 2.0).max(200.0);
+
+    // ── 1) TOP ROW: Item Icon + Item Name (+ Smart Inline Price if identified) + Concise Subtitle + `×` Close ──
+    let icon_sz = 34.0;
+    let icon_key = icon_cache_key(&pc.item);
+    draw_simulator_item_image_box(
+        &cr,
+        pad,
+        13.0,
+        icon_sz,
+        icon_sz,
+        &pc.item,
+        state.icon_surfaces.get(&icon_key),
+        &pal,
+    )?;
+
+    let close_sz = 24.0;
+    let close_x = wf - pad - close_sz;
+    let close_y = 12.0;
+    draw_toned_button(
+        &cr,
+        &mut hitboxes,
+        state.hover_pos,
+        close_x,
+        close_y,
+        close_sz,
+        close_sz,
+        "×",
+        ButtonTone::Neutral,
+        UiAction::ClosePricePopup,
+    );
+
+    let title_x = pad + icon_sz + 9.0;
+    let title_avail = (close_x - title_x - 6.0).max(110.0);
+    let raw_title = pc.item.display_title();
+    let dup_suffix = format!(" ({})", pc.item.rarity);
+    let clean_title = raw_title
+        .strip_suffix(&dup_suffix)
+        .unwrap_or(&raw_title)
+        .trim();
+
+    let inline_price = state.smart_inline_price_for_active_pc(pc);
+    let price_tag_w = inline_price
+        .as_deref()
+        .map(|p| inline_price_tag_width(&cr, p))
+        .unwrap_or(0.0);
+    let name_max_w = if price_tag_w > 0.0 {
+        (title_avail - price_tag_w - 6.0).max(80.0)
+    } else {
+        title_avail
+    };
+    draw_text_single_line(
+        &cr,
+        title_x,
+        11.5,
+        name_max_w,
+        clean_title,
+        "Cantarell Bold 9.5",
+        rar_title,
+    );
+    if let Some(ref ptxt) = inline_price {
+        let drawn_nw = measure_single_line_width(&cr, clean_title, "Cantarell Bold 9.5").min(name_max_w);
+        let tag_x = (title_x + drawn_nw + 6.0).min(close_x - 6.0 - price_tag_w);
+        let _ = draw_inline_price_tag(&cr, tag_x, 11.0, ptxt, &pal)?;
+    }
+
+    let rar_part = if pc.item.rarity.trim().is_empty() || pc.item.rarity == "Unknown" {
+        String::new()
+    } else {
+        pc.item.rarity.trim().to_string()
+    };
+    let slot_part = pc.item.slot.trim();
+    let left_sub = if !rar_part.is_empty()
+        && !slot_part.is_empty()
+        && !slot_part.eq_ignore_ascii_case(&rar_part)
+    {
+        format!("{rar_part} {slot_part}")
+    } else if !slot_part.is_empty() {
+        slot_part.to_string()
+    } else {
+        rar_part
+    };
+    let subtitle = match pc.item.item_level {
+        Some(ilvl) if !left_sub.is_empty() => format!("{left_sub}  ·  iLvl {ilvl}"),
+        Some(ilvl) => format!("iLvl {ilvl}"),
+        None => left_sub,
+    };
+    draw_text_single_line(
+        &cr,
+        title_x,
+        32.0,
+        title_avail,
+        &subtitle,
+        "Cantarell 8.0",
+        pal.ink_3,
+    );
+
+    draw_divider(&cr, pad, wf - pad, 55.0, &pal)?;
+
+    // ── 2) CENTER FOCAL SECTION (`Operate` mode — 1 unmistakable focal point) ──
+    let btn_h = 30.0;
+    let btn_y = hf - pad - btn_h;
+    let body_top = 63.0;
+    let body_h = (btn_y - 10.0 - body_top).max(96.0);
+    let unid_non_currency = crate::trade::is_unidentified_non_currency_item(&pc.item);
+
+    if unid_non_currency {
+        draw_tonal_surface(&cr, pad, body_top, inner_w, body_h, pal.surface, 8.0)?;
+        let chip_w = draw_soft_chip(
+            &cr,
+            wf - pad - 96.0,
+            body_top + 11.0,
+            "Identify first",
+            pal.warn_soft,
+            pal.warn,
+        )?;
+        draw_text_single_line(
+            &cr,
+            pad + 12.0,
+            body_top + 11.0,
+            (inner_w - chip_w - 30.0).max(120.0),
+            "Unidentified item",
+            "Cantarell Bold 11.4",
+            pal.ink,
+        );
+        let (_, msg_h) = draw_text(
+            &cr,
+            pad + 12.0,
+            body_top + 40.0,
+            "Modifiers are hidden until identified — no price shown.",
+            "Cantarell Bold 8.6",
+            pal.ink_2,
+            (inner_w - 24.0) as i32,
+        );
+        draw_text(
+            &cr,
+            pad + 12.0,
+            body_top + 40.0 + msg_h as f64 + 7.0,
+            "Identify at The Hooded One or with a Scroll of Wisdom, then press Price Check again, or shop base items below.",
+            "Cantarell 7.9",
+            pal.ink_3,
+            (inner_w - 24.0) as i32,
+        );
+    } else {
+        let (hero_txt, note_txt, note_tone) = if let Some(ref res) = pc.trade_result {
+            if let Some(ref est) = res.estimate {
+                let hero = if !est.range_label.trim().is_empty() {
+                    est.range_label.clone()
+                } else {
+                    est.median_label.clone()
+                };
+                let (note, tone) = if est.outlier_count > 0 {
+                    (
+                        format!(
+                            "{} low outlier{} trimmed",
+                            est.outlier_count,
+                            if est.outlier_count == 1 { "" } else { "s" }
+                        ),
+                        pal.warn,
+                    )
+                } else if let Some(ref eco) = pc.economy_match {
+                    (
+                        format!("{:+.1}% vs 7d", eco.sparkline_change),
+                        if eco.sparkline_change >= 0.0 { pal.good } else { pal.bad },
+                    )
+                } else if let Some(tp) = est.trend_pct {
+                    (
+                        format!("{tp:+.0}% vs 7d"),
+                        if tp >= 0.0 { pal.good } else { pal.bad },
+                    )
+                } else {
+                    (format!("{} listings", est.sample_count), pal.ink_2)
+                };
+                (hero, Some(note), tone)
+            } else if let Some(ref eco) = pc.economy_match {
+                let p = state
+                    .economy
+                    .as_ref()
+                    .map(|db| db.format_price(eco.primary_value_div, &pc.core_currency))
+                    .unwrap_or_else(|| format!("{:.2} div", eco.primary_value_div));
+                (
+                    p,
+                    Some(format!("{:+.1}% vs 7d", eco.sparkline_change)),
+                    if eco.sparkline_change >= 0.0 { pal.good } else { pal.bad },
+                )
+            } else if pc.is_searching {
+                ("Searching…".to_string(), Some("PoE2 Trade2".to_string()), pal.ink_3)
+            } else if res.listings.is_empty() {
+                ("0 matches".to_string(), Some("Try Show More".to_string()), pal.ink_3)
+            } else {
+                (
+                    format!("{} matches", res.total_matches),
+                    Some("Live Trade2".to_string()),
+                    pal.ink_2,
+                )
+            }
+        } else if let Some(ref eco) = pc.economy_match {
+            let p = state
+                .economy
+                .as_ref()
+                .map(|db| db.format_price(eco.primary_value_div, &pc.core_currency))
+                .unwrap_or_else(|| format!("{:.2} div", eco.primary_value_div));
+            (
+                p,
+                Some(format!("{:+.1}% vs 7d", eco.sparkline_change)),
+                if eco.sparkline_change >= 0.0 { pal.good } else { pal.bad },
+            )
+        } else if pc.is_searching {
+            ("Searching…".to_string(), Some("PoE2 Trade2".to_string()), pal.ink_3)
+        } else {
+            ("Ready".to_string(), None, pal.ink_3)
+        };
+
+        let mut note_w = 0.0;
+        if let Some(ref note) = note_txt {
+            let nlay = pangocairo::functions::create_layout(&cr);
+            nlay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.8")));
+            nlay.set_text(note);
+            let (nw, _) = nlay.pixel_size();
+            note_w = nw as f64;
+            cr.move_to(wf - pad - note_w, body_top + 8.0);
+            cr.set_source_rgba(note_tone.0, note_tone.1, note_tone.2, 1.0);
+            pangocairo::functions::show_layout(&cr, &nlay);
+        }
+        let hero_max_w = (inner_w - note_w - 12.0).max(120.0);
+        draw_text_single_line(
+            &cr,
+            pad,
+            body_top + 1.0,
+            hero_max_w,
+            &hero_txt,
+            "JetBrains Mono Bold 15.5",
+            pal.ink,
+        );
+
+        let list_y = body_top + 34.0;
+        let list_h = (btn_y - 10.0 - list_y).max(64.0);
+        draw_tonal_surface(&cr, pad, list_y, inner_w, list_h, pal.surface, 7.0)?;
+
+        if let Some(ref err) = pc.error_message {
+            draw_text(
+                &cr,
+                pad + 10.0,
+                list_y + 10.0,
+                err,
+                "Cantarell 8.0",
+                pal.bad,
+                (inner_w - 20.0) as i32,
+            );
+        } else if let Some(ref res) = pc.trade_result.as_ref().filter(|r| !r.listings.is_empty()) {
+            // Surface up to 3 clean fair-floor listings first (demoting flagged lowball outliers)
+            let mut top_three: Vec<&TradeListing> = res
+                .listings
+                .iter()
+                .filter(|l| !l.is_price_outlier())
+                .take(3)
+                .collect();
+            if top_three.len() < 3 {
+                for l in res.listings.iter().filter(|l| l.is_price_outlier()) {
+                    if top_three.len() >= 3 {
+                        break;
+                    }
+                    top_three.push(l);
+                }
+            }
+            let row_step = (list_h / 3.0).floor().max(22.0);
+            for (ri, l) in top_three.iter().enumerate() {
+                let ry = list_y + 3.0 + (ri as f64) * row_step;
+                if ri > 0 {
+                    draw_divider(&cr, pad + 20.0, wf - pad - 8.0, ry - 1.0, &pal)?;
+                }
+                let dot_col = if l.online { pal.good } else { pal.ink_3 };
+                draw_status_dot(&cr, pad + 10.0, ry + 10.0, 2.8, dot_col, None)?;
+                draw_text_single_line(
+                    &cr,
+                    pad + 20.0,
+                    ry + 3.0,
+                    76.0,
+                    &l.price_label(),
+                    "JetBrains Mono Bold 8.3",
+                    pal.warn,
+                );
+                let age_w = 38.0;
+                let age_x = wf - pad - 10.0 - age_w;
+                let age_lbl = if l.indexed_ago.trim().is_empty() {
+                    "now"
+                } else {
+                    l.indexed_ago.as_str()
+                };
+                let alay = pangocairo::functions::create_layout(&cr);
+                alay.set_font_description(Some(&cached_font_desc("JetBrains Mono 7.6")));
+                alay.set_text(age_lbl);
+                let (aw, _) = alay.pixel_size();
+                cr.move_to(wf - pad - 10.0 - (aw as f64).min(age_w), ry + 4.0);
+                cr.set_source_rgba(pal.ink_3.0, pal.ink_3.1, pal.ink_3.2, 1.0);
+                pangocairo::functions::show_layout(&cr, &alay);
+
+                let seller_x = pad + 102.0;
+                let seller_w = (age_x - seller_x - 8.0).max(72.0);
+                draw_text_single_line(
+                    &cr,
+                    seller_x,
+                    ry + 3.5,
+                    seller_w,
+                    &l.seller_ign,
+                    "Cantarell 8.1",
+                    pal.ink_2,
+                );
+            }
+        } else if pc.is_searching {
+            draw_skeleton_list_rows(
+                &cr,
+                pad + 8.0,
+                list_y + 6.0,
+                inner_w - 16.0,
+                list_y + list_h - 4.0,
+                25.0,
+                &pal,
+            )?;
+        } else if let Some(ref eco) = pc.economy_match {
+            draw_text_single_line(
+                &cr,
+                pad + 12.0,
+                list_y + 14.0,
+                inner_w - 24.0,
+                &format!("League economy snapshot  ·  Vol {:.0} div", eco.volume_div),
+                "Cantarell Bold 8.3",
+                pal.ink_2,
+            );
+            draw_text_single_line(
+                &cr,
+                pad + 12.0,
+                list_y + 36.0,
+                inner_w - 24.0,
+                &format!("1 Divine Orb = {:.0} Exalted Orbs", pc.divine_to_exalted),
+                "JetBrains Mono 7.9",
+                pal.ink_3,
+            );
+        } else {
+            draw_text(
+                &cr,
+                pad + 12.0,
+                list_y + 16.0,
+                "No exact Trade2 matches yet — click Show More to adjust stat filters.",
+                "Cantarell 8.2",
+                pal.ink_2,
+                (inner_w - 24.0) as i32,
+            );
+        }
+    }
+
+    // ── 3) BOTTOM ACTION BAR: Secondary `Show More` + Single Primary CTA `Shop Now` (`AS-L08`) ──
+    let btn_gap = 10.0;
+    let btn_w = ((inner_w - btn_gap) / 2.0).floor();
+    draw_toned_button(
+        &cr,
+        &mut hitboxes,
+        state.hover_pos,
+        pad,
+        btn_y,
+        btn_w,
+        btn_h,
+        "Show More",
+        ButtonTone::Neutral,
+        UiAction::ExpandPricePopupToFull,
+    );
+    draw_toned_button(
+        &cr,
+        &mut hitboxes,
+        state.hover_pos,
+        pad + btn_w + btn_gap,
+        btn_y,
+        inner_w - btn_w - btn_gap,
+        btn_h,
+        "Shop Now",
+        ButtonTone::Primary,
+        UiAction::ShopNowFromPricePopup,
+    );
+
+    Ok(hitboxes)
+}
+
 fn render_interactive_dashboard_into(
     surface: &mut ImageSurface,
     state: &DashboardState,
     opacity: f64,
 ) -> Result<Vec<HitBox>> {
+    if state.price_popup_mode {
+        if let Some(ref pc) = state.price_check {
+            return render_minimal_price_popup(surface, state, opacity, pc);
+        }
+    }
     let pal = ThemePalette::for_theme(state.widgets.dark_mode, state.widgets.accent);
     ACTIVE_PALETTE.with(|p| p.set(pal));
     ACTIVE_ANIM_TICK.with(|t| t.set(state.loading_anim_tick));
@@ -14251,7 +14893,17 @@ fn render_item_history_card(
         cr.set_source_rgba(sum_col.0, sum_col.1, sum_col.2, 1.0);
         pangocairo::functions::show_layout(cr, &slay);
 
-        let title_w = (ts_x - (x + pad + 22.0) - 10.0).max(120.0);
+        let inline_hist_price = state.smart_inline_price_for_history_entry(entry);
+        let hist_tag_w = inline_hist_price
+            .as_deref()
+            .map(|p| inline_price_tag_width(cr, p))
+            .unwrap_or(0.0);
+        let title_avail_w = (ts_x - (x + pad + 22.0) - 10.0).max(120.0);
+        let title_w = if hist_tag_w > 0.0 {
+            (title_avail_w - hist_tag_w - 8.0).max(80.0)
+        } else {
+            title_avail_w
+        };
         draw_text_single_line(
             cr,
             x + pad + 22.0,
@@ -14261,6 +14913,12 @@ fn render_item_history_card(
             "Cantarell Bold 8.9",
             rar_title,
         );
+        if let Some(ref ptxt) = inline_hist_price {
+            let drawn_tw =
+                measure_single_line_width(cr, &entry.title, "Cantarell Bold 8.9").min(title_w);
+            let tag_x = (x + pad + 22.0 + drawn_tw + 6.0).min(ts_x - 6.0 - hist_tag_w);
+            let _ = draw_inline_price_tag(cr, tag_x, ry + 4.0, ptxt, &pal)?;
+        }
         let sub_w = ((x + pad + click_w - 16.0 - stw as f64) - (x + pad + 22.0)).max(90.0);
         draw_text_single_line(
             cr,
@@ -14399,9 +15057,9 @@ fn render_tab_price_check(
 
     // Right-side clean full-word quick links (zero truncation, zero overlap with title!)
     let has_hist = !state.widgets.price_history.is_empty();
-    let link_gap = 6.0;
-    let drop_w = 90.0;
-    let hist_w = if has_hist { 64.0 } else { 0.0 };
+    let link_gap = 5.0;
+    let drop_w = 84.0;
+    let hist_w = if has_hist { 60.0 } else { 0.0 };
     let wiki_w = 48.0;
     let db_w = 64.0;
     let total_links_w = drop_w
@@ -14480,17 +15138,32 @@ fn render_tab_price_check(
         .strip_suffix(&dup_suffix)
         .unwrap_or(&raw_title)
         .to_string();
-    let title_max_w = (title_avail - chip_est_w - 8.0).max(100.0);
+    let mast_inline_price = state.smart_inline_price_for_active_pc(pc);
+    let mast_price_w = mast_inline_price
+        .as_deref()
+        .map(|p| inline_price_tag_width(cr, p))
+        .unwrap_or(0.0);
+    let price_reserve = if mast_price_w > 0.0 {
+        mast_price_w + 6.0
+    } else {
+        0.0
+    };
+    let title_max_w = (title_avail - chip_est_w - 8.0 - price_reserve).max(90.0);
+    let mast_title_font = if mast_price_w > 0.0 {
+        "Cantarell Bold 10.8"
+    } else {
+        "Cantarell Bold 12.2"
+    };
     let actual_tw = draw_wiki_resolved_title_line(
         cr,
         hitboxes,
         state,
         title_x,
-        y + 9.0,
+        y + 9.5,
         title_max_w,
         &title_txt,
         pc.item.base_type.as_deref(),
-        "Cantarell Bold 12.2",
+        mast_title_font,
         rar_title,
         WikiLinkOrigin::PriceCheck,
     )
@@ -14512,6 +15185,9 @@ fn render_tab_price_check(
         "Cantarell Bold 7.6",
         rar_title,
     );
+    if let Some(ref ptxt) = mast_inline_price {
+        let _ = draw_inline_price_tag(cr, pill_x + chip_est_w + 6.0, pill_y + 0.5, ptxt, &pal)?;
+    }
 
     // Spec strip cleanly on row 2
     let mut sub_parts = vec![
@@ -14949,6 +15625,12 @@ fn render_tab_price_check(
         )
     } else if pc.is_searching {
         ("Searching…".to_string(), None, true)
+    } else if crate::trade::is_unidentified_non_currency_item(&pc.item) {
+        (
+            "Unidentified — identify first to price modifiers".to_string(),
+            None,
+            false,
+        )
     } else {
         ("Ready to price check".to_string(), None, true)
     };
@@ -14984,15 +15666,26 @@ fn render_tab_price_check(
             },
         );
     }
-    let hero_max_w = (status_x - (x + pad) - 16.0).clamp(110.0, 210.0);
+    let unid_hero = crate::trade::is_unidentified_non_currency_item(&pc.item)
+        && pc.trade_result.is_none()
+        && !pc.is_searching;
+    let hero_max_w = if unid_hero {
+        (status_x - (x + pad) - 16.0).max(160.0)
+    } else {
+        (status_x - (x + pad) - 16.0).clamp(110.0, 210.0)
+    };
     draw_text_single_line(
         cr,
         x + pad,
         cy + 24.0,
         hero_max_w,
         &est_hero,
-        "JetBrains Mono Bold 14.5",
-        pal.ink,
+        if unid_hero {
+            "Cantarell Bold 11.2"
+        } else {
+            "JetBrains Mono Bold 14.5"
+        },
+        if unid_hero { pal.ink_2 } else { pal.ink },
     );
 
     // Direct-labeled 7-day trend curve in center-left if space allows
@@ -18397,15 +19090,31 @@ fn render_info_db_results_view(
 
                 let text_x = x + 68.0;
                 let text_w = (row_w - 76.0).max(80.0);
+                let db_row_price = state.smart_inline_price_for_wiki_entry(e);
+                let db_tag_w = db_row_price
+                    .as_deref()
+                    .map(|p| inline_price_tag_width(cr, p))
+                    .unwrap_or(0.0);
+                let row_name_w = if db_tag_w > 0.0 {
+                    (text_w - db_tag_w - 8.0).max(52.0)
+                } else {
+                    text_w
+                };
                 draw_text_single_line(
                     cr,
                     text_x,
                     ry + 6.0,
-                    text_w,
+                    row_name_w,
                     &e.name,
                     "Cantarell Bold 8.9",
                     rar_title,
                 );
+                if let Some(ref ptxt) = db_row_price {
+                    let drawn_nw =
+                        measure_single_line_width(cr, &e.name, "Cantarell Bold 8.9").min(row_name_w);
+                    let tag_x = (text_x + drawn_nw + 6.0).min(x + row_w - 6.0 - db_tag_w);
+                    let _ = draw_inline_price_tag(cr, tag_x, ry + 5.5, ptxt, &pal)?;
+                }
                 let sub_txt = e
                     .match_reason
                     .as_deref()
@@ -18942,15 +19651,31 @@ fn render_info_db_entry_inspector(
     let b_txt = entry.wiki_category().short_badge();
     let chip_est = (measure_single_line_width(cr, b_txt, "Cantarell Bold 7.6") + 16.0).max(52.0);
     let _ = draw_soft_chip(cr, x + w - pad - chip_est, cur_y + 1.0, b_txt, badge_bg, badge_fg)?;
+    let db_detail_price = state.smart_inline_price_for_wiki_entry(entry);
+    let db_detail_pw = db_detail_price
+        .as_deref()
+        .map(|p| inline_price_tag_width(cr, p))
+        .unwrap_or(0.0);
+    let detail_title_max = if db_detail_pw > 0.0 {
+        (cw - chip_est - 10.0 - db_detail_pw - 8.0).max(84.0)
+    } else {
+        (cw - chip_est - 10.0).max(120.0)
+    };
     draw_text_single_line(
         cr,
         x + pad,
         cur_y,
-        (cw - chip_est - 10.0).max(120.0),
+        detail_title_max,
         &entry.name,
         "Cantarell Bold 11.8",
         rar_title,
     );
+    if let Some(ref ptxt) = db_detail_price {
+        let drawn_tw =
+            measure_single_line_width(cr, &entry.name, "Cantarell Bold 11.8").min(detail_title_max);
+        let tag_x = (x + pad + drawn_tw + 8.0).min(x + w - pad - chip_est - 8.0 - db_detail_pw);
+        let _ = draw_inline_price_tag(cr, tag_x, cur_y + 2.0, ptxt, &pal)?;
+    }
     let mut meta_parts = if let Some(ref sd) = entry.skill_details {
         let mut p = vec![sd.kind_label.clone()];
         if let Some(ref attr) = sd.primary_attribute {
@@ -24718,15 +25443,32 @@ fn render_market_history_view(
                 meta_bits.join(" · ")
             };
 
+            let mkt_hist_price = state.smart_inline_price_for_market_history(h_entry);
+            let mkt_tag_w = mkt_hist_price
+                .as_deref()
+                .map(|p| inline_price_tag_width(cr, p))
+                .unwrap_or(0.0);
+            let mkt_lbl_max = if mkt_tag_w > 0.0 {
+                (click_w - 18.0 - mkt_tag_w - 8.0).max(76.0)
+            } else {
+                click_w - 18.0
+            };
             draw_text_single_line(
                 cr,
                 x + pad + 10.0,
                 ry + 4.5,
-                click_w - 18.0,
+                mkt_lbl_max,
                 &h_entry.label,
                 "Cantarell Bold 8.8",
                 pal.ink,
             );
+            if let Some(ref ptxt) = mkt_hist_price {
+                let drawn_lw = measure_single_line_width(cr, &h_entry.label, "Cantarell Bold 8.8")
+                    .min(mkt_lbl_max);
+                let tag_x =
+                    (x + pad + 10.0 + drawn_lw + 6.0).min(x + pad + click_w - 8.0 - mkt_tag_w);
+                let _ = draw_inline_price_tag(cr, tag_x, ry + 4.0, ptxt, &pal)?;
+            }
             draw_text_single_line(
                 cr,
                 x + pad + 10.0,
@@ -27989,7 +28731,11 @@ fn render_filter_customize_tab(
                     if !q_low.is_empty() && !name.to_ascii_lowercase().contains(&q_low) {
                         continue;
                     }
-                    let lbl = format!("+ {name}");
+                    let lbl = if let Some(p) = state.smart_inline_price_for_filter_name(name) {
+                        format!("+ {name} ({p})")
+                    } else {
+                        format!("+ {name}")
+                    };
                     let bw = measure_single_line_width(cr, &lbl, "Cantarell 7.7") + 12.0;
                     if sx + bw > right_x {
                         break;
@@ -28026,7 +28772,13 @@ fn render_filter_customize_tab(
                 } else {
                     let mut px = x + pad;
                     for (idx, pin) in p.pinned_rules.iter().enumerate() {
-                        let lbl = format!("{} · {}  ×", pin.base_type, pin.action.label());
+                        let lbl = if let Some(pr) =
+                            state.smart_inline_price_for_filter_name(&pin.base_type)
+                        {
+                            format!("{} ({pr}) · {}  ×", pin.base_type, pin.action.label())
+                        } else {
+                            format!("{} · {}  ×", pin.base_type, pin.action.label())
+                        };
                         let bw = measure_single_line_width(cr, &lbl, "Cantarell Bold 7.8") + 14.0;
                         if px + bw > right_x {
                             break;
@@ -28514,8 +29266,15 @@ fn render_filter_preview_tab(
 
         let pin_w = 50.0;
         let pin_x = x + w - 18.0 - pin_w;
-        let meta_x = x + 16.0 + drawn_w.max(plate_max_w * 0.78) + 12.0;
-        let meta_w = (pin_x - meta_x - 8.0).max(80.0);
+        let ground_pal = ThemePalette::dark();
+        let filter_row_price = state.smart_inline_price_for_filter_name(&item.label);
+        let mut after_plate_x = x + 16.0 + drawn_w.max(plate_max_w * 0.78) + 10.0;
+        if let Some(ref ptxt) = filter_row_price {
+            let tw = draw_inline_price_tag(cr, after_plate_x, ry + 7.0, ptxt, &ground_pal)?;
+            after_plate_x += tw + 8.0;
+        }
+        let meta_x = after_plate_x;
+        let meta_w = (pin_x - meta_x - 8.0).max(64.0);
 
         let mut tags = Vec::new();
         if !item.shown {
@@ -28721,15 +29480,15 @@ fn render_tab_settings(
     }
     cur_y += 22.0;
 
-    // Preferences single elevated sheet (4 spacious 1-column rows with quiet inset hairlines)
-    let row_h = 40.0;
-    let pref_h = row_h * 4.0 + 4.0;
+    // Preferences single elevated sheet (5 spacious 1-column rows with quiet inset hairlines)
+    let row_h = 37.0;
+    let pref_h = row_h * 5.0 + 4.0;
     draw_aperture_sheet(cr, x, cur_y, w, pref_h, &pal)?;
 
     let draw_pref_copy = |ry: f64, label: &str, hint: &str, ctrl_reserve: f64| {
         let tw = (inner_w - ctrl_reserve - 16.0).max(160.0);
-        draw_text_single_line(cr, x + pad, ry + 6.0, tw, label, "Cantarell Bold 8.7", pal.ink);
-        draw_text_single_line(cr, x + pad, ry + 22.0, tw, hint, "Cantarell 7.8", pal.ink_3);
+        draw_text_single_line(cr, x + pad, ry + 5.0, tw, label, "Cantarell Bold 8.7", pal.ink);
+        draw_text_single_line(cr, x + pad, ry + 20.5, tw, hint, "Cantarell 7.8", pal.ink_3);
     };
 
     // Row 1: Active PoE2 league
@@ -28746,9 +29505,9 @@ fn render_tab_settings(
         hitboxes,
         state.hover_pos,
         x + w - pad - league_w,
-        r1_y + 7.0,
+        r1_y + 6.0,
         league_w,
-        26.0,
+        25.0,
         &format!("{}  ▾", state.widgets.trade_league),
         ButtonTone::Neutral,
         UiAction::CycleLeague,
@@ -28771,9 +29530,9 @@ fn render_tab_settings(
         state.hover_pos,
         &pal,
         x + w - pad - seg_min_w - 8.0 - seg_th_w,
-        r2_y + 7.0,
+        r2_y + 6.0,
         seg_th_w,
-        26.0,
+        25.0,
         "Light",
         "Dark",
         !state.widgets.dark_mode,
@@ -28786,9 +29545,9 @@ fn render_tab_settings(
         state.hover_pos,
         &pal,
         x + w - pad - seg_min_w,
-        r2_y + 7.0,
+        r2_y + 6.0,
         seg_min_w,
-        26.0,
+        25.0,
         "Taskbar",
         "System Tray",
         !state.widgets.minimize_to_tray,
@@ -28804,7 +29563,7 @@ fn render_tab_settings(
     draw_text_single_line(
         cr,
         x + pad,
-        r3_y + 6.0,
+        r3_y + 5.0,
         half_pref_w - 48.0,
         "Stash tab mouse wheel",
         "Cantarell Bold 8.7",
@@ -28813,7 +29572,7 @@ fn render_tab_settings(
     draw_text_single_line(
         cr,
         x + pad,
-        r3_y + 22.0,
+        r3_y + 20.5,
         half_pref_w - 48.0,
         "Scroll stash with Ctrl + Wheel",
         "Cantarell 7.8",
@@ -28825,14 +29584,14 @@ fn render_tab_settings(
         state.hover_pos,
         &pal,
         x + pad + half_pref_w - 36.0,
-        r3_y + 10.0,
+        r3_y + 8.5,
         state.widgets.stash_scroll_enabled,
         UiAction::ToggleStashScroll,
     )?;
     draw_text_single_line(
         cr,
         c2_pref_x,
-        r3_y + 6.0,
+        r3_y + 5.0,
         half_pref_w - 48.0,
         "Trade chat popups",
         "Cantarell Bold 8.7",
@@ -28841,7 +29600,7 @@ fn render_tab_settings(
     draw_text_single_line(
         cr,
         c2_pref_x,
-        r3_y + 22.0,
+        r3_y + 20.5,
         half_pref_w - 48.0,
         "Floating PoE2 whisper windows",
         "Cantarell 7.8",
@@ -28853,14 +29612,34 @@ fn render_tab_settings(
         state.hover_pos,
         &pal,
         x + w - pad - 36.0,
-        r3_y + 10.0,
+        r3_y + 8.5,
         state.widgets.trade_whisper_enabled,
         UiAction::ToggleTradeWhispers,
     )?;
     draw_divider(cr, x + pad, x + w - pad, r3_y + row_h, &pal)?;
 
-    // Row 4: Path of Exile 2 account
-    let r4_y = r3_y + row_h;
+    // Row 4: Show smart prices next to item names (enabled by default!)
+    let r4_inline_y = r3_y + row_h;
+    draw_pref_copy(
+        r4_inline_y,
+        "Show smart prices next to item names",
+        "Displays live market values beside identified tradeable items (never unidentified or quests)",
+        52.0,
+    );
+    draw_toggle_switch(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        x + w - pad - 36.0,
+        r4_inline_y + 8.5,
+        state.widgets.show_inline_item_prices,
+        UiAction::ToggleShowInlineItemPrices,
+    )?;
+    draw_divider(cr, x + pad, x + w - pad, r4_inline_y + row_h, &pal)?;
+
+    // Row 5: Path of Exile 2 account
+    let r4_y = r4_inline_y + row_h;
     let acct_w = 176.0;
     draw_pref_copy(
         r4_y,
@@ -28874,9 +29653,9 @@ fn render_tab_settings(
             hitboxes,
             state.hover_pos,
             x + w - pad - acct_w,
-            r4_y + 7.0,
+            r4_y + 6.0,
             acct_w,
-            26.0,
+            25.0,
             "Waiting · Cancel",
             ButtonTone::WarnSoft,
             UiAction::CancelPoeLogin,
@@ -28891,9 +29670,9 @@ fn render_tab_settings(
             hitboxes,
             state.hover_pos,
             x + w - pad - acct_w,
-            r4_y + 7.0,
+            r4_y + 6.0,
             acct_w,
-            26.0,
+            25.0,
             &conn_lbl,
             ButtonTone::GoodSoft,
             UiAction::DisconnectPoeAccount,
@@ -28904,16 +29683,16 @@ fn render_tab_settings(
             hitboxes,
             state.hover_pos,
             x + w - pad - acct_w,
-            r4_y + 7.0,
+            r4_y + 6.0,
             acct_w,
-            26.0,
+            25.0,
             "Connect PoE2",
             if show_connect_notice { ButtonTone::WarnSoft } else { ButtonTone::AccentSoft },
             UiAction::OpenPoeConnectConsent,
         );
     }
 
-    cur_y += pref_h + 18.0;
+    cur_y += pref_h + 14.0;
 
     // ── SECTION 2: Keyboard Shortcuts (Open 2-Column Keycap Table, Click Any Key to Rebind Live) ──
     draw_text_exact(cr, x, cur_y + 2.0, "Keyboard shortcuts", "Cantarell Bold 9.4", pal.ink_2, 160);
@@ -30016,6 +30795,71 @@ fn draw_soft_chip(
     cr.fill()?;
     cr.move_to(x + (pw - tw as f64) / 2.0, y + (ph - th as f64) / 2.0);
     cr.set_source_rgba(fg.0, fg.1, fg.2, 1.0);
+    pangocairo::functions::show_layout(cr, &lay);
+    Ok(pw)
+}
+
+fn extract_history_est_price(summary: &str) -> Option<String> {
+    let trimmed = summary.trim();
+    let rest = trimmed
+        .strip_prefix("Est: ")
+        .or_else(|| trimmed.strip_prefix("Est "))?;
+    let clean = rest.split(" · ").next().unwrap_or(rest).trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(compact_inline_price_label(clean))
+    }
+}
+
+/// Condenses `"85 ex - 98 ex"` into `"85–98 ex"` for compact inline badges while preserving
+/// mixed-unit strings cleanly.
+fn compact_inline_price_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((lhs, rhs)) = trimmed
+        .split_once(" - ")
+        .or_else(|| trimmed.split_once(" – "))
+    {
+        let mut l_it = lhs.trim().rsplitn(2, ' ');
+        let mut r_it = rhs.trim().rsplitn(2, ' ');
+        if let (Some(l_unit), Some(l_num), Some(r_unit), Some(r_num)) =
+            (l_it.next(), l_it.next(), r_it.next(), r_it.next())
+        {
+            if l_unit.eq_ignore_ascii_case(r_unit) && !l_num.is_empty() && !r_num.is_empty() {
+                return format!("{}–{} {}", l_num.trim(), r_num.trim(), r_unit.trim());
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn inline_price_tag_width(cr: &CairoCtx, price_txt: &str) -> f64 {
+    (measure_single_line_width(cr, price_txt, "JetBrains Mono Bold 7.6") + 13.0)
+        .ceil()
+        .max(36.0)
+}
+
+fn draw_inline_price_tag(
+    cr: &CairoCtx,
+    x: f64,
+    y: f64,
+    price_txt: &str,
+    pal: &ThemePalette,
+) -> Result<f64> {
+    let lay = pangocairo::functions::create_layout(cr);
+    lay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.6")));
+    lay.set_text(price_txt);
+    let (tw, th) = lay.pixel_size();
+    let pw = (tw as f64 + 13.0).ceil().max(36.0);
+    let ph = 18.0;
+    rounded_rect(cr, x, y, pw, ph, 4.5);
+    cr.set_source_rgba(pal.warn_soft.0, pal.warn_soft.1, pal.warn_soft.2, 0.96);
+    cr.fill_preserve()?;
+    cr.set_source_rgba(pal.warn_line.0, pal.warn_line.1, pal.warn_line.2, 0.50);
+    cr.set_line_width(0.9);
+    cr.stroke()?;
+    cr.move_to(x + (pw - tw as f64) / 2.0, y + (ph - th as f64) / 2.0);
+    cr.set_source_rgba(pal.warn.0, pal.warn.1, pal.warn.2, 1.0);
     pangocairo::functions::show_layout(cr, &lay);
     Ok(pw)
 }
@@ -34304,6 +35148,72 @@ mod tests {
                         sparkline_change: 14.2,
                         sparkline: vec![-4.0, -1.0, 3.0, 7.5, 11.0, 14.2],
                     },
+                    crate::trade::EconomyItem {
+                        name: "Soul Core of Azcapa".into(),
+                        category: "Soul Cores".into(),
+                        variant: None,
+                        primary_value_div: 0.15,
+                        volume_div: 1840.0,
+                        max_volume_currency: "exalted".into(),
+                        max_volume_rate: 45.0,
+                        sparkline_change: 6.2,
+                        sparkline: vec![-1.0, 0.5, 2.0, 3.4, 5.1, 6.2],
+                    },
+                    crate::trade::EconomyItem {
+                        name: "Omen of Whittling".into(),
+                        category: "Omens".into(),
+                        variant: None,
+                        primary_value_div: 3.5,
+                        volume_div: 780.0,
+                        max_volume_currency: "divine".into(),
+                        max_volume_rate: 3.5,
+                        sparkline_change: 9.0,
+                        sparkline: vec![0.0, 1.8, 3.5, 5.2, 7.4, 9.0],
+                    },
+                    crate::trade::EconomyItem {
+                        name: "Concentrated Liquid Isolation".into(),
+                        category: "Delirium".into(),
+                        variant: None,
+                        primary_value_div: 1.8,
+                        volume_div: 640.0,
+                        max_volume_currency: "divine".into(),
+                        max_volume_rate: 1.8,
+                        sparkline_change: 5.5,
+                        sparkline: vec![-0.5, 1.0, 2.2, 3.8, 4.7, 5.5],
+                    },
+                    crate::trade::EconomyItem {
+                        name: "Candlemaker".into(),
+                        category: "Unique Armours".into(),
+                        variant: Some("Sombre Gloves".into()),
+                        primary_value_div: 0.40,
+                        volume_div: 520.0,
+                        max_volume_currency: "exalted".into(),
+                        max_volume_rate: 120.0,
+                        sparkline_change: 3.1,
+                        sparkline: vec![-1.2, 0.0, 0.8, 1.6, 2.4, 3.1],
+                    },
+                    crate::trade::EconomyItem {
+                        name: "Chaos Orb".into(),
+                        category: "Currency".into(),
+                        variant: None,
+                        primary_value_div: 0.04,
+                        volume_div: 5400.0,
+                        max_volume_currency: "exalted".into(),
+                        max_volume_rate: 12.0,
+                        sparkline_change: 1.2,
+                        sparkline: vec![0.0, 0.2, 0.4, 0.7, 1.0, 1.2],
+                    },
+                    crate::trade::EconomyItem {
+                        name: "Orb of Transmutation".into(),
+                        category: "Currency".into(),
+                        variant: None,
+                        primary_value_div: 0.0005,
+                        volume_div: 1900.0,
+                        max_volume_currency: "exalted".into(),
+                        max_volume_rate: 0.15,
+                        sparkline_change: 0.0,
+                        sparkline: vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    },
                 ],
             }),
         );
@@ -34921,6 +35831,87 @@ mod tests {
 
         // ==================== COL 00: PRICE CHECK ====================
         state.tab = DashboardTab::PriceCheck;
+        state.price_check = Some(base_pc.clone());
+        state.price_selected_listing = None;
+        state.price_popup_mode = true;
+        {
+            state.widgets.dark_mode = true;
+            let d_pop = render_dash_variant(
+                &out_dir,
+                "price_popup_identified_dark.png",
+                &state,
+                MINIMAL_PRICE_POPUP_W,
+                MINIMAL_PRICE_POPUP_H,
+            );
+            state.widgets.dark_mode = false;
+            let l_pop = render_dash_variant(
+                &out_dir,
+                "price_popup_identified_light.png",
+                &state,
+                MINIMAL_PRICE_POPUP_W,
+                MINIMAL_PRICE_POPUP_H,
+            );
+            state.widgets.dark_mode = true;
+            specimens.push(serde_json::json!({
+                "id": "price_popup_identified",
+                "column": "price",
+                "name": "Minimal Beside-Item Price Popup (Identified)",
+                "filePath": "src/dashboard.rs · render_minimal_price_popup",
+                "description": "Compact 396×244 beside-item popup on Ctrl+D hotkey with smart inline price badge, fair-floor hero estimate, 3 live listings, Show More, and Shop Now CTA.",
+                "tag": "Ctrl + D Popup",
+                "tagTone": "good",
+                "scope": "overlays",
+                "variants": {
+                    "dark": { "std": d_pop.clone(), "compact": d_pop },
+                    "light": { "std": l_pop.clone(), "compact": l_pop },
+                }
+            }));
+        }
+        {
+            let unid_clip = "Item Class: Body Armours\nRarity: Rare\nOrnate Plate\n--------\nArmour: 480\n--------\nItem Level: 80\n--------\nUnidentified (Tier 4)";
+            let unid_parsed = parse_poe2_item(unid_clip, None);
+            let unid_pc = PriceCheckState::build(
+                unid_clip.to_string(),
+                unid_parsed,
+                "Conquerors of Wraeclast".into(),
+                "exalted".into(),
+                state.economy.as_ref(),
+                &state.stat_index,
+            );
+            state.price_check = Some(unid_pc);
+            state.widgets.dark_mode = true;
+            let d_unid = render_dash_variant(
+                &out_dir,
+                "price_popup_unidentified_dark.png",
+                &state,
+                MINIMAL_PRICE_POPUP_W,
+                MINIMAL_PRICE_POPUP_H,
+            );
+            state.widgets.dark_mode = false;
+            let l_unid = render_dash_variant(
+                &out_dir,
+                "price_popup_unidentified_light.png",
+                &state,
+                MINIMAL_PRICE_POPUP_W,
+                MINIMAL_PRICE_POPUP_H,
+            );
+            state.widgets.dark_mode = true;
+            specimens.push(serde_json::json!({
+                "id": "price_popup_unidentified",
+                "column": "price",
+                "name": "Minimal Beside-Item Price Popup (Unidentified)",
+                "filePath": "src/dashboard.rs · render_minimal_price_popup",
+                "description": "Honest unidentified beside-item popup showing zero fake price next to the item name, clear 'Identify first' guidance, Show More, and Shop Now.",
+                "tag": "Unidentified",
+                "tagTone": "warn",
+                "scope": "overlays",
+                "variants": {
+                    "dark": { "std": d_unid.clone(), "compact": d_unid },
+                    "light": { "std": l_unid.clone(), "compact": l_unid },
+                }
+            }));
+        }
+        state.price_popup_mode = false;
         state.price_check = Some(base_pc.clone());
         state.price_selected_listing = None;
         capture_dash!(
@@ -36534,5 +37525,394 @@ mod tests {
         let step2 = state.broaden_market_filters();
         assert!(step2.is_some());
         assert!(state.market_query.min_ilvl.is_none());
+    }
+
+    #[test]
+    fn smart_inline_prices_respect_identified_tradeable_and_toggle_rules() {
+        let eco = EconomyDatabase {
+            league: "Conquerors of Wraeclast".into(),
+            fetched_epoch_s: 1_700_000_000,
+            divine_to_exalted: 300.0,
+            divine_to_chaos: 25.0,
+            items: vec![
+                crate::trade::EconomyItem {
+                    name: "Divine Orb".into(),
+                    category: "Currency".into(),
+                    variant: None,
+                    primary_value_div: 1.0,
+                    volume_div: 9000.0,
+                    max_volume_currency: "exalted".into(),
+                    max_volume_rate: 300.0,
+                    sparkline_change: 4.0,
+                    sparkline: vec![],
+                },
+                crate::trade::EconomyItem {
+                    name: "Headhunter".into(),
+                    category: "Unique Accessories".into(),
+                    variant: Some("Heavy Belt".into()),
+                    primary_value_div: 45.0,
+                    volume_div: 800.0,
+                    max_volume_currency: "divine".into(),
+                    max_volume_rate: 45.0,
+                    sparkline_change: -2.0,
+                    sparkline: vec![],
+                },
+                crate::trade::EconomyItem {
+                    name: "Soul Core of Azcapa".into(),
+                    category: "Soul Cores".into(),
+                    variant: None,
+                    primary_value_div: 0.15,
+                    volume_div: 1400.0,
+                    max_volume_currency: "exalted".into(),
+                    max_volume_rate: 45.0,
+                    sparkline_change: 6.0,
+                    sparkline: vec![],
+                },
+                crate::trade::EconomyItem {
+                    name: "Linen Belt".into(),
+                    category: "Unique Accessories".into(),
+                    variant: None,
+                    primary_value_div: 0.25,
+                    volume_div: 200.0,
+                    max_volume_currency: "exalted".into(),
+                    max_volume_rate: 75.0,
+                    sparkline_change: 0.0,
+                    sparkline: vec![],
+                },
+            ],
+        };
+
+        // 1) Default ON in WidgetsConfig
+        let mut state = DashboardState::new(
+            WidgetsConfig::default(),
+            vec!["Conquerors of Wraeclast".into()],
+            Some(eco.clone()),
+        );
+        assert!(state.widgets.show_inline_item_prices);
+
+        // 2) Identified Currency & Identified Unique get smart economy prices
+        let div_item = parse_poe2_item(
+            "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 1/10",
+            None,
+        );
+        assert_eq!(
+            crate::trade::smart_inline_price_for_parsed_item(&div_item, None, Some(&eco), "exalted"),
+            Some("1.00 div".to_string())
+        );
+
+        let hh_item = parse_poe2_item(
+            "Item Class: Belts\nRarity: Unique\nHeadhunter\nHeavy Belt\n--------\nItem Level: 82\n--------\n+55 to Maximum Life",
+            None,
+        );
+        assert_eq!(
+            crate::trade::smart_inline_price_for_parsed_item(&hh_item, None, Some(&eco), "exalted"),
+            Some("45.00 div".to_string())
+        );
+        assert_eq!(
+            crate::trade::smart_inline_price_for_name("Soul Core of Azcapa", Some(&eco), "exalted"),
+            Some("45 ex".to_string())
+        );
+
+        // 3) HARD SMART RULE 1: Unidentified items NEVER get a price (even unid Unique Heavy Belt or Tier 4 Rare!)
+        let unid_unique = parse_poe2_item(
+            "Item Class: Belts\nRarity: Unique\nHeavy Belt\n--------\nItem Level: 82\n--------\nUnidentified",
+            None,
+        );
+        assert!(!unid_unique.identified);
+        assert_eq!(
+            crate::trade::smart_inline_price_for_parsed_item(
+                &unid_unique,
+                None,
+                Some(&eco),
+                "exalted"
+            ),
+            None
+        );
+        let unid_pc = PriceCheckState::build(
+            "Item Class: Belts\nRarity: Unique\nHeavy Belt\n--------\nUnidentified".into(),
+            unid_unique.clone(),
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            Some(&eco),
+            &HashMap::new(),
+        );
+        assert!(
+            unid_pc.economy_match.is_none(),
+            "Unidentified non-currency must NEVER attach a misleading economy_match"
+        );
+        assert!(unid_pc.stat_filters.is_empty());
+
+        let unid_tier_rare = parse_poe2_item(
+            "Item Class: Body Armours\nRarity: Rare\nOrnate Plate\n--------\nArmour: 480\n--------\nItem Level: 80\n--------\nUnidentified (Tier 4)",
+            None,
+        );
+        assert!(!unid_tier_rare.identified);
+        assert_eq!(
+            crate::trade::smart_inline_price_for_parsed_item(
+                &unid_tier_rare,
+                None,
+                Some(&eco),
+                "exalted"
+            ),
+            None
+        );
+        assert_eq!(
+            crate::trade::smart_inline_price_for_name("Ornate Plate (Tier 4)", Some(&eco), "exalted"),
+            None
+        );
+        assert_eq!(
+            crate::trade::smart_inline_price_for_name("Heavy Belt (Unique)", Some(&eco), "exalted"),
+            None
+        );
+        assert_eq!(
+            crate::trade::smart_inline_price_for_name("Stellar Amulet", Some(&eco), "exalted"),
+            None
+        );
+
+        // 4) HARD SMART RULE 2: Quest items, Gold, Bosses, Quests NEVER get a price
+        let quest_item = parse_poe2_item(
+            "Item Class: Quest Items\nRarity: Normal\nUna's Lute\n--------\nQuest Item",
+            None,
+        );
+        assert_eq!(
+            crate::trade::smart_inline_price_for_parsed_item(&quest_item, None, Some(&eco), "exalted"),
+            None
+        );
+        assert_eq!(
+            crate::trade::smart_inline_price_for_name("5,200 Gold", Some(&eco), "exalted"),
+            None
+        );
+
+        // 5) HARD SMART RULE 3: Random Magic/Rare gear gets NO static economy price, ONLY live PriceEstimate
+        let rare_belt = parse_poe2_item(
+            "Item Class: Belts\nRarity: Rare\nBramble Bond\nLinen Belt\n--------\nItem Level: 78\n--------\n+90 to maximum Life",
+            None,
+        );
+        assert_eq!(
+            crate::trade::smart_inline_price_for_parsed_item(&rare_belt, None, Some(&eco), "exalted"),
+            None,
+            "Identified Rare gear without a live PriceEstimate must NOT show a static base price"
+        );
+        let live_est = crate::trade::PriceEstimate {
+            median_div: 0.30,
+            median_label: "90 ex".into(),
+            range_label: "85–98 ex".into(),
+            confidence: "High",
+            price_fixer_suspected: false,
+            sample_count: 8,
+            histogram: vec![],
+            trend_points: vec![],
+            trend_pct: None,
+            fair_value_div: 0.30,
+            fair_value_ex: 90.0,
+            q1_div: 0.28,
+            q3_div: 0.33,
+            iqr_div: 0.05,
+            outlier_count: 0,
+            outliers: vec![],
+        };
+        assert_eq!(
+            crate::trade::smart_inline_price_for_parsed_item(
+                &rare_belt,
+                Some(&live_est),
+                Some(&eco),
+                "exalted"
+            ),
+            Some("85–98 ex".to_string())
+        );
+
+        // 6) Unidentified history entry NEVER returns a price even if summary had stale text
+        let unid_hist = ItemHistoryEntry {
+            title: "Ornate Plate".into(),
+            base_type: "Ornate Plate".into(),
+            rarity: "Rare".into(),
+            slot: "Body Armour".into(),
+            summary: "Est: 50 ex".into(),
+            timestamp: "Dec 31 08:00".into(),
+            raw_text: "Item Class: Body Armours\nRarity: Rare\nOrnate Plate\n--------\nUnidentified (Tier 4)".into(),
+        };
+        assert_eq!(state.smart_inline_price_for_history_entry(&unid_hist), None);
+
+        // 7) Settings -> General exposes ToggleShowInlineItemPrices, and turning it OFF hides inline prices
+        state.interactive = true;
+        state.tab = DashboardTab::Settings;
+        state.settings_subtab = SettingsSubTab::General;
+        let (_, set_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(
+            set_hbs
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ToggleShowInlineItemPrices)),
+            "Settings -> General must expose 'Show smart prices next to item names' toggle"
+        );
+        state.widgets.show_inline_item_prices = false;
+        let pc_div = PriceCheckState::build(
+            "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb".into(),
+            div_item,
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            Some(&eco),
+            &HashMap::new(),
+        );
+        assert_eq!(state.smart_inline_price_for_active_pc(&pc_div), None);
+    }
+
+    #[test]
+    fn minimal_beside_item_price_popup_lifecycle_and_layout() {
+        let mut state = DashboardState::new(
+            WidgetsConfig::default(),
+            vec!["Conquerors of Wraeclast".into()],
+            None,
+        );
+        let saved_w = state.widgets.window_width;
+        let saved_h = state.widgets.window_height;
+
+        let raw_belt = "Item Class: Belts\nRarity: Rare\nBramble Bond\nLinen Belt\n--------\nItem Level: 78\n--------\n+94 to maximum Life\n+38% to Fire Resistance";
+        let parsed_belt = parse_poe2_item(raw_belt, None);
+        let mut pc = PriceCheckState::build(
+            raw_belt.to_string(),
+            parsed_belt,
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &HashMap::new(),
+        );
+        pc.trade_result = Some(TradeSearchResult {
+            league: "Conquerors of Wraeclast".into(),
+            total_matches: 12,
+            query_id: "q_pop".into(),
+            trade_url: "https://www.pathofexile.com/trade2".into(),
+            listings: vec![TradeListing {
+                id: "l1".into(),
+                price_amount: 85.0,
+                price_currency: "ex".into(),
+                price_div: 85.0 / 300.0,
+                seller_ign: "EmberKeep".into(),
+                indexed_ago: "12m".into(),
+                online: true,
+                ..TradeListing::default()
+            }],
+            all_result_ids: vec!["l1".into()],
+            fetched_count: 1,
+            estimate: Some(crate::trade::PriceEstimate {
+                median_div: 0.28,
+                median_label: "85 ex".into(),
+                range_label: "80–90 ex".into(),
+                confidence: "High",
+                price_fixer_suspected: false,
+                sample_count: 12,
+                histogram: vec![],
+                trend_points: vec![],
+                trend_pct: None,
+                fair_value_div: 0.28,
+                fair_value_ex: 85.0,
+                q1_div: 0.26,
+                q3_div: 0.30,
+                iqr_div: 0.04,
+                outlier_count: 0,
+                outliers: vec![],
+            }),
+            cached: false,
+            elapsed_ms: 42,
+            status_note: None,
+        });
+
+        // 1) Render Minimal Popup at 396x244 (Identified & Unidentified) and verify non-overlapping buttons
+        state.interactive = true;
+        state.price_popup_mode = true;
+        state.price_popup_tooltip_rect = Some(crate::capture::Rect {
+            x: 420,
+            y: 260,
+            w: 360,
+            h: 420,
+        });
+        state.price_check = Some(pc);
+
+        let mut surf =
+            ImageSurface::create(Format::ARgb32, MINIMAL_PRICE_POPUP_W, MINIMAL_PRICE_POPUP_H)
+                .unwrap();
+        let hbs = render_interactive_dashboard_into(&mut surf, &state, 0.96).unwrap();
+
+        let close_hb = hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::ClosePricePopup))
+            .expect("Minimal popup must expose Close (×) button");
+        let more_hb = hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::ExpandPricePopupToFull))
+            .expect("Minimal popup must expose Show More button");
+        let shop_hb = hbs
+            .iter()
+            .find(|h| matches!(h.action, UiAction::ShopNowFromPricePopup))
+            .expect("Minimal popup must expose Shop Now CTA button");
+
+        // Verify zero overlap and full containment within 396x244
+        for hb in [close_hb, more_hb, shop_hb] {
+            assert!(hb.x >= 0.0 && hb.y >= 0.0);
+            assert!(hb.x + hb.w <= MINIMAL_PRICE_POPUP_W as f64);
+            assert!(hb.y + hb.h <= MINIMAL_PRICE_POPUP_H as f64);
+        }
+        assert!(
+            more_hb.x + more_hb.w <= shop_hb.x,
+            "Show More and Shop Now buttons must never overlap"
+        );
+        assert!(
+            !hbs.iter().any(|h| matches!(h.action, UiAction::ToggleSidebarCollapsed)),
+            "Minimal popup must render compact popup chrome without full Dashboard sidebar"
+        );
+        assert_eq!(state.widgets.window_width, saved_w);
+        assert_eq!(state.widgets.window_height, saved_h);
+
+        // 2) Verify compute_card_xy places the popup cleanly beside the tooltip without covering it
+        let (px, py) = crate::overlay::compute_card_xy(
+            "beside-item",
+            (0, 0, 1920, 1080),
+            MINIMAL_PRICE_POPUP_W,
+            MINIMAL_PRICE_POPUP_H,
+            state.price_popup_tooltip_rect,
+        );
+        assert_eq!(px, 420 + 360 + 14);
+        assert_eq!(py, 260);
+
+        // 3) Expanding via Show More exits price_popup_mode and renders full PriceCheck tab
+        state.price_popup_mode = false;
+        state.tab = DashboardTab::PriceCheck;
+        let (_, full_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(
+            full_hbs
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ToggleSidebarCollapsed)),
+            "Show More must restore full Dashboard chrome"
+        );
+        assert!(
+            full_hbs
+                .iter()
+                .any(|h| matches!(h.action, UiAction::ShopPriceCheckInMarket)),
+            "Full PriceCheck view must retain Shop Market action"
+        );
+
+        // 4) Unidentified popup renders cleanly with zero price next to item name
+        let unid_raw = "Item Class: Body Armours\nRarity: Rare\nOrnate Plate\n--------\nUnidentified (Tier 4)";
+        let unid_item = parse_poe2_item(unid_raw, None);
+        let unid_pc = PriceCheckState::build(
+            unid_raw.into(),
+            unid_item,
+            "Conquerors of Wraeclast".into(),
+            "exalted".into(),
+            None,
+            &HashMap::new(),
+        );
+        assert_eq!(state.smart_inline_price_for_active_pc(&unid_pc), None);
+        state.price_check = Some(unid_pc);
+        state.price_popup_mode = true;
+        let mut unid_surf =
+            ImageSurface::create(Format::ARgb32, MINIMAL_PRICE_POPUP_W, MINIMAL_PRICE_POPUP_H)
+                .unwrap();
+        let unid_hbs = render_interactive_dashboard_into(&mut unid_surf, &state, 0.96).unwrap();
+        assert!(unid_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ExpandPricePopupToFull)));
+        assert!(unid_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ShopNowFromPricePopup)));
     }
 }

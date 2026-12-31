@@ -442,6 +442,9 @@ pub struct WidgetsConfig {
     pub stash_scroll_enabled: bool,
     /// Enable floating trade-only deal tracker window for incoming/outgoing trade whispers
     pub trade_whisper_enabled: bool,
+    /// Show smart inline economy/evaluated prices next to identified tradeable item names (enabled by default)
+    #[serde(default = "default_true")]
+    pub show_inline_item_prices: bool,
     /// Appearance mode: `true` = Dark mode (default), `false` = Light mode
     pub dark_mode: bool,
     /// Selected Aperture accent preset (Blue, Champagne, Violet, Rose, Amber/Orange, Emerald, Graphite/Slate)
@@ -530,6 +533,7 @@ impl Default for WidgetsConfig {
             core_currency: "exalted".to_string(),
             stash_scroll_enabled: true,
             trade_whisper_enabled: true,
+            show_inline_item_prices: true,
             dark_mode: true,
             accent: crate::theme::ThemeAccent::Blue,
             sidebar_collapsed: false,
@@ -582,6 +586,10 @@ impl Default for WidgetsConfig {
             loot_filters: crate::loot_filter::LootFilterStore::default(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn widgets_config_path() -> PathBuf {
@@ -1220,5 +1228,31 @@ mod tests {
         // Legacy JSON missing `accent` defaults cleanly to Blue
         let legacy: WidgetsConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.accent, ThemeAccent::Blue);
+        assert!(
+            legacy.show_inline_item_prices,
+            "show_inline_item_prices must default to true when absent in widgets.json"
+        );
+    }
+
+    #[test]
+    fn widgets_config_show_inline_item_prices_defaults_true_and_roundtrips() {
+        let def = WidgetsConfig::default();
+        assert!(def.show_inline_item_prices);
+
+        let from_empty: WidgetsConfig = serde_json::from_str("{}").unwrap();
+        assert!(from_empty.show_inline_item_prices);
+
+        let mut off = WidgetsConfig {
+            show_inline_item_prices: false,
+            ..Default::default()
+        };
+        let raw_off = serde_json::to_string(&off).unwrap();
+        let parsed_off: WidgetsConfig = serde_json::from_str(&raw_off).unwrap();
+        assert!(!parsed_off.show_inline_item_prices);
+
+        off.show_inline_item_prices = true;
+        let raw_on = serde_json::to_string(&off).unwrap();
+        let parsed_on: WidgetsConfig = serde_json::from_str(&raw_on).unwrap();
+        assert!(parsed_on.show_inline_item_prices);
     }
 }

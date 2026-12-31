@@ -499,6 +499,42 @@ impl EconomyDatabase {
         None
     }
 
+    /// Strict fixed-identity economy lookup that never confuses a plain equipment base type
+    /// (e.g. `"Heavy Belt"` or `"Linen Belt"`) with a Unique item on that base.
+    pub fn find_fixed_identity(
+        &self,
+        primary_name: &str,
+        base_variant: Option<&str>,
+        allow_uniques: bool,
+    ) -> Option<&EconomyItem> {
+        let primary = primary_name.trim().to_ascii_lowercase();
+        if primary.is_empty() {
+            return None;
+        }
+        let base_low = base_variant
+            .map(|b| b.trim().to_ascii_lowercase())
+            .filter(|b| !b.is_empty());
+
+        let is_unique_cat = |cat: &str| cat.to_ascii_lowercase().contains("unique");
+
+        if let Some(ref b) = base_low {
+            if let Some(hit) = self.items.iter().find(|it| {
+                (allow_uniques || !is_unique_cat(&it.category))
+                    && it.name.eq_ignore_ascii_case(&primary)
+                    && it
+                        .variant
+                        .as_deref()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case(b))
+            }) {
+                return Some(hit);
+            }
+        }
+        self.items.iter().find(|it| {
+            (allow_uniques || !is_unique_cat(&it.category))
+                && it.name.eq_ignore_ascii_case(&primary)
+        })
+    }
+
     /// Fast fuzzy search across all cached PoE2 items (powers Exiled Exchange 2 Item Search widget!).
     pub fn fuzzy_search(&self, query: &str, limit: usize) -> Vec<&EconomyItem> {
         let q = query.trim().to_lowercase();
@@ -5182,13 +5218,58 @@ impl PriceCheckState {
         stat_index: &HashMap<String, String>,
     ) -> Self {
         let editor = ItemEditorState::from_item(&item);
-        let economy_match = economy.and_then(|db| {
-            db.find_exact(&item.name, item.base_type.as_deref())
-                .cloned()
-        });
+        let unid_non_currency = is_unidentified_non_currency_item(&item);
+        let economy_match = if unid_non_currency || !is_fixed_identity_tradeable_parsed(&item) {
+            None
+        } else {
+            let primary = item.name.split(" — ").next().unwrap_or(&item.name).trim();
+            let allow_uniques = item.rarity.eq_ignore_ascii_case("Unique");
+            economy.and_then(|db| {
+                db.find_fixed_identity(primary, item.base_type.as_deref(), allow_uniques)
+                    .cloned()
+            })
+        };
         let (div_ex, div_c) = economy
             .map(|db| (db.divine_to_exalted, db.divine_to_chaos))
             .unwrap_or((300.0, 25.0));
+
+        if unid_non_currency {
+            let default_corrupted = if item.is_corrupted {
+                CorruptedFilter::Yes
+            } else if matches!(
+                item.category,
+                ItemCategory::Currency | ItemCategory::Waystone | ItemCategory::QuestItem
+            ) {
+                CorruptedFilter::Any
+            } else {
+                CorruptedFilter::No
+            };
+            return Self {
+                raw_text,
+                min_ilvl: item.item_level,
+                filter_ilvl: false,
+                min_sockets: item.sockets,
+                filter_sockets: false,
+                filter_dps: false,
+                min_dps: None,
+                corrupted_filter: default_corrupted,
+                price_currency: "any".to_string(),
+                status: MarketStatusFilter::Available,
+                active_preset: Some(FilterPreset::BaseOnly),
+                item,
+                league,
+                core_currency,
+                divine_to_exalted: div_ex,
+                divine_to_chaos: div_c,
+                economy_match: None,
+                editor,
+                stat_filters: Vec::new(),
+                trade_result: None,
+                is_searching: false,
+                request_id: 0,
+                error_message: None,
+            };
+        }
 
         let mut stat_filters = Vec::new();
         let mut seen_stat_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -11436,6 +11517,340 @@ fn static_icons_cache_path() -> PathBuf {
 
 fn item_catalog_cache_path() -> PathBuf {
     config_dir().join("trade2_items.json")
+}
+
+pub fn load_cached_economy_snapshot() -> Option<EconomyDatabase> {
+    load_economy_cache()
+}
+
+/// True when `item` is an unidentified non-currency / non-stackable item (e.g. unid Rare, Magic,
+/// Unique, Waystone, Jewel, Flask, Charm). Unidentified items hide their rolled modifiers and
+/// unique identity, so they must NEVER show a price badge or auto-run modifier/unique pricing.
+pub fn is_unidentified_non_currency_item(item: &ParsedPoe2Item) -> bool {
+    (!item.identified || has_unidentified_marker(&item.name))
+        && item.category != ItemCategory::Currency
+}
+
+fn has_unidentified_marker(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    crate::ocr::detect_unidentified(&low)
+        || low.contains("unidentified")
+        || low.contains("(tier ")
+}
+
+fn is_gold_item_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("gold") {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if let Some(prefix) = low.strip_suffix(" gold") {
+        let digits_only = prefix
+            .trim()
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ',' || c == '.');
+        if digits_only && !prefix.trim().is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Heuristic + static-catalog check rejecting plain wearable equipment base names
+/// (e.g. `"Heavy Belt"`, `"Linen Belt"`, `"Ornate Plate"`, `"Stellar Amulet"`) so a plain normal
+/// or unidentified base can never inherit a Unique item's price.
+fn is_plain_equipment_or_waystone_base_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Some(st) = crate::wiki_data::lookup_static_entry(trimmed) {
+        if st.category == crate::wiki_data::WikiCategory::ItemBase {
+            return true;
+        }
+        if matches!(
+            st.category,
+            crate::wiki_data::WikiCategory::Unique
+                | crate::wiki_data::WikiCategory::Socketable
+                | crate::wiki_data::WikiCategory::Crafting
+        ) && st.tradeable
+        {
+            return false;
+        }
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("waystone")
+        || low.ends_with(" (normal)")
+        || low.ends_with(" (magic)")
+        || low.ends_with(" (rare)")
+        || low.ends_with(" (unique)")
+        || (low.starts_with("superior ") && low.contains('('))
+    {
+        return true;
+    }
+    const PLAIN_BASE_EXACT: &[&str] = &[
+        "linen belt",
+        "heavy belt",
+        "utility belt",
+        "raw hide belt",
+        "rawhide belt",
+        "plate belt",
+        "ornate belt",
+        "fine belt",
+        "long belt",
+        "wide belt",
+        "double belt",
+        "mail belt",
+        "stellar amulet",
+        "solar amulet",
+        "lunar amulet",
+        "amber amulet",
+        "jade amulet",
+        "lapis amulet",
+        "gold amulet",
+        "crimson amulet",
+        "azure amulet",
+        "bloodstone amulet",
+        "sapphire ring",
+        "ruby ring",
+        "topaz ring",
+        "amethyst ring",
+        "prismatic ring",
+        "emerald ring",
+        "pearl ring",
+        "gold ring",
+        "iron ring",
+        "lazuli ring",
+        "unset ring",
+        "breach ring",
+        "ornate plate",
+        "heroic armour",
+        "chain mail",
+        "full plate",
+        "iron greaves",
+        "broad sword",
+        "rustic broadsword",
+        "iron greatsword",
+        "expert greatsword",
+        "dualstring bow",
+        "sombre gloves",
+    ];
+    PLAIN_BASE_EXACT.contains(&low.as_str())
+}
+
+/// True when a parsed in-game item is an **identified, fixed-identity tradeable** whose market
+/// value comes directly from the league economy snapshot (Currencies, Omens, Runes, Soul Cores,
+/// Distilled/Liquid Emotions, Essences, Catalysts, Fragments, Splinters, Tablets, Trial Coins,
+/// Uncut Gems, and **Identified** Uniques — NEVER unidentified items, quests, gold, plain normal
+/// gear bases, or random Magic/Rare gear).
+pub fn is_fixed_identity_tradeable_parsed(item: &ParsedPoe2Item) -> bool {
+    // HARD SMART RULE 1: Unidentified items NEVER get a price.
+    if !item.identified || has_unidentified_marker(&item.name) {
+        return false;
+    }
+    // HARD SMART RULE 2: Untradeable / Quest / Gold items NEVER get a price.
+    if item.category == ItemCategory::QuestItem
+        || item.rarity.eq_ignore_ascii_case("Quest")
+        || item.slot.eq_ignore_ascii_case("Quest Item")
+        || item.item_class.as_deref().is_some_and(|c| {
+            c.eq_ignore_ascii_case("Quest Items")
+                || c.eq_ignore_ascii_case("Instance Local Items")
+        })
+    {
+        return false;
+    }
+    let primary_name = item.name.split(" — ").next().unwrap_or(&item.name).trim();
+    if primary_name.is_empty()
+        || is_gold_item_name(primary_name)
+        || item.base_type.as_deref().is_some_and(is_gold_item_name)
+    {
+        return false;
+    }
+    // HARD SMART RULE 3: Random Magic/Rare gear NEVER gets a static economy base price.
+    if item.rarity.eq_ignore_ascii_case("Magic") || item.rarity.eq_ignore_ascii_case("Rare") {
+        return false;
+    }
+    // Identified Uniques have fixed unique identity (as long as primary name isn't just an unid base).
+    if item.rarity.eq_ignore_ascii_case("Unique") {
+        return !is_plain_equipment_or_waystone_base_name(primary_name);
+    }
+    if item.category == ItemCategory::Currency {
+        return true;
+    }
+    let low_name = primary_name.to_ascii_lowercase();
+    let low_class = item
+        .item_class
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if low_name.starts_with("uncut ")
+        || low_name.contains("tablet")
+        || low_name.contains("soul core")
+        || low_name.contains("rune")
+        || low_name.starts_with("omen of ")
+        || low_name.contains("essence of ")
+        || low_name.contains("distilled ")
+        || low_name.contains("liquid ")
+        || low_name.contains("catalyst")
+        || low_name.contains("splinter")
+        || low_name.contains("breachstone")
+        || low_name.contains("simulacrum")
+        || low_name.contains("djinn barya")
+        || low_name.contains("inscribed ultimatum")
+        || low_class.contains("currency")
+        || low_class == "omen"
+        || low_class == "augment"
+        || low_class == "tablet"
+        || low_class == "coin"
+        || low_class == "map fragments"
+        || low_class == "pinnacle keys"
+        || low_class == "vault keys"
+        || low_class == "incubators"
+        || low_class == "talismans"
+    {
+        return true;
+    }
+    false
+}
+
+/// Smart inline price helper for a `ParsedPoe2Item`:
+/// - **Rule 1:** If `!item.identified` (or carries an `Unidentified` / `(Tier N)` marker), ALWAYS returns `None`.
+/// - **Rule 2:** Quest items, Gold, and untradeable entries ALWAYS return `None`.
+/// - **Rule 3:** Identified Magic/Rare/Normal gear ONLY returns a price when an evaluated live
+///   `PriceEstimate` exists (`est.range_label` or `est.median_label`); identified fixed-identity
+///   tradeables (Currencies, Omens, Runes, Soul Cores, Emotions, Essences, Fragments, Tablets,
+///   Trial Coins, Uncut Gems, and Identified Uniques) return `economy` formatted price when no
+///   live `PriceEstimate` overrides it.
+pub fn smart_inline_price_for_parsed_item(
+    item: &ParsedPoe2Item,
+    estimate: Option<&PriceEstimate>,
+    economy: Option<&EconomyDatabase>,
+    core_currency: &str,
+) -> Option<String> {
+    if !item.identified || has_unidentified_marker(&item.name) {
+        return None;
+    }
+    if item.category == ItemCategory::QuestItem
+        || item.rarity.eq_ignore_ascii_case("Quest")
+        || item.slot.eq_ignore_ascii_case("Quest Item")
+        || item.item_class.as_deref().is_some_and(|c| {
+            c.eq_ignore_ascii_case("Quest Items")
+                || c.eq_ignore_ascii_case("Instance Local Items")
+        })
+    {
+        return None;
+    }
+    let primary_name = item.name.split(" — ").next().unwrap_or(&item.name).trim();
+    if primary_name.is_empty()
+        || is_gold_item_name(primary_name)
+        || item.base_type.as_deref().is_some_and(is_gold_item_name)
+    {
+        return None;
+    }
+
+    if let Some(est) = estimate {
+        let lbl = if !est.range_label.trim().is_empty() {
+            est.range_label.trim()
+        } else {
+            est.median_label.trim()
+        };
+        if !lbl.is_empty() {
+            return Some(lbl.to_string());
+        }
+    }
+
+    if !is_fixed_identity_tradeable_parsed(item) {
+        return None;
+    }
+
+    let db = economy?;
+    let allow_uniques = item.rarity.eq_ignore_ascii_case("Unique");
+    if let Some(eco) = db.find_fixed_identity(primary_name, item.base_type.as_deref(), allow_uniques)
+    {
+        return Some(db.format_price(eco.primary_value_div, core_currency));
+    }
+    if primary_name.eq_ignore_ascii_case("Exalted Orb")
+        && core_currency.eq_ignore_ascii_case("exalted")
+    {
+        return Some("1 ex".to_string());
+    }
+    if primary_name.eq_ignore_ascii_case("Divine Orb") {
+        return Some(db.format_price(1.0, core_currency));
+    }
+    None
+}
+
+/// Smart inline price helper by item / entry name (used across Database rows, Loot Filter
+/// ground preview & Quick-Pin, and Market search history):
+/// - Rejects unidentified / tiered / rarity-tagged labels (`Unidentified`, `(Tier 4)`, `(Normal)`, `(Unique)`),
+///   Gold, plain normal equipment bases (`Ornate Plate`, `Stellar Amulet`, `Heavy Belt`, `Linen Belt`),
+///   and non-buyable / world entries (Quests, Bosses, Zones, Mechanics, Ascendancies, Keystones).
+/// - Returns `Some(formatted_price)` ONLY for eligible fixed-identity tradeables matched in `economy`.
+pub fn smart_inline_price_for_name(
+    name: &str,
+    economy: Option<&EconomyDatabase>,
+    core_currency: &str,
+) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || has_unidentified_marker(trimmed) || is_gold_item_name(trimmed) {
+        return None;
+    }
+    let primary = trimmed.split(" — ").next().unwrap_or(trimmed).trim();
+    let variant = trimmed.split(" — ").nth(1).map(str::trim);
+    if primary.is_empty()
+        || has_unidentified_marker(primary)
+        || is_gold_item_name(primary)
+        || is_plain_equipment_or_waystone_base_name(primary)
+    {
+        return None;
+    }
+
+    // Strip optional gem-level suffix like `"Uncut Skill Gem (Lv 19)"` for lookup only when uncut gem.
+    let clean_lookup = if primary.to_ascii_lowercase().starts_with("uncut ") {
+        primary
+            .split(" (")
+            .next()
+            .unwrap_or(primary)
+            .trim()
+    } else if primary.contains(" (") {
+        // Reject labels with parenthetical qualifiers like `"Superior Iron Greaves (2S)"` or `"Bramble Bond (Rare)"`.
+        return None;
+    } else {
+        primary
+    };
+
+    if let Some(st) = crate::wiki_data::lookup_static_entry(clean_lookup) {
+        if !st.tradeable
+            || matches!(
+                st.category,
+                crate::wiki_data::WikiCategory::Quest
+                    | crate::wiki_data::WikiCategory::Boss
+                    | crate::wiki_data::WikiCategory::Mechanic
+                    | crate::wiki_data::WikiCategory::Keystone
+                    | crate::wiki_data::WikiCategory::Ascendancy
+                    | crate::wiki_data::WikiCategory::ItemBase
+            )
+        {
+            return None;
+        }
+    }
+
+    let db = economy?;
+    if let Some(eco) = db.find_fixed_identity(clean_lookup, variant, true) {
+        return Some(db.format_price(eco.primary_value_div, core_currency));
+    }
+    if clean_lookup.eq_ignore_ascii_case("Exalted Orb")
+        && core_currency.eq_ignore_ascii_case("exalted")
+    {
+        return Some("1 ex".to_string());
+    }
+    if clean_lookup.eq_ignore_ascii_case("Divine Orb") {
+        return Some(db.format_price(1.0, core_currency));
+    }
+    None
 }
 
 fn load_economy_cache() -> Option<EconomyDatabase> {

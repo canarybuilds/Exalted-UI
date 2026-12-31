@@ -51,6 +51,9 @@ pub struct ItemVerdict {
     /// Populated ONLY when evaluating an identified build-compatible weapon (2H Sword) or wearable armour/jewellery/flask slot!
     #[serde(default)]
     pub comparison: Option<ItemComparison>,
+    /// Optional smart inline market price (populated ONLY when `show_inline_item_prices && item.identified`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_price: Option<String>,
     #[serde(default)]
     pub latency_ms: u64,
 }

@@ -934,6 +934,18 @@ fn render_comparison_card(
     cr.move_to(right_x + 10.0, y + 5.0);
     cr.set_source_rgba(accent.0, accent.1, accent.2, 1.0);
     pangocairo::functions::show_layout(&cr, &cand_hdr);
+    if let Some(ref ptxt) = verdict.inline_price {
+        let play = make_pango_layout(&cr, ptxt, "JetBrains Mono Bold 7.8", col_text_w);
+        let (pw, ph_t) = play.pixel_size();
+        let tag_w = pw as f64 + 12.0;
+        let tag_h = (ph_t as f64 + 4.0).max(16.0);
+        let tag_x = (right_x + col_w - 8.0 - tag_w).max(right_x + 118.0);
+        let tag_y = y + (22.0 - tag_h) / 2.0 + 1.0;
+        draw_card_surface(&cr, tag_x, tag_y, tag_w, tag_h, pal.warn_soft, pal.warn_line, 4.0)?;
+        cr.move_to(tag_x + 6.0, tag_y + (tag_h - ph_t as f64) / 2.0);
+        cr.set_source_rgba(pal.warn.0, pal.warn.1, pal.warn.2, 1.0);
+        pangocairo::functions::show_layout(&cr, &play);
+    }
 
     let mut ry = y + 27.0;
     let cand_nl = make_pango_layout(&cr, &cmp.candidate_name, "Cantarell Bold 9.8", col_text_w);
@@ -1209,6 +1221,21 @@ fn render_compact_card(
     cr.set_source_rgba(pal.ink_2.0, pal.ink_2.1, pal.ink_2.2, 1.0);
     pangocairo::functions::show_layout(&cr, &meta_lay);
 
+    if let Some(ref ptxt) = verdict.inline_price {
+        let play = make_pango_layout(&cr, ptxt, "JetBrains Mono Bold 8.2", content_w);
+        let (pw, ph_t) = play.pixel_size();
+        let tag_w = pw as f64 + 14.0;
+        let tag_h = (ph_t as f64 + 6.0).max(20.0);
+        let tag_x = pad + pill_w + 8.0;
+        if tag_x + tag_w + 8.0 <= meta_x {
+            let tag_y = y + (pill_h - tag_h) / 2.0;
+            draw_card_surface(&cr, tag_x, tag_y, tag_w, tag_h, pal.warn_soft, pal.warn_line, 4.5)?;
+            cr.move_to(tag_x + 7.0, tag_y + (tag_h - ph_t as f64) / 2.0);
+            cr.set_source_rgba(pal.warn.0, pal.warn.1, pal.warn.2, 1.0);
+            pangocairo::functions::show_layout(&cr, &play);
+        }
+    }
+
     y += pill_h + 10.0;
 
     if is_not_for_build {
@@ -1387,6 +1414,7 @@ pub(crate) fn export_workbench_overlay_specimens(
                 },
             ],
         }),
+        inline_price: None,
         latency_ms: 420,
     };
 
@@ -1402,6 +1430,7 @@ pub(crate) fn export_workbench_overlay_specimens(
         ],
         tip: "Disenchant or salvage for crafting materials.".to_string(),
         comparison: None,
+        inline_price: None,
         latency_ms: 140,
     };
 
@@ -1603,6 +1632,7 @@ mod tests {
                     },
                 ],
             }),
+            inline_price: Some("85–98 ex".to_string()),
             latency_ms: 420,
         };
         let footer = "Lv 7 Warrior · G1_town · Smith of Kitava · Client.txt/ee2-clipboard · 980ms · [Change item / B hide]";
@@ -1631,6 +1661,7 @@ mod tests {
             ],
             tip: "Disenchant or salvage for crafting materials".to_string(),
             comparison: None,
+            inline_price: None,
             latency_ms: 900,
         };
         let surf2 = render_verdict_card(

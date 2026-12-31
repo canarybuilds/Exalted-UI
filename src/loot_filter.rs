@@ -2913,16 +2913,26 @@ fn compile_poe2_filter_inner(
     );
 
     // Optional Live Economy Auto-Tier Promotions (from Exalted-UI's cached league rates!)
+    // Chunk into groups of <= 24 BaseTypes per block so every line stays compact (< 1 KB)
+    // and readable inside Path of Exile 2's parser.
     if profile.live_economy_auto_tier {
+        const AUTO_TIER_CHUNK: usize = 24;
         let econ_classes = "Class == \"Stackable Currency\" \"Incubators\" \"Omen\" \"Augment\" \"Tablet\" \"Map Fragments\" \"Pinnacle Keys\" \"Vault Keys\"";
-        if !promos.jackpot_bases.is_empty() {
+        let jackpot_chunks = promos.jackpot_bases.chunks(AUTO_TIER_CHUNK);
+        let jackpot_total = jackpot_chunks.len();
+        for (idx, chunk) in jackpot_chunks.enumerate() {
+            let label = if jackpot_total > 1 {
+                format!("Live Economy Jackpot Auto-Tier ({}/{})", idx + 1, jackpot_total)
+            } else {
+                "Live Economy Jackpot Auto-Tier".to_string()
+            };
             emit(
                 &mut out,
-                "Live Economy Jackpot Auto-Tier",
+                &label,
                 true,
                 &[
                     econ_classes.to_string(),
-                    format!("BaseType == {}", fmt_owned_quoted_list(&promos.jackpot_bases)),
+                    format!("BaseType == {}", fmt_owned_quoted_list(chunk)),
                 ],
                 pal.jackpot,
                 RuleTier::Jackpot,
@@ -2930,17 +2940,25 @@ fn compile_poe2_filter_inner(
                 Some("jackpot"),
             );
         }
-        if !promos.highlight_bases.is_empty() {
+        let highlight_chunks = promos.highlight_bases.chunks(AUTO_TIER_CHUNK);
+        let highlight_total = highlight_chunks.len();
+        for (idx, chunk) in highlight_chunks.enumerate() {
+            let label = if highlight_total > 1 {
+                format!(
+                    "Live Economy High-Value Auto-Tier ({}/{})",
+                    idx + 1,
+                    highlight_total
+                )
+            } else {
+                "Live Economy High-Value Auto-Tier".to_string()
+            };
             emit(
                 &mut out,
-                "Live Economy High-Value Auto-Tier",
+                &label,
                 true,
                 &[
                     econ_classes.to_string(),
-                    format!(
-                        "BaseType == {}",
-                        fmt_owned_quoted_list(&promos.highlight_bases)
-                    ),
+                    format!("BaseType == {}", fmt_owned_quoted_list(chunk)),
                 ],
                 pal.currency_hi,
                 RuleTier::Highlight,
@@ -3463,17 +3481,15 @@ fn compile_poe2_filter_inner(
     // ── Section 7: Uniques & Rarity-Scoped Chancing-Base Hunter ──
     out.push_str("# [07] Uniques & Normal Chancing-Base Hunter\n");
     if profile.live_economy_auto_tier {
-        if !promos.guaranteed_jackpot_unique_bases.is_empty() {
+        const UNIQUE_CHUNK: usize = 24;
+        for chunk in promos.guaranteed_jackpot_unique_bases.chunks(UNIQUE_CHUNK) {
             emit(
                 &mut out,
                 "Guaranteed Jackpot Unique Base",
                 true,
                 &[
                     "Rarity Unique".to_string(),
-                    format!(
-                        "BaseType == {}",
-                        fmt_owned_quoted_list(&promos.guaranteed_jackpot_unique_bases)
-                    ),
+                    format!("BaseType == {}", fmt_owned_quoted_list(chunk)),
                 ],
                 pal.jackpot,
                 if profile.chase_uniques == RuleTier::Hide {
@@ -3494,22 +3510,21 @@ fn compile_poe2_filter_inner(
                 pal.unique_hi.icon_color,
                 pal.unique_hi.icon_shape,
             );
-            emit(
-                &mut out,
-                "Multi-Unique Check Base",
-                true,
-                &[
-                    "Rarity Unique".to_string(),
-                    format!(
-                        "BaseType == {}",
-                        fmt_owned_quoted_list(&promos.multi_unique_check_bases)
-                    ),
-                ],
-                check_style,
-                RuleTier::Highlight,
-                true,
-                Some("chase_unique"),
-            );
+            for chunk in promos.multi_unique_check_bases.chunks(UNIQUE_CHUNK) {
+                emit(
+                    &mut out,
+                    "Multi-Unique Check Base",
+                    true,
+                    &[
+                        "Rarity Unique".to_string(),
+                        format!("BaseType == {}", fmt_owned_quoted_list(chunk)),
+                    ],
+                    check_style,
+                    RuleTier::Highlight,
+                    true,
+                    Some("chase_unique"),
+                );
+            }
         }
     }
     emit(
@@ -3569,19 +3584,21 @@ fn compile_poe2_filter_inner(
             "Cyan",
             "Star",
         );
-        emit(
-            &mut out,
-            "Chancing Base",
-            true,
-            &[
-                "Rarity Normal".to_string(),
-                format!("BaseType == {}", fmt_owned_quoted_list(&chancing_list)),
-            ],
-            chancing_style,
-            RuleTier::Highlight,
-            true,
-            Some("chancing_base"),
-        );
+        for chunk in chancing_list.chunks(24) {
+            emit(
+                &mut out,
+                "Chancing Base",
+                true,
+                &[
+                    "Rarity Normal".to_string(),
+                    format!("BaseType == {}", fmt_owned_quoted_list(chunk)),
+                ],
+                chancing_style,
+                RuleTier::Highlight,
+                true,
+                Some("chancing_base"),
+            );
+        }
     }
 
     // ── Section 8: Jewels, Charms & Flasks ──
@@ -6950,6 +6967,13 @@ Minimal # Minimal Rare Armour
                 assert!(!compiled.contains("\"Expert \""), "must never emit removed Expert prefix");
                 assert!(!compiled.contains("Rarity == "), "must use canonical `Rarity Normal` syntax");
                 for (ln, line) in compiled.lines().enumerate() {
+                    assert!(
+                        line.len() <= 2048,
+                        "Line {} of template {:?} is too long ({} bytes)",
+                        ln + 1,
+                        tpl,
+                        line.len()
+                    );
                     let s = line.trim();
                     if let Some(rest) = s.strip_prefix("BaseType ==") {
                         let mut chars = rest.chars();

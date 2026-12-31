@@ -50,7 +50,8 @@ use crate::config::{
 };
 use crate::dashboard::{DashboardCommand, DashboardEffect, DashboardHandle, DashboardTab};
 use crate::input::{
-    discover_gamepads, discover_keyboards, discover_mice, spawn_input_listeners, TriggerEvent,
+    discover_gamepads, discover_keyboards, discover_mice, spawn_input_listeners,
+    spawn_input_listeners_ext, PopupGamepadEvent, TriggerEvent,
 };
 use crate::llm::{ItemComparison, ItemVerdict, MercuryClient};
 use crate::map_check::analyze_waystone;
@@ -65,7 +66,7 @@ use crate::parser::{
 use crate::trade::{PriceCheckState, TradeClient};
 use crate::trade_alerts::{
     DirectTradeDeal, PlayerPresence, TradeDirection, TradeOverlayCommand, TradeOverlayEffect,
-    TradeOverlayHandle,
+    TradeOverlayExtraEffect, TradeOverlayHandle,
 };
 use crate::widgets::{calc_xp_penalty, load_widgets_config};
 
@@ -696,6 +697,8 @@ enum DaemonEvent {
     Input(TriggerEvent),
     Effect(DashboardEffect),
     TradeEffect(TradeOverlayEffect),
+    TradeExtra(TradeOverlayExtraEffect),
+    PopupGamepad(PopupGamepadEvent),
 }
 
 fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()> {
@@ -742,25 +745,33 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
     let mut stash_scroll_enabled = wcfg_init.stash_scroll_enabled;
     let mut trade_whisper_enabled = wcfg_init.trade_whisper_enabled;
     let live_hotkeys = Arc::new(RwLock::new(wcfg_init.hotkeys.clone()));
+    let cycle_filter_hotkey = Arc::new(RwLock::new(
+        wcfg_init.hotkeys.cycle_filter_strictness.clone(),
+    ));
     let hotkey_recording = Arc::new(AtomicBool::new(false));
+    let popup_active = Arc::new(AtomicBool::new(false));
 
     let (ev_tx, ev_rx) = mpsc::channel::<DaemonEvent>();
     let (inp_tx, inp_rx) = mpsc::channel::<TriggerEvent>();
+    let (popup_ev_tx, popup_ev_rx) = mpsc::channel::<PopupGamepadEvent>();
     let (eff_tx, eff_rx) = mpsc::channel::<DashboardEffect>();
     let (trade_eff_tx, trade_eff_rx) = mpsc::channel::<TradeOverlayEffect>();
+    let (trade_extra_tx, trade_extra_rx) = mpsc::channel::<TradeOverlayExtraEffect>();
 
-    let dashboard = DashboardHandle::spawn(
+    let dashboard = DashboardHandle::spawn_with_popup_flag(
         cfg.game_window_title.clone(),
         cfg.overlay_opacity,
         eff_tx,
+        popup_active.clone(),
     )?;
-    let trade_overlay = TradeOverlayHandle::spawn(
+    let trade_overlay = TradeOverlayHandle::spawn_with_extras(
         cfg.game_window_title.clone(),
         cfg.overlay_opacity,
         trade_whisper_enabled,
         wcfg_init.dark_mode,
         wcfg_init.accent,
         trade_eff_tx,
+        Some(trade_extra_tx),
     )?;
 
     let ev_tx_in = ev_tx.clone();
@@ -783,7 +794,7 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                 }
             }
         })?;
-    let ev_tx_trade = ev_tx;
+    let ev_tx_trade = ev_tx.clone();
     thread::Builder::new()
         .name("poe2-trade-eff-mux".to_string())
         .spawn(move || {
@@ -793,15 +804,38 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                 }
             }
         })?;
+    let ev_tx_extra = ev_tx.clone();
+    thread::Builder::new()
+        .name("poe2-trade-extra-mux".to_string())
+        .spawn(move || {
+            while let Ok(extra) = trade_extra_rx.recv() {
+                if ev_tx_extra.send(DaemonEvent::TradeExtra(extra)).is_err() {
+                    break;
+                }
+            }
+        })?;
+    let ev_tx_popup = ev_tx;
+    thread::Builder::new()
+        .name("poe2-popup-ev-mux".to_string())
+        .spawn(move || {
+            while let Ok(pev) = popup_ev_rx.recv() {
+                if ev_tx_popup.send(DaemonEvent::PopupGamepad(pev)).is_err() {
+                    break;
+                }
+            }
+        })?;
 
     let stop = Arc::new(AtomicBool::new(false));
-    spawn_input_listeners(
+    spawn_input_listeners_ext(
         inp_tx,
         cfg.hold_ms,
         cfg.enable_keyboard_hotkeys,
         live_hotkeys.clone(),
         hotkey_recording.clone(),
         stop.clone(),
+        popup_active,
+        cycle_filter_hotkey.clone(),
+        popup_ev_tx,
     )?;
 
     let mut tracker = ClientLogTracker::new(&cfg);
@@ -856,6 +890,44 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
 
         if let Some(msg) = maybe_msg {
             match msg {
+                DaemonEvent::TradeExtra(extra) => {
+                    match extra {
+                        TradeOverlayExtraEffect::HighlightStashCell {
+                            tab_name,
+                            col,
+                            row,
+                            is_quad,
+                        } => {
+                            let gw = find_game_window(&xconn, &cfg.game_window_title)
+                                .ok()
+                                .flatten();
+                            overlay.send(OverlayCommand::ShowStashCellHighlight {
+                                tab_name,
+                                col,
+                                row,
+                                is_quad,
+                                anchor: gw,
+                                ttl: Duration::from_secs(8),
+                            });
+                        }
+                        TradeOverlayExtraEffect::TeleportWatchHideout {
+                            hideout_token,
+                            item_name,
+                            seller,
+                        } => {
+                            dashboard.send(DashboardCommand::TeleportHideoutToken {
+                                hideout_token,
+                                item_name,
+                                seller,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                DaemonEvent::PopupGamepad(pev) => {
+                    dashboard.send(DashboardCommand::PopupGamepad(pev));
+                    continue;
+                }
                 DaemonEvent::TradeEffect(teff) => {
                     match teff {
                         TradeOverlayEffect::RunChatCommand { text, send } => {
@@ -935,12 +1007,48 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                             trade_overlay.send(TradeOverlayCommand::SetTheme { dark, accent });
                         }
                         DashboardEffect::HotkeysChanged(hk) => {
+                            if let Ok(mut guard) = cycle_filter_hotkey.write() {
+                                *guard = hk.cycle_filter_strictness.clone();
+                            }
                             if let Ok(mut guard) = live_hotkeys.write() {
                                 *guard = *hk;
                             }
                         }
                         DashboardEffect::HotkeyRecording(active) => {
                             hotkey_recording.store(active, Ordering::Relaxed);
+                        }
+                        DashboardEffect::ShowLiveWatchHit {
+                            watch_label,
+                            item_name,
+                            price,
+                            seller,
+                            whisper,
+                            hideout_token,
+                        } => {
+                            let gw = find_game_window(&xconn, &cfg.game_window_title)
+                                .ok()
+                                .flatten();
+                            trade_overlay.send(TradeOverlayCommand::ShowLiveWatchHit {
+                                watch_label,
+                                item_name,
+                                price,
+                                seller,
+                                whisper,
+                                hideout_token,
+                                anchor: gw,
+                            });
+                        }
+                        DashboardEffect::FilterStrictnessCycled { message } => {
+                            let gw = find_game_window(&xconn, &cfg.game_window_title)
+                                .ok()
+                                .flatten();
+                            overlay.send(OverlayCommand::ShowStatus {
+                                title: "Loot Filter Switched".to_string(),
+                                subtitle: message,
+                                anchor: gw,
+                                tooltip_rect: None,
+                                ttl: Some(Duration::from_millis(2500)),
+                            });
                         }
                         DashboardEffect::ExitApp => {
                             break;

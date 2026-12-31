@@ -4,6 +4,23 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.20] - 2026-12-31
+
+### Added
+- **Smart Price Check, Roll-Perfection Badges, Potential DPS, Alva Dual-Quote & Seller Mute (`src/parser.rs`, `src/item_editor.rs`, `src/trade.rs`, `src/dashboard.rs`):**
+  - Added right-aligned **Roll-Perfection & Best-Tier badges** (`P1 · 94%`, `S1 · 100%`) across Price Check `Show More` stat rows and the Listing Inspector (accent-tinted only on top-tier or `>= 90%` rolls).
+  - Added **Base → Max Crafted Potential (`Q20 + Runes`)** readout with 1-click **`Match Potential`** Trade2 re-search toggle, **mouse-wheel hover stepping (`±1`, `Shift ±5`) + horizontal drag-scrub** with **450ms debounce** on stat minimum controls, and smart Waystone/Tablet auto-presets.
+  - Added **Alva Currency Exchange** stack multiplier pills (`1× | 10× | 20× | Stack`) with total payout, **Est. Gold Fee**, and **Liquidity** badge on stackable items, quiet **`Filter: Pin / Hide`** base micro-actions, 1-click **`Mute Seller`** filtering, and `"Nx lowball listings from 1 acct"` cluster warnings.
+- **Market Saved Folders, Share/Import, Live Search Watches (Max 3) & Offline PoB2 Importer (`src/build_profile.rs`, `src/widgets.rs`, `src/trade.rs`, `src/dashboard.rs`, `src/trade_alerts.rs`):**
+  - Added **Saved Search Folders**, clipboard **`Share / Import Folder`** (`exui1:` codes), and rate-safe background **Live Search Watches** (strictly capped at `3` simultaneously active, ~75s poll cadence) delivering floating `[WATCH]` hit pills with 1-click `Hideout` teleport and `Whisper`.
+  - Added a pure-Rust offline **PoB2 Code Importer** (`Import PoB2 Code` — URL-safe/standard Base64 + RFC 1950 zlib/DEFLATE or XML) that saves equipped gear, flags uncapped resistance deficits, and populates 1-click **`Shop Slot Upgrade`** weighted market searches.
+- **Next-Gen Loot Filters (`src/loot_filter.rs`, `src/poe_auth.rs`, `src/dashboard.rs`):**
+  - Added faithful PoE2 `.filter` **AST drop evaluation** (`rule_summary` works even on imported `.filter` files), **Chancing Bases** (`Off | Top Chase | All Profitable`) with live unique target previews (`Stellar Amulet → Astramentis`), all **7 Defense Focuses** (`All | Armour | Evasion | ES | AR+EV | AR+ES | EV+ES`), 1-click **`Sync from Build`**, and opt-in **`Cloud Sync`** when connected to PoE2.
+  - Added `Customize` live rule search (`>= 3:1` border), **`"N modified"`** diff filter chip with per-row **`Undo`**, **`Auto-update installed filter when league prices shift`**, split league mechanic rows (**Ritual Omens**, **Delirium Emotions**, **Breach Splinters & Catalysts**, **Expedition Logbooks & Artifacts**), `Tier 4–5` rares, **`SalvageMode`** (`Off | 2S/18%+ | 1S/10%+ | Frame Only`), **`Auto Waystone zone floor`**, rarity-scoped Pins (`Any | Chance | Unique/Rare`), **Voice Callouts** WAV sound pack with **`▶ Test`** audition, and optional **`Cycle Filter Strictness`** global hotkey (`Settings -> General`).
+- **Dungeons Net-of-Cost Liquid Div/Hr, Stash Cell Highlight Beacon & Controller Popup Nav (`src/runs.rs`, `src/overlay.rs`, `src/trade_alerts.rs`, `src/input.rs`, `src/main.rs`):**
+  - Added **Net-of-Cost `Liquid Div/Hr`** (`Run Cost` stepper/chips + `Liquid Only` toggle), 1-click **`My Tabs Value`** listed merchant tab valuation, and 1-click **Saved Stash Regex** paste chips in Dungeons.
+  - Added click-through **PoE2 Stash Cell Highlight** (`12×12` & `24×24 Quad` toggle) on Selling trade cards (auto-triggering on buyer arrival), plus `popup_active`-gated controller `A/X/B/D-Pad` navigation for the minimal beside-item Price Check popup.
+
 ## [0.0.19] - 2026-12-30
 
 ### Added

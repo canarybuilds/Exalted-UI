@@ -1,5 +1,13 @@
 # What's New in Exalted-UI
 
+## [0.0.20] - 2026-12-31
+
+### New
+- **Smarter Price Checks (Roll Quality, Crafted Potential, Alva Bulk & Mute Seller):** See exact modifier roll tiers and perfection percentages (`P1 · 94%`), preview maxed `Q20 + Runes` weapon/armour potential with a one-click Match Potential search, scroll or drag stat minimum boxes smoothly, check Alva Exchange stack prices with Gold fees and liquidity badges, pin or hide a base in your loot filter in one click, spot multi-listing lowballers, and mute spammy sellers locally.
+- **Live Search Watches, Saved Folders & Offline PoB2 Build Import:** Organize saved Market searches into shareable folders, turn on up to 3 rate-safe Live Search Watches that pop up with a one-click Hideout teleport when a new match appears, and paste any Path of Building 2 code to load your equipped gear, check missing resistances, and shop instant slot upgrades.
+- **Upgraded Loot Filters (Chancing Hunter, Split Mechanics, Diff/Undo, Voice Callouts & Cloud Sync):** Search filter rules and filter to modified settings with per-row Undo, automatically keep your installed filter synced when league prices shift, highlight profitable Chancing bases with live unique previews, tune Ritual/Delirium/Breach/Expedition separately, pick from all 7 defense combinations or Sync from Build, test drop sounds (including Voice Callouts), sync to PoE2 Cloud when signed in, and optionally bind a quick strictness-cycle shortcut.
+- **Dungeons Net Div/Hr, Stash Cell Highlight & Gamepad Popup Controls:** Subtract map entry costs and filter to Liquid Div/Hr in Live Runs, value your listed merchant tabs in one click, paste saved stash regexes straight into PoE2, see a click-through box highlighting the exact `12×12` or `24×24 Quad` stash slot when selling an item, and navigate the beside-item Price Check popup directly with controller `A/X/B/D-Pad`.
+
 ## [0.0.19] - 2026-12-30
 
 ### New

@@ -5934,7 +5934,9 @@ const CALLOUT_SAMPLE_RATE: u32 = 22_050;
 
 /// Callout cue specifications: `(file_stem, notes_hz_duration_s, gain)`.
 /// Total encoded size across all 7 `.wav` files stays comfortably `< 120 KB`.
-const VOICE_CALLOUT_SPECS: &[(&str, &[(f64, f64)], f64)] = &[
+type VoiceCalloutSpec = (&'static str, &'static [(f64, f64)], f64);
+
+const VOICE_CALLOUT_SPECS: &[VoiceCalloutSpec] = &[
     ("jackpot", &[(523.25, 0.085), (659.25, 0.085), (783.99, 0.095), (1046.50, 0.145)], 0.85),
     ("currency_hi", &[(587.33, 0.095), (880.00, 0.155)], 0.78),
     ("waystone_top", &[(392.00, 0.110), (587.33, 0.100), (783.99, 0.140)], 0.80),
@@ -6874,8 +6876,10 @@ Minimal # Minimal Rare Armour
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
-        let mut store = LootFilterStore::default();
-        store.custom_poe2_dir = Some(tmp_dir.to_string_lossy().into_owned());
+        let mut store = LootFilterStore {
+            custom_poe2_dir: Some(tmp_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         assert!(store.active().modified_fields_vs_template().is_empty());
 
         store.active_mut().gold_min = GoldThreshold::Min2000;

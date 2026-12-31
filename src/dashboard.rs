@@ -14899,7 +14899,7 @@ fn render_minimal_price_popup(
                 pal.bad,
                 (inner_w - 20.0) as i32,
             );
-        } else if let Some(ref res) = pc.trade_result.as_ref().filter(|r| !r.listings.is_empty()) {
+        } else if let Some(res) = pc.trade_result.as_ref().filter(|r| !r.listings.is_empty()) {
             // Surface up to 3 clean fair-floor listings first (demoting flagged lowball outliers)
             let mut top_three: Vec<&TradeListing> = res
                 .listings

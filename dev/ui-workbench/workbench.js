@@ -296,12 +296,12 @@
   function getActiveCatalog() {
     if (state.mode === 'redesign') {
       return {
-        version: window.ExaltedRedesign?.VERSION || '0.0.20',
+        version: window.ExaltedRedesign?.VERSION || '0.0.21',
         columns: window.ExaltedRedesign.COLUMNS,
         specimens: window.ExaltedRedesign.SPECIMENS,
       };
     }
-    return state.manifest || { version: '0.0.20', columns: [], specimens: [] };
+    return state.manifest || { version: '0.0.21', columns: [], specimens: [] };
   }
 
   function getVisibleSpecimens() {

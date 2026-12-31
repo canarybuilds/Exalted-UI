@@ -1,5 +1,11 @@
 # What's New in Exalted-UI
 
+## [0.0.21] - 2026-12-31
+
+### Improved
+- **Cleaner Hide & Pin-on-Top header controls:** Replaced the minimize, restore, and close buttons in the top-right corner with a **Hide** button (minimizes Exalted-UI straight to the taskbar) and a **Pin** button right beside it.
+- **No longer stuck on top of everything:** By default (Pin off), Exalted-UI stays over Path of Exile 2 while playing, steps cleanly behind your browser or other apps when you switch away, and pops right back up whenever you press a shortcut keystroke or click the taskbar. Click **Pin** anytime to keep it pinned above all windows.
+
 ## [0.0.20] - 2026-12-31
 
 ### New

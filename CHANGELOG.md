@@ -4,6 +4,14 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.21] - 2026-12-31
+
+### Changed
+- **Clean Hide-to-Taskbar & Pin-on-Top Header Controls (`src/dashboard.rs`, `src/widgets.rs`, `dev/ui-workbench/`):**
+  - Replaced the top-right minimize, restore/maximize, and close buttons with a clean **Hide** button (always minimizes Exalted-UI to the taskbar) and a **Pin** on-top toggle button right beside it (`WidgetsConfig::pin_on_top`, default `false`).
+- **Smart PoE2-Only Z-Order & Hotkey Pop-Up (`src/win32_overlay.rs`, `src/dashboard.rs`, `src/main.rs`):**
+  - Exalted-UI is no longer forced always-on-top over every desktop application: when **Pin** is off (default), it stays above Path of Exile 2 during gameplay, automatically drops behind other apps (browser, Discord, etc.) when you switch away, hides the floating bar outside Path of Exile 2, and pops straight back to the front whenever a shortcut keystroke or taskbar click fires. Activating **Pin** keeps Exalted-UI pinned on top of all windows until unpinned.
+
 ## [0.0.20] - 2026-12-31
 
 ### Added

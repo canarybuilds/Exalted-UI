@@ -18,6 +18,7 @@
   const redesignControls = document.getElementById('redesignControls');
   const currentControls = document.getElementById('currentControls');
   const accentDots = document.getElementById('accentDots');
+  const inlinePricesToggle = document.getElementById('inlinePricesToggle');
   const hitboxToggle = document.getElementById('hitboxToggle');
   const columnNav = document.getElementById('columnNav');
   const canvasViewport = document.getElementById('canvasViewport');
@@ -61,6 +62,7 @@
     // Redesign workbench state (Aperture dark/light theme)
     redesignAccent: 'blue',
     redesignRail: false, // false = expanded tree, true = icon-only rail
+    showInlinePrices: true, // enabled by default; synced with Settings -> General across all views
     specimenStates: new Map(), // specimenId -> live interactive per-window state
     specimenHosts: new Map(), // specimenId -> Array<{ host, specimen, themeKey, sizeKey }>
     // Canvas state
@@ -82,12 +84,24 @@
 
   function getSpecimenState(specimen) {
     if (!state.specimenStates.has(specimen.id)) {
-      state.specimenStates.set(
-        specimen.id,
-        window.ExaltedRedesign.createSpecimenState(specimen),
-      );
+      const fresh = window.ExaltedRedesign.createSpecimenState(specimen);
+      if (specimen.protoInit?.showInlinePrices === undefined) {
+        fresh.proto.showInlinePrices = state.showInlinePrices;
+      }
+      state.specimenStates.set(specimen.id, fresh);
     }
     return state.specimenStates.get(specimen.id);
+  }
+
+  function setGlobalShowInlinePrices(nextVal) {
+    state.showInlinePrices = Boolean(nextVal);
+    state.specimenStates.forEach((sp) => {
+      if (sp.proto) sp.proto.showInlinePrices = state.showInlinePrices;
+    });
+    syncDocumentState();
+    state.specimenHosts.forEach((_, specId) => {
+      rerenderSpecimenHosts(specId);
+    });
   }
 
   function clampZoom(z) {
@@ -168,6 +182,13 @@
       state.redesignAccent = ac;
     }
     if (p.get('rail') === '1') state.redesignRail = true;
+    if (p.get('prices') === '0') state.showInlinePrices = false;
+    const q = p.get('q');
+    if (q) {
+      state.filterQuery = q;
+      filterInput.value = q;
+      filterClear.hidden = false;
+    }
   }
 
   function syncDocumentState() {
@@ -186,6 +207,10 @@
     currentControls.hidden = isRedesign;
     rerenderBtn.hidden = isRedesign;
 
+    if (inlinePricesToggle) {
+      inlinePricesToggle.classList.toggle('is-on', state.showInlinePrices);
+      inlinePricesToggle.setAttribute('aria-pressed', String(state.showInlinePrices));
+    }
     hitboxToggle.classList.toggle('is-on', state.showHitboxes);
     hitboxToggle.setAttribute('aria-pressed', String(state.showHitboxes));
     annotateToggle.classList.toggle('is-on', annotations.ctrl.enabled);
@@ -554,6 +579,10 @@
     } else if (act.type === 'toggleRunPause') {
       p.runPaused = !p.runPaused;
     } else if (act.type === 'toggleSwitch') {
+      if (act.key === 'showInlinePrices') {
+        setGlobalShowInlinePrices(!p.showInlinePrices);
+        return;
+      }
       p[act.key] = !p[act.key];
     }
 
@@ -586,6 +615,21 @@
     for (const entry of hosts) {
       mountSpecimenWindow(entry.host, entry.specimen, entry.themeKey, entry.sizeKey);
     }
+    const first = hosts[0];
+    if (first && state.mode === 'redesign') {
+      const card = board.querySelector(`[data-specimen-id="${specimenId}"]`);
+      const dimsEl = card?.querySelector('.exw__dims');
+      if (dimsEl) {
+        const sp = getSpecimenState(first.specimen);
+        dimsEl.textContent =
+          sp.proto?.pricePopupMode && first.specimen.dims
+            ? first.specimen.dims
+            : state.sizeMode === 'compact'
+              ? '680×520'
+              : '760×560';
+      }
+    }
+    requestAnimationFrame(measureCanvasBoard);
   }
 
   function buildRedesignFrameEl(specimen, themeKey, sizeKey) {
@@ -695,6 +739,11 @@
           const pv = pickVariant(spec, primaryTheme, state.sizeMode);
           const hbCount = pv?.hitboxes?.length || 0;
           dimLabel = pv ? `${pv.width}×${pv.height}${hbCount ? ` · ${hbCount} hits` : ''}` : '';
+        } else if (spec.dims) {
+          const sp = getSpecimenState(spec);
+          if (sp.proto?.pricePopupMode) {
+            dimLabel = spec.dims;
+          }
         }
 
         const bar = document.createElement('div');
@@ -727,7 +776,9 @@
           resetBtn.textContent = 'Reset view';
           resetBtn.title = 'Restore this specimen to its initial state';
           resetBtn.addEventListener('click', () => {
-            state.specimenStates.set(spec.id, window.ExaltedRedesign.createSpecimenState(spec));
+            const fresh = window.ExaltedRedesign.createSpecimenState(spec);
+            fresh.proto.showInlinePrices = state.showInlinePrices;
+            state.specimenStates.set(spec.id, fresh);
             rerenderSpecimenHosts(spec.id);
           });
           right.appendChild(resetBtn);
@@ -998,6 +1049,10 @@
           sp.proto.liveOverlay = null;
           rerenderSpecimenHosts(id);
           closedAny = true;
+        } else if (sp.proto?.pricePopupMode && !sp.proto?.pricePopupClosed) {
+          sp.proto.pricePopupClosed = true;
+          rerenderSpecimenHosts(id);
+          closedAny = true;
         }
       });
       if (closedAny) return;
@@ -1096,6 +1151,12 @@
       renderBoard();
     });
   });
+
+  if (inlinePricesToggle) {
+    inlinePricesToggle.addEventListener('click', () => {
+      setGlobalShowInlinePrices(!state.showInlinePrices);
+    });
+  }
 
   hitboxToggle.addEventListener('click', () => {
     state.showHitboxes = !state.showHitboxes;

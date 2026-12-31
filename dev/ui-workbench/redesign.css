@@ -72,6 +72,9 @@
   --rd-rare: #efd673;
   --rd-unique: #f39b4f;
   --rd-mod: #8cbaf8;
+  --rd-ground-price-bg: #272011;
+  --rd-ground-price-line: color-mix(in srgb, #e2ad42 36%, transparent);
+  --rd-ground-price-ink: #e2ad42;
 
   /* 7 Accent Swatch indicator dots */
   --rd-sw-blue: #2c6fd6;
@@ -3353,4 +3356,409 @@ button.rd-listing-row {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* ---------- 20. Smart Inline Prices & Minimal Beside-Item Price Check Popup (396×244) ---------- */
+
+/* Subtle rectangular smart inline price badge (AS-R03 non-pill, AS-T02 tabular-nums, WCAG AA dark & light) */
+.rd-inline-price {
+  align-items: center;
+  background: var(--rd-warn-soft);
+  border: 1px solid var(--rd-warn-line);
+  border-radius: var(--rd-r-chip);
+  color: var(--rd-warn);
+  display: inline-flex;
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 2px 6px;
+  white-space: nowrap;
+}
+
+/* Inside the always-dark simulated Wraeclast ground drop preview, keep dark-ground optical contrast */
+.rd-filter-ground .rd-inline-price {
+  background: var(--rd-ground-price-bg);
+  border-color: var(--rd-ground-price-line);
+  color: var(--rd-ground-price-ink);
+}
+
+.rd-seller-col--auto {
+  flex: 0 1 auto;
+}
+
+.rd-filter-chip--pin {
+  gap: 5px;
+}
+
+.rd-setting-row--stack {
+  align-items: stretch;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  padding: 8px 0;
+}
+
+.rd-pin-chip {
+  align-items: center;
+  border-radius: var(--rd-r-chip);
+  cursor: pointer;
+  display: inline-flex;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  gap: 5px;
+  line-height: 1.2;
+  padding: 3px var(--rd-sp-2);
+  transition: border-color 110ms var(--rd-ease-out), background-color 110ms var(--rd-ease-out);
+  white-space: nowrap;
+}
+
+.rd-pin-chip--warn {
+  background: var(--rd-warn-soft);
+  border: 1px solid var(--rd-warn-line);
+  color: var(--rd-warn);
+}
+
+.rd-pin-chip--good {
+  background: var(--rd-good-soft);
+  border: 1px solid var(--rd-good-line);
+  color: var(--rd-good);
+}
+
+.rd-pin-chip__x {
+  color: var(--rd-ink-2);
+  display: inline-flex;
+  margin-inline-start: 2px;
+}
+
+/* Beside-Item Price Check Stage (Tooltip on left, 396×244 Minimal Floating Popup beside it) */
+.rd-win.rd-win--popup-stage {
+  align-items: center;
+  background: transparent;
+  border-radius: 0;
+  box-shadow: none;
+  height: auto;
+  justify-content: center;
+  min-height: 268px;
+  overflow: visible;
+  padding: var(--rd-sp-2) 0;
+  width: 760px;
+}
+
+.rd-win.rd-win--popup-stage[data-rd-size='compact'] {
+  height: auto;
+  width: 680px;
+}
+
+.rd-popup-scene {
+  align-items: flex-start;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-3);
+  justify-content: center;
+  max-width: 100%;
+  width: 100%;
+}
+
+/* Simulated hovered PoE2 item tooltip (positioned cleanly to the left of the floating popup) */
+.rd-poe-tooltip {
+  background: var(--rd-well);
+  border: 1px solid var(--rd-line-strong);
+  border-radius: var(--rd-r-card);
+  display: flex;
+  flex: 0 0 248px;
+  flex-direction: column;
+  gap: var(--rd-sp-2);
+  padding: var(--rd-sp-3);
+  width: 248px;
+}
+
+.rd-poe-tooltip--rare {
+  border-color: var(--rd-warn-line);
+}
+
+.rd-poe-tooltip--unid {
+  border-color: var(--rd-bad-line);
+}
+
+.rd-poe-tooltip__head {
+  border-bottom: 1px solid var(--rd-line);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: var(--rd-sp-2);
+  text-align: center;
+}
+
+.rd-poe-tooltip__tag {
+  color: var(--rd-ink-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.rd-poe-tooltip__name {
+  color: var(--rd-rare);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.rd-poe-tooltip__base {
+  color: var(--rd-rare);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.rd-poe-tooltip__specs {
+  border-bottom: 1px solid var(--rd-line);
+  color: var(--rd-ink-2);
+  display: flex;
+  flex-direction: column;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  gap: 2px;
+  padding-bottom: var(--rd-sp-2);
+  text-align: center;
+}
+
+.rd-poe-tooltip__specs strong {
+  color: var(--rd-ink);
+  font-weight: 600;
+}
+
+.rd-poe-tooltip__mods {
+  color: var(--rd-mod);
+  display: flex;
+  flex-direction: column;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  gap: 3px;
+  line-height: 1.35;
+  text-align: center;
+}
+
+.rd-poe-tooltip__unid {
+  color: var(--rd-bad);
+  font-size: 12px;
+  font-weight: 600;
+  padding: var(--rd-sp-1) 0;
+  text-align: center;
+}
+
+/* 396×244 Minimal Beside-Item Price Check Popup (Opaque --rd-popover-bg, single elevation, concentric radii) */
+.rd-price-popup {
+  background: var(--rd-popover-bg);
+  border-radius: var(--rd-r-win);
+  box-shadow: var(--rd-shadow-pop);
+  display: flex;
+  flex: 0 0 396px;
+  flex-direction: column;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+  max-width: 100%;
+  min-height: 244px;
+  padding: var(--rd-sp-3) var(--rd-sp-4);
+  width: 396px;
+}
+
+.rd-price-popup__head {
+  align-items: center;
+  border-bottom: 1px solid var(--rd-line);
+  display: flex;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+  min-width: 0;
+  padding-bottom: var(--rd-sp-2);
+}
+
+.rd-price-popup__title-wrap {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rd-price-popup__title-row {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rd-price-popup__title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  margin: 0;
+}
+
+.rd-price-popup__sub {
+  align-items: center;
+  color: var(--rd-ink-3);
+  display: flex;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  gap: var(--rd-sp-2);
+}
+
+.rd-price-popup__hero {
+  align-items: baseline;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+}
+
+.rd-price-popup__hero-left {
+  align-items: baseline;
+  display: flex;
+  gap: var(--rd-sp-2);
+}
+
+.rd-price-popup__est {
+  color: var(--rd-ink);
+  font-family: var(--font-mono);
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.rd-price-popup__sample {
+  color: var(--rd-ink-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rd-price-popup__rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.rd-price-popup__row {
+  align-items: center;
+  display: flex;
+  gap: var(--rd-sp-2);
+  min-height: 24px;
+  padding: 2px 0;
+  position: relative;
+}
+
+.rd-price-popup__row + .rd-price-popup__row::before {
+  background: var(--rd-line);
+  content: '';
+  height: 1px;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  inset-inline-start: 16px;
+  pointer-events: none;
+  position: absolute;
+}
+
+.rd-price-popup__row-price {
+  color: var(--rd-warn);
+  flex: 0 0 56px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rd-price-popup__row-seller {
+  color: var(--rd-ink);
+  flex: 1 1 0;
+  font-size: 12px;
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rd-price-popup__row-age {
+  color: var(--rd-ink-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Unidentified body band inside popup — borderless tonal surface step, zero left stripe (AS-B09, AS-B10) */
+.rd-price-popup__unid-body {
+  background: var(--rd-surface-2);
+  border-radius: var(--rd-r-inset);
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--rd-sp-1);
+  justify-content: center;
+  padding: var(--rd-sp-3);
+}
+
+.rd-price-popup__unid-title {
+  color: var(--rd-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  margin: 0;
+}
+
+.rd-price-popup__unid-copy {
+  color: var(--rd-ink-2);
+  font-size: 11.5px;
+  line-height: 1.45;
+  margin: 0;
+}
+
+.rd-price-popup__actions {
+  align-items: center;
+  border-top: 1px solid var(--rd-line);
+  display: grid;
+  gap: var(--rd-sp-2);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding-top: var(--rd-sp-2);
+}
+
+.rd-price-popup__closed {
+  align-items: center;
+  background: var(--rd-surface);
+  border-radius: var(--rd-r-card);
+  display: flex;
+  flex: 0 0 396px;
+  flex-direction: column;
+  gap: var(--rd-sp-2);
+  justify-content: center;
+  max-width: 100%;
+  min-height: 132px;
+  padding: var(--rd-sp-4);
+  text-align: center;
+  width: 396px;
+}
+
+@media (max-width: 820px) {
+  .rd-win.rd-win--popup-stage,
+  .rd-win.rd-win--popup-stage[data-rd-size='compact'] {
+    min-height: 0;
+    width: 100%;
+  }
+  .rd-price-popup,
+  .rd-price-popup__closed {
+    flex: 1 1 320px;
+    width: 100%;
+  }
 }

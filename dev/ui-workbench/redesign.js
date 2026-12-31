@@ -1259,7 +1259,38 @@
       related: ['expert_dualstring_bow', 'heroic_armour', 'molten_vault_bench'],
     },
 
-    /* 5. CRAFTING (Distilled/Liquid Emotions, 3-Emotion Anoints, Omens, Catalysts) */
+    /* 5. CRAFTING & CURRENCY (Currency, Distilled/Liquid Emotions, 3-Emotion Anoints, Omens, Catalysts) */
+    {
+      id: 'divine_orb',
+      kind: 'crafting',
+      filterKey: 'crafting',
+      catBadge: 'Currency',
+      tag: 'Core Benchmark',
+      tagTone: 'orange',
+      tone: 'orange',
+      txtTone: 'unique',
+      name: 'Divine Orb',
+      level: 35,
+      tier: 1,
+      buyable: true,
+      smartPrice: '327 ex',
+      aliases: ['Divine'],
+      reason: 'Core High-Tier Currency — Rerolls explicit modifier numeric values (1 div ≈ 327 ex)',
+      specsInline: ['Stackable Currency', 'Stack 10', 'Currency Exchange', '1 div ≈ 327 ex'],
+      icon: 'gem',
+      specs: [
+        ['Effect', 'Randomises the numeric values of random modifiers on an item within their affix tiers'],
+        ['Exchange rate', '1 Divine Orb ≈ 24.4 Chaos Orbs ≈ 327 Exalted Orbs'],
+      ],
+      mods: [
+        'Primary high-value trade benchmark for pinnacle Uniques (Ingenuity, Temporalis, Megalomaniac) and T1 gear',
+        'Does not change modifier tiers — combine with Omen of Whittling first to finish affix tiers',
+      ],
+      whereTitle: 'Where to find — Global World Drop & Currency Exchange',
+      whereTone: 'good',
+      whereLines: ['Drops globally from monsters, chests, and Endgame Waystones; instant ratio swap via Alva Currency Exchange.'],
+      related: ['omen_whittling', 'ingenuity', 'temporalis'],
+    },
     {
       id: 'distilled_greed',
       kind: 'crafting',
@@ -1828,6 +1859,74 @@
 
   const DB_BY_ID = new Map(DB_CATALOG.map((e) => [e.id, e]));
 
+  /* ---------- Smart Inline Item Pricing Engine (Unidentified & Non-Item Guarded) ---------- */
+
+  const SMART_ECONOMY_BY_NAME = new Map([
+    ['divine orb', '327 ex'],
+    ['exalted orb', '1 ex'],
+    ['chaos orb', '13.4 ex'],
+    ["perfect jeweller's orb", '2.6 div'],
+    ['omen of whittling', '4.8 div'],
+    ['soul core of azcapa', '64 ex'],
+    ['greater iron rune', '4 ex'],
+    ['distilled greed', '12 ex'],
+    ['distilled paranoia', '48 ex'],
+    ['adaptive catalyst', '3.5 ex'],
+    ['the coming calamity', '4.2 div'],
+    ['ingenuity', '12.5 div'],
+    ['temporalis', '165 div'],
+    ['megalomaniac', '9.5 div'],
+  ]);
+
+  // Hard Rule 2 & 3: Quests, bosses, zones, mechanics, passives, and plain normal bases NEVER show a smart price
+  const NON_PRICEABLE_DB_FILTERS = new Set(['mechanic', 'passive', 'quest', 'boss', 'base']);
+  const NON_PRICEABLE_DB_KINDS = new Set(['mechanic', 'quest', 'reward', 'boss']);
+
+  function getSmartDbPrice(entry) {
+    if (!entry || !entry.buyable || entry.identified === false) return null;
+    if (NON_PRICEABLE_DB_FILTERS.has(entry.filterKey) || NON_PRICEABLE_DB_KINDS.has(entry.kind)) {
+      return null;
+    }
+    return entry.smartPrice || SMART_ECONOMY_BY_NAME.get(String(entry.name || '').trim().toLowerCase()) || null;
+  }
+
+  function getSmartItemPrice(item) {
+    if (!item) return null;
+    const rawName = String(item.name || '').trim();
+    if (!rawName) return null;
+    // Hard Rule 1: Unidentified items (including Unidentified Tiered Rares) NEVER show a price
+    if (item.identified === false || /\bunidentified\b|\(tier\s*\d+\)/i.test(rawName)) {
+      return null;
+    }
+    // Hard Rule 2: Quests, bosses, zones, mechanics, passives, and plain normal bases NEVER show a price
+    if (item.category && NON_PRICEABLE_DB_FILTERS.has(item.category)) {
+      return null;
+    }
+    if (item.rarity === 'normal') {
+      return null;
+    }
+    // Hard Rule 3: Random Magic/Rare items ONLY show an evaluated live modifier estimate, never a static base price
+    if (item.rarity === 'rare' || item.rarity === 'magic') {
+      return item.evaluatedPrice || null;
+    }
+    return SMART_ECONOMY_BY_NAME.get(rawName.toLowerCase()) || item.evaluatedPrice || null;
+  }
+
+  function renderInlinePriceBadge(priceStr, proto, extraCls = '') {
+    if (!priceStr || !proto || !proto.showInlinePrices) return '';
+    const cls = extraCls ? `rd-inline-price ${extraCls}` : 'rd-inline-price';
+    return `<span class="${cls}" data-el="Smart Inline Price Badge">${escapeHtml(priceStr)}</span>`;
+  }
+
+  const QUICK_PIN_ITEMS = [
+    { name: 'Stellar Amulet', action: 'Jackpot', tone: 'warn', rarity: 'normal' },
+    { name: 'Heavy Belt', action: 'Show', tone: 'good', rarity: 'normal' },
+    { name: 'Divine Orb', action: 'Jackpot', tone: 'warn', rarity: 'currency' },
+    { name: 'Omen of Whittling', action: 'Jackpot', tone: 'warn', rarity: 'currency' },
+    { name: 'Soul Core of Azcapa', action: 'Show', tone: 'good', rarity: 'currency' },
+    { name: 'Chaos Orb', action: 'Show', tone: 'good', rarity: 'currency' },
+  ];
+
   /* ---------- Client-Side Word-Boundary Longest-Match Wiki Linker ---------- */
 
   const NOISY_SINGLE_WORDS = new Set([
@@ -2158,6 +2257,12 @@
   /* ---------- Prototype State & Specimen Initialization ---------- */
 
   const DEFAULT_PROTO = {
+    showInlinePrices: true,
+    pricePopupMode: false,
+    pricePopupVariant: 'identified',
+    pricePopupClosed: false,
+    cameFromPopup: null,
+    priceCheckItem: 'bramble_bond',
     pricePreset: 'smart',
     priceGroupMode: 'AND',
     tradeMode: 'both',
@@ -2214,6 +2319,12 @@
     filterSound: 'Crisp',
     filterShowHidden: true,
     filterInstalled: false,
+    filterPins: [
+      { name: 'Stellar Amulet', action: 'Jackpot', tone: 'warn', rarity: 'normal' },
+      { name: 'Omen of Whittling', action: 'Jackpot', tone: 'warn', rarity: 'currency' },
+      { name: 'Soul Core of Azcapa', action: 'Show', tone: 'good', rarity: 'currency' },
+      { name: 'Heavy Belt', action: 'Show', tone: 'good', rarity: 'normal' },
+    ],
     // Dungeons, Notebook, Settings
     runPaused: false,
     runDiscarded: false,
@@ -2271,8 +2382,8 @@
       id: 'rd-market',
       num: 'R1',
       short: 'Market & Trade2',
-      title: 'Market (Shorthand Search, Best Value & Outlier Guard)',
-      description: 'Inline clickable Wiki links on items/mods, Smart Weight Presets, AND/COUNT/WEIGHT/NOT groups, Equippability caps, 0-HTTP Best Value (Score/ex) Exalt-normalized sort, P1/S1 tiers & Low outlier price-fixer protection',
+      title: 'Market & Price Check (Beside-Item Popup, Smart Prices & Trade2)',
+      description: '396×244 Minimal Beside-Item Price Check Popup (Identified & Unidentified), smart inline prices, shorthand search, 0-HTTP Best Value (Score/ex) sort & outlier guard',
     },
     {
       id: 'rd-database',
@@ -2316,8 +2427,8 @@
       id: 'rd_interactive_live',
       column: 'rd-proto',
       name: 'Interactive Exalted-UI Window (Full Round-Trip)',
-      filePath: 'Operate Mode / Inline Wiki Links + Next-Gen Trade2',
-      description: 'Click any underlined game term (Linen Belt, Open Mind, Spirit, Ignite, Heavy Stun, Soul Core of Azcapa, Herald of Ash) to navigate live to Database and restore Market via <- Back to Market.',
+      filePath: 'Operate Mode / Inline Wiki Links + Smart Prices + Trade2',
+      description: 'Click any underlined game term (Linen Belt, Open Mind, Spirit, Ignite, Heavy Stun, Soul Core of Azcapa, Herald of Ash) to navigate live to Database, or toggle smart inline item prices in Settings › General.',
       tag: 'Live Prototype',
       tagTone: 'good',
       scope: 'tabs',
@@ -2326,11 +2437,47 @@
       subtab: 'results',
     },
     {
+      id: 'rd_price_popup_identified',
+      column: 'rd-market',
+      name: 'Minimal Beside-Item Price Check Popup (Identified)',
+      filePath: 'Ctrl + D Hotkey / Beside-Item Popup (396×244)',
+      description: 'Compact 396×244 floating card positioned beside hovered PoE2 tooltip (Woe Wrap — Ornate Plate): smart inline price badge, 18–25 ex hero estimate, 3 live buyout rows, Show More (switches to full Price Check), and Shop Now (switches to Market Results).',
+      tag: 'Ctrl + D · Minimal',
+      tagTone: 'good',
+      scope: 'overlays',
+      dims: '396×244',
+      section: 'market',
+      subtab: 'price',
+      protoInit: {
+        pricePopupMode: true,
+        pricePopupVariant: 'identified',
+        priceCheckItem: 'woe_wrap',
+      },
+    },
+    {
+      id: 'rd_price_popup_unidentified',
+      column: 'rd-market',
+      name: 'Minimal Beside-Item Price Check Popup (Unidentified)',
+      filePath: 'Ctrl + D Hotkey / Unidentified Guard (396×244)',
+      description: 'Compact 396×244 beside-item popup for Ornate Plate — Unidentified (Tier 4): shows ZERO price next to the item name, honest hidden-modifiers explanation, Show More, and Shop Base.',
+      tag: 'No Fake Price',
+      tagTone: 'warn',
+      scope: 'overlays',
+      dims: '396×244',
+      section: 'market',
+      subtab: 'price',
+      protoInit: {
+        pricePopupMode: true,
+        pricePopupVariant: 'unidentified',
+        priceCheckItem: 'unid_ornate_plate',
+      },
+    },
+    {
       id: 'rd_market_price',
       column: 'rd-market',
-      name: 'Market › Price Check (Pseudo-Stats, Wiki Links & Outlier Guard)',
+      name: 'Market › Price Check (Smart Inline Price, Pseudo-Stats & Outlier Guard)',
       filePath: 'Market / Price Check',
-      description: 'Clickable Linen Belt & Soul Core of Azcapa links, fair-value cluster (1 outlier excluded), Low outlier seller badge, and Smart pseudo-stat resistance grouping.',
+      description: 'Smart inline price badge next to identified item header, clickable Linen Belt & Soul Core of Azcapa links, fair-value cluster (1 outlier excluded), and Smart pseudo-stat resistance grouping.',
       tag: 'Ctrl + D',
       tagTone: 'info',
       scope: 'tabs',
@@ -2603,9 +2750,9 @@
     {
       id: 'rd_settings_general',
       column: 'rd-settings',
-      name: 'Settings › General',
+      name: 'Settings › General (Smart Inline Prices Default On)',
       filePath: 'Settings / General',
-      description: '24px section gaps, clean 1-column setting rows, accessible toggle switch, open 2-col keyboard shortcuts table, and Exit control.',
+      description: 'Live "Show smart prices next to item names" toggle (enabled by default), 24px section gaps, clean 1-column setting rows, open 2-col keyboard shortcuts table, and Exit control.',
       tag: 'General',
       tagTone: 'info',
       scope: 'tabs',
@@ -2671,6 +2818,25 @@
       return `<span class="rd-match-thumb rd-match-thumb--${e.tone}"><img src="${e.art}" alt="" width="28" height="28" /></span>`;
     }
     return `<span class="rd-match-thumb rd-match-thumb--${e.tone} rd-txt-${e.txtTone}">${svg(e.icon || 'shield', 'rd-svg')}</span>`;
+  }
+
+  function renderDbMatchRow(e, isSelected, proto) {
+    const inlinePrice = getSmartDbPrice(e);
+    return `
+      <button type="button" class="rd-match-row${isSelected ? ' is-selected' : ''}" data-rd-db-entry="${e.id}" aria-pressed="${Boolean(isSelected)}">
+        ${renderDbMatchThumb(e)}
+        <div class="rd-match-body">
+          <div class="rd-match-head">
+            <span class="rd-match-name rd-txt-${e.txtTone}">${escapeHtml(e.name)}</span>
+            ${renderInlinePriceBadge(inlinePrice, proto)}
+          </div>
+          <div class="rd-match-meta">
+            <span class="rd-match-tag rd-chip--${e.tagTone}">${escapeHtml(e.catBadge)}</span>
+            <span class="rd-match-reason">${escapeHtml(e.reason)}</span>
+          </div>
+        </div>
+      </button>
+    `;
   }
 
   function renderWikiNavStrip(wikiNav) {
@@ -2763,17 +2929,19 @@
     `;
   }
 
-  function renderDbInspector(e) {
+  function renderDbInspector(e, proto) {
     const seen = new Set();
     const link = (txt) => linkWikiHtml(txt, { excludeId: e.id, seen });
+    const inlinePrice = getSmartDbPrice(e);
 
     const header = `
       <div class="rd-detail-head">
-        <div class="rd-row">
+        <div class="rd-row rd-row--start rd-row--tight">
           <h4 class="rd-detail-title rd-txt-${e.txtTone}">${escapeHtml(e.name)}</h4>
-          <span class="rd-chip rd-chip--${e.tagTone}">${escapeHtml(e.catBadge)} · ${escapeHtml(e.tag)}</span>
+          ${renderInlinePriceBadge(inlinePrice, proto)}
         </div>
         <div class="rd-spec-strip">
+          <span class="rd-chip rd-chip--${e.tagTone}">${escapeHtml(e.catBadge)} · ${escapeHtml(e.tag)}</span>
           ${(e.specsInline || []).map((s) => `<span>${link(s)}</span>`).join('')}
         </div>
       </div>
@@ -3018,43 +3186,107 @@
     /* ---------- 1. MARKET › PRICE CHECK ---------- */
     if (section === 'market' && subtab === 'price') {
       const pcSeen = new Set();
+      const backToPopupBtn = proto.cameFromPopup
+        ? `<button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-popup-back title="Collapse back to Minimal Beside-Item Popup">${svg('arrowLeft', 'rd-svg rd-svg--xs')}<span>Minimal Popup</span></button>`
+        : '';
+
+      if (proto.priceCheckItem === 'unid_ornate_plate') {
+        const unidInlinePrice = getSmartItemPrice({
+          name: 'Ornate Plate — Unidentified (Tier 4)',
+          identified: false,
+          rarity: 'rare',
+        });
+        return `
+          <header class="rd-masthead rd-masthead--rare" data-el="Price Check › Unidentified Item Title Hero">
+            <div class="rd-masthead__head">
+              <span class="rd-masthead__art rd-masthead__art--bad rd-txt-bad">
+                ${svg('shield', 'rd-svg')}
+              </span>
+              <div class="rd-masthead__main">
+                <div class="rd-masthead__top">
+                  <h2 class="rd-masthead__title">Ornate Plate</h2>
+                  ${renderInlinePriceBadge(unidInlinePrice, proto)}
+                  <span class="rd-chip rd-chip--bad">Unidentified (Tier 4)</span>
+                  <span class="rd-chip rd-chip--rare">Rare Body Armour</span>
+                </div>
+                <div class="rd-spec-strip">
+                  <span>Armour <strong>412</strong></span>
+                  <span>iLvl <strong>79</strong></span>
+                  <span>Tier <strong>4 Unidentified</strong></span>
+                </div>
+              </div>
+              <div class="rd-row rd-row--tight">
+                ${backToPopupBtn}
+                <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-pc-sample="bramble_bond">Inspect identified sample</button>
+              </div>
+            </div>
+          </header>
+
+          <section class="rd-sheet" data-el="Price Check › Unidentified Guard State">
+            <div class="rd-col">
+              <h3 class="rd-sec-title">Unidentified item — modifiers are hidden until identified, so no price is shown</h3>
+              <p class="rd-subtext">Exalted-UI skips modifier and economy pricing on unidentified equipment so unrolled Tier 4 drops never display misleading prices. Identify the item in-game with a Scroll of Wisdom (or Doryani in town) and press Ctrl + D again, or search unrolled Ornate Plate crafting bases.</p>
+            </div>
+            <div class="rd-row rd-row--end">
+              <button type="button" class="rd-btn rd-btn--sm" data-rd-pc-sample="woe_wrap">Preview identified Woe Wrap</button>
+              <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-popup-shop="unidentified">Shop Base</button>
+            </div>
+          </section>
+        `;
+      }
+
+      const isWoeWrap = proto.priceCheckItem === 'woe_wrap';
       const enabledCount = proto.stats.filter((s) => s.on).length;
-      const matchCount = Math.max(8, 64 - (enabledCount - 2) * 16);
-      const estLow = 85 + (enabledCount - 2) * 11;
-      const estHigh = estLow + 10;
+      const matchCount = Math.max(8, (isWoeWrap ? 36 : 64) - (enabledCount - 2) * 12);
+      const estLow = isWoeWrap ? Math.max(12, 18 + (enabledCount - 3) * 3) : 85 + (enabledCount - 2) * 11;
+      const estHigh = isWoeWrap ? estLow + 7 : estLow + 10;
+      const estRangeLabel = `${estLow}–${estHigh} ex`;
+      const itemTitle = isWoeWrap ? 'Woe Wrap' : 'Bramble Bond';
+      const itemBase = isWoeWrap ? 'Ornate Plate' : 'Linen Belt';
+      const smartHeaderPrice = getSmartItemPrice({
+        name: itemTitle,
+        identified: true,
+        rarity: 'rare',
+        evaluatedPrice: estRangeLabel,
+      });
       const tradeObj = TRADE_MODES.find((m) => m.id === proto.tradeMode) || TRADE_MODES[0];
 
       return `
         <header class="rd-masthead rd-masthead--rare" data-el="Price Check › Item Title Hero">
           <div class="rd-masthead__head">
             <span class="rd-masthead__art rd-masthead__art--rare">
-              <img src="/renders/icons/b_linen_belt.png" alt="Linen Belt" width="40" height="40" />
+              ${isWoeWrap
+                ? `<span class="rd-txt-rare">${svg('shield', 'rd-svg')}</span>`
+                : `<img src="/renders/icons/b_linen_belt.png" alt="Linen Belt" width="40" height="40" />`}
             </span>
             <div class="rd-masthead__main">
               <div class="rd-masthead__top">
-                <h2 class="rd-masthead__title rd-txt-rare">Bramble Bond</h2>
-                <span class="rd-masthead__base">${linkExactOrText('Linen Belt')}</span>
+                <h2 class="rd-masthead__title rd-txt-rare">${escapeHtml(itemTitle)}</h2>
+                ${renderInlinePriceBadge(smartHeaderPrice, proto)}
+                <span class="rd-masthead__base">${isWoeWrap ? escapeHtml(itemBase) : linkExactOrText('Linen Belt')}</span>
                 <span class="rd-chip rd-chip--rare">Rare</span>
                 <span class="rd-chip rd-chip--good">${linkExactOrText('Soul Core of Azcapa')}</span>
               </div>
               <div class="rd-spec-strip">
-                <span>iLvl <strong>78</strong></span>
-                <span>Anoint <strong>${linkExactOrText('Open Mind')}</strong></span>
-                <span><strong>1</strong> Open P · <strong>1</strong> Open S</span>
+                <span>iLvl <strong>${isWoeWrap ? 79 : 78}</strong></span>
+                ${isWoeWrap
+                  ? `<span>Armour <strong>486</strong></span><span><strong>1</strong> Open P · <strong>0</strong> Open S</span>`
+                  : `<span>Anoint <strong>${linkExactOrText('Open Mind')}</strong></span><span><strong>1</strong> Open P · <strong>1</strong> Open S</span>`}
               </div>
             </div>
             <div class="rd-row rd-row--tight" data-el="Price Check › Quick Links">
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--good" data-rd-quick-log="Bramble Bond" data-rd-copy-btn="Logged">
+              ${backToPopupBtn}
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--good" data-rd-quick-log="${escapeAttr(itemTitle)}" data-rd-copy-btn="Logged">
                 ${svg('plus', 'rd-svg rd-svg--xs')}
                 <span>Log drop</span>
               </button>
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-wiki-link="linen_belt">Wiki</button>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-wiki-link="${isWoeWrap ? 'heroic_armour' : 'linen_belt'}">Wiki</button>
             </div>
           </div>
 
           <div class="rd-masthead__constraints" data-el="Price Check › Item Constraints">
             <span class="rd-masthead__filters-lbl rd-txt-rare">Filters</span>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--good">iLvl 78+</button>
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--good">iLvl ${isWoeWrap ? '79+' : '78+'}</button>
             <button type="button" class="rd-btn rd-btn--xs rd-btn--bad">NOT Corrupted</button>
             <button type="button" class="rd-btn rd-btn--xs">Open P: 1+</button>
             <button type="button" class="rd-btn rd-btn--xs">Collapse Sellers</button>
@@ -3066,20 +3298,20 @@
             <div class="rd-val-primary">
               <div class="rd-row rd-row--start rd-row--nowrap">
                 <span class="rd-caption">Fair-value cluster</span>
-                <span class="rd-delta">+14.2% vs 7d</span>
+                <span class="rd-delta">${isWoeWrap ? '+9.4% vs 7d' : '+14.2% vs 7d'}</span>
                 <span class="rd-chip rd-chip--warn">1 outlier excluded</span>
               </div>
-              <span class="rd-kpi-figure">${estLow}–${estHigh} ex</span>
+              <span class="rd-kpi-figure">${estRangeLabel}</span>
             </div>
             <div class="rd-trend" data-el="Price Check › 7-Day Trend Graph">
-              <span class="rd-trend__end">78 ex</span>
-              <svg class="rd-trend__svg" viewBox="0 0 100 30" preserveAspectRatio="none" role="img" aria-label="7-day price trend rising from 78 ex to 92 ex">
-                <title>7-day price rising from 78 ex to 92 ex (+14.2%)</title>
+              <span class="rd-trend__end">${isWoeWrap ? '16 ex' : '78 ex'}</span>
+              <svg class="rd-trend__svg" viewBox="0 0 100 30" preserveAspectRatio="none" role="img" aria-label="7-day price trend rising">
+                <title>7-day price rising</title>
                 <path d="M2,25 L22,22 L42,19 L62,14 L80,9 L98,5 L98,29 L2,29 Z" fill="var(--rd-good-soft)" />
                 <polyline fill="none" stroke="var(--rd-good)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="2,25 22,22 42,19 62,14 80,9 98,5" />
                 <circle cx="98" cy="5" r="2.6" fill="var(--rd-good)" />
               </svg>
-              <span class="rd-trend__end rd-trend__end--now">92 ex</span>
+              <span class="rd-trend__end rd-trend__end--now">${isWoeWrap ? '21 ex' : '92 ex'}</span>
             </div>
             <button type="button" class="rd-btn rd-btn--sm" data-rd-open-overlay="popovers" data-el="Price Check › Trade Status Selector">
               <span>${escapeHtml(tradeObj.short)}</span>
@@ -3090,7 +3322,7 @@
           <div class="rd-list-rows rd-list-rows--inset-dot" data-el="Price Check › Full-Width Seller Listings">
             <div class="rd-listing-row">
               <span class="rd-leading-dot"><span class="rd-dot rd-dot--warn" title="Whisper-only price outlier"></span></span>
-              <span class="rd-price-col">22 ex</span>
+              <span class="rd-price-col">${isWoeWrap ? '5 ex' : '22 ex'}</span>
               <span class="rd-seller-col"><span class="rd-txt-strong">FixerVault</span> <span class="rd-chip rd-chip--warn">Low outlier</span></span>
               <span class="rd-age-col">Whisper · 4d</span>
               <button type="button" class="rd-btn rd-btn--xs" data-rd-copy-btn="Whisper sent">Whisper</button>
@@ -3098,22 +3330,22 @@
             <div class="rd-listing-row">
               <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Instant Buyout"></span></span>
               <span class="rd-price-col">${estLow} ex</span>
-              <span class="rd-seller-col rd-txt-strong">EmberKeep</span>
-              <span class="rd-age-col">Buyout · 18m</span>
+              <span class="rd-seller-col rd-txt-strong">${isWoeWrap ? 'IronBastion' : 'EmberKeep'}</span>
+              <span class="rd-age-col">Buyout · ${isWoeWrap ? '6m' : '18m'}</span>
               <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
             </div>
             <div class="rd-listing-row">
               <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Instant Buyout"></span></span>
-              <span class="rd-price-col">7 chaos</span>
-              <span class="rd-seller-col"><span class="rd-txt-strong">WraeclastShop</span> <span class="rd-age-col">(≈94 ex)</span></span>
-              <span class="rd-age-col">Buyout · 2h</span>
+              <span class="rd-price-col">${isWoeWrap ? `${estLow + 2} ex` : '7 chaos'}</span>
+              <span class="rd-seller-col"><span class="rd-txt-strong">${isWoeWrap ? 'WraeclastForge' : 'WraeclastShop'}</span>${isWoeWrap ? '' : ' <span class="rd-age-col">(≈94 ex)</span>'}</span>
+              <span class="rd-age-col">Buyout · ${isWoeWrap ? '24m' : '2h'}</span>
               <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
             </div>
             <div class="rd-listing-row">
               <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Instant Buyout"></span></span>
-              <span class="rd-price-col">${estLow + 12} ex</span>
-              <span class="rd-seller-col rd-txt-strong">VaalMerchant</span>
-              <span class="rd-age-col">Buyout · 3h</span>
+              <span class="rd-price-col">${isWoeWrap ? `${estLow + 5} ex` : `${estLow + 12} ex`}</span>
+              <span class="rd-seller-col rd-txt-strong">${isWoeWrap ? 'OriathVault' : 'VaalMerchant'}</span>
+              <span class="rd-age-col">Buyout · ${isWoeWrap ? '1h' : '3h'}</span>
               <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
             </div>
           </div>
@@ -3330,6 +3562,12 @@
         <div class="rd-group rd-group--fill">
           <div class="rd-toolbar" data-el="Market Results › Toolbar">
             <div class="rd-row rd-row--tight">
+              ${proto.cameFromPopup ? `
+                <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-popup-back title="Return to Minimal Beside-Item Popup">
+                  ${svg('arrowLeft', 'rd-svg rd-svg--xs')}
+                  <span>Minimal Popup</span>
+                </button>
+              ` : ''}
               <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-nav="market:search">
                 ${svg('chevLeft', 'rd-svg rd-svg--xs')}
                 <span>Filters</span>
@@ -3457,6 +3695,41 @@
     /* ---------- 4. MARKET › HISTORY ---------- */
     if (section === 'market' && subtab === 'history') {
       const seen = new Set();
+      const historyItems = [
+        {
+          titleHtml: `<span class="rd-txt-rare rd-txt-strong">Woe Wrap</span> <span class="rd-txt-muted">(Ornate Plate)</span>`,
+          price: getSmartItemPrice({ name: 'Woe Wrap', identified: true, rarity: 'rare', evaluatedPrice: '18–25 ex' }),
+          identified: true,
+          date: 'Dec 31',
+          actAttr: 'data-rd-pc-open="woe_wrap"',
+          actLabel: 'Price check',
+        },
+        {
+          titleHtml: `<span class="rd-txt-unique rd-txt-strong">${linkExactOrText('Ingenuity')}</span> <span class="rd-txt-muted">(${linkExactOrText('Utility Belt')})</span>`,
+          price: getSmartItemPrice({ name: 'Ingenuity', identified: true, rarity: 'unique' }),
+          identified: true,
+          date: 'Dec 31',
+          actAttr: 'data-rd-nav="market:results"',
+          actLabel: 'Open',
+        },
+        {
+          titleHtml: `<span class="rd-txt-strong">Ornate Plate — Unidentified (Tier 4)</span>`,
+          price: getSmartItemPrice({ name: 'Ornate Plate — Unidentified (Tier 4)', identified: false, rarity: 'rare' }),
+          identified: false,
+          date: 'Dec 31',
+          actAttr: 'data-rd-pc-open="unid_ornate_plate"',
+          actLabel: 'Inspect',
+        },
+        {
+          titleHtml: `<span class="rd-txt-unique rd-txt-strong">${linkExactOrText('The Coming Calamity')}</span> <span class="rd-txt-muted">(${linkExactOrText('Heroic Armour')})</span>`,
+          price: getSmartItemPrice({ name: 'The Coming Calamity', identified: true, rarity: 'unique' }),
+          identified: true,
+          date: 'Dec 30',
+          actAttr: 'data-rd-nav="market:results"',
+          actLabel: 'Open',
+        },
+      ];
+
       return `
         <section class="rd-section" data-el="Market History › Saved Searches">
           <h3 class="rd-sec-title">Saved searches</h3>
@@ -3480,22 +3753,26 @@
           </div>
         </section>
 
-        <section class="rd-section" data-el="Market History › Recent Searches">
-          <h3 class="rd-sec-title">Recent searches</h3>
+        <section class="rd-section" data-el="Market History › Recent Price Checks & Searches">
+          <h3 class="rd-sec-title">Recent price checks &amp; searches</h3>
           <div class="rd-sheet rd-sheet--flush-list">
             <div class="rd-list-rows">
-              <div class="rd-listing-row">
-                <span class="rd-seller-col rd-txt-unique rd-txt-strong">${linkExactOrText('Ingenuity')} (${linkExactOrText('Utility Belt')})</span>
-                <span class="rd-price-col rd-price-col--end">12.5 div</span>
-                <span class="rd-age-col">Dec 25</span>
-                <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-nav="market:results">Open</button>
-              </div>
-              <div class="rd-listing-row">
-                <span class="rd-seller-col rd-txt-unique rd-txt-strong">${linkExactOrText('The Coming Calamity')} (${linkExactOrText('Heroic Armour')})</span>
-                <span class="rd-price-col rd-price-col--end">4.2 div</span>
-                <span class="rd-age-col">Dec 25</span>
-                <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-nav="market:results">Open</button>
-              </div>
+              ${historyItems
+                .map(
+                  (h) => `
+                    <div class="rd-listing-row">
+                      <div class="rd-row rd-row--start rd-row--tight rd-col--fill">
+                        <span class="rd-seller-col rd-seller-col--auto">${h.titleHtml}</span>
+                        ${h.identified
+                          ? renderInlinePriceBadge(h.price, proto)
+                          : '<span class="rd-chip rd-chip--bad">Unidentified</span>'}
+                      </div>
+                      <span class="rd-age-col">${escapeHtml(h.date)}</span>
+                      <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" ${h.actAttr}>${escapeHtml(h.actLabel)}</button>
+                    </div>
+                  `,
+                )
+                .join('')}
             </div>
           </div>
         </section>
@@ -3661,20 +3938,7 @@
 
                 ${list.length
                   ? list
-                      .map(
-                        (e) => `
-                          <button type="button" class="rd-match-row${selected && e.id === selected.id ? ' is-selected' : ''}" data-rd-db-entry="${e.id}" aria-pressed="${Boolean(selected && e.id === selected.id)}">
-                            ${renderDbMatchThumb(e)}
-                            <div class="rd-match-body">
-                              <span class="rd-match-name rd-txt-${e.txtTone}">${escapeHtml(e.name)}</span>
-                              <div class="rd-match-meta">
-                                <span class="rd-match-tag rd-chip--${e.tagTone}">${escapeHtml(e.catBadge)}</span>
-                                <span class="rd-match-reason">${escapeHtml(e.reason)}</span>
-                              </div>
-                            </div>
-                          </button>
-                        `,
-                      )
+                      .map((e) => renderDbMatchRow(e, Boolean(selected && e.id === selected.id), proto))
                       .join('')
                   : `
                     <div class="rd-empty-box">
@@ -3688,7 +3952,7 @@
 
             <div class="rd-inspector" data-el="Database Search › Rich Detail Inspector">
               ${selected
-                ? renderDbInspector(selected)
+                ? renderDbInspector(selected, proto)
                 : `
                   <div class="rd-empty-box">
                     <h4 class="rd-empty-box__title">Select an entry to inspect</h4>
@@ -3703,17 +3967,19 @@
 
     /* ---------- 8. DATABASE › HISTORY ---------- */
     if (section === 'database' && subtab === 'history') {
+      const calamityPrice = renderInlinePriceBadge(getSmartDbPrice(DB_BY_ID.get('coming_calamity')), proto);
+      const azcapaPrice = renderInlinePriceBadge(getSmartDbPrice(DB_BY_ID.get('soul_core_azcapa')), proto);
       return `
         <section class="rd-section" data-el="Database History › Combined History">
           <h3 class="rd-sec-title">Recent lookups and inspections</h3>
           <div class="rd-sheet rd-sheet--flush-list">
             <div class="rd-list-rows rd-list-rows--inset-badge">
-              <button type="button" class="rd-listing-row" data-rd-wiki-link="coming_calamity"><span class="rd-chip rd-chip--orange rd-leading-badge">Unique</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-unique">The Coming Calamity</span> — Grants Heralds (4.2 div)</span><span class="rd-age-col">Dec 25</span></button>
-              <button type="button" class="rd-listing-row" data-rd-wiki-link="soul_core_azcapa"><span class="rd-chip rd-chip--good rd-leading-badge">Augment</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-good">Soul Core of Azcapa</span> — +15 Spirit / +10% Rarity</span><span class="rd-age-col">Dec 25</span></button>
-              <button type="button" class="rd-listing-row" data-rd-wiki-link="heavy_stun"><span class="rd-chip rd-chip--accent rd-leading-badge">Mechanic</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-accent">Heavy Stun</span> — 100% Stun Bar, Crushing Blow &amp; Glory</span><span class="rd-age-col">Dec 25</span></button>
-              <button type="button" class="rd-listing-row" data-rd-wiki-link="open_mind"><span class="rd-chip rd-chip--violet rd-leading-badge">Anoint</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-violet">Open Mind</span> — Greed + Paranoia + Paranoia</span><span class="rd-age-col">Dec 25</span></button>
-              <button type="button" class="rd-listing-row" data-rd-wiki-link="simulacrum"><span class="rd-chip rd-chip--bad rd-leading-badge">Pinnacle</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-bad">Simulacrum (Kosis &amp; Omniphobia)</span> — Drops Megalomaniac</span><span class="rd-age-col">Dec 24</span></button>
-              <button type="button" class="rd-listing-row" data-rd-nav="database:inspect"><span class="rd-chip rd-chip--bad rd-leading-badge">Waystone</span><span class="rd-seller-col"><span class="rd-txt-strong">Deadly Core (Tier 15)</span> — One-Shot Triangle flagged</span><span class="rd-age-col">Dec 24</span></button>
+              <button type="button" class="rd-listing-row" data-rd-wiki-link="coming_calamity"><span class="rd-chip rd-chip--orange rd-leading-badge">Unique</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-unique">The Coming Calamity</span> — Grants Heralds</span>${calamityPrice}<span class="rd-age-col">Dec 31</span></button>
+              <button type="button" class="rd-listing-row" data-rd-wiki-link="soul_core_azcapa"><span class="rd-chip rd-chip--good rd-leading-badge">Augment</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-good">Soul Core of Azcapa</span> — +15 Spirit / +10% Rarity</span>${azcapaPrice}<span class="rd-age-col">Dec 31</span></button>
+              <button type="button" class="rd-listing-row" data-rd-wiki-link="heavy_stun"><span class="rd-chip rd-chip--accent rd-leading-badge">Mechanic</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-accent">Heavy Stun</span> — 100% Stun Bar, Crushing Blow &amp; Glory</span><span class="rd-age-col">Dec 30</span></button>
+              <button type="button" class="rd-listing-row" data-rd-wiki-link="open_mind"><span class="rd-chip rd-chip--violet rd-leading-badge">Anoint</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-violet">Open Mind</span> — Greed + Paranoia + Paranoia</span><span class="rd-age-col">Dec 30</span></button>
+              <button type="button" class="rd-listing-row" data-rd-wiki-link="simulacrum"><span class="rd-chip rd-chip--bad rd-leading-badge">Pinnacle</span><span class="rd-seller-col"><span class="rd-txt-strong rd-txt-bad">Simulacrum (Kosis &amp; Omniphobia)</span> — Drops Megalomaniac</span><span class="rd-age-col">Dec 29</span></button>
+              <button type="button" class="rd-listing-row" data-rd-nav="database:inspect"><span class="rd-chip rd-chip--bad rd-leading-badge">Waystone</span><span class="rd-seller-col"><span class="rd-txt-strong">Deadly Core (Tier 15)</span> — One-Shot Triangle flagged</span><span class="rd-age-col">Dec 29</span></button>
             </div>
           </div>
         </section>
@@ -4034,6 +4300,7 @@
 
       if (subtab === 'customize') {
         const goldOpts = ['All', '100+', '500+', '1,000+', '2,000+'];
+        const activePins = Array.isArray(proto.filterPins) ? proto.filterPins : DEFAULT_PROTO.filterPins;
         return `
           ${actionBar}
           <section class="rd-section" data-el="Filters Customize › Plain-English Rules">
@@ -4045,30 +4312,51 @@
               </div>
               <div class="rd-setting-row">
                 <span class="rd-setting-label">Auto-tier currencies, omens &amp; soul cores by live league prices</span>
-                <button type="button" role="switch" aria-checked="${proto.filterLiveEco}" class="rd-switch${proto.filterLiveEco ? ' is-on' : ''}" data-rd-switch="filterLiveEco"><span class="rd-switch__thumb"></span></button>
+                <button type="button" role="switch" aria-checked="${proto.filterLiveEco}" aria-label="Auto-tier currencies, omens and soul cores by live league prices" class="rd-switch" data-rd-switch="filterLiveEco"><span class="rd-switch__knob"></span></button>
               </div>
               <div class="rd-setting-row">
                 <span class="rd-setting-label">Minimum Waystone tier to show</span>
                 <div class="rd-row rd-row--tight">
-                  <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-ws="-1">−</button>
-                  <span class="rd-chip rd-chip--info">Tier ${proto.filterWaystoneMin}+</span>
-                  <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-ws="1">+</button>
+                  <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-ws="-1">${svg('minus', 'rd-svg rd-svg--xs')}</button>
+                  <span class="rd-chip rd-chip--accent">Tier ${proto.filterWaystoneMin}+</span>
+                  <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-ws="1">${svg('plus', 'rd-svg rd-svg--xs')}</button>
                 </div>
               </div>
-              <div class="rd-setting-row">
-                <span class="rd-setting-label">Rare equipment rule</span>
-                <div class="rd-row rd-row--tight">
-                  <span class="rd-chip rd-chip--neutral">All Rares</span>
-                  <span class="rd-chip rd-chip--neutral">Top Bases</span>
-                  <span class="rd-chip rd-chip--info">Tier 3+ Only</span>
-                  <span class="rd-chip rd-chip--neutral">Build Only</span>
+              <div class="rd-setting-row rd-setting-row--stack">
+                <div class="rd-setting-copy">
+                  <span class="rd-setting-label">Quick pin items</span>
+                  <span class="rd-setting-hint">Priced currencies, omens &amp; soul cores show smart prices; plain normal bases never do</span>
+                </div>
+                <div class="rd-cat-strip" data-el="Filters Customize › Quick-Pin Items">
+                  ${QUICK_PIN_ITEMS.map((qp) => {
+                    const qpPrice = getSmartItemPrice({ name: qp.name, identified: true, rarity: qp.rarity });
+                    const isPinned = activePins.some((p) => p.name === qp.name);
+                    return `
+                      <button type="button" class="rd-filter-chip rd-filter-chip--sm rd-filter-chip--pin${isPinned ? ' is-on' : ''}" aria-pressed="${isPinned}" data-rd-quick-pin="${escapeAttr(qp.name)}">
+                        <span>+ ${escapeHtml(qp.name)}</span>
+                        ${renderInlinePriceBadge(qpPrice, proto)}
+                      </button>
+                    `;
+                  }).join('')}
                 </div>
               </div>
-              <div class="rd-setting-row">
+              <div class="rd-setting-row rd-setting-row--stack">
                 <span class="rd-setting-label">Pinned overrides</span>
-                <div class="rd-row rd-row--tight">
-                  <span class="rd-chip rd-chip--warn">Stellar Amulet · Jackpot ×</span>
-                  <span class="rd-chip rd-chip--good">Heavy Belt · Show ×</span>
+                <div class="rd-cat-strip" data-el="Filters Customize › Pinned Overrides">
+                  ${activePins.length
+                    ? activePins
+                        .map((pin) => {
+                          const pinPrice = getSmartItemPrice({ name: pin.name, identified: true, rarity: pin.rarity });
+                          return `
+                            <button type="button" class="rd-pin-chip rd-pin-chip--${pin.tone}" data-rd-unpin="${escapeAttr(pin.name)}" title="Remove ${escapeAttr(pin.name)} override">
+                              <span>${escapeHtml(pin.name)} · ${escapeHtml(pin.action)}</span>
+                              ${renderInlinePriceBadge(pinPrice, proto)}
+                              <span class="rd-pin-chip__x">${svg('winClose', 'rd-svg rd-svg--xs')}</span>
+                            </button>
+                          `;
+                        })
+                        .join('')
+                    : '<span class="rd-setting-hint">No pinned overrides — click any Quick pin item above to lock a rule</span>'}
                 </div>
               </div>
             </div>
@@ -4124,34 +4412,40 @@
       }
 
       const drops = [
-        { name: 'Divine Orb', shown: true, rule: 'Jackpot Currency · Red Star · Alert #6', style: 'color:#fff;border-color:#f43f5e;background:#9f1239' },
-        { name: 'Exalted Orb', shown: true, rule: 'Mid Crafting Currency · Yellow Circle · Alert #1', style: 'color:#12161e;border-color:#f5c260;background:#eab350' },
-        { name: 'Waystone (Tier 15)', shown: true, rule: 'Top Endgame Waystone (T15+) · Cyan Square · Alert #1', style: 'color:#fff;border-color:#38bdf8;background:#0e2e44' },
-        { name: 'Ornate Plate (Tier 4)', shown: true, rule: 'Tier 4-5 Unidentified Rare · Yellow Hexagon · Alert #1', style: 'color:#fef3c7;border-color:#facc15;background:#2a2210' },
-        { name: 'Soul Core of Azcapa', shown: true, rule: 'Endgame Runes & Soul Cores · Purple Diamond · Alert #1', style: 'color:#f4eeff;border-color:#c084fc;background:#2e164a' },
-        { name: '340 Gold', shown: false, rule: 'HIDDEN · Gold below 500+ threshold', style: 'color:#e8ce88;border-color:#8c6e30;background:#121418' },
+        { name: 'Divine Orb', identified: true, rarity: 'currency', shown: true, rule: 'Jackpot Currency · Red Star · Alert #6', style: 'color:#fff;border-color:#f43f5e;background:#9f1239' },
+        { name: 'Omen of Whittling', identified: true, rarity: 'currency', shown: true, rule: 'High Ritual Omen · Red Diamond · Alert #6', style: 'color:#fff;border-color:#fb7185;background:#7f1d1d' },
+        { name: 'Exalted Orb', identified: true, rarity: 'currency', shown: true, rule: 'Mid Crafting Currency · Yellow Circle · Alert #1', style: 'color:#12161e;border-color:#f5c260;background:#eab350' },
+        { name: 'Waystone (Tier 15)', identified: true, rarity: 'waystone', shown: true, rule: 'Top Endgame Waystone (T15+) · Cyan Square · Alert #1', style: 'color:#fff;border-color:#38bdf8;background:#0e2e44' },
+        { name: 'Ornate Plate (Tier 4)', identified: false, rarity: 'rare', shown: true, rule: 'Tier 4-5 Unidentified Rare · No inline price until identified', style: 'color:#fef3c7;border-color:#facc15;background:#2a2210' },
+        { name: 'Soul Core of Azcapa', identified: true, rarity: 'currency', shown: true, rule: 'Endgame Runes & Soul Cores · Purple Diamond · Alert #1', style: 'color:#f4eeff;border-color:#c084fc;background:#2e164a' },
+        { name: 'Stellar Amulet', identified: true, rarity: 'normal', shown: true, rule: 'Pinned Chancing Base · Normal base (no inline price)', style: 'color:#fef9c3;border-color:#f59e0b;background:#1f1a12' },
+        { name: '340 Gold', identified: true, rarity: 'normal', shown: false, rule: 'HIDDEN · Gold below 500+ threshold', style: 'color:#e8ce88;border-color:#8c6e30;background:#121418' },
       ];
+      const shownDropsCount = drops.filter((d) => d.shown).length;
+      const hiddenDropsCount = drops.length - shownDropsCount;
       return `
         ${actionBar}
         <section class="rd-section" data-el="Filters Preview › Ground Loot Simulator">
           <div class="rd-row">
-            <h3 class="rd-sec-title">Live ground preview · 5 shown, 1 hidden</h3>
+            <h3 class="rd-sec-title">Live ground preview · ${shownDropsCount} shown, ${hiddenDropsCount} hidden</h3>
             <div class="rd-row rd-row--tight">
               <span class="rd-setting-hint">Hold Alt (show hidden)</span>
-              <button type="button" role="switch" aria-checked="${proto.filterShowHidden}" class="rd-switch${proto.filterShowHidden ? ' is-on' : ''}" data-rd-switch="filterShowHidden"><span class="rd-switch__thumb"></span></button>
+              <button type="button" role="switch" aria-checked="${proto.filterShowHidden}" aria-label="Hold Alt to show hidden ground items" class="rd-switch" data-rd-switch="filterShowHidden"><span class="rd-switch__knob"></span></button>
             </div>
           </div>
           <div class="rd-filter-ground">
             ${drops
               .filter((d) => d.shown || proto.filterShowHidden)
-              .map(
-                (d) => `
-              <div class="rd-filter-ground-row${d.shown ? '' : ' is-hidden'}">
-                <span class="rd-drop-pill rd-drop-pill--lg" style="${d.style}">${escapeHtml(d.name)}</span>
-                <span class="rd-filter-ground-meta">${escapeHtml(d.rule)}</span>
-              </div>
-            `,
-              )
+              .map((d) => {
+                const dropPrice = getSmartItemPrice({ name: d.name, identified: d.identified, rarity: d.rarity });
+                return `
+                  <div class="rd-filter-ground-row${d.shown ? '' : ' is-hidden'}">
+                    <span class="rd-drop-pill rd-drop-pill--lg" style="${d.style}">${escapeHtml(d.name)}</span>
+                    ${renderInlinePriceBadge(dropPrice, proto)}
+                    <span class="rd-filter-ground-meta">${escapeHtml(d.rule)}</span>
+                  </div>
+                `;
+              })
               .join('')}
           </div>
         </section>
@@ -4195,6 +4489,13 @@
                 <span class="rd-setting-hint">Used for Trade2 price checks and live market searches</span>
               </div>
               <button type="button" class="rd-btn rd-btn--sm"><span>Conquerors of Wraeclast</span>${svg('chevDown', 'rd-svg rd-svg--xs')}</button>
+            </div>
+            <div class="rd-setting-row" data-el="Settings General › Show Smart Prices Toggle">
+              <div class="rd-setting-copy">
+                <span class="rd-setting-label">Show smart prices next to item names</span>
+                <span class="rd-setting-hint">Shows live economy or evaluated prices on identified tradeable items; skips unidentified gear, quests, and mechanics</span>
+              </div>
+              <button type="button" role="switch" aria-checked="${Boolean(proto.showInlinePrices)}" aria-label="Show smart prices next to item names" class="rd-switch" data-rd-switch="showInlinePrices"><span class="rd-switch__knob"></span></button>
             </div>
             <div class="rd-setting-row">
               <div class="rd-setting-copy">
@@ -4452,6 +4753,167 @@
     return '';
   }
 
+  /* ---------- Minimal Beside-Item Price Check Popup (396×244) ---------- */
+
+  function renderMinimalPricePopupMarkup(proto) {
+    const isUnid = proto.pricePopupVariant === 'unidentified';
+
+    const tooltipHtml = isUnid
+      ? `
+        <div class="rd-poe-tooltip rd-poe-tooltip--unid" data-el="In-Game PoE2 Hovered Tooltip (Unidentified)">
+          <div class="rd-poe-tooltip__head">
+            <span class="rd-poe-tooltip__tag">Hovered PoE2 item</span>
+            <span class="rd-poe-tooltip__name">Ornate Plate</span>
+          </div>
+          <div class="rd-poe-tooltip__specs">
+            <span>Body Armour</span>
+            <span>Armour: <strong>412</strong></span>
+            <span>Item Level: <strong>79</strong></span>
+          </div>
+          <div class="rd-poe-tooltip__unid">Unidentified (Tier 4)</div>
+        </div>
+      `
+      : `
+        <div class="rd-poe-tooltip rd-poe-tooltip--rare" data-el="In-Game PoE2 Hovered Tooltip (Identified)">
+          <div class="rd-poe-tooltip__head">
+            <span class="rd-poe-tooltip__tag">Hovered PoE2 item</span>
+            <span class="rd-poe-tooltip__name">Woe Wrap</span>
+            <span class="rd-poe-tooltip__base">Ornate Plate</span>
+          </div>
+          <div class="rd-poe-tooltip__specs">
+            <span>Body Armour</span>
+            <span>Armour: <strong>486</strong></span>
+            <span>Item Level: <strong>79</strong></span>
+          </div>
+          <div class="rd-poe-tooltip__mods">
+            <span>+96 to maximum Life</span>
+            <span>+34 to Spirit</span>
+            <span>+42% to Fire Resistance</span>
+            <span>+28% to Lightning Resistance</span>
+          </div>
+        </div>
+      `;
+
+    if (proto.pricePopupClosed) {
+      return `
+        <div class="rd-popup-scene">
+          ${tooltipHtml}
+          <div class="rd-price-popup__closed" role="status" data-el="Minimal Price Popup › Dismissed State">
+            <span class="rd-subtext">Popup closed and focus returned to Path of Exile 2</span>
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-popup-reopen>Press Ctrl + D to reopen</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (isUnid) {
+      const unidPrice = getSmartItemPrice({
+        name: 'Ornate Plate — Unidentified (Tier 4)',
+        identified: false,
+        rarity: 'rare',
+      });
+      return `
+        <div class="rd-popup-scene">
+          ${tooltipHtml}
+          <div class="rd-price-popup" role="dialog" aria-label="Minimal price check popup (unidentified item)" data-el="Minimal Beside-Item Price Check Popup (Unidentified · 396×244)">
+            <div class="rd-price-popup__head">
+              <span class="rd-match-thumb rd-match-thumb--bad rd-txt-bad">${svg('shield', 'rd-svg')}</span>
+              <div class="rd-price-popup__title-wrap">
+                <div class="rd-price-popup__title-row">
+                  <h3 class="rd-price-popup__title">Ornate Plate — Unidentified (Tier 4)</h3>
+                  ${renderInlinePriceBadge(unidPrice, proto)}
+                </div>
+                <div class="rd-price-popup__sub">
+                  <span>Rare Body Armour</span>
+                  <span>iLvl 79</span>
+                </div>
+              </div>
+              <button type="button" class="rd-win-btn rd-win-btn--close" data-rd-popup-close title="Close popup (Esc)" aria-label="Close price check popup">
+                ${svg('winClose', 'rd-svg rd-svg--xs')}
+              </button>
+            </div>
+
+            <div class="rd-price-popup__unid-body" data-el="Minimal Price Popup › Unidentified Explanation">
+              <p class="rd-price-popup__unid-title">Unidentified item — modifiers are hidden until identified, so no price is shown</p>
+              <p class="rd-price-popup__unid-copy">Identify with a Scroll of Wisdom and press Ctrl + D again to price modifiers, or inspect unrolled Ornate Plate bases.</p>
+            </div>
+
+            <div class="rd-price-popup__actions" data-el="Minimal Price Popup › Unidentified Actions">
+              <button type="button" class="rd-btn rd-btn--sm" data-rd-popup-expand="unidentified">Show More</button>
+              <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-popup-shop="unidentified">Shop Base</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    const idSmartPrice = getSmartItemPrice({
+      name: 'Woe Wrap',
+      identified: true,
+      rarity: 'rare',
+      evaluatedPrice: '18–25 ex',
+    });
+
+    return `
+      <div class="rd-popup-scene">
+        ${tooltipHtml}
+        <div class="rd-price-popup" role="dialog" aria-label="Minimal price check popup (Woe Wrap)" data-el="Minimal Beside-Item Price Check Popup (Identified · 396×244)">
+          <div class="rd-price-popup__head">
+            <span class="rd-match-thumb rd-match-thumb--warn rd-txt-rare">${svg('shield', 'rd-svg')}</span>
+            <div class="rd-price-popup__title-wrap">
+              <div class="rd-price-popup__title-row">
+                <h3 class="rd-price-popup__title rd-txt-rare">Woe Wrap</h3>
+                ${renderInlinePriceBadge(idSmartPrice, proto)}
+              </div>
+              <div class="rd-price-popup__sub">
+                <span>Ornate Plate</span>
+                <span>Rare</span>
+                <span>iLvl 79</span>
+              </div>
+            </div>
+            <button type="button" class="rd-win-btn rd-win-btn--close" data-rd-popup-close title="Close popup (Esc)" aria-label="Close price check popup">
+              ${svg('winClose', 'rd-svg rd-svg--xs')}
+            </button>
+          </div>
+
+          <div class="rd-price-popup__hero" data-el="Minimal Price Popup › Estimate Hero">
+            <div class="rd-price-popup__hero-left">
+              <span class="rd-price-popup__est">18–25 ex</span>
+              <span class="rd-delta">+9.4% vs 7d</span>
+            </div>
+            <span class="rd-price-popup__sample">28 listings · 1 outlier trimmed</span>
+          </div>
+
+          <div class="rd-price-popup__rows" data-el="Minimal Price Popup › Live Floor Listings">
+            <div class="rd-price-popup__row">
+              <span class="rd-dot rd-dot--good" title="Instant Buyout"></span>
+              <span class="rd-price-popup__row-price">18 ex</span>
+              <span class="rd-price-popup__row-seller">IronBastion</span>
+              <span class="rd-price-popup__row-age">Buyout · 6m</span>
+            </div>
+            <div class="rd-price-popup__row">
+              <span class="rd-dot rd-dot--good" title="Instant Buyout"></span>
+              <span class="rd-price-popup__row-price">20 ex</span>
+              <span class="rd-price-popup__row-seller">WraeclastForge</span>
+              <span class="rd-price-popup__row-age">Buyout · 24m</span>
+            </div>
+            <div class="rd-price-popup__row">
+              <span class="rd-dot rd-dot--good" title="Instant Buyout"></span>
+              <span class="rd-price-popup__row-price">23 ex</span>
+              <span class="rd-price-popup__row-seller">OriathVault</span>
+              <span class="rd-price-popup__row-age">Buyout · 1h</span>
+            </div>
+          </div>
+
+          <div class="rd-price-popup__actions" data-el="Minimal Price Popup › Actions">
+            <button type="button" class="rd-btn rd-btn--sm" data-rd-popup-expand="identified">Show More</button>
+            <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-popup-shop="identified">Shop Now</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   /* ---------- Full Window Renderer & Live Action Wiring ---------- */
 
   function renderRedesignWindow(opts) {
@@ -4479,12 +4941,17 @@
         : activeGroup.tabs.find((t) => t.id === subtab) || activeGroup.tabs[0];
     const effectiveOverlay = proto?.liveOverlay !== undefined && proto?.liveOverlay !== null ? proto.liveOverlay : overlay;
 
+    const curProto = getProto({ proto });
+    const isPopupStage = Boolean(curProto.pricePopupMode);
+
     const win = document.createElement('div');
-    win.className = `rd-win${rail ? ' is-rail' : ''}`;
+    win.className = `rd-win${rail ? ' is-rail' : ''}${isPopupStage ? ' rd-win--popup-stage' : ''}`;
     win.dataset.rdTheme = theme;
     win.dataset.rdAccent = accent;
     win.dataset.rdSize = size;
-    win.dataset.el = `Window (${activeGroup.label} › ${activeTab.label})`;
+    win.dataset.el = isPopupStage
+      ? `Beside-Item Price Popup (${curProto.pricePopupVariant === 'unidentified' ? 'Unidentified' : 'Identified'})`
+      : `Window (${activeGroup.label} › ${activeTab.label})`;
 
     const renderGroupHtml = (g) => {
       const isActive = g.id === activeGroup.id;
@@ -4536,9 +5003,12 @@
       activeGroup.id === 'notebook';
     const isDenseBody =
       (activeGroup.id === 'database' && activeTab.id === 'inspect') ||
-      (activeGroup.id === 'market' && activeTab.id === 'search');
+      (activeGroup.id === 'market' && activeTab.id === 'search') ||
+      (activeGroup.id === 'filters' && activeTab.id === 'customize');
 
-    win.innerHTML = `
+    win.innerHTML = isPopupStage
+      ? renderMinimalPricePopupMarkup(curProto)
+      : `
       <div class="rd-shell">
         <aside class="rd-side" data-el="Left Sidebar (${rail ? 'Icon-Only Rail' : 'Expanded Tree'})">
           <div class="rd-side__brand" data-el="Sidebar › Brand & Collapse Header">
@@ -4626,6 +5096,101 @@
     if (interactive && onAction) {
       win.addEventListener('click', (ev) => {
         if (document.getElementById('app')?.classList.contains('is-annotating')) return;
+
+        // 0. Minimal Beside-Item Price Check Popup interactive actions
+        if (ev.target.closest('[data-rd-popup-close]')) {
+          onAction({ type: 'protoPatch', patch: { pricePopupClosed: true } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-popup-reopen]')) {
+          onAction({ type: 'protoPatch', patch: { pricePopupClosed: false } });
+          return;
+        }
+        const popupExpand = ev.target.closest('[data-rd-popup-expand]');
+        if (popupExpand) {
+          const variant = popupExpand.dataset.rdPopupExpand;
+          onAction({
+            type: 'protoPatch',
+            patch: {
+              pricePopupMode: false,
+              pricePopupClosed: false,
+              cameFromPopup: variant,
+              priceCheckItem: variant === 'unidentified' ? 'unid_ornate_plate' : 'woe_wrap',
+            },
+          });
+          onAction({ type: 'nav', section: 'market', subtab: 'price' });
+          return;
+        }
+        const popupShop = ev.target.closest('[data-rd-popup-shop]');
+        if (popupShop) {
+          const variant = popupShop.dataset.rdPopupShop;
+          onAction({
+            type: 'protoPatch',
+            patch: {
+              pricePopupMode: false,
+              pricePopupClosed: false,
+              cameFromPopup: variant || curProto.cameFromPopup || null,
+              marketResultId: 'azcapa_girdle',
+              marketQuery:
+                variant === 'unidentified'
+                  ? 'armour Ornate Plate ilvl:79+ !corrupted'
+                  : 'armour life 90 res 65 spirit 30 <=30ex !corrupted',
+            },
+          });
+          onAction({ type: 'nav', section: 'market', subtab: 'results' });
+          return;
+        }
+        if (ev.target.closest('[data-rd-popup-back]')) {
+          const variant = curProto.cameFromPopup || curProto.pricePopupVariant || 'identified';
+          onAction({
+            type: 'protoPatch',
+            patch: {
+              pricePopupMode: true,
+              pricePopupVariant: variant,
+              pricePopupClosed: false,
+            },
+          });
+          return;
+        }
+        const pcSample = ev.target.closest('[data-rd-pc-sample]');
+        if (pcSample) {
+          onAction({ type: 'protoPatch', patch: { priceCheckItem: pcSample.dataset.rdPcSample } });
+          return;
+        }
+        const pcOpen = ev.target.closest('[data-rd-pc-open]');
+        if (pcOpen) {
+          onAction({ type: 'protoPatch', patch: { priceCheckItem: pcOpen.dataset.rdPcOpen } });
+          onAction({ type: 'nav', section: 'market', subtab: 'price' });
+          return;
+        }
+        const quickPinBtn = ev.target.closest('[data-rd-quick-pin]');
+        if (quickPinBtn) {
+          const targetName = quickPinBtn.dataset.rdQuickPin;
+          const curPins = Array.isArray(curProto.filterPins) ? [...curProto.filterPins] : [...DEFAULT_PROTO.filterPins];
+          const existingIdx = curPins.findIndex((p) => p.name === targetName);
+          if (existingIdx >= 0) {
+            curPins.splice(existingIdx, 1);
+          } else {
+            const def = QUICK_PIN_ITEMS.find((q) => q.name === targetName) || {
+              name: targetName,
+              action: 'Show',
+              tone: 'good',
+              rarity: 'normal',
+            };
+            curPins.push(Object.assign({}, def));
+          }
+          onAction({ type: 'protoPatch', patch: { filterPins: curPins, filterInstalled: false } });
+          return;
+        }
+        const unpinBtn = ev.target.closest('[data-rd-unpin]');
+        if (unpinBtn) {
+          const targetName = unpinBtn.dataset.rdUnpin;
+          const curPins = (Array.isArray(curProto.filterPins) ? curProto.filterPins : DEFAULT_PROTO.filterPins).filter(
+            (p) => p.name !== targetName,
+          );
+          onAction({ type: 'protoPatch', patch: { filterPins: curPins, filterInstalled: false } });
+          return;
+        }
 
         // 1. Inline Wiki Hyperlink click (works across Market, Price Check, Database, Inspect, Dungeons)
         const wikiLink = ev.target.closest('[data-rd-wiki-link]');
@@ -5028,22 +5593,7 @@
               `
               : '';
             const rowsHtml = list.length
-              ? list
-                  .map(
-                    (e) => `
-                      <button type="button" class="rd-match-row${active && e.id === active.id ? ' is-selected' : ''}" data-rd-db-entry="${e.id}" aria-pressed="${Boolean(active && e.id === active.id)}">
-                        ${renderDbMatchThumb(e)}
-                        <div class="rd-match-body">
-                          <span class="rd-match-name rd-txt-${e.txtTone}">${escapeHtml(e.name)}</span>
-                          <div class="rd-match-meta">
-                            <span class="rd-match-tag rd-chip--${e.tagTone}">${escapeHtml(e.catBadge)}</span>
-                            <span class="rd-match-reason">${escapeHtml(e.reason)}</span>
-                          </div>
-                        </div>
-                      </button>
-                    `,
-                  )
-                  .join('')
+              ? list.map((e) => renderDbMatchRow(e, Boolean(active && e.id === active.id), curProto)).join('')
               : `
                 <div class="rd-empty-box">
                   <h4 class="rd-empty-box__title">No matches for “${escapeHtml(raw)}”</h4>
@@ -5055,7 +5605,7 @@
           }
           if (inspEl) {
             inspEl.innerHTML = active
-              ? renderDbInspector(active)
+              ? renderDbInspector(active, curProto)
               : `
                 <div class="rd-empty-box">
                   <h4 class="rd-empty-box__title">Select an entry to inspect</h4>
@@ -5077,6 +5627,8 @@
     DB_CATALOG,
     COLUMNS: REDESIGN_COLUMNS,
     SPECIMENS: REDESIGN_SPECIMENS,
+    getSmartDbPrice,
+    getSmartItemPrice,
     createSpecimenState,
     renderWindow: renderRedesignWindow,
   };

@@ -6973,7 +6973,7 @@ pub fn annotate_price_outliers(
             let cluster_n = reason_low
                 .split("x lowball listings from 1 acct")
                 .next()
-                .and_then(|head| head.split_whitespace().last())
+                .and_then(|head| head.split_whitespace().next_back())
                 .and_then(|num| num.parse::<usize>().ok())
                 .filter(|&n| n >= 2);
             let code = if reason_low.contains("instant buyout floor") {

@@ -1902,18 +1902,20 @@ fn extract_alt_inspect_roll_bounds_with_re(line: &str, re: &Regex) -> Option<(f6
         let lo: f64 = caps[2].parse().ok()?;
         let hi: f64 = caps[3].parse().ok()?;
         let mut val: f64 = raw_val.parse().ok()?;
-        if val.abs() < lo || val.abs() > hi {
-            if (0.0..10.0).contains(&val) && lo >= 10.0 && hi < 100.0 {
-                let tens_lo = (lo / 10.0).floor() * 10.0;
-                let cand1 = tens_lo + val;
-                if cand1 >= lo && cand1 <= hi {
-                    val = cand1;
-                } else {
-                    let tens_hi = (hi / 10.0).floor() * 10.0;
-                    let cand2 = tens_hi + val;
-                    if cand2 >= lo && cand2 <= hi {
-                        val = cand2;
-                    }
+        if (val.abs() < lo || val.abs() > hi)
+            && (0.0..10.0).contains(&val)
+            && lo >= 10.0
+            && hi < 100.0
+        {
+            let tens_lo = (lo / 10.0).floor() * 10.0;
+            let cand1 = tens_lo + val;
+            if (lo..=hi).contains(&cand1) {
+                val = cand1;
+            } else {
+                let tens_hi = (hi / 10.0).floor() * 10.0;
+                let cand2 = tens_hi + val;
+                if (lo..=hi).contains(&cand2) {
+                    val = cand2;
                 }
             }
         }

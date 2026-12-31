@@ -5462,7 +5462,7 @@ pub fn parse_poe2_filter_ast(text: &str) -> Vec<CompiledFilterBlock> {
                     .unwrap_or_default();
                 let vol = rest
                     .split_whitespace()
-                    .last()
+                    .next_back()
                     .and_then(|s| s.parse::<u16>().ok())
                     .unwrap_or(220)
                     .min(300);

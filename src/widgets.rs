@@ -1,6 +1,6 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -154,6 +154,9 @@ impl KeyBinding {
     }
 }
 
+/// Type alias matching external callers expecting `HotkeyBinding`.
+pub type HotkeyBinding = KeyBinding;
+
 /// All customizable global keyboard shortcuts (saved in `widgets.json` and hot-reloaded live).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -166,6 +169,9 @@ pub struct CustomHotkeys {
     pub save_equipped: KeyBinding,
     pub run_toggle: KeyBinding,
     pub run_end: KeyBinding,
+    /// Optional global shortcut to cycle loot filter strictness (default `None` / unbound).
+    #[serde(default)]
+    pub cycle_filter_strictness: Option<HotkeyBinding>,
 }
 
 impl Default for CustomHotkeys {
@@ -179,6 +185,7 @@ impl Default for CustomHotkeys {
             save_equipped: KeyBinding::new(false, false, false, "F10"),
             run_toggle: KeyBinding::new(false, false, false, "F7"),
             run_end: KeyBinding::new(false, false, false, "F8"),
+            cycle_filter_strictness: None,
         }
     }
 }
@@ -233,6 +240,65 @@ impl CustomHotkeys {
             .into_iter()
             .find(|&act| self.get(act).matches(ctrl, alt, shift, key))
     }
+
+    #[allow(dead_code)]
+    pub fn matches_cycle_filter_strictness(
+        &self,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        key: &str,
+    ) -> bool {
+        self.cycle_filter_strictness
+            .as_ref()
+            .is_some_and(|kb| kb.matches(ctrl, alt, shift, key))
+    }
+}
+
+/// Named PoE2 stash/vendor search regex preset (`< 246` chars to fit in-game search bar).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedStashRegex {
+    pub name: String,
+    pub regex: String,
+}
+
+pub fn default_saved_regexes() -> Vec<SavedStashRegex> {
+    vec![
+        SavedStashRegex {
+            name: "Safe Waystones".to_string(),
+            regex: r#"!"max.*res|penetr|cannot (leech|regen)|elemental weakness|reflect|crit.*bonus""#.to_string(),
+        },
+        SavedStashRegex {
+            name: "High Quant/Rarity".to_string(),
+            regex: r#""item rarity: \+([6-9]\d|\d{3})%|item quantity: \+([2-9]\d|\d{3})%""#.to_string(),
+        },
+        SavedStashRegex {
+            name: "T14-16 Waystones".to_string(),
+            regex: r#""waystone tier: (1[4-6])""#.to_string(),
+        },
+        SavedStashRegex {
+            name: "Socket/Quality Salvage".to_string(),
+            regex: r#""sockets:|quality: \+(1[0-9]|2\d)%""#.to_string(),
+        },
+    ]
+}
+
+/// Hard cap on simultaneously enabled rate-limit-safe live search watches.
+#[allow(dead_code)]
+pub const MAX_LIVE_SEARCH_WATCHES: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveSearchWatch {
+    pub id: String,
+    pub label: String,
+    pub query: SavedMarketSearch,
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_seen_ids: Vec<String>,
+    #[serde(default)]
+    pub hit_count: u32,
+    #[serde(default)]
+    pub last_checked_epoch_s: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,7 +335,7 @@ pub struct InfoDbHistoryEntry {
 
 pub type SavedCustomStat = (String, String, String, Option<f64>, Option<f64>);
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedMarketSearch {
     pub label: String,
@@ -515,6 +581,22 @@ pub struct WidgetsConfig {
     /// Saved browser-free Live Market upgrade searches for 1-click re-runs
     pub saved_market_searches: Vec<SavedMarketSearch>,
 
+    /// Optional folder grouping for saved market searches (`search_label -> folder_name`)
+    #[serde(default)]
+    pub saved_search_folders: BTreeMap<String, String>,
+
+    /// Named PoE2 stash/vendor search regex presets (`< 246` chars each)
+    #[serde(default = "default_saved_regexes")]
+    pub saved_regexes: Vec<SavedStashRegex>,
+
+    /// Budgeted rate-limit-safe Live Search sniper watches (max `MAX_LIVE_SEARCH_WATCHES` active)
+    #[serde(default)]
+    pub live_watches: Vec<LiveSearchWatch>,
+
+    /// Locally muted seller accounts / IGNs (hidden from listings when filtered)
+    #[serde(default)]
+    pub muted_sellers: Vec<String>,
+
     /// Persistent recent history for Price Check, Info / Waystones, Info DB Search, and Market Search
     pub price_history: Vec<ItemHistoryEntry>,
     pub info_history: Vec<ItemHistoryEntry>,
@@ -579,6 +661,10 @@ impl Default for WidgetsConfig {
             ],
             waystone_rules: BTreeMap::new(),
             saved_market_searches: Vec::new(),
+            saved_search_folders: BTreeMap::new(),
+            saved_regexes: default_saved_regexes(),
+            live_watches: Vec::new(),
+            muted_sellers: Vec::new(),
             price_history: Vec::new(),
             info_history: Vec::new(),
             info_db_history: Vec::new(),
@@ -590,6 +676,257 @@ impl Default for WidgetsConfig {
 
 fn default_true() -> bool {
     true
+}
+
+#[allow(dead_code)]
+impl WidgetsConfig {
+    /// Return the assigned folder name for a saved search label (empty string = ungrouped/"All").
+    pub fn saved_search_folder(&self, search_label: &str) -> &str {
+        self.saved_search_folders
+            .get(search_label)
+            .map(|s| s.as_str())
+            .unwrap_or("")
+    }
+
+    /// Assign (or clear when `folder` is blank) a saved search's folder grouping.
+    pub fn set_saved_search_folder(&mut self, search_label: &str, folder: &str) {
+        let key = search_label.trim();
+        if key.is_empty() {
+            return;
+        }
+        let f = folder.trim();
+        if f.is_empty() {
+            self.saved_search_folders.remove(key);
+        } else {
+            self.saved_search_folders
+                .insert(key.to_string(), f.to_string());
+        }
+    }
+
+    /// Distinct non-empty folder names across saved market searches, sorted alphabetically.
+    pub fn saved_search_folder_names(&self) -> Vec<String> {
+        let mut set: BTreeSet<String> = BTreeSet::new();
+        for s in &self.saved_market_searches {
+            let f = self.saved_search_folder(&s.label).trim();
+            if !f.is_empty() {
+                set.insert(f.to_string());
+            }
+        }
+        for f in self.saved_search_folders.values() {
+            let t = f.trim();
+            if !t.is_empty() {
+                set.insert(t.to_string());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Return all saved market searches belonging to `folder` (case-insensitive; empty = all).
+    pub fn searches_in_folder(&self, folder: &str) -> Vec<&SavedMarketSearch> {
+        let target = folder.trim();
+        if target.is_empty() || target.eq_ignore_ascii_case("all") {
+            return self.saved_market_searches.iter().collect();
+        }
+        self.saved_market_searches
+            .iter()
+            .filter(|s| self.saved_search_folder(&s.label).eq_ignore_ascii_case(target))
+            .collect()
+    }
+
+    /// Count how many live search watches are currently enabled.
+    pub fn active_live_watch_count(&self) -> usize {
+        self.live_watches.iter().filter(|w| w.enabled).count()
+    }
+
+    /// Add a new live search watch. Automatically enables it when fewer than
+    /// `MAX_LIVE_SEARCH_WATCHES` watches are currently active; otherwise stores it paused.
+    pub fn add_live_watch(&mut self, label: String, query: SavedMarketSearch) -> String {
+        let id = format!(
+            "watch-{}-{}",
+            chrono::Local::now().timestamp_millis(),
+            self.live_watches.len()
+        );
+        let enabled = self.active_live_watch_count() < MAX_LIVE_SEARCH_WATCHES;
+        self.live_watches.push(LiveSearchWatch {
+            id: id.clone(),
+            label,
+            query,
+            enabled,
+            last_seen_ids: Vec::new(),
+            hit_count: 0,
+            last_checked_epoch_s: 0,
+        });
+        id
+    }
+
+    /// Toggle a live watch on/off, enforcing `MAX_LIVE_SEARCH_WATCHES` simultaneously active.
+    pub fn toggle_live_watch(&mut self, id: &str) -> Result<bool> {
+        let active_now = self.active_live_watch_count();
+        let Some(watch) = self.live_watches.iter_mut().find(|w| w.id == id) else {
+            return Err(anyhow!("Live search watch '{id}' not found"));
+        };
+        if !watch.enabled && active_now >= MAX_LIVE_SEARCH_WATCHES {
+            return Err(anyhow!(
+                "At most {MAX_LIVE_SEARCH_WATCHES} live search watches may be active at once"
+            ));
+        }
+        watch.enabled = !watch.enabled;
+        Ok(watch.enabled)
+    }
+
+    /// Toggle local mute status for a seller account/IGN (case-insensitive). Returns `true` if now muted.
+    pub fn toggle_mute_seller(&mut self, account: &str) -> bool {
+        let clean = account.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self
+            .muted_sellers
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(clean))
+        {
+            self.muted_sellers.remove(pos);
+            false
+        } else {
+            self.muted_sellers.push(clean.to_string());
+            true
+        }
+    }
+
+    /// True if `account` matches any locally muted seller (case-insensitive).
+    pub fn is_seller_muted(&self, account: &str) -> bool {
+        let clean = account.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        self.muted_sellers
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(clean))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(dead_code)]
+struct SavedFolderSharePayload {
+    v: u8,
+    #[serde(default)]
+    folder: String,
+    searches: Vec<SavedMarketSearch>,
+}
+
+/// Export a folder of saved market searches as a compact share string (`exui1:<base64-json>`).
+#[allow(dead_code)]
+pub fn export_saved_folder_string(folder: &str, searches: &[SavedMarketSearch]) -> String {
+    let payload = SavedFolderSharePayload {
+        v: 1,
+        folder: folder.trim().to_string(),
+        searches: searches.to_vec(),
+    };
+    let json = serde_json::to_vec(&payload).unwrap_or_default();
+    format!("exui1:{}", base64url_encode(&json))
+}
+
+/// Import a shared saved-search folder string (`exui1:<base64-json>`), returning `(folder_name, searches)`.
+#[allow(dead_code)]
+pub fn import_saved_folder_bundle(raw: &str) -> Result<(String, Vec<SavedMarketSearch>)> {
+    let trimmed = raw.trim();
+    let encoded = trimmed
+        .strip_prefix("exui1:")
+        .ok_or_else(|| anyhow!("Invalid saved-search share string (expected 'exui1:' prefix)"))?;
+    if encoded.len() > 256 * 1024 {
+        return Err(anyhow!("Saved-search share string is too large"));
+    }
+    let bytes = base64url_decode(encoded)?;
+    let payload: SavedFolderSharePayload = serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow!("Corrupted saved-search folder payload: {e}"))?;
+    if payload.v != 1 {
+        return Err(anyhow!("Unsupported saved-search folder format v{}", payload.v));
+    }
+    Ok((payload.folder, payload.searches))
+}
+
+/// Import a shared saved-search folder string (`exui1:<base64-json>`), returning the contained searches.
+#[allow(dead_code)]
+pub fn import_saved_folder_string(raw: &str) -> Result<Vec<SavedMarketSearch>> {
+    import_saved_folder_bundle(raw).map(|(_, searches)| searches)
+}
+
+#[allow(dead_code)]
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn base64url_decode(input: &str) -> Result<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return Err(anyhow!("Invalid base64 character in share string")),
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= vals.len() {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6)
+            | (vals[i + 3] as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    match vals.len() - i {
+        0 => {}
+        1 => return Err(anyhow!("Truncated base64 share string")),
+        2 => {
+            let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
+            out.push(((n >> 16) & 0xff) as u8);
+        }
+        3 => {
+            let n = ((vals[i] as u32) << 18)
+                | ((vals[i + 1] as u32) << 12)
+                | ((vals[i + 2] as u32) << 6);
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        _ => unreachable!(),
+    }
+    Ok(out)
 }
 
 pub fn widgets_config_path() -> PathBuf {
@@ -1254,5 +1591,84 @@ mod tests {
         let raw_on = serde_json::to_string(&off).unwrap();
         let parsed_on: WidgetsConfig = serde_json::from_str(&raw_on).unwrap();
         assert!(parsed_on.show_inline_item_prices);
+    }
+
+    #[test]
+    fn saved_folders_stash_regexes_live_watches_muted_sellers_and_strictness_hotkey() {
+        let mut cfg = WidgetsConfig::default();
+
+        // 1) Pre-seeded 4 PoE2 stash regexes, each strictly < 246 chars
+        assert_eq!(cfg.saved_regexes.len(), 4);
+        for rx in &cfg.saved_regexes {
+            assert!(rx.regex.len() < 246, "regex '{}' exceeds 246 chars", rx.name);
+        }
+        assert!(cfg.saved_regexes.iter().any(|r| r.name == "Safe Waystones"));
+        assert!(cfg.saved_regexes.iter().any(|r| r.name == "High Quant/Rarity"));
+        assert!(cfg.saved_regexes.iter().any(|r| r.name == "T14-16 Waystones"));
+        assert!(cfg.saved_regexes.iter().any(|r| r.name == "Socket/Quality Salvage"));
+
+        // 2) Saved search folder grouping + exui1: share roundtrip
+        let s1 = SavedMarketSearch {
+            label: "Act 3 Boots".into(),
+            category_id: "armour.boots".into(),
+            max_price: Some(10.0),
+            max_price_currency: "exalted".into(),
+            ..Default::default()
+        };
+        let s2 = SavedMarketSearch {
+            label: "Endgame 2H Sword".into(),
+            category_id: "weapon.twosword".into(),
+            min_dps: Some(450.0),
+            ..Default::default()
+        };
+        cfg.saved_market_searches.push(s1.clone());
+        cfg.saved_market_searches.push(s2.clone());
+        cfg.set_saved_search_folder(&s1.label, "Leveling");
+        cfg.set_saved_search_folder(&s2.label, "Endgame");
+        assert_eq!(cfg.saved_search_folder("Act 3 Boots"), "Leveling");
+        assert_eq!(cfg.saved_search_folder_names(), vec!["Endgame", "Leveling"]);
+        assert_eq!(cfg.searches_in_folder("Leveling").len(), 1);
+
+        let exported = export_saved_folder_string("Endgame", &[s2.clone()]);
+        assert!(exported.starts_with("exui1:"));
+        let (folder_name, imported) = import_saved_folder_bundle(&exported).unwrap();
+        assert_eq!(folder_name, "Endgame");
+        assert_eq!(imported, vec![s2.clone()]);
+        assert_eq!(import_saved_folder_string(&exported).unwrap(), vec![s2.clone()]);
+        assert!(import_saved_folder_string("bogus:abc").is_err());
+
+        // 3) Live search watch cap (MAX_LIVE_SEARCH_WATCHES = 3)
+        let id1 = cfg.add_live_watch("Watch 1".into(), s1.clone());
+        let id2 = cfg.add_live_watch("Watch 2".into(), s1.clone());
+        let id3 = cfg.add_live_watch("Watch 3".into(), s2.clone());
+        let id4 = cfg.add_live_watch("Watch 4".into(), s2.clone());
+        assert_eq!(cfg.active_live_watch_count(), 3);
+        assert!(cfg.toggle_live_watch(&id4).is_err(), "4th active watch must be blocked");
+        assert!(!cfg.toggle_live_watch(&id1).unwrap());
+        assert!(cfg.toggle_live_watch(&id4).unwrap());
+        assert_eq!(cfg.active_live_watch_count(), 3);
+        assert_ne!(id2, id3);
+
+        // 4) Local seller mute toggle + case-insensitive matching
+        assert!(!cfg.is_seller_muted("PriceFixer#1234"));
+        assert!(cfg.toggle_mute_seller("PriceFixer#1234"));
+        assert!(cfg.is_seller_muted("pricefixer#1234"));
+        assert!(!cfg.toggle_mute_seller("PRICEFIXER#1234"));
+        assert!(!cfg.is_seller_muted("PriceFixer#1234"));
+
+        // 5) Optional filter strictness hotkey defaults to None (unbound) and roundtrips cleanly
+        assert!(cfg.hotkeys.cycle_filter_strictness.is_none());
+        assert!(!cfg.hotkeys.matches_cycle_filter_strictness(true, true, false, "F"));
+        cfg.hotkeys.cycle_filter_strictness = Some(HotkeyBinding::new(true, true, false, "F"));
+        assert!(cfg.hotkeys.matches_cycle_filter_strictness(true, true, false, "F"));
+
+        let rt: WidgetsConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(rt.saved_regexes.len(), 4);
+        assert_eq!(rt.live_watches.len(), 4);
+        assert_eq!(
+            rt.hotkeys.cycle_filter_strictness,
+            Some(HotkeyBinding::new(true, true, false, "F"))
+        );
     }
 }

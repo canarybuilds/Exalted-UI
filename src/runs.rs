@@ -190,6 +190,35 @@ impl ActiveDungeonRun {
         self.loot.iter().map(RunLootEntry::total_value_ex).sum()
     }
 
+    /// Total value of drops meeting the optional liquid minimum unit value (`unit_value_ex >= liquid_min`).
+    #[allow(dead_code)]
+    pub fn liquid_value_ex(&self, liquid_min: f64) -> f64 {
+        let min_v = liquid_min.max(0.0);
+        self.loot
+            .iter()
+            .filter(|e| min_v <= 0.0 || e.unit_value_ex >= min_v)
+            .map(RunLootEntry::total_value_ex)
+            .sum()
+    }
+
+    /// Net profit in Exalted Orbs after deducting `entry_cost_ex` (Waystone/Tablets/Gold) and
+    /// optionally filtering out illiquid drops below `liquid_min`.
+    #[allow(dead_code)]
+    pub fn net_profit_ex_with_cost(&self, entry_cost_ex: f64, liquid_min: f64) -> f64 {
+        self.liquid_value_ex(liquid_min) - entry_cost_ex.max(0.0)
+    }
+
+    /// Net Exalted/hour after deducting `entry_cost_ex` and applying `liquid_min`.
+    #[allow(dead_code)]
+    pub fn net_ex_per_hour_with_cost(&self, entry_cost_ex: f64, liquid_min: f64) -> f64 {
+        let secs = self.active_secs();
+        if secs < 3.0 {
+            0.0
+        } else {
+            self.net_profit_ex_with_cost(entry_cost_ex, liquid_min) * (3600.0 / secs)
+        }
+    }
+
     pub fn ex_per_hour(&self) -> f64 {
         let secs = self.active_secs();
         if secs < 3.0 {
@@ -363,6 +392,37 @@ impl CompletedDungeonRun {
         self.loot.iter().map(|l| l.quantity).sum()
     }
 
+    /// Total drop value meeting the `liquid_min` unit value floor (falls back to `total_value_ex`
+    /// when `loot` is empty and `liquid_min <= 0.0`).
+    #[allow(dead_code)]
+    pub fn liquid_value_ex(&self, liquid_min: f64) -> f64 {
+        let min_v = liquid_min.max(0.0);
+        if self.loot.is_empty() {
+            return if min_v <= 0.0 { self.total_value_ex } else { 0.0 };
+        }
+        self.loot
+            .iter()
+            .filter(|e| min_v <= 0.0 || e.unit_value_ex >= min_v)
+            .map(RunLootEntry::total_value_ex)
+            .sum()
+    }
+
+    /// Net profit in Exalted Orbs after subtracting `entry_cost_ex` and filtering by `liquid_min`.
+    #[allow(dead_code)]
+    pub fn net_profit_ex_with_cost(&self, entry_cost_ex: f64, liquid_min: f64) -> f64 {
+        self.liquid_value_ex(liquid_min) - entry_cost_ex.max(0.0)
+    }
+
+    /// Net Exalted/hour after subtracting `entry_cost_ex` and filtering by `liquid_min`.
+    #[allow(dead_code)]
+    pub fn net_ex_per_hour_with_cost(&self, entry_cost_ex: f64, liquid_min: f64) -> f64 {
+        if self.active_secs < 3.0 {
+            0.0
+        } else {
+            self.net_profit_ex_with_cost(entry_cost_ex, liquid_min) * (3600.0 / self.active_secs)
+        }
+    }
+
     pub fn loot_summary_line(&self) -> String {
         if self.loot.is_empty() {
             return "No drops logged".to_string();
@@ -459,6 +519,32 @@ impl Default for RunHistoryStore {
 
 pub fn runs_store_path() -> PathBuf {
     config_dir().join("runs.json")
+}
+
+pub fn runs_meta_path() -> PathBuf {
+    config_dir().join("runs_meta.json")
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct RunMetaStore {
+    liquid_only_min_ex: f64,
+    completed_entry_costs: HashMap<u64, f64>,
+}
+
+fn load_run_meta_store() -> RunMetaStore {
+    if let Ok(raw) = fs::read_to_string(runs_meta_path()) {
+        if let Ok(meta) = serde_json::from_str::<RunMetaStore>(&raw) {
+            return meta;
+        }
+    }
+    RunMetaStore::default()
+}
+
+fn save_run_meta_store(meta: &RunMetaStore) -> Result<()> {
+    ensure_dirs()?;
+    fs::write(runs_meta_path(), serde_json::to_string_pretty(meta)?)?;
+    Ok(())
 }
 
 pub fn load_run_store() -> RunHistoryStore {
@@ -684,6 +770,12 @@ pub struct DungeonRunTracker {
     pub store: RunHistoryStore,
     pub active: Option<ActiveDungeonRun>,
     pub last_discarded: Option<ActiveDungeonRun>,
+    /// Entry investment cost (Waystone + Precursor Tablets + Alva Gold fee, in Exalted Orbs) for the active run.
+    pub active_entry_cost_ex: f64,
+    /// Minimum unit drop value (in Exalted Orbs) counted when Liquid-Only filtering is enabled (`0.0` = all drops).
+    pub liquid_only_min_ex: f64,
+    /// Persisted per-run entry cost map keyed by `CompletedDungeonRun::id`.
+    pub completed_entry_costs: HashMap<u64, f64>,
     pub current_zone_code: String,
     pub current_zone_name: String,
     pub current_area_level: u32,
@@ -696,10 +788,14 @@ pub struct DungeonRunTracker {
 
 impl DungeonRunTracker {
     pub fn new(store: RunHistoryStore) -> Self {
+        let meta = load_run_meta_store();
         Self {
             store,
             active: None,
             last_discarded: None,
+            active_entry_cost_ex: 0.0,
+            liquid_only_min_ex: meta.liquid_only_min_ex.max(0.0),
+            completed_entry_costs: meta.completed_entry_costs,
             current_zone_code: String::new(),
             current_zone_name: "Unknown".to_string(),
             current_area_level: 1,
@@ -713,9 +809,141 @@ impl DungeonRunTracker {
 
     #[cfg(test)]
     pub fn new_in_memory(store: RunHistoryStore) -> Self {
-        let mut s = Self::new(store);
-        s.persist = false;
-        s
+        Self {
+            store,
+            active: None,
+            last_discarded: None,
+            active_entry_cost_ex: 0.0,
+            liquid_only_min_ex: 0.0,
+            completed_entry_costs: HashMap::new(),
+            current_zone_code: String::new(),
+            current_zone_name: "Unknown".to_string(),
+            current_area_level: 1,
+            in_safe_zone: true,
+            persist: false,
+            pending_instance_id: None,
+            pending_waystone: None,
+            last_player_level: 1,
+        }
+    }
+
+    /// Set the map/tablet/gold entry cost (in Exalted Orbs) for the currently active run.
+    #[allow(dead_code)]
+    pub fn set_active_run_entry_cost(&mut self, cost_ex: f64) {
+        self.active_entry_cost_ex = if cost_ex.is_finite() {
+            cost_ex.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    #[allow(dead_code)]
+    pub fn active_run_entry_cost(&self) -> f64 {
+        self.active_entry_cost_ex
+    }
+
+    /// Update the Liquid-Only minimum Exalt value threshold and persist it.
+    #[allow(dead_code)]
+    pub fn set_liquid_only_min_ex(&mut self, min_ex: f64) {
+        self.liquid_only_min_ex = if min_ex.is_finite() {
+            min_ex.max(0.0)
+        } else {
+            0.0
+        };
+        self.persist_meta();
+    }
+
+    #[allow(dead_code)]
+    pub fn completed_entry_cost(&self, run_id: u64) -> f64 {
+        self.completed_entry_costs
+            .get(&run_id)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_completed_entry_cost(&mut self, run_id: u64, cost_ex: f64) {
+        let clean = if cost_ex.is_finite() {
+            cost_ex.max(0.0)
+        } else {
+            0.0
+        };
+        if clean > 0.0 {
+            self.completed_entry_costs.insert(run_id, clean);
+        } else {
+            self.completed_entry_costs.remove(&run_id);
+        }
+        self.persist_meta();
+    }
+
+    /// Net profit (in Exalted Orbs) for the active run after entry cost and liquid-only threshold.
+    #[allow(dead_code)]
+    pub fn net_profit_ex(&self, liquid_min: f64) -> f64 {
+        self.active
+            .as_ref()
+            .map(|r| r.net_profit_ex_with_cost(self.active_entry_cost_ex, liquid_min))
+            .unwrap_or(0.0)
+    }
+
+    /// Net Exalted/hour for the active run after entry cost and liquid-only threshold.
+    #[allow(dead_code)]
+    pub fn net_ex_per_hour(&self, liquid_min: f64) -> f64 {
+        self.active
+            .as_ref()
+            .map(|r| r.net_ex_per_hour_with_cost(self.active_entry_cost_ex, liquid_min))
+            .unwrap_or(0.0)
+    }
+
+    /// Net profit (in Exalted Orbs) for a completed run using its stored entry cost.
+    #[allow(dead_code)]
+    pub fn completed_net_profit_ex(&self, run: &CompletedDungeonRun, liquid_min: f64) -> f64 {
+        run.net_profit_ex_with_cost(self.completed_entry_cost(run.id), liquid_min)
+    }
+
+    /// Net Exalted/hour for a completed run using its stored entry cost.
+    #[allow(dead_code)]
+    pub fn completed_net_ex_per_hour(&self, run: &CompletedDungeonRun, liquid_min: f64) -> f64 {
+        run.net_ex_per_hour_with_cost(self.completed_entry_cost(run.id), liquid_min)
+    }
+
+    /// Aggregate net profit (in Exalted Orbs) across all completed runs plus any active run.
+    #[allow(dead_code)]
+    pub fn session_net_profit_ex(&self, liquid_min: f64) -> f64 {
+        let completed_net: f64 = self
+            .store
+            .completed
+            .iter()
+            .map(|r| self.completed_net_profit_ex(r, liquid_min))
+            .sum();
+        completed_net + self.net_profit_ex(liquid_min)
+    }
+
+    /// Aggregate net Exalted/hour across all completed runs plus any active run.
+    #[allow(dead_code)]
+    pub fn session_net_ex_per_hour(&self, liquid_min: f64) -> f64 {
+        let completed_secs: f64 = self
+            .store
+            .completed
+            .iter()
+            .map(|r| r.active_secs.max(0.0))
+            .sum();
+        let active_secs = self.active.as_ref().map(|r| r.active_secs()).unwrap_or(0.0);
+        let total_secs = completed_secs + active_secs;
+        if total_secs < 3.0 {
+            0.0
+        } else {
+            self.session_net_profit_ex(liquid_min) * (3600.0 / total_secs)
+        }
+    }
+
+    fn persist_meta(&self) {
+        if self.persist {
+            let meta = RunMetaStore {
+                liquid_only_min_ex: self.liquid_only_min_ex,
+                completed_entry_costs: self.completed_entry_costs.clone(),
+            };
+            let _ = save_run_meta_store(&meta);
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -921,12 +1149,17 @@ impl DungeonRunTracker {
 
         // Different dungeon/instance -> cleanly archive previous run (if meaningful) & start fresh!
         if let Some(prev) = self.active.take() {
+            let prev_cost = std::mem::take(&mut self.active_entry_cost_ex);
             if prev.active_secs() >= 5.0
                 || !prev.loot.is_empty()
                 || prev.deaths > 0
                 || prev.level_ups > 0
             {
-                self.archive_completed(prev.to_completed());
+                let done = prev.to_completed();
+                if prev_cost > 0.0 {
+                    self.completed_entry_costs.insert(done.id, prev_cost);
+                }
+                self.archive_completed(done);
             }
         }
 
@@ -1019,9 +1252,13 @@ impl DungeonRunTracker {
     /// Manually finish and save the active run to permanent history. Returns the saved run if any.
     pub fn end_and_save_run(&mut self) -> Option<CompletedDungeonRun> {
         let mut run = self.active.take()?;
+        let entry_cost = std::mem::take(&mut self.active_entry_cost_ex);
         self.last_discarded = None;
         run.pause(RunStatus::PausedManual);
         let done = run.to_completed();
+        if entry_cost > 0.0 {
+            self.completed_entry_costs.insert(done.id, entry_cost);
+        }
         self.archive_completed(done.clone());
         Some(done)
     }
@@ -1049,6 +1286,7 @@ impl DungeonRunTracker {
         self.store.completed.truncate(400);
         if self.persist {
             let _ = save_run_store(&self.store);
+            self.persist_meta();
         }
     }
 
@@ -1127,23 +1365,28 @@ impl DungeonRunTracker {
 
     pub fn delete_completed_run(&mut self, idx: usize) {
         if idx < self.store.completed.len() {
-            self.store.completed.remove(idx);
+            let removed = self.store.completed.remove(idx);
+            self.completed_entry_costs.remove(&removed.id);
             if self.persist {
                 let _ = save_run_store(&self.store);
+                self.persist_meta();
             }
         }
     }
 
     pub fn clear_completed_runs(&mut self) {
         self.store.completed.clear();
+        self.completed_entry_costs.clear();
         if self.persist {
             let _ = save_run_store(&self.store);
+            self.persist_meta();
         }
     }
 
     pub fn save_settings(&self) {
         if self.persist {
             let _ = save_run_store(&self.store);
+            self.persist_meta();
         }
     }
 
@@ -1338,5 +1581,71 @@ mod tests {
         assert_eq!(winners.best_farming.unwrap().zone_name, "Savannah");
         assert_eq!(winners.fastest_clear.unwrap().zone_name, "Steaming Springs");
         assert_eq!(winners.best_xp.unwrap().zone_name, "Savannah");
+    }
+
+    #[test]
+    fn computes_net_of_cost_liquid_profit_and_per_hour() {
+        let mut t = DungeonRunTracker::new_in_memory(RunHistoryStore::default());
+        t.active = Some(ActiveDungeonRun {
+            zone_code: "MapSavannah".into(),
+            zone_name: "Savannah".into(),
+            area_level: 80,
+            player_level_start: 85,
+            instance_id: Some(1234),
+            seed: Some(99),
+            category: DungeonCategory::EndgameMap,
+            status: RunStatus::PausedManual,
+            started_at_label: "Dec 31 12:00".into(),
+            active_accum: Duration::from_secs(180), // 3 minutes = 20 runs/hr
+            active_started: None,
+            town_accum: Duration::ZERO,
+            town_started: None,
+            loading_secs: 0.0,
+            portals_used: 0,
+            deaths: 0,
+            level_ups: 0,
+            xp_mult_pct: 100.0,
+            waystone: None,
+            loot: vec![
+                RunLootEntry {
+                    name: "Divine Orb".into(),
+                    kind: DropKind::Currency,
+                    quantity: 1,
+                    unit_value_ex: 120.0,
+                    source_hash: None,
+                },
+                RunLootEntry {
+                    name: "Exalted Orb".into(),
+                    kind: DropKind::Currency,
+                    quantity: 10,
+                    unit_value_ex: 1.0,
+                    source_hash: None,
+                },
+                RunLootEntry {
+                    name: "Regal Orb".into(),
+                    kind: DropKind::Currency,
+                    quantity: 20,
+                    unit_value_ex: 0.25,
+                    source_hash: None,
+                },
+            ],
+        });
+        // Gross = 120 + 10 + 5 = 135 ex; Entry cost = 15 ex
+        t.set_active_run_entry_cost(15.0);
+        t.set_liquid_only_min_ex(2.0);
+        assert!((t.net_profit_ex(0.0) - 120.0).abs() < 1e-6);
+        // Liquid (>= 2 ex): only Divine (120) -> 120 - 15 = 105 ex; over 180s -> 2100 ex/hr
+        assert!((t.net_profit_ex(2.0) - 105.0).abs() < 1e-6);
+        assert!((t.net_ex_per_hour(2.0) - 2100.0).abs() < 1e-3);
+
+        let done = t.end_and_save_run().expect("saved run");
+        assert!((t.completed_entry_cost(done.id) - 15.0).abs() < 1e-6);
+        assert!((t.completed_net_profit_ex(&done, 2.0) - 105.0).abs() < 1e-6);
+        assert!((t.completed_net_ex_per_hour(&done, 2.0) - 2100.0).abs() < 1e-3);
+        assert!((t.session_net_profit_ex(2.0) - 105.0).abs() < 1e-6);
+        assert!((t.session_net_ex_per_hour(2.0) - 2100.0).abs() < 1e-3);
+        t.set_completed_entry_cost(done.id, 20.0);
+        assert!((t.completed_net_profit_ex(&done, 2.0) - 100.0).abs() < 1e-6);
+        assert!((t.active_run_entry_cost() - 0.0).abs() < 1e-6);
     }
 }

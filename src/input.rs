@@ -24,6 +24,14 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::widgets::{CustomHotkeys, HotkeyAction, KeyBinding};
 
+/// Live cross-platform controller connection indicator (updated by Linux `evdev` and Windows `XInput`).
+static GAMEPAD_CONNECTED: AtomicBool = AtomicBool::new(false);
+
+/// True while a gamepad/controller is actively connected to Exalted-UI.
+pub fn is_gamepad_connected() -> bool {
+    GAMEPAD_CONNECTED.load(Ordering::Relaxed)
+}
+
 /// Type alias matching external hotkey-binding naming conventions (`widgets::KeyBinding`).
 #[allow(dead_code)]
 pub type HotkeyBinding = KeyBinding;
@@ -835,6 +843,7 @@ fn gamepad_loop(
     while !stop.load(Ordering::Relaxed) {
         let pads = discover_gamepads();
         let Some(pad_info) = pads.into_iter().next() else {
+            GAMEPAD_CONNECTED.store(false, Ordering::Relaxed);
             if !announced_missing {
                 eprintln!("[input] Waiting for controller (Xbox/gamepad with Left Stick click)...");
                 announced_missing = true;
@@ -845,12 +854,14 @@ fn gamepad_loop(
 
         announced_missing = false;
         let Ok(mut dev) = Device::open(&pad_info.path) else {
+            GAMEPAD_CONNECTED.store(false, Ordering::Relaxed);
             thread::sleep(Duration::from_secs(2));
             continue;
         };
+        GAMEPAD_CONNECTED.store(true, Ordering::Relaxed);
         let is_xpad_xy = is_xpad_xy_layout(&pad_info.name);
         eprintln!(
-            "[input] Connected to gamepad: {} ({}) — hold Left Stick {}ms to inspect item (LB + hold Left Stick to save equipped)",
+            "[input] Connected to gamepad: {} ({}) — LB+D-Pad Up (or RB+Hold L3) Price Check | Hold L3 {}ms Compare | LB+Hold L3 Save",
             pad_info.name,
             pad_info.path.display(),
             hold_ms
@@ -1004,6 +1015,7 @@ fn gamepad_loop(
                     }
                 }
                 Err(err) => {
+                    GAMEPAD_CONNECTED.store(false, Ordering::Relaxed);
                     eprintln!(
                         "[input] Gamepad disconnected ({}); waiting to reconnect...",
                         err
@@ -1465,6 +1477,7 @@ mod windows_input {
                 let mut b_prev = false;
                 let mut prev_chord = [false; 6];
                 while !stop_pad.load(Ordering::Relaxed) {
+                    let mut any_connected = false;
                     let mut any_l3 = false;
                     let mut lb = false;
                     let mut rb = false;
@@ -1475,6 +1488,7 @@ mod windows_input {
                     for idx in 0..4u32 {
                         let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
                         if unsafe { XInputGetState(idx, &mut st) } == 0 {
+                            any_connected = true;
                             let btns = st.Gamepad.wButtons;
                             if (btns & XINPUT_GAMEPAD_LEFT_THUMB) != 0 {
                                 any_l3 = true;
@@ -1514,6 +1528,7 @@ mod windows_input {
                             }
                         }
                     }
+                    GAMEPAD_CONNECTED.store(any_connected, Ordering::Relaxed);
                     let active = popup_active_pad.load(Ordering::Relaxed);
                     if a_now && !a_prev {
                         if let Some(pev) =

@@ -1092,10 +1092,7 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                         let game_win = find_game_window(&xconn, &cfg.game_window_title)
                             .ok()
                             .flatten();
-                        #[cfg(target_os = "windows")]
-                        let our_app_focused = crate::win32_overlay::is_foreground_our_process();
-                        #[cfg(not(target_os = "windows"))]
-                        let our_app_focused = false;
+                        let our_app_focused = capture::is_our_dashboard_focused(&xconn);
                         if !cfg.only_when_game_focused
                             || our_app_focused
                             || game_win.map(|w| w.focused).unwrap_or(false)
@@ -1133,14 +1130,14 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                         let game_win = if cfg.only_when_game_focused {
                             match game_win {
                                 Some(w) if w.focused => Some(w),
-                                #[cfg(target_os = "windows")]
-                                Some(mut w)
-                                    if crate::win32_overlay::is_foreground_our_process() =>
-                                {
+                                Some(mut w) if capture::is_our_dashboard_focused(&xconn) => {
                                     // User hovered an item in PoE2 right after interacting with Exalted-UI:
-                                    // return focus briefly to PoE2 so Ctrl+C reaches the game cleanly.
-                                    crate::win32_overlay::focus_hwnd(w.window);
+                                    // return focus briefly to PoE2 so Ctrl+C / tooltip capture reaches the game cleanly.
+                                    capture::focus_game_window(&xconn, &cfg.game_window_title);
+                                    #[cfg(target_os = "windows")]
                                     thread::sleep(Duration::from_millis(28));
+                                    #[cfg(target_os = "linux")]
+                                    thread::sleep(Duration::from_millis(45));
                                     w.focused = true;
                                     Some(w)
                                 }
@@ -1268,12 +1265,23 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                     let game_win = find_game_window(&xconn, &cfg.game_window_title)
                         .ok()
                         .flatten();
-                    if cfg.only_when_game_focused {
+                    let game_win = if cfg.only_when_game_focused {
                         match game_win {
-                            Some(w) if w.focused => {}
+                            Some(w) if w.focused => Some(w),
+                            Some(mut w) if capture::is_our_dashboard_focused(&xconn) => {
+                                capture::focus_game_window(&xconn, &cfg.game_window_title);
+                                #[cfg(target_os = "windows")]
+                                thread::sleep(Duration::from_millis(28));
+                                #[cfg(target_os = "linux")]
+                                thread::sleep(Duration::from_millis(45));
+                                w.focused = true;
+                                Some(w)
+                            }
                             _ => continue,
                         }
-                    }
+                    } else {
+                        game_win
+                    };
 
                     let t_total = Instant::now();
                     let is_save = event == TriggerEvent::SaveEquipped;

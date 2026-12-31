@@ -5,7 +5,10 @@ use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, ImageFormat, InputFocus, Window};
+use x11rb::protocol::xproto::{
+    AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt, EventMask, ImageFormat,
+    InputFocus, Window, CLIENT_MESSAGE_EVENT,
+};
 #[cfg(target_os = "linux")]
 use x11rb::CURRENT_TIME;
 #[cfg(target_os = "linux")]
@@ -36,6 +39,67 @@ impl DisplayConn {
     }
 }
 
+/// Send a standard EWMH `_NET_ACTIVE_WINDOW` request to the X11 window manager so it updates
+/// `_NET_ACTIVE_WINDOW` cleanly (critical for Proton/Wine releasing its fullscreen `XGrabPointer`
+/// clip-cursor lock when Exalted-UI opens, and restoring PoE2 focus cleanly when it hides).
+#[cfg(target_os = "linux")]
+pub fn send_ewmh_active_window_x11(conn: &RustConnection, screen_num: usize, win: Window) {
+    let root = conn.setup().roots[screen_num].root;
+    if let Ok(net_active) = intern_atom(conn, b"_NET_ACTIVE_WINDOW") {
+        let ev = ClientMessageEvent {
+            response_type: CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window: win,
+            type_: net_active,
+            data: ClientMessageData::from([2u32, CURRENT_TIME, 0, 0, 0]),
+        };
+        let _ = conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        );
+    }
+    let _ = conn.flush();
+}
+
+/// True when Exalted-UI's own interactive dashboard or minimal price popup currently holds
+/// foreground focus (cross-platform: Win32 foreground PID check on Windows, X11
+/// `_EXALTED_UI_MAIN_WIN` check against `_NET_ACTIVE_WINDOW` / input focus on Linux).
+pub fn is_our_dashboard_focused(conn: &DisplayConn) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = conn;
+        crate::win32_overlay::is_foreground_our_process()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let root = conn.conn.setup().roots[conn.screen_num].root;
+        let Ok(atom) = intern_atom(&conn.conn, b"_EXALTED_UI_MAIN_WIN") else {
+            return false;
+        };
+        let Some(our_win) = conn
+            .conn
+            .get_property(false, root, atom, AtomEnum::WINDOW, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32()?.next())
+            .filter(|&w| w != 0)
+        else {
+            return false;
+        };
+        if get_active_window(&conn.conn, root) == Some(our_win) {
+            return true;
+        }
+        conn.conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.focus == our_win)
+    }
+}
+
 /// Explicitly bring Path of Exile 2 into keyboard focus (used before synthesizing in-game chat
 /// whispers or stash searches so keystrokes always land in the game instead of the overlay).
 pub fn focus_game_window(conn: &DisplayConn, title_substr: &str) -> bool {
@@ -44,6 +108,7 @@ pub fn focus_game_window(conn: &DisplayConn, title_substr: &str) -> bool {
     };
     #[cfg(target_os = "linux")]
     {
+        send_ewmh_active_window_x11(&conn.conn, conn.screen_num, gw.window as Window);
         let _ = conn.conn.set_input_focus(
             InputFocus::POINTER_ROOT,
             gw.window as Window,
@@ -129,6 +194,26 @@ pub fn get_active_window(conn: &RustConnection, root: Window) -> Option<Window> 
 }
 
 #[cfg(target_os = "linux")]
+fn is_window_or_descendant_x11(conn: &RustConnection, root: Window, mut cur: Window, target: Window) -> bool {
+    if cur == 0 || cur == root {
+        return false;
+    }
+    for _ in 0..5 {
+        if cur == target {
+            return true;
+        }
+        let Ok(tree) = conn.query_tree(cur).ok().and_then(|c| c.reply().ok()).ok_or(()) else {
+            return false;
+        };
+        if tree.parent == 0 || tree.parent == root || tree.parent == cur {
+            return false;
+        }
+        cur = tree.parent;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
 pub fn find_game_window_x11(
     conn: &RustConnection,
     screen_num: usize,
@@ -137,6 +222,12 @@ pub fn find_game_window_x11(
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let active = get_active_window(conn, root);
+    let cur_focus = conn
+        .get_input_focus()
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.focus)
+        .unwrap_or(0);
 
     let net_client_list = intern_atom(conn, b"_NET_CLIENT_LIST")?;
     let net_wm_name = intern_atom(conn, b"_NET_WM_NAME")?;
@@ -178,7 +269,8 @@ pub fn find_game_window_x11(
         if is_poe2 {
             let geom = conn.get_geometry(win)?.reply()?;
             let trans = conn.translate_coordinates(win, root, 0, 0)?.reply()?;
-            let focused = active.map(|a| a == win).unwrap_or(false);
+            let focused = active == Some(win)
+                || is_window_or_descendant_x11(conn, root, cur_focus, win);
             return Ok(Some(GameWindowInfo {
                 window: win as u64,
                 x: trans.dst_x,

@@ -1556,6 +1556,7 @@ enum UiAction {
     TogglePinSheets,
     // Settings & About / Updates actions
     SetSettingsSubTab(SettingsSubTab),
+    SetSettingsShortcutsMode(bool),
     CheckForUpdates,
     InstallUpdate,
     ToggleAutoUpdate,
@@ -2553,6 +2554,7 @@ pub struct DashboardState {
     pub cursor_visible: bool,
     pub guide_subtab: GuideSubTab,
     pub settings_subtab: SettingsSubTab,
+    pub settings_shortcuts_controller: bool,
     pub hud_preview_enabled: bool,
     pub recording_hotkey: Option<HotkeyAction>,
     pub update_status: UpdateCheckStatus,
@@ -2729,6 +2731,7 @@ impl DashboardState {
             cursor_visible: true,
             guide_subtab: GuideSubTab::MyNotes,
             settings_subtab: SettingsSubTab::General,
+            settings_shortcuts_controller: false,
             hud_preview_enabled: false,
             recording_hotkey: None,
             update_status: UpdateCheckStatus::Idle,
@@ -4333,6 +4336,32 @@ struct DashboardRuntime {
     #[cfg(target_os = "linux")]
     gc: u32,
     #[cfg(target_os = "linux")]
+    hud_win: Window,
+    #[cfg(target_os = "linux")]
+    hud_gc: u32,
+    #[cfg(target_os = "linux")]
+    hud_mapped: bool,
+    #[cfg(target_os = "linux")]
+    hud_w: u16,
+    #[cfg(target_os = "linux")]
+    hud_h: u16,
+    #[cfg(target_os = "linux")]
+    wm_protocols: u32,
+    #[cfg(target_os = "linux")]
+    wm_delete_window: u32,
+    #[cfg(target_os = "linux")]
+    net_wm_state: u32,
+    #[cfg(target_os = "linux")]
+    net_wm_state_above: u32,
+    #[cfg(target_os = "linux")]
+    net_wm_state_skip_taskbar: u32,
+    #[cfg(target_os = "linux")]
+    net_wm_state_skip_pager: u32,
+    #[cfg(target_os = "linux")]
+    exalted_main_win_atom: u32,
+    #[cfg(target_os = "linux")]
+    win_above_applied: bool,
+    #[cfg(target_os = "linux")]
     keymap: HashMap<u8, (u32, u32)>,
     #[cfg(target_os = "linux")]
     linux_taskbar: Option<LinuxTaskbarTrayHost>,
@@ -4547,12 +4576,17 @@ impl DashboardRuntime {
         let win = conn.generate_id()?;
         let width = widgets.window_width.clamp(680, 1440) as u16;
         let height = widgets.window_height.clamp(520, 980) as u16;
+        // Interactive Dashboard & Minimal Price Check popup use a real WM-managed borderless
+        // ARGB32 dialog window (`override_redirect = 0`, `_MOTIF_WM_HINTS` decor=0) so the X11
+        // window manager updates `_NET_ACTIVE_WINDOW` properly and Proton/Wine immediately
+        // releases its fullscreen `XGrabPointer` clip-cursor lock (making Moonlight mouse/touch
+        // clicks 100% responsive over Path of Exile 2).
         let mut aux = CreateWindowAux::new()
             .background_pixel(0)
             .border_pixel(0)
-            .override_redirect(1)
             .event_mask(
                 EventMask::EXPOSURE
+                    | EventMask::STRUCTURE_NOTIFY
                     | EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
                     | EventMask::POINTER_MOTION
@@ -4581,6 +4615,154 @@ impl DashboardRuntime {
         let _ = conn.xfixes_query_version(5, 0).ok().and_then(|c| c.reply().ok());
         let gc = conn.generate_id()?;
         conn.create_gc(gc, win, &CreateGCAux::new())?;
+
+        // Configure EWMH / Motif borderless dialog properties on the interactive window.
+        let intern = |name: &[u8]| -> u32 {
+            conn.intern_atom(false, name)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+                .unwrap_or(0)
+        };
+        let motif_hints = intern(b"_MOTIF_WM_HINTS");
+        let wm_protocols = intern(b"WM_PROTOCOLS");
+        let wm_delete_window = intern(b"WM_DELETE_WINDOW");
+        let net_wm_name = intern(b"_NET_WM_NAME");
+        let utf8_string = intern(b"UTF8_STRING");
+        let net_wm_icon = intern(b"_NET_WM_ICON");
+        let net_wm_window_type = intern(b"_NET_WM_WINDOW_TYPE");
+        let net_wm_window_type_dialog = intern(b"_NET_WM_WINDOW_TYPE_DIALOG");
+        let net_wm_state = intern(b"_NET_WM_STATE");
+        let net_wm_state_above = intern(b"_NET_WM_STATE_ABOVE");
+        let net_wm_state_skip_taskbar = intern(b"_NET_WM_STATE_SKIP_TASKBAR");
+        let net_wm_state_skip_pager = intern(b"_NET_WM_STATE_SKIP_PAGER");
+        let exalted_main_win_atom = intern(b"_EXALTED_UI_MAIN_WIN");
+
+        if motif_hints != 0 {
+            // flags = MWM_HINTS_DECORATIONS (2), decorations = 0 (borderless custom rounded frame)
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                win,
+                motif_hints,
+                motif_hints,
+                &[2u32, 0, 0, 0, 0],
+            );
+        }
+        if net_wm_window_type != 0 && net_wm_window_type_dialog != 0 {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                win,
+                net_wm_window_type,
+                AtomEnum::ATOM,
+                &[net_wm_window_type_dialog],
+            );
+        }
+        let _ = conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"Exalted-UI",
+        );
+        if net_wm_name != 0 && utf8_string != 0 {
+            let _ = conn.change_property8(
+                PropMode::REPLACE,
+                win,
+                net_wm_name,
+                utf8_string,
+                b"Exalted-UI",
+            );
+        }
+        let _ = conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"exalted-ui\0Exalted-UI\0",
+        );
+        if wm_protocols != 0 && wm_delete_window != 0 {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                win,
+                wm_protocols,
+                AtomEnum::ATOM,
+                &[wm_delete_window],
+            );
+        }
+        if net_wm_icon != 0 {
+            if let Some(icon_argb) = crate::theme::app_icon_net_wm_icon_argb() {
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win,
+                    net_wm_icon,
+                    AtomEnum::CARDINAL,
+                    &icon_argb,
+                );
+            }
+        }
+        if net_wm_state != 0 {
+            let mut states = Vec::with_capacity(3);
+            if net_wm_state_skip_taskbar != 0 {
+                states.push(net_wm_state_skip_taskbar);
+            }
+            if net_wm_state_skip_pager != 0 {
+                states.push(net_wm_state_skip_pager);
+            }
+            if widgets.pin_on_top && net_wm_state_above != 0 {
+                states.push(net_wm_state_above);
+            }
+            if !states.is_empty() {
+                let _ = conn.change_property32(
+                    PropMode::REPLACE,
+                    win,
+                    net_wm_state,
+                    AtomEnum::ATOM,
+                    &states,
+                );
+            }
+        }
+        if exalted_main_win_atom != 0 {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                root,
+                exalted_main_win_atom,
+                AtomEnum::WINDOW,
+                &[win],
+            );
+        }
+
+        // Dedicated non-interactive override-redirect window for the optional floating Top Bar / HUD
+        // so pinned HUD widgets never steal `_NET_ACTIVE_WINDOW` from Path of Exile 2 while playing.
+        let hud_win = conn.generate_id()?;
+        let mut hud_aux = CreateWindowAux::new()
+            .background_pixel(0)
+            .border_pixel(0)
+            .override_redirect(1)
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION
+                    | EventMask::LEAVE_WINDOW,
+            );
+        if let Some(cmap) = colormap_opt {
+            hud_aux = hud_aux.colormap(cmap);
+        }
+        conn.create_window(
+            depth,
+            hud_win,
+            root,
+            0,
+            0,
+            200,
+            32,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual_id,
+            &hud_aux,
+        )?;
+        let hud_gc = conn.generate_id()?;
+        conn.create_gc(hud_gc, hud_win, &CreateGCAux::new())?;
         conn.flush()?;
 
         let linux_taskbar = LinuxTaskbarTrayHost::create(
@@ -4621,6 +4803,19 @@ impl DashboardRuntime {
             screen_num,
             win,
             gc,
+            hud_win,
+            hud_gc,
+            hud_mapped: false,
+            hud_w: 200,
+            hud_h: 32,
+            wm_protocols,
+            wm_delete_window,
+            net_wm_state,
+            net_wm_state_above,
+            net_wm_state_skip_taskbar,
+            net_wm_state_skip_pager,
+            exalted_main_win_atom,
+            win_above_applied: state.widgets.pin_on_top,
             mapped: false,
             input_shape: InputShape::FullWindow,
             width,
@@ -4694,12 +4889,14 @@ impl DashboardRuntime {
     fn apply_input_shape(&mut self, shape: InputShape) {
         #[cfg(target_os = "linux")]
         {
+            // Input shaping applies ONLY to the non-interactive floating HUD window (`hud_win`);
+            // the interactive WM-managed window (`self.win`) always accepts full-window clicks.
             match shape {
                 InputShape::ClickThrough => {
                     if let Ok(region) = self.conn.generate_id() {
                         let _ = self.conn.xfixes_create_region(region, &[]);
                         let _ = self.conn.xfixes_set_window_shape_region(
-                            self.win,
+                            self.hud_win,
                             ShapeKind::INPUT,
                             0,
                             0,
@@ -4718,7 +4915,7 @@ impl DashboardRuntime {
                         };
                         let _ = self.conn.xfixes_create_region(region, &[rect]);
                         let _ = self.conn.xfixes_set_window_shape_region(
-                            self.win,
+                            self.hud_win,
                             ShapeKind::INPUT,
                             0,
                             0,
@@ -4729,7 +4926,7 @@ impl DashboardRuntime {
                 }
                 InputShape::FullWindow => {
                     let _ = self.conn.xfixes_set_window_shape_region(
-                        self.win,
+                        self.hud_win,
                         ShapeKind::INPUT,
                         0,
                         0,
@@ -4769,9 +4966,14 @@ impl DashboardRuntime {
         self.win_y = new_y;
         #[cfg(target_os = "linux")]
         {
+            let target = if self.state.interactive {
+                self.win
+            } else {
+                self.hud_win
+            };
             let _ = self
                 .conn
-                .configure_window(self.win, &ConfigureWindowAux::new().x(new_x).y(new_y));
+                .configure_window(target, &ConfigureWindowAux::new().x(new_x).y(new_y));
             let _ = self.conn.flush();
         }
         #[cfg(target_os = "windows")]
@@ -5033,6 +5235,13 @@ impl DashboardRuntime {
         }
         self.shutdown_workers();
         self.unmap();
+        if self.exalted_main_win_atom != 0 {
+            let root = self.conn.setup().roots[self.screen_num].root;
+            let _ = self.conn.delete_property(root, self.exalted_main_win_atom);
+        }
+        let _ = self.conn.free_gc(self.hud_gc);
+        let _ = self.conn.destroy_window(self.hud_win);
+        let _ = self.conn.flush();
         if let Some(ref mut tb) = self.linux_taskbar {
             tb.destroy(&self.conn, self.screen_num);
         }
@@ -8637,27 +8846,66 @@ impl DashboardRuntime {
         }
         let can_interact = self.state.interactive || self.state.has_any_pinned_hud();
         match ev {
-            Event::Expose(_) => self.dirty = true,
-            Event::FocusOut(_) => {
+            Event::ClientMessage(cm)
+                if cm.window == self.win
+                    && self.wm_protocols != 0
+                    && cm.type_ == self.wm_protocols
+                    && cm.data.as_data32()[0] == self.wm_delete_window =>
+            {
+                self.execute_action(UiAction::MinimizeWindow);
+                self.dirty = true;
+            }
+            Event::ConfigureNotify(cn) if cn.window == self.win && self.mapped => {
+                let is_synthetic = (cn.response_type & 0x80) != 0;
+                if is_synthetic && self.drag_offset.is_none() && self.resize_drag.is_none() {
+                    self.win_x = cn.x as i32;
+                    self.win_y = cn.y as i32;
+                }
+                if cn.width != self.width || cn.height != self.height {
+                    self.dirty = true;
+                }
+            }
+            Event::Expose(e) if e.window == self.win || e.window == self.hud_win => {
+                self.dirty = true;
+            }
+            Event::FocusOut(f) if f.event == self.win => {
                 self.state.text_selected_all = false;
                 self.on_focus_out();
             }
-            Event::EnterNotify(_) if self.state.interactive => {
+            Event::EnterNotify(en) if en.event == self.win && self.state.interactive => {
                 // Take focus away from Proton/Wine Path of Exile 2 BEFORE a click happens so
                 // XInput2 raw clicks never fire into items/ground behind Exalted-UI!
                 self.claim_focus_from_game_if_needed();
             }
-            Event::MotionNotify(m) if can_interact => {
+            Event::MotionNotify(m)
+                if (self.state.interactive && m.event == self.win)
+                    || (!self.state.interactive && can_interact && m.event == self.hud_win) =>
+            {
                 self.on_mouse_move(m.event_x as i32, m.event_y as i32, m.root_x as i32, m.root_y as i32);
             }
-            Event::LeaveNotify(_) if can_interact => self.on_mouse_leave(),
-            Event::ButtonRelease(b) if b.detail == 1 => self.on_mouse_up(),
-            Event::ButtonPress(b) if self.state.interactive && (b.detail == 4 || b.detail == 5) => {
+            Event::LeaveNotify(l)
+                if (self.state.interactive && l.event == self.win)
+                    || (!self.state.interactive && can_interact && l.event == self.hud_win) =>
+            {
+                self.on_mouse_leave();
+            }
+            Event::ButtonRelease(b)
+                if b.detail == 1 && (b.event == self.win || b.event == self.hud_win) =>
+            {
+                self.on_mouse_up();
+            }
+            Event::ButtonPress(b)
+                if b.event == self.win && self.state.interactive && (b.detail == 4 || b.detail == 5) =>
+            {
                 self.focus_overlay_window();
                 let shift = (u16::from(b.state) & 1) != 0;
                 self.on_mouse_wheel(b.detail == 5, b.event_x as i32, b.event_y as i32, shift);
             }
-            Event::ButtonPress(b) if can_interact && b.detail == 1 => {
+            Event::ButtonPress(b)
+                if b.detail == 1
+                    && ((self.state.interactive && b.event == self.win)
+                        || (!self.state.interactive && can_interact && b.event == self.hud_win)) =>
+            {
                 let shift = (u16::from(b.state) & 1) != 0;
                 self.on_left_mouse_down(
                     b.event_x as i32,
@@ -8667,11 +8915,11 @@ impl DashboardRuntime {
                     shift,
                 );
             }
-            Event::ButtonPress(_) if self.state.interactive => {
+            Event::ButtonPress(b) if b.event == self.win && self.state.interactive => {
                 // Swallow right/middle/side clicks inside the overlay window so they never click behind it!
                 self.focus_overlay_window();
             }
-            Event::KeyPress(k) if self.state.interactive => {
+            Event::KeyPress(k) if k.event == self.win && self.state.interactive => {
                 let st = u16::from(k.state);
                 let shift = (st & 1) != 0;
                 let ctrl = (st & 4) != 0;
@@ -11145,6 +11393,12 @@ impl DashboardRuntime {
             UiAction::SetSettingsSubTab(sub) => {
                 self.state.settings_subtab = sub;
             }
+            UiAction::SetSettingsShortcutsMode(controller) => {
+                self.state.settings_shortcuts_controller = controller;
+                if controller {
+                    self.cancel_hotkey_recording(false);
+                }
+            }
             UiAction::CheckForUpdates => {
                 if !matches!(
                     self.state.update_status,
@@ -12230,9 +12484,138 @@ impl DashboardRuntime {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn set_wm_normal_hints_x11(&self, x: i32, y: i32, w: u16, h: u16, fixed: bool) {
+        // ICCCM WM_SIZE_HINTS (18 x u32): flags, x, y, w, h, min_w, min_h, max_w, max_h, ...
+        let mut flags: u32 = 1 | 2 | 4 | 8; // USPosition | USSize | PPosition | PSize
+        let mut hints = [0u32; 18];
+        hints[1] = x as u32;
+        hints[2] = y as u32;
+        hints[3] = w as u32;
+        hints[4] = h as u32;
+        if fixed {
+            flags |= 16 | 32; // PMinSize | PMaxSize
+            hints[5] = w as u32;
+            hints[6] = h as u32;
+            hints[7] = w as u32;
+            hints[8] = h as u32;
+        }
+        hints[0] = flags;
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            self.win,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &hints,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_x11_window_above(&mut self, above: bool, mapped_now: bool) {
+        if self.net_wm_state == 0 || self.net_wm_state_above == 0 {
+            return;
+        }
+        if !mapped_now {
+            let mut states = Vec::with_capacity(3);
+            if self.net_wm_state_skip_taskbar != 0 {
+                states.push(self.net_wm_state_skip_taskbar);
+            }
+            if self.net_wm_state_skip_pager != 0 {
+                states.push(self.net_wm_state_skip_pager);
+            }
+            if above {
+                states.push(self.net_wm_state_above);
+            }
+            let _ = self.conn.change_property32(
+                PropMode::REPLACE,
+                self.win,
+                self.net_wm_state,
+                AtomEnum::ATOM,
+                &states,
+            );
+            self.win_above_applied = above;
+            return;
+        }
+        if self.win_above_applied == above {
+            return;
+        }
+        let root = self.conn.setup().roots[self.screen_num].root;
+        let action = if above { 1u32 } else { 0u32 }; // _NET_WM_STATE_ADD / _NET_WM_STATE_REMOVE
+        let ev = ClientMessageEvent {
+            response_type: CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window: self.win,
+            type_: self.net_wm_state,
+            data: ClientMessageData::from([action, self.net_wm_state_above, 0, 2, 0]),
+        };
+        let _ = self.conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        );
+        let _ = self.conn.flush();
+        self.win_above_applied = above;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn activate_interactive_win_x11(&self) {
+        if !self.mapped {
+            return;
+        }
+        crate::capture::send_ewmh_active_window_x11(&self.conn, self.screen_num, self.win);
+        let _ = self
+            .conn
+            .set_input_focus(InputFocus::POINTER_ROOT, self.win, CURRENT_TIME);
+        let _ = self.conn.flush();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn withdraw_interactive_win_x11(&mut self) {
+        if !self.mapped {
+            return;
+        }
+        let root = self.conn.setup().roots[self.screen_num].root;
+        let _ = self.conn.unmap_window(self.win);
+        let unmap = UnmapNotifyEvent {
+            response_type: UNMAP_NOTIFY_EVENT,
+            sequence: 0,
+            event: root,
+            window: self.win,
+            from_configure: false,
+        };
+        let _ = self.conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            unmap,
+        );
+        let _ = self.conn.flush();
+        self.mapped = false;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unmap_hud_win_x11(&mut self) {
+        if !self.hud_mapped {
+            return;
+        }
+        let _ = self.conn.unmap_window(self.hud_win);
+        let _ = self.conn.flush();
+        self.hud_mapped = false;
+    }
+
     fn focus_overlay_window(&self) {
         #[cfg(target_os = "linux")]
         {
+            if !self.mapped {
+                return;
+            }
+            let root = self.conn.setup().roots[self.screen_num].root;
+            let active = crate::capture::get_active_window(&self.conn, root);
+            if active != Some(self.win) {
+                crate::capture::send_ewmh_active_window_x11(&self.conn, self.screen_num, self.win);
+            }
             let _ = self
                 .conn
                 .set_input_focus(InputFocus::POINTER_ROOT, self.win, CURRENT_TIME);
@@ -12247,6 +12630,10 @@ impl DashboardRuntime {
     fn is_game_window_focused(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
+            let root = self.conn.setup().roots[self.screen_num].root;
+            if crate::capture::get_active_window(&self.conn, root) == Some(self.win) {
+                return false;
+            }
             let cur_focus = self
                 .conn
                 .get_input_focus()
@@ -12254,11 +12641,11 @@ impl DashboardRuntime {
                 .and_then(|c| c.reply().ok())
                 .map(|r| r.focus)
                 .unwrap_or(0);
-            if cur_focus == 0 || cur_focus == self.win {
+            if cur_focus == self.win {
                 return false;
             }
             if let Some(gw) = self.last_anchor {
-                if gw.window as Window == cur_focus {
+                if cur_focus != 0 && gw.window as Window == cur_focus {
                     return true;
                 }
             }
@@ -12305,6 +12692,11 @@ impl DashboardRuntime {
         if let Some(gw) = self.last_anchor {
             #[cfg(target_os = "linux")]
             {
+                crate::capture::send_ewmh_active_window_x11(
+                    &self.conn,
+                    self.screen_num,
+                    gw.window as Window,
+                );
                 let _ = self.conn.set_input_focus(
                     InputFocus::POINTER_ROOT,
                     gw.window as Window,
@@ -12505,6 +12897,11 @@ impl DashboardRuntime {
     fn detect_foreground_context(&self) -> (ForegroundContext, isize) {
         #[cfg(target_os = "linux")]
         {
+            let root = self.conn.setup().roots[self.screen_num].root;
+            let active = crate::capture::get_active_window(&self.conn, root).unwrap_or(0);
+            if active == self.win {
+                return (ForegroundContext::OurApp, active as isize);
+            }
             let cur_focus = self
                 .conn
                 .get_input_focus()
@@ -12520,9 +12917,9 @@ impl DashboardRuntime {
                 .flatten()
                 .is_some_and(|gw| gw.focused)
             {
-                return (ForegroundContext::Poe2, cur_focus as isize);
+                return (ForegroundContext::Poe2, active.max(cur_focus) as isize);
             }
-            (ForegroundContext::OtherApp, cur_focus as isize)
+            (ForegroundContext::OtherApp, active.max(cur_focus) as isize)
         }
         #[cfg(target_os = "windows")]
         {
@@ -12556,15 +12953,31 @@ impl DashboardRuntime {
 
         // Floating HUD / Top Bar: hide cleanly when user focuses a non-PoE2 app (unless Pin-on-Top is active!)
         if !self.state.interactive && self.state.has_any_pinned_hud() {
+            #[cfg(target_os = "linux")]
+            let hud_visible = self.hud_mapped;
+            #[cfg(target_os = "windows")]
+            let hud_visible = self.mapped;
             if policy == WindowZPolicy::HiddenBehindOtherApp {
-                if self.mapped {
+                if hud_visible {
                     self.unmap();
                 }
                 self.last_applied_z_policy = Some(policy);
                 return;
             }
-            if !self.mapped {
+            if !hud_visible {
                 self.dirty = true;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if self.hud_mapped && policy == WindowZPolicy::Topmost {
+                    let _ = self.conn.configure_window(
+                        self.hud_win,
+                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                    );
+                    let _ = self.conn.flush();
+                }
+                self.last_applied_z_policy = Some(policy);
+                return;
             }
         }
 
@@ -12581,12 +12994,8 @@ impl DashboardRuntime {
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = self.conn.configure_window(
-                    self.win,
-                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                );
-                let _ = self.conn.flush();
-                self.focus_overlay_window();
+                self.set_x11_window_above(policy == WindowZPolicy::Topmost, true);
+                self.activate_interactive_win_x11();
             }
             self.last_applied_z_policy = Some(policy);
             return;
@@ -12602,11 +13011,7 @@ impl DashboardRuntime {
                     }
                     #[cfg(target_os = "linux")]
                     {
-                        let _ = self.conn.configure_window(
-                            self.win,
-                            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                        );
-                        let _ = self.conn.flush();
+                        self.set_x11_window_above(true, true);
                     }
                 }
             }
@@ -12621,11 +13026,9 @@ impl DashboardRuntime {
                         }
                         #[cfg(target_os = "linux")]
                         {
-                            let _ = self.conn.configure_window(
-                                self.win,
-                                &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
-                            );
-                            let _ = self.conn.flush();
+                            // Dropping `_NET_WM_STATE_ABOVE` lets the WM naturally keep any newly
+                            // focused Linux window cleanly on top of Exalted-UI.
+                            self.set_x11_window_above(false, true);
                         }
                     }
                     self.obscured_by_other_app = true;
@@ -12635,12 +13038,14 @@ impl DashboardRuntime {
                     if self.last_applied_z_policy != Some(WindowZPolicy::Normal) {
                         self.win.set_topmost(false);
                     }
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.set_x11_window_above(false, true);
+                    }
                 }
             }
             WindowZPolicy::HiddenBehindOtherApp => {
-                if self.mapped {
-                    self.unmap();
-                }
+                self.unmap();
             }
         }
         self.last_applied_z_policy = Some(policy);
@@ -12649,16 +13054,14 @@ impl DashboardRuntime {
     fn unmap(&mut self) {
         self.sync_popup_active();
         self.hide_live_preview();
+        #[cfg(target_os = "linux")]
+        {
+            self.withdraw_interactive_win_x11();
+            self.unmap_hud_win_x11();
+        }
+        #[cfg(target_os = "windows")]
         if self.mapped {
-            #[cfg(target_os = "linux")]
-            {
-                let _ = self.conn.unmap_window(self.win);
-                let _ = self.conn.flush();
-            }
-            #[cfg(target_os = "windows")]
-            {
-                self.win.hide();
-            }
+            self.win.hide();
             self.mapped = false;
         }
     }
@@ -12823,12 +13226,15 @@ impl DashboardRuntime {
         } else {
             (80, 12)
         };
+        let prev_x = self.win_x;
+        let prev_y = self.win_y;
         self.win_x = x;
         self.win_y = y;
 
         let was_mapped = self.mapped;
         let prev_shape = self.input_shape;
         let size_changed = w != self.width || h != self.height;
+        let pos_changed = x != prev_x || y != prev_y;
         let want_shape = if show_interactive {
             InputShape::FullWindow
         } else if hud_bar_w > 0 && hud_bar_h > 0 {
@@ -12840,70 +13246,142 @@ impl DashboardRuntime {
         #[cfg(target_os = "linux")]
         {
             let _ = fg_hwnd;
-            if size_changed
-                && self.mapped
-                && self.resize_drag.is_none()
-                && self.hud_resize_drag.is_none()
-            {
-                let _ = self.conn.unmap_window(self.win);
-                self.mapped = false;
-            }
-            self.width = w;
-            self.height = h;
-            let mut cfg_aux = ConfigureWindowAux::new()
-                .x(x)
-                .y(y)
-                .width(w as u32)
-                .height(h as u32);
-            if z_policy == WindowZPolicy::Topmost || pop_to_front {
-                cfg_aux = cfg_aux.stack_mode(StackMode::ABOVE);
-            } else if fg_ctx == ForegroundContext::OtherApp {
-                cfg_aux = cfg_aux.stack_mode(StackMode::BELOW);
-            }
-            self.conn.configure_window(self.win, &cfg_aux)?;
-            if !self.mapped {
-                self.conn.map_window(self.win)?;
-                self.mapped = true;
-            }
-            if size_changed {
-                let _ = self.conn.get_geometry(self.win)?.reply();
-            }
-            if !was_mapped || size_changed || self.input_shape != want_shape {
-                self.apply_input_shape(want_shape);
-            }
-            surface.flush();
-            {
-                let data = surface
-                    .data()
-                    .map_err(|e| anyhow!("failed accessing dashboard surface pixels: {e}"))?;
-                let stride = (w as usize) * 4;
-                let chunk_rows = (200_000 / stride.max(1)).max(1).min(h as usize);
-                let mut row = 0usize;
-                while row < h as usize {
-                    let take = (h as usize - row).min(chunk_rows);
-                    let slice = &data[row * stride..(row + take) * stride];
-                    self.conn.put_image(
-                        ImageFormat::Z_PIXMAP,
+            let depth = self.preview_depth;
+            if show_interactive {
+                self.unmap_hud_win_x11();
+                let want_above = z_policy == WindowZPolicy::Topmost;
+                self.width = w;
+                self.height = h;
+                self.input_shape = InputShape::FullWindow;
+
+                if !self.mapped {
+                    self.set_wm_normal_hints_x11(x, y, w, h, is_price_popup);
+                    self.set_x11_window_above(want_above, false);
+                    self.conn.configure_window(
                         self.win,
-                        self.gc,
-                        w,
-                        take as u16,
-                        0,
-                        row as i16,
-                        0,
-                        32,
-                        slice,
+                        &ConfigureWindowAux::new()
+                            .x(x)
+                            .y(y)
+                            .width(w as u32)
+                            .height(h as u32),
                     )?;
-                    row += take;
+                    self.conn.map_window(self.win)?;
+                    self.mapped = true;
+                    // Re-assert exact (x, y) right after map so WMs like xfwm4 place beside-item
+                    // popups and saved window positions at the exact requested coordinates.
+                    let _ = self
+                        .conn
+                        .configure_window(self.win, &ConfigureWindowAux::new().x(x).y(y));
+                    let _ = self.conn.get_geometry(self.win)?.reply();
+                } else {
+                    self.set_x11_window_above(want_above, true);
+                    if size_changed || pos_changed {
+                        self.set_wm_normal_hints_x11(x, y, w, h, is_price_popup);
+                        self.conn.configure_window(
+                            self.win,
+                            &ConfigureWindowAux::new()
+                                .x(x)
+                                .y(y)
+                                .width(w as u32)
+                                .height(h as u32),
+                        )?;
+                    }
                 }
-            }
-            self.conn.flush()?;
-            if show_interactive && pop_to_front {
-                self.obscured_by_other_app = false;
-                self.focus_overlay_window();
+                surface.flush();
+                {
+                    let data = surface
+                        .data()
+                        .map_err(|e| anyhow!("failed accessing dashboard surface pixels: {e}"))?;
+                    let stride = (w as usize) * 4;
+                    let chunk_rows = (200_000 / stride.max(1)).max(1).min(h as usize);
+                    let mut row = 0usize;
+                    while row < h as usize {
+                        let take = (h as usize - row).min(chunk_rows);
+                        let slice = &data[row * stride..(row + take) * stride];
+                        self.conn.put_image(
+                            ImageFormat::Z_PIXMAP,
+                            self.win,
+                            self.gc,
+                            w,
+                            take as u16,
+                            0,
+                            row as i16,
+                            0,
+                            depth,
+                            slice,
+                        )?;
+                        row += take;
+                    }
+                }
+                self.conn.flush()?;
+                if !was_mapped || pop_to_front {
+                    self.obscured_by_other_app = false;
+                    self.activate_interactive_win_x11();
+                } else {
+                    self.obscured_by_other_app =
+                        z_policy == WindowZPolicy::Normal && fg_ctx == ForegroundContext::OtherApp;
+                }
             } else {
-                self.obscured_by_other_app =
-                    z_policy == WindowZPolicy::Normal && fg_ctx == ForegroundContext::OtherApp;
+                // Non-interactive floating Top Bar / pinned HUD uses dedicated `hud_win` so it
+                // never steals `_NET_ACTIVE_WINDOW` from Path of Exile 2 while playing.
+                self.withdraw_interactive_win_x11();
+                let hud_was_mapped = self.hud_mapped;
+                let hud_size_changed = w != self.hud_w || h != self.hud_h;
+                if hud_size_changed && self.hud_mapped && self.hud_resize_drag.is_none() {
+                    let _ = self.conn.unmap_window(self.hud_win);
+                    self.hud_mapped = false;
+                }
+                self.width = w;
+                self.height = h;
+                self.hud_w = w;
+                self.hud_h = h;
+                self.conn.configure_window(
+                    self.hud_win,
+                    &ConfigureWindowAux::new()
+                        .x(x)
+                        .y(y)
+                        .width(w as u32)
+                        .height(h as u32)
+                        .stack_mode(StackMode::ABOVE),
+                )?;
+                if !self.hud_mapped {
+                    self.conn.map_window(self.hud_win)?;
+                    self.hud_mapped = true;
+                }
+                if hud_size_changed {
+                    let _ = self.conn.get_geometry(self.hud_win)?.reply();
+                }
+                if !hud_was_mapped || hud_size_changed || self.input_shape != want_shape {
+                    self.apply_input_shape(want_shape);
+                }
+                surface.flush();
+                {
+                    let data = surface
+                        .data()
+                        .map_err(|e| anyhow!("failed accessing hud surface pixels: {e}"))?;
+                    let stride = (w as usize) * 4;
+                    let chunk_rows = (200_000 / stride.max(1)).max(1).min(h as usize);
+                    let mut row = 0usize;
+                    while row < h as usize {
+                        let take = (h as usize - row).min(chunk_rows);
+                        let slice = &data[row * stride..(row + take) * stride];
+                        self.conn.put_image(
+                            ImageFormat::Z_PIXMAP,
+                            self.hud_win,
+                            self.hud_gc,
+                            w,
+                            take as u16,
+                            0,
+                            row as i16,
+                            0,
+                            depth,
+                            slice,
+                        )?;
+                        row += take;
+                    }
+                }
+                self.conn.flush()?;
+                self.obscured_by_other_app = false;
             }
             self.last_applied_z_policy = Some(z_policy);
             self.last_z_sync = Instant::now();
@@ -15326,6 +15804,9 @@ fn render_minimal_price_popup(
     // ── 3) BOTTOM ACTION BAR: Secondary `Show More` + Single Primary CTA `Shop Now` (`AS-L08`) ──
     let btn_gap = 10.0;
     let btn_w = ((inner_w - btn_gap) / 2.0).floor();
+    let pad_connected = crate::input::is_gamepad_connected();
+    let more_lbl = if pad_connected { "Show More  [X]" } else { "Show More" };
+    let shop_lbl = if pad_connected { "Shop Now  [A]" } else { "Shop Now" };
     draw_toned_button(
         &cr,
         &mut hitboxes,
@@ -15334,7 +15815,7 @@ fn render_minimal_price_popup(
         btn_y,
         btn_w,
         btn_h,
-        "Show More",
+        more_lbl,
         if state.price_popup_focus == 0 {
             ButtonTone::AccentSoft
         } else {
@@ -15350,7 +15831,7 @@ fn render_minimal_price_popup(
         btn_y,
         inner_w - btn_w - btn_gap,
         btn_h,
-        "Shop Now",
+        shop_lbl,
         ButtonTone::Primary,
         UiAction::ShopNowFromPricePopup,
     );
@@ -16659,7 +17140,17 @@ fn render_tab_price_check(
             format!("To check an item's price, hover it in Path of Exile 2 and press {key_lbl}")
         };
         let banner_h = 38.0;
-        draw_shortcut_banner_row(cr, x, y, w, banner_h, &key_lbl, &prompt, "LB + ↑", &pal)?;
+        draw_shortcut_banner_row(
+            cr,
+            x,
+            y,
+            w,
+            banner_h,
+            &key_lbl,
+            &prompt,
+            "LB + ↑ / RB + L3",
+            &pal,
+        )?;
         return render_item_history_card(
             cr,
             hitboxes,
@@ -32665,34 +33156,76 @@ fn render_tab_settings(
 
     cur_y += pref_h + 14.0;
 
-    // ── SECTION 2: Keyboard Shortcuts (Open 2-Column Keycap Table, Click Any Key to Rebind Live) ──
-    let is_rec_any = state.recording_hotkey.is_some() || state.recording_cycle_filter_hotkey;
-    draw_text_exact(cr, x, cur_y + 2.0, "Keyboard shortcuts", "Cantarell Bold 9.4", pal.ink_2, 160);
-    draw_text_single_line(
-        cr,
-        x + 148.0,
-        cur_y + 4.0,
-        (w - 266.0).max(120.0),
-        if is_rec_any {
-            "Press new key combo (Esc cancel · Backspace unbind)"
+    // ── SECTION 2: Keyboard & Controller Shortcuts (Clean Segmented View — Zero Truncation) ──
+    let show_ctrl = state.settings_shortcuts_controller;
+    let is_rec_any =
+        !show_ctrl && (state.recording_hotkey.is_some() || state.recording_cycle_filter_hotkey);
+    draw_text_exact(cr, x, cur_y + 2.0, "Shortcuts", "Cantarell Bold 9.4", pal.ink_2, 86);
+    let seg_x = x + 82.0;
+    let seg_w = 158.0;
+    let seg_h = 22.0;
+    draw_segmented_track(cr, seg_x, cur_y, seg_w, seg_h, 6.0, &pal)?;
+    let half_sw = (seg_w - 4.0) / 2.0;
+    for (i, (lbl, is_ctrl_tab)) in [("Keyboard", false), ("Controller", true)].into_iter().enumerate() {
+        let bx = seg_x + 2.0 + i as f64 * half_sw;
+        let active = show_ctrl == is_ctrl_tab;
+        if active {
+            draw_segmented_active(cr, bx, cur_y + 2.0, half_sw, seg_h - 4.0, 4.0, &pal)?;
+        }
+        let lay = pangocairo::functions::create_layout(cr);
+        lay.set_font_description(Some(&cached_font_desc(if active {
+            "Cantarell Bold 7.8"
         } else {
-            "Click any keycap to rebind live · Backspace to unbind"
-        },
-        "Cantarell 7.9",
-        if is_rec_any { pal.accent_strong } else { pal.ink_3 },
-    );
-    draw_toned_button(
-        cr,
-        hitboxes,
-        state.hover_pos,
-        x + w - 104.0,
-        cur_y,
-        104.0,
-        22.0,
-        "Reset defaults",
-        ButtonTone::Neutral,
-        UiAction::ResetHotkeys,
-    );
+            "Cantarell 7.8"
+        })));
+        lay.set_text(lbl);
+        let (tw, th) = lay.pixel_size();
+        let col = if active { pal.ink } else { pal.ink_3 };
+        cr.move_to(bx + ((half_sw - tw as f64) / 2.0).max(2.0), cur_y + (seg_h - th as f64) / 2.0);
+        cr.set_source_rgba(col.0, col.1, col.2, 1.0);
+        pangocairo::functions::show_layout(cr, &lay);
+        hitboxes.push(HitBox {
+            x: bx,
+            y: cur_y,
+            w: half_sw,
+            h: seg_h,
+            action: UiAction::SetSettingsShortcutsMode(is_ctrl_tab),
+        });
+    }
+    let hint_x = seg_x + seg_w + 10.0;
+    let right_reserve = if show_ctrl { 10.0 } else { 112.0 };
+    let hint_w = (x + w - right_reserve - hint_x).max(80.0);
+    if hint_w >= 96.0 {
+        draw_text_single_line(
+            cr,
+            hint_x,
+            cur_y + 4.0,
+            hint_w,
+            if show_ctrl {
+                "Works with Xbox, PlayStation & Moonlight controllers · Alt Price: RB + Hold L3"
+            } else if is_rec_any {
+                "Press new key combo (Esc cancel · Backspace unbind)"
+            } else {
+                "Click any keycap to rebind live · Backspace to unbind"
+            },
+            "Cantarell 7.9",
+            if is_rec_any { pal.accent_strong } else { pal.ink_3 },
+        );
+    }
+    if !show_ctrl {
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            x + w - 104.0,
+            cur_y,
+            104.0,
+            22.0,
+            "Reset defaults",
+            ButtonTone::Neutral,
+            UiAction::ResetHotkeys,
+        );
+    }
     cur_y += 28.0;
 
     let app_row_h = 54.0;
@@ -32701,77 +33234,68 @@ fn render_tab_settings(
 
     let col_gap = 20.0;
     let col_w = (inner_w - col_gap) / 2.0;
-    let keycap_w = 104.0;
+    let keycap_w = if show_ctrl { 126.0 } else { 104.0 };
     let k_step = ((kbd_avail_h - 10.0) / 5.0).clamp(21.0, 28.0);
     let keycap_h = (k_step - 3.0).clamp(18.5, 22.0);
     let keycap_bg = if pal.is_dark() { pal.bg } else { pal.surface_subtle };
-    for (idx, action) in HotkeyAction::ALL.into_iter().enumerate() {
-        let col = idx % 2;
-        let row = idx / 2;
-        let rx = x + pad + col as f64 * (col_w + col_gap);
-        let ry = cur_y + 6.0 + row as f64 * k_step;
-        if ry + keycap_h > cur_y + kbd_avail_h - 2.0 {
-            break;
+    if show_ctrl {
+        let mut ctrl_rows: Vec<(&'static str, &'static str)> = HotkeyAction::ALL
+            .into_iter()
+            .map(|a| (a.label(), a.controller_label()))
+            .collect();
+        if let Some(alt) = HotkeyAction::PriceCheck.controller_alt_label() {
+            ctrl_rows.push(("Price Check (Alt)", alt));
         }
-        let binding = state.widgets.hotkeys.get(action);
-        let is_rec = state.recording_hotkey == Some(action);
-        let kx = rx + col_w - keycap_w;
-        let is_hov = state.hover_pos.is_some_and(|(mx, my)| {
-            mx >= rx && mx <= rx + col_w && my >= ry && my <= ry + keycap_h
-        });
-        draw_text_single_line(
-            cr,
-            rx,
-            ry + ((keycap_h - 14.0) / 2.0).max(1.0),
-            (col_w - keycap_w - 10.0).max(80.0),
-            action.label(),
-            "Cantarell 8.3",
-            if is_rec || is_hov { pal.ink } else { pal.ink_2 },
-        );
+        ctrl_rows.push(("Price Popup Controls", "A Shop · X More · B Close"));
+        for (idx, (label, chord)) in ctrl_rows.into_iter().enumerate() {
+            let col = idx % 2;
+            let row = idx / 2;
+            let rx = x + pad + col as f64 * (col_w + col_gap);
+            let ry = cur_y + 6.0 + row as f64 * k_step;
+            if ry + keycap_h > cur_y + kbd_avail_h - 1.0 {
+                break;
+            }
+            let cap_w = if idx == 9 { 154.0_f64.min(col_w * 0.56) } else { keycap_w };
+            let kx = rx + col_w - cap_w;
+            draw_text_single_line(
+                cr,
+                rx,
+                ry + ((keycap_h - 14.0) / 2.0).max(1.0),
+                (col_w - cap_w - 10.0).max(76.0),
+                label,
+                "Cantarell 8.3",
+                if idx == 0 || idx == 8 { pal.ink } else { pal.ink_2 },
+            );
+            rounded_rect(cr, kx, ry, cap_w, keycap_h, 5.0);
+            cr.set_source_rgba(keycap_bg.0, keycap_bg.1, keycap_bg.2, 0.99);
+            cr.fill_preserve()?;
+            let bd = if idx == 0 || idx == 8 { pal.accent } else { pal.line_2 };
+            cr.set_source_rgba(bd.0, bd.1, bd.2, 0.78);
+            cr.set_line_width(1.0);
+            cr.stroke()?;
 
-        let (bg, bd, kcol) = if is_rec {
-            (pal.accent, pal.accent_strong, pal.cta_ink)
-        } else if is_hov {
-            (pal.hover, pal.line_hover, pal.ink)
-        } else {
-            (keycap_bg, pal.line_2, if binding.is_unbound() { pal.ink_3 } else { pal.ink })
-        };
-        rounded_rect(cr, kx, ry, keycap_w, keycap_h, 5.0);
-        cr.set_source_rgba(bg.0, bg.1, bg.2, 0.99);
-        cr.fill_preserve()?;
-        cr.set_source_rgba(bd.0, bd.1, bd.2, 0.72);
-        cr.set_line_width(1.0);
-        cr.stroke()?;
-
-        let key_txt = if is_rec {
-            "Press keys…".to_string()
-        } else {
-            binding.display_label()
-        };
-        let klay = pangocairo::functions::create_layout(cr);
-        klay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.6")));
-        klay.set_width(((keycap_w - 8.0) as i32) * pango::SCALE);
-        klay.set_ellipsize(pango::EllipsizeMode::End);
-        klay.set_text(&key_txt);
-        let (kw, kh) = klay.pixel_size();
-        cr.move_to(kx + ((keycap_w - kw as f64) / 2.0).max(4.0), ry + (keycap_h - kh as f64) / 2.0);
-        cr.set_source_rgba(kcol.0, kcol.1, kcol.2, 1.0);
-        pangocairo::functions::show_layout(cr, &klay);
-
-        hitboxes.push(HitBox {
-            x: rx,
-            y: ry,
-            w: col_w,
-            h: keycap_h,
-            action: UiAction::StartRecordHotkey(action),
-        });
-    }
-    // Optional 9th shortcut row: Cycle Filter Strictness (unbound "—" by default!)
-    {
-        let rx = x + pad;
-        let ry = cur_y + 6.0 + 4.0 * k_step;
-        if ry + keycap_h <= cur_y + kbd_avail_h - 1.0 {
-            let is_rec = state.recording_cycle_filter_hotkey;
+            let klay = pangocairo::functions::create_layout(cr);
+            klay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.4")));
+            klay.set_width(((cap_w - 8.0) as i32) * pango::SCALE);
+            klay.set_ellipsize(pango::EllipsizeMode::End);
+            klay.set_text(chord);
+            let (kw, kh) = klay.pixel_size();
+            let kcol = if idx == 0 || idx == 8 { pal.accent_strong } else { pal.ink };
+            cr.move_to(kx + ((cap_w - kw as f64) / 2.0).max(4.0), ry + (keycap_h - kh as f64) / 2.0);
+            cr.set_source_rgba(kcol.0, kcol.1, kcol.2, 1.0);
+            pangocairo::functions::show_layout(cr, &klay);
+        }
+    } else {
+        for (idx, action) in HotkeyAction::ALL.into_iter().enumerate() {
+            let col = idx % 2;
+            let row = idx / 2;
+            let rx = x + pad + col as f64 * (col_w + col_gap);
+            let ry = cur_y + 6.0 + row as f64 * k_step;
+            if ry + keycap_h > cur_y + kbd_avail_h - 2.0 {
+                break;
+            }
+            let binding = state.widgets.hotkeys.get(action);
+            let is_rec = state.recording_hotkey == Some(action);
             let kx = rx + col_w - keycap_w;
             let is_hov = state.hover_pos.is_some_and(|(mx, my)| {
                 mx >= rx && mx <= rx + col_w && my >= ry && my <= ry + keycap_h
@@ -32781,30 +33305,17 @@ fn render_tab_settings(
                 rx,
                 ry + ((keycap_h - 14.0) / 2.0).max(1.0),
                 (col_w - keycap_w - 10.0).max(80.0),
-                "Cycle Filter Strictness",
+                action.label(),
                 "Cantarell 8.3",
                 if is_rec || is_hov { pal.ink } else { pal.ink_2 },
             );
-            let cycle_txt = if is_rec {
-                "Press keys…".to_string()
-            } else {
-                match state.widgets.hotkeys.cycle_filter_strictness.as_ref() {
-                    Some(b) if !b.is_unbound() => b.display_label(),
-                    _ => "—".to_string(),
-                }
-            };
-            let is_unbound = state
-                .widgets
-                .hotkeys
-                .cycle_filter_strictness
-                .as_ref()
-                .is_none_or(KeyBinding::is_unbound);
+
             let (bg, bd, kcol) = if is_rec {
                 (pal.accent, pal.accent_strong, pal.cta_ink)
             } else if is_hov {
                 (pal.hover, pal.line_hover, pal.ink)
             } else {
-                (keycap_bg, pal.line_2, if is_unbound { pal.ink_3 } else { pal.ink })
+                (keycap_bg, pal.line_2, if binding.is_unbound() { pal.ink_3 } else { pal.ink })
             };
             rounded_rect(cr, kx, ry, keycap_w, keycap_h, 5.0);
             cr.set_source_rgba(bg.0, bg.1, bg.2, 0.99);
@@ -32813,11 +33324,16 @@ fn render_tab_settings(
             cr.set_line_width(1.0);
             cr.stroke()?;
 
+            let key_txt = if is_rec {
+                "Press keys…".to_string()
+            } else {
+                binding.display_label()
+            };
             let klay = pangocairo::functions::create_layout(cr);
             klay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.6")));
             klay.set_width(((keycap_w - 8.0) as i32) * pango::SCALE);
             klay.set_ellipsize(pango::EllipsizeMode::End);
-            klay.set_text(&cycle_txt);
+            klay.set_text(&key_txt);
             let (kw, kh) = klay.pixel_size();
             cr.move_to(kx + ((keycap_w - kw as f64) / 2.0).max(4.0), ry + (keycap_h - kh as f64) / 2.0);
             cr.set_source_rgba(kcol.0, kcol.1, kcol.2, 1.0);
@@ -32828,8 +33344,74 @@ fn render_tab_settings(
                 y: ry,
                 w: col_w,
                 h: keycap_h,
-                action: UiAction::StartRecordCycleFilterHotkey,
+                action: UiAction::StartRecordHotkey(action),
             });
+        }
+        // Optional 9th shortcut row: Cycle Filter Strictness (unbound "—" by default!)
+        {
+            let rx = x + pad;
+            let ry = cur_y + 6.0 + 4.0 * k_step;
+            if ry + keycap_h <= cur_y + kbd_avail_h - 1.0 {
+                let is_rec = state.recording_cycle_filter_hotkey;
+                let kx = rx + col_w - keycap_w;
+                let is_hov = state.hover_pos.is_some_and(|(mx, my)| {
+                    mx >= rx && mx <= rx + col_w && my >= ry && my <= ry + keycap_h
+                });
+                draw_text_single_line(
+                    cr,
+                    rx,
+                    ry + ((keycap_h - 14.0) / 2.0).max(1.0),
+                    (col_w - keycap_w - 10.0).max(80.0),
+                    "Cycle Filter Strictness",
+                    "Cantarell 8.3",
+                    if is_rec || is_hov { pal.ink } else { pal.ink_2 },
+                );
+                let cycle_txt = if is_rec {
+                    "Press keys…".to_string()
+                } else {
+                    match state.widgets.hotkeys.cycle_filter_strictness.as_ref() {
+                        Some(b) if !b.is_unbound() => b.display_label(),
+                        _ => "—".to_string(),
+                    }
+                };
+                let is_unbound = state
+                    .widgets
+                    .hotkeys
+                    .cycle_filter_strictness
+                    .as_ref()
+                    .is_none_or(KeyBinding::is_unbound);
+                let (bg, bd, kcol) = if is_rec {
+                    (pal.accent, pal.accent_strong, pal.cta_ink)
+                } else if is_hov {
+                    (pal.hover, pal.line_hover, pal.ink)
+                } else {
+                    (keycap_bg, pal.line_2, if is_unbound { pal.ink_3 } else { pal.ink })
+                };
+                rounded_rect(cr, kx, ry, keycap_w, keycap_h, 5.0);
+                cr.set_source_rgba(bg.0, bg.1, bg.2, 0.99);
+                cr.fill_preserve()?;
+                cr.set_source_rgba(bd.0, bd.1, bd.2, 0.72);
+                cr.set_line_width(1.0);
+                cr.stroke()?;
+
+                let klay = pangocairo::functions::create_layout(cr);
+                klay.set_font_description(Some(&cached_font_desc("JetBrains Mono Bold 7.6")));
+                klay.set_width(((keycap_w - 8.0) as i32) * pango::SCALE);
+                klay.set_ellipsize(pango::EllipsizeMode::End);
+                klay.set_text(&cycle_txt);
+                let (kw, kh) = klay.pixel_size();
+                cr.move_to(kx + ((keycap_w - kw as f64) / 2.0).max(4.0), ry + (keycap_h - kh as f64) / 2.0);
+                cr.set_source_rgba(kcol.0, kcol.1, kcol.2, 1.0);
+                pangocairo::functions::show_layout(cr, &klay);
+
+                hitboxes.push(HitBox {
+                    x: rx,
+                    y: ry,
+                    w: col_w,
+                    h: keycap_h,
+                    action: UiAction::StartRecordCycleFilterHotkey,
+                });
+            }
         }
     }
 
@@ -41431,5 +42013,42 @@ Item Level: 75
             resolve_window_z_policy(false, false, ForegroundContext::OtherApp, true),
             WindowZPolicy::HiddenBehindOtherApp
         );
+    }
+
+    #[test]
+    fn ui_settings_controller_shortcuts_switcher_and_zero_overlap() {
+        assert_eq!(HotkeyAction::PriceCheck.controller_label(), "LB + D-Pad ↑");
+        assert_eq!(
+            HotkeyAction::PriceCheck.controller_alt_label(),
+            Some("RB + Hold L3")
+        );
+        for (w, h) in [(680, 520), (960, 620), (1280, 760)] {
+            for show_ctrl in [false, true] {
+                let mut wcfg = WidgetsConfig::default();
+                wcfg.window_width = w;
+                wcfg.window_height = h;
+                let mut state = DashboardState::new(wcfg, vec![], None);
+                state.interactive = true;
+                state.tab = DashboardTab::Settings;
+                state.settings_subtab = SettingsSubTab::General;
+                state.settings_shortcuts_controller = show_ctrl;
+                let mut surf = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+                let hbs = render_interactive_dashboard_into(&mut surf, &state, 0.94).unwrap();
+                let kbd_btn = hbs
+                    .iter()
+                    .find(|hb| matches!(hb.action, UiAction::SetSettingsShortcutsMode(false)))
+                    .expect("Keyboard shortcuts tab must be clickable");
+                let ctrl_btn = hbs
+                    .iter()
+                    .find(|hb| matches!(hb.action, UiAction::SetSettingsShortcutsMode(true)))
+                    .expect("Controller shortcuts tab must be clickable");
+                assert!(kbd_btn.x + kbd_btn.w <= ctrl_btn.x + 0.5);
+                assert!(ctrl_btn.x + ctrl_btn.w <= w as f64 - 8.0);
+                let has_rebind = hbs
+                    .iter()
+                    .any(|hb| matches!(hb.action, UiAction::StartRecordHotkey(_)));
+                assert_eq!(has_rebind, !show_ctrl);
+            }
+        }
     }
 }

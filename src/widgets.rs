@@ -43,6 +43,26 @@ impl HotkeyAction {
             Self::RunEnd => "End & Save Run",
         }
     }
+
+    pub fn controller_label(self) -> &'static str {
+        match self {
+            Self::PriceCheck => "LB + D-Pad ↑",
+            Self::MarketSearch => "LB + D-Pad ↓",
+            Self::ItemInfo => "LB + D-Pad →",
+            Self::ToggleMenu => "LB + Menu",
+            Self::GearCompare => "Hold L3",
+            Self::SaveEquipped => "LB + Hold L3",
+            Self::RunToggle => "LB + D-Pad ←",
+            Self::RunEnd => "LB + View",
+        }
+    }
+
+    pub fn controller_alt_label(self) -> Option<&'static str> {
+        match self {
+            Self::PriceCheck => Some("RB + Hold L3"),
+            _ => None,
+        }
+    }
 }
 
 /// Cross-platform user-configurable keyboard shortcut (empty `key` means unbound/disabled).

@@ -135,6 +135,17 @@ impl PoeSession {
         self.build_cookie_value()
     }
 
+    /// Build the `Cookie` header ONLY if `url` passes the strict official PoE2 Item Filter
+    /// cloud API allowlist (`https://api.pathofexile.com/item-filter` with optional `?validate=true`).
+    /// Returns `None` for every other host, scheme, or path.
+    #[allow(dead_code)]
+    pub fn cookie_header_for_item_filter_api(&self, url: &str) -> Option<String> {
+        if !is_poe_item_filter_api_url(url) {
+            return None;
+        }
+        self.build_cookie_value()
+    }
+
     fn build_cookie_value(&self) -> Option<String> {
         if let Some(ref cf) = self.cf_clearance {
             Some(format!("POESESSID={}; cf_clearance={}", self.poesessid, cf))
@@ -172,6 +183,23 @@ pub fn is_poe_session_allowed_url(url: &str) -> bool {
         return false;
     }
     true
+}
+
+/// Strict domain & path allowlist for the official Path of Exile 2 Item Filter cloud API.
+/// Permits ONLY encrypted HTTPS calls to `https://api.pathofexile.com/item-filter`
+/// (with optional `?validate=true`).
+#[allow(dead_code)]
+pub fn is_poe_item_filter_api_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || trimmed.contains('@')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    trimmed == "https://api.pathofexile.com/item-filter"
+        || trimmed == "https://api.pathofexile.com/item-filter?validate=true"
 }
 
 /// Validate a `POESESSID` token (strict URL-safe token chars; blocks whitespace, control chars,
@@ -2231,6 +2259,46 @@ mod tests {
             Some("Chrome/155.0")
         );
         let _ = srv.join();
+    }
+
+    #[test]
+    fn enforces_strict_item_filter_cloud_api_domain_lock() {
+        assert!(is_poe_item_filter_api_url(
+            "https://api.pathofexile.com/item-filter"
+        ));
+        assert!(is_poe_item_filter_api_url(
+            "https://api.pathofexile.com/item-filter?validate=true"
+        ));
+        assert!(!is_poe_item_filter_api_url(
+            "http://api.pathofexile.com/item-filter?validate=true"
+        ));
+        assert!(!is_poe_item_filter_api_url(
+            "https://api.pathofexile.com/item-filter?validate=true&evil=1"
+        ));
+        assert!(!is_poe_item_filter_api_url(
+            "https://www.pathofexile.com/api/trade2/whisper"
+        ));
+        assert!(!is_poe_item_filter_api_url(
+            "https://api.pathofexile.com/item-filter@evil.com"
+        ));
+        assert!(!is_poe_item_filter_api_url(
+            "https://api.github.com/repos/canarybuilds/Exalted-UI"
+        ));
+
+        let sess = PoeSession::new(
+            "0123456789abcdef0123456789abcdef".to_string(),
+            None,
+            None,
+        )
+        .expect("valid session");
+        assert!(sess
+            .cookie_header_for_item_filter_api(
+                "https://api.pathofexile.com/item-filter?validate=true"
+            )
+            .is_some());
+        assert!(sess
+            .cookie_header_for_item_filter_api("https://evil.example.com/item-filter")
+            .is_none());
     }
 
     #[test]

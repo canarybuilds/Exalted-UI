@@ -1293,6 +1293,7 @@
   font-family: inherit;
   font-size: 12px;
   font-weight: 500;
+  gap: 5px;
   height: 26px;
   padding: 0 var(--rd-sp-2);
   transition: background-color 110ms var(--rd-ease-out), border-color 110ms var(--rd-ease-out), color 110ms var(--rd-ease-out);
@@ -2236,7 +2237,7 @@ button.rd-listing-row {
   border-radius: var(--rd-r-full);
   cursor: pointer;
   display: inline-flex;
-  flex: 0 0 36px;
+  flex: 0 0 auto;
   height: 20px;
   padding: 2px;
   transition: background-color 140ms var(--rd-ease-out), border-color 140ms var(--rd-ease-out);
@@ -3428,10 +3429,21 @@ button.rd-listing-row {
   color: var(--rd-good);
 }
 
+.rd-pin-chip--danger {
+  background: var(--rd-bad-soft);
+  border: 1px solid var(--rd-bad-line);
+  color: var(--rd-bad);
+}
+
 .rd-pin-chip__x {
+  align-items: center;
+  background: transparent;
+  border: 0;
   color: var(--rd-ink-2);
+  cursor: pointer;
   display: inline-flex;
   margin-inline-start: 2px;
+  padding: 0;
 }
 
 /* Beside-Item Price Check Stage (Tooltip on left, 396×244 Minimal Floating Popup beside it) */
@@ -3757,8 +3769,395 @@ button.rd-listing-row {
     width: 100%;
   }
   .rd-price-popup,
-  .rd-price-popup__closed {
-    flex: 1 1 320px;
+  .rd-price-popup__closed,
+  .rd-watch-card,
+  .rd-stash-card {
+    flex: 1 1 300px;
     width: 100%;
+  }
+}
+
+/* ---------- 21. v0.0.20 Features — Roll Badges, Crafted Potential, Alva Exchange, PoB2, Filters Diff & Watch+Stash ---------- */
+
+/* Quiet right-aligned Roll-Perfection & Best-Tier Badges (accent ONLY on top-tier / >= 90%, muted ink otherwise) */
+.rd-roll-badge {
+  align-items: center;
+  background: var(--rd-surface-2);
+  border-radius: var(--rd-r-xs);
+  color: var(--rd-ink-3);
+  display: inline-flex;
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 1.25;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+
+.rd-roll-badge--top {
+  background: var(--rd-accent-soft);
+  color: var(--rd-accent-text);
+  font-weight: 600;
+}
+
+.rd-roll-badge--special {
+  background: var(--rd-violet-soft);
+  color: var(--rd-violet);
+  font-weight: 600;
+}
+
+/* Base -> Max Crafted Potential (Q20 + Runes) strip inside Price Check masthead */
+.rd-potential-strip {
+  align-items: center;
+  border-top: 1px solid var(--rd-line);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+  padding-top: var(--rd-sp-2);
+}
+
+.rd-potential-copy {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-2);
+  min-width: 0;
+}
+
+.rd-potential-val {
+  color: var(--rd-ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.rd-potential-val.is-active {
+  color: var(--rd-accent-text);
+}
+
+.rd-potential-tag {
+  color: var(--rd-ink-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Quiet Filter: Pin / Hide Base micro-action group */
+.rd-filter-micro {
+  align-items: center;
+  display: inline-flex;
+  gap: var(--rd-sp-1);
+  margin-inline-start: auto;
+}
+
+.rd-filter-micro__lbl {
+  color: var(--rd-ink-3);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* Compact input keeping mandatory >= 3:1 contrast border (AS-B08) */
+.rd-input--sm {
+  font-size: 12px;
+  height: 30px;
+  padding: 0 var(--rd-sp-2);
+}
+
+/* Accessible 3-channel disabled state on toggle switches (never container opacity — AS-C08) */
+.rd-switch:disabled {
+  background: var(--rd-surface);
+  border: 1px dashed var(--rd-line-strong);
+  cursor: not-allowed;
+}
+
+.rd-switch:disabled .rd-switch__knob {
+  background: var(--rd-ink-muted);
+}
+
+/* Cluster note & muted seller inline bar */
+.rd-cluster-note {
+  color: var(--rd-warn);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* Inline import / PoB2 drawer band (borderless tonal well, zero card-in-card — AS-B09) */
+.rd-inline-tray {
+  background: var(--rd-surface-2);
+  border-radius: var(--rd-r-inset);
+  display: flex;
+  flex-direction: column;
+  gap: var(--rd-sp-2);
+  padding: var(--rd-sp-2) var(--rd-sp-3);
+}
+
+.rd-inline-tray__row {
+  align-items: center;
+  display: flex;
+  gap: var(--rd-sp-2);
+  min-width: 0;
+}
+
+.rd-inline-tray__row .rd-input {
+  flex: 1 1 0;
+}
+
+/* Market Saved Searches Watch Controls */
+.rd-watch-ctrl {
+  align-items: center;
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: var(--rd-sp-2);
+}
+
+.rd-watch-lbl {
+  color: var(--rd-ink-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rd-watch-lbl.is-on {
+  color: var(--rd-good);
+  font-weight: 600;
+}
+
+/* Filters Customize search + diff bar & modified indicator */
+.rd-filter-toolbar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-2);
+  min-width: 0;
+}
+
+.rd-filter-toolbar .rd-input--sm {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.rd-setting-row.is-modified .rd-setting-label::after {
+  background: var(--rd-accent);
+  border-radius: var(--rd-r-full);
+  content: '';
+  display: inline-block;
+  height: 6px;
+  margin-inline-start: 6px;
+  vertical-align: middle;
+  width: 6px;
+}
+
+.rd-setting-row.is-filtered-out {
+  display: none;
+}
+
+.rd-rule-controls {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-1);
+  justify-content: flex-end;
+}
+
+.rd-chancing-preview {
+  color: var(--rd-accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+
+.rd-pin-scope-tag {
+  background: var(--rd-surface-2);
+  border: 0;
+  border-radius: var(--rd-r-xs);
+  color: var(--rd-ink-2);
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 4px;
+}
+
+/* Dungeons Net-of-Cost & Saved Stash Regex */
+.rd-cost-ctrl {
+  align-items: center;
+  display: inline-flex;
+  gap: 6px;
+}
+
+.rd-cost-val {
+  color: var(--rd-ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  min-width: 42px;
+  text-align: center;
+}
+
+.rd-snapshot-grid {
+  display: grid;
+  gap: var(--rd-sp-3);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding-top: var(--rd-sp-1);
+}
+
+.rd-snapshot-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rd-regex-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Floating Live Search Watch Hit & 12x12 / 24x24 Quad Stash Cell Highlight Specimen */
+.rd-watch-scene {
+  align-items: flex-start;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--rd-sp-4);
+  justify-content: center;
+  max-width: 100%;
+  width: 100%;
+}
+
+.rd-watch-card {
+  background: var(--rd-popover-bg);
+  border-radius: var(--rd-r-win);
+  box-shadow: var(--rd-shadow-pop);
+  display: flex;
+  flex: 0 0 372px;
+  flex-direction: column;
+  gap: var(--rd-sp-3);
+  max-width: 100%;
+  padding: var(--rd-sp-3) var(--rd-sp-4);
+  width: 372px;
+}
+
+.rd-watch-card__head {
+  align-items: center;
+  border-bottom: 1px solid var(--rd-line);
+  display: flex;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+  padding-bottom: var(--rd-sp-2);
+}
+
+.rd-watch-card__item {
+  align-items: flex-start;
+  display: flex;
+  gap: var(--rd-sp-3);
+  min-width: 0;
+}
+
+.rd-watch-card__mods {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rd-watch-card__mod {
+  align-items: center;
+  color: var(--rd-mod);
+  display: flex;
+  font-size: 12px;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+}
+
+.rd-watch-card__foot {
+  align-items: center;
+  border-top: 1px solid var(--rd-line);
+  display: flex;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+  padding-top: var(--rd-sp-2);
+}
+
+.rd-stash-card {
+  background: var(--rd-popover-bg);
+  border-radius: var(--rd-r-win);
+  box-shadow: var(--rd-shadow-pop);
+  display: flex;
+  flex: 0 0 328px;
+  flex-direction: column;
+  gap: var(--rd-sp-2);
+  max-width: 100%;
+  padding: var(--rd-sp-3) var(--rd-sp-4);
+  width: 328px;
+}
+
+.rd-stash-card__head {
+  align-items: center;
+  border-bottom: 1px solid var(--rd-line);
+  display: flex;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+  padding-bottom: var(--rd-sp-2);
+}
+
+.rd-stash-grid {
+  aspect-ratio: 1 / 1;
+  background: var(--rd-line-strong);
+  border: 1px solid var(--rd-line-strong);
+  border-radius: var(--rd-r-inset);
+  display: grid;
+  gap: 1px;
+  grid-template-columns: repeat(var(--rd-stash-cols, 12), minmax(0, 1fr));
+  overflow: hidden;
+  width: 100%;
+}
+
+.rd-stash-cell {
+  background: var(--rd-well);
+  border: 0;
+  cursor: pointer;
+  min-height: 0;
+  min-width: 0;
+  padding: 0;
+}
+
+@media (hover: hover) {
+  .rd-stash-cell:hover {
+    background: var(--rd-hover);
+  }
+}
+
+.rd-stash-cell.is-hit {
+  background: var(--rd-accent);
+  box-shadow: inset 0 0 0 1px var(--rd-accent-fg);
+}
+
+.rd-stash-cell.is-hit-alt {
+  background: var(--rd-accent-hover);
+  box-shadow: inset 0 0 0 1px var(--rd-accent-fg);
+}
+
+.rd-stash-foot {
+  align-items: center;
+  display: flex;
+  gap: var(--rd-sp-2);
+  justify-content: space-between;
+}
+
+@media (max-width: 820px) {
+  .rd-snapshot-grid {
+    grid-template-columns: 1fr;
   }
 }

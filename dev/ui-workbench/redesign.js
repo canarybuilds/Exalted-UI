@@ -77,7 +77,19 @@
     winMin: '<path d="M5 12h14"/>',
     winMax: '<rect x="5" y="5" width="14" height="14" rx="1.5"/>',
     winClose: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+    volume2: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+    volumeX: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/>',
+    cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
+    bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+    folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+    share2: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/>',
+    pin: '<line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/>',
+    grid: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>',
   };
+
+  const WORKBENCH_VERSION = '0.0.20';
 
   function svg(name, cls = 'rd-svg') {
     return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] || ''}</svg>`;
@@ -89,6 +101,41 @@
 
   function escapeHtml(s) {
     return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function renderRollBadge(tier, rollPct) {
+    if (!tier && rollPct == null) return '';
+    if (tier === 'Anoint' || tier === 'Corrupted') {
+      return `<span class="rd-roll-badge rd-roll-badge--special">${escapeHtml(tier)}</span>`;
+    }
+    if (tier === 'Implicit') {
+      return '<span class="rd-roll-badge">Implicit</span>';
+    }
+    const isTop = tier === 'P1' || tier === 'S1' || (typeof rollPct === 'number' && rollPct >= 90);
+    const label = typeof rollPct === 'number' ? `${tier} · ${rollPct}%` : tier;
+    return `<span class="rd-roll-badge${isTop ? ' rd-roll-badge--top' : ''}">${escapeHtml(label)}</span>`;
+  }
+
+  function playFilterPreviewSound(pack) {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx || pack === 'Muted') return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const freq = pack === 'Voice Callouts' ? 660 : pack === 'Classic' ? 523.25 : pack === 'Subtle' ? 440 : 587.33;
+      osc.type = pack === 'Subtle' ? 'sine' : 'triangle';
+      osc.frequency.setValueAtTime(freq, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.25, ctx.currentTime + 0.14);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.23);
+    } catch {
+      /* Audio playback optional in headless or restricted contexts */
+    }
   }
 
   const NAV_TREE = [
@@ -293,12 +340,12 @@
       buyout: 'Instant buyout',
       isOutlier: false,
       mods: [
-        ['Charm Slots: 2', 'Implicit'],
-        ['Allocates Open Mind', 'Anoint'],
-        ['+108 to maximum Life', 'P1'],
-        ['+34 to Spirit', 'P1'],
-        ['+46% to Fire Resistance', 'S1'],
-        ['26% increased Ignite Magnitude', 'S2'],
+        ['Charm Slots: 2', 'Implicit', null],
+        ['Allocates Open Mind', 'Anoint', null],
+        ['+108 to maximum Life', 'P1', 94],
+        ['+34 to Spirit', 'P1', 100],
+        ['+46% to Fire Resistance', 'S1', 96],
+        ['26% increased Ignite Magnitude', 'S2', 81],
       ],
       gains: '+90 Eff. Life, +34 Spirit, Open Mind anoint',
       losses: 'No stat losses',
@@ -326,11 +373,11 @@
       buyout: 'Instant buyout',
       isOutlier: false,
       mods: [
-        ['20% of Flask Recovery applied Instantly', 'Implicit'],
-        ['+104 to maximum Life', 'P1'],
-        ['Allies in your Presence have +18% to Elemental Resistances', 'S1'],
-        ['+27% to Chaos Resistance', 'S1'],
-        ['28% increased Stun Threshold against Heavy Stun', 'S2'],
+        ['20% of Flask Recovery applied Instantly', 'Implicit', null],
+        ['+104 to maximum Life', 'P1', 91],
+        ['Allies in your Presence have +18% to Elemental Resistances', 'S1', 100],
+        ['+27% to Chaos Resistance', 'S1', 92],
+        ['28% increased Stun Threshold against Heavy Stun', 'S2', 78],
       ],
       gains: '+86 Eff. Life, +27% Chaos Res, Soul Core of Azcapa',
       losses: '-10% Fire Res',
@@ -358,11 +405,11 @@
       buyout: 'Instant buyout',
       isOutlier: false,
       mods: [
-        ['Grants Level 16 Herald of Ash', 'Corrupted'],
-        ['+118 to maximum Life', 'P1'],
-        ['+42 to Spirit', 'P1'],
-        ['Inflicts Armour Break on Heavy Stun', 'S1'],
-        ['+44% to Fire Resistance', 'S1'],
+        ['Grants Level 16 Herald of Ash', 'Corrupted', null],
+        ['+118 to maximum Life', 'P1', 95],
+        ['+42 to Spirit', 'P1', 90],
+        ['Inflicts Armour Break on Heavy Stun', 'S1', 100],
+        ['+44% to Fire Resistance', 'S2', 81],
       ],
       gains: '+492 AR/EV, Lv 16 Herald of Ash, +42 Spirit',
       losses: 'Corrupted (no further Omen of Whittling crafts)',
@@ -389,17 +436,243 @@
       socketable: null,
       buyout: 'In person',
       isOutlier: true,
+      clusterNote: '3× lowball listings from 1 acct',
       outlierReason:
         'Listed 76% below the 85 ex Instant-Buyout floor and sitting whisper-only for 4 days without selling. Deprioritized in Best Value ranking and excluded from fair-value estimate.',
       mods: [
-        ['Charm Slots: 1', 'Implicit'],
-        ['+98 to maximum Life', 'P2'],
-        ['+52 to Strength', 'S1'],
-        ['+39% to Fire Resistance', 'S2'],
-        ['18% increased Poison Duration on Enemies', 'S3'],
+        ['Charm Slots: 1', 'Implicit', null],
+        ['+98 to maximum Life', 'P2', 81],
+        ['+52 to Strength', 'S1', 100],
+        ['+39% to Fire Resistance', 'S2', 76],
+        ['18% increased Poison Duration on Enemies', 'S3', 62],
       ],
       gains: '+68 Eff. Life, +19% Fire Res',
       losses: '1 fewer Charm Slot, whisper-only stale listing',
+    },
+  ];
+
+  const ALVA_STACK_TIERS = [
+    {
+      id: '1x',
+      label: '1×',
+      qty: 1,
+      unitRate: '13.4 ex/ea',
+      totalPrice: '13.4 ex',
+      goldFee: '250 Gold',
+      liquidity: 'High · 4,820/hr',
+      liquidityTone: 'good',
+      delta: '+2.4% vs 7d',
+      orders: [
+        { ratio: '1 : 13.4 ex', stock: '1,420 avail', desk: 'Alva Instant Fill', fee: '250 Gold' },
+        { ratio: '1 : 13.5 ex', stock: '2,890 avail', desk: 'Alva Depth #2', fee: '250 Gold' },
+        { ratio: '1 : 13.6 ex', stock: '940 avail', desk: 'Alva Depth #3', fee: '250 Gold' },
+      ],
+    },
+    {
+      id: '10x',
+      label: '10×',
+      qty: 10,
+      unitRate: '13.6 ex/ea',
+      totalPrice: '136 ex',
+      goldFee: '2,500 Gold',
+      liquidity: 'High · 1,940/hr',
+      liquidityTone: 'good',
+      delta: '+3.1% vs 7d',
+      orders: [
+        { ratio: '10 : 136 ex', stock: '184 lots', desk: 'Alva Instant Fill', fee: '2,500 Gold' },
+        { ratio: '10 : 137 ex', stock: '312 lots', desk: 'Alva Depth #2', fee: '2,500 Gold' },
+        { ratio: '10 : 139 ex', stock: '95 lots', desk: 'Alva Depth #3', fee: '2,500 Gold' },
+      ],
+    },
+    {
+      id: '20x',
+      label: '20×',
+      qty: 20,
+      unitRate: '13.8 ex/ea',
+      totalPrice: '276 ex',
+      goldFee: '5,000 Gold',
+      liquidity: 'Medium-High · 860/hr',
+      liquidityTone: 'good',
+      delta: '+3.8% vs 7d',
+      orders: [
+        { ratio: '20 : 276 ex', stock: '62 lots', desk: 'Alva Instant Fill', fee: '5,000 Gold' },
+        { ratio: '20 : 280 ex', stock: '104 lots', desk: 'Alva Depth #2', fee: '5,000 Gold' },
+        { ratio: '20 : 284 ex', stock: '41 lots', desk: 'Alva Depth #3', fee: '5,000 Gold' },
+      ],
+    },
+    {
+      id: 'stack',
+      label: 'Stack',
+      qty: 50,
+      unitRate: '14.0 ex/ea',
+      totalPrice: '700 ex (2.14 div)',
+      goldFee: '12,500 Gold',
+      liquidity: 'Medium · 310/hr',
+      liquidityTone: 'warn',
+      delta: '+4.6% vs 7d',
+      orders: [
+        { ratio: '50 : 700 ex', stock: '18 lots', desk: 'Alva Bulk Fill', fee: '12,500 Gold' },
+        { ratio: '50 : 710 ex', stock: '27 lots', desk: 'Alva Depth #2', fee: '12,500 Gold' },
+        { ratio: '50 : 725 ex', stock: '12 lots', desk: 'Alva Depth #3', fee: '12,500 Gold' },
+      ],
+    },
+  ];
+
+  const POB2_SAMPLE_BUILD = {
+    name: 'Deadeye Lv 88',
+    summary: 'EV+ES · Bows · 212 Dex / 118 Int · 75/75/75 Res',
+    defense: 'EV+ES',
+    weapon: 'Bows',
+    slots: [
+      {
+        id: 'weapon',
+        slot: 'Weapon',
+        current: '320 DPS Dualstring Bow',
+        chipLabel: 'Shop Weapon Upgrade',
+        query: 'bow pdps 420 <=3div !corrupted ilvl:78+',
+        preset: 'effective_life',
+        eq: { pdps: '420', totalDps: '460', ar: '', spirit: '', maxLv: '88', maxStr: '96', maxDex: '212', openP: '1' },
+      },
+      {
+        id: 'armour',
+        slot: 'Body Armour',
+        current: '486 AR Ornate Plate',
+        chipLabel: 'Shop Armour Upgrade',
+        query: 'armour life 110 res 65 spirit 35 <=1div !corrupted ilvl:79+',
+        preset: 'effective_life',
+        eq: { pdps: '', totalDps: '', ar: '650', spirit: '35', maxLv: '88', maxStr: '96', maxDex: '212', openP: '1' },
+      },
+      {
+        id: 'belt',
+        slot: 'Belt',
+        current: '78 Life Linen Belt',
+        chipLabel: 'Shop Belt Upgrade',
+        query: 'belt life 95 res 65 spirit 30 <=100ex !corrupted ilvl:78+',
+        preset: 'effective_life',
+        eq: { pdps: '', totalDps: '', ar: '', spirit: '30', maxLv: '88', maxStr: '96', maxDex: '212', openP: '1' },
+      },
+      {
+        id: 'boots',
+        slot: 'Boots',
+        current: '20% MS Tri-Res Boots',
+        chipLabel: 'Shop Boots Upgrade',
+        query: 'boots ms 30 res 60 life 70 <=1.5div !corrupted',
+        preset: 'move_speed_res_boots',
+        eq: { pdps: '', totalDps: '', ar: '', spirit: '', maxLv: '88', maxStr: '96', maxDex: '212', openP: '' },
+      },
+      {
+        id: 'amulet',
+        slot: 'Amulet',
+        current: '+1 Proj Solar Amulet',
+        chipLabel: 'Shop Amulet Upgrade',
+        query: 'amulet spirit 40 res 50 <=2div !corrupted',
+        preset: 'caster_gem_levels_cast_speed',
+        eq: { pdps: '', totalDps: '', ar: '', spirit: '40', maxLv: '88', maxStr: '96', maxDex: '212', openP: '' },
+      },
+    ],
+  };
+
+  const SAVED_SEARCH_FOLDERS = ['All', 'Leveling', 'Early Maps', 'Endgame'];
+
+  const FILTER_TEMPLATE_DEFAULTS = {
+    campaign: {
+      filterGold: 'All',
+      filterAutoUpdatePrice: true,
+      filterChancing: 'Off',
+      filterRitualOmens: 'Highlight',
+      filterDeliriumEmotions: 'Show',
+      filterBreach: 'Show',
+      filterExpedition: 'Show',
+      filterRareTier: 'All',
+      filterSalvage: '1S/10%+',
+      filterWaystoneMin: 1,
+      filterWaystoneDynamic: false,
+    },
+    early_waystones: {
+      filterGold: '100+',
+      filterAutoUpdatePrice: true,
+      filterChancing: 'Off',
+      filterRitualOmens: 'Highlight',
+      filterDeliriumEmotions: 'Highlight',
+      filterBreach: 'Show',
+      filterExpedition: 'Show',
+      filterRareTier: 'Tier 3–5',
+      filterSalvage: '1S/10%+',
+      filterWaystoneMin: 5,
+      filterWaystoneDynamic: true,
+    },
+    endgame_mapper: {
+      filterGold: '500+',
+      filterAutoUpdatePrice: true,
+      filterChancing: 'Off',
+      filterRitualOmens: 'Highlight',
+      filterDeliriumEmotions: 'Highlight',
+      filterBreach: 'Show',
+      filterExpedition: 'Highlight',
+      filterRareTier: 'Tier 4–5',
+      filterSalvage: '2S/18%+',
+      filterWaystoneMin: 11,
+      filterWaystoneDynamic: true,
+    },
+    uber_juice: {
+      filterGold: '1,000+',
+      filterAutoUpdatePrice: true,
+      filterChancing: 'Top Chase',
+      filterRitualOmens: 'Jackpot',
+      filterDeliriumEmotions: 'Highlight',
+      filterBreach: 'Show',
+      filterExpedition: 'Highlight',
+      filterRareTier: 'Tier 5',
+      filterSalvage: 'Off',
+      filterWaystoneMin: 14,
+      filterWaystoneDynamic: true,
+    },
+    ssf_crafter: {
+      filterGold: '100+',
+      filterAutoUpdatePrice: false,
+      filterChancing: 'All Profitable',
+      filterRitualOmens: 'Jackpot',
+      filterDeliriumEmotions: 'Highlight',
+      filterBreach: 'Highlight',
+      filterExpedition: 'Highlight',
+      filterRareTier: 'Tier 3–5',
+      filterSalvage: '1S/10%+',
+      filterWaystoneMin: 8,
+      filterWaystoneDynamic: true,
+    },
+  };
+
+  const CHANCING_PREVIEWS = {
+    Off: 'Chancing bases disabled — normal bases follow standard strictness',
+    'Top Chase': 'Stellar Amulet → Astramentis ~142 div · Heavy Belt → Headhunter ~68 div',
+    'All Profitable': 'Stellar Amulet → Astramentis ~142 div · Heavy Belt → Headhunter ~68 div · Sapphire Ring → Dream Fragments ~34 div',
+  };
+
+  const DUNGEON_STASH_REGEX_CHIPS = [
+    {
+      id: 'hc_safe',
+      label: 'HC Safe T15',
+      regex: '!"max.*res|penetr|recov|regen|leech|extra ch|crit.*hit"',
+    },
+    {
+      id: 'juiced_rarity',
+      label: 'Juiced +Rarity',
+      regex: '"tier: 1[56]" "rarity.*\\+[7-9]\\d|pack size: \\+[2-9]\\d" !"max.*res|penetr"',
+    },
+    {
+      id: 'salvage_bench',
+      label: 'Salvage Bench',
+      regex: '"sockets: s|quality: \\+"',
+    },
+    {
+      id: 'omens_cores',
+      label: 'Omens & Cores',
+      regex: '"omen of|soul core of|distilled"',
+    },
+    {
+      id: 'ms_boots',
+      label: '20%+ MS Boots',
+      regex: '"(2[05]|3[05])% i.*mov.*spe"',
     },
   ];
 
@@ -2261,20 +2534,35 @@
     pricePopupMode: false,
     pricePopupVariant: 'identified',
     pricePopupClosed: false,
+    watchPopupMode: false,
+    watchDismissed: false,
+    watchTraveling: false,
+    watchMuted: false,
+    stashGridMode: '12x12',
+    stashCellCol: 7,
+    stashCellRow: 4,
     cameFromPopup: null,
-    priceCheckItem: 'bramble_bond',
+    priceCheckItem: 'stormstring_bow',
+    matchPotential: false,
+    alvaStackTier: '10x',
     pricePreset: 'smart',
     priceGroupMode: 'AND',
     tradeMode: 'both',
     sortMode: 'Best Value',
     stats: [
-      { id: 'life', label: '+# to maximum Life (94)', min: 80, step: 5, on: true },
-      { id: 'eleres', label: '+#% Total Elemental Resistance (Pseudo, 68%)', min: 55, step: 5, on: true },
-      { id: 'spirit', label: '+# to Spirit (34)', min: 28, step: 2, on: true },
-      { id: 'stun', label: '#% increased Stun Threshold against Heavy Stun (28%)', min: 22, step: 2, on: false },
+      { id: 'phys_pct', label: '#% increased Physical Damage (154%)', min: 135, step: 5, on: true, tier: 'P1', rollPct: 94 },
+      { id: 'aps', label: '#% increased Attack Speed (21%)', min: 17, step: 1, on: true, tier: 'S1', rollPct: 100 },
+      { id: 'flat_phys', label: 'Adds # to # Physical Damage (28–51)', min: 30, step: 2, on: true, tier: 'P2', rollPct: 81 },
+      { id: 'crit', label: '+#% to Critical Damage Bonus (38%)', min: 30, step: 2, on: false, tier: 'S2', rollPct: 78 },
     ],
+    mutedSellers: [],
+    lastMutedSeller: null,
     // Market Search state
     marketQuery: 'belt life 80 res 60 <=50ex !corrupted ilvl:75+ maxlvl:65',
+    pobImported: true,
+    pobImportOpen: false,
+    pobCodeDraft: '',
+    pobActiveSlot: 'belt',
     smartPreset: 'effective_life',
     statGroupMode: 'WEIGHT',
     showEquipFilters: true,
@@ -2296,6 +2584,40 @@
       openS: '',
     },
     marketResultId: 'pyre_buckle',
+    // Market Saved Searches & Live Watch (Max 3)
+    savedFolder: 'All',
+    shareImportOpen: false,
+    shareImportDraft: '',
+    savedSearches: [
+      {
+        id: 'ss_belt_endgame',
+        folder: 'Endgame',
+        title: 'Linen Belt — Eff. Life + Spirit + Open Mind',
+        meta: 'WEIGHT min 110, max 100 ex, Collapse Sellers, Best Value',
+        watching: true,
+      },
+      {
+        id: 'ss_bow_endgame',
+        folder: 'Endgame',
+        title: 'Expert Dualstring Bow — >= 420 pDPS + Greater Iron Rune',
+        meta: 'Buyout + Live, max 3 div, Max Dex 212, Total DPS sort',
+        watching: true,
+      },
+      {
+        id: 'ss_boots_maps',
+        folder: 'Early Maps',
+        title: '30% MS Tri-Res Boots — Max Lv 65, >= 65 Life',
+        meta: 'Instant Buyout, max 60 ex, Ele Res WEIGHT',
+        watching: false,
+      },
+      {
+        id: 'ss_wand_leveling',
+        folder: 'Leveling',
+        title: '+2 Spell Skills Wand — Cast Speed & Spirit (Acts 3–6)',
+        meta: 'Instant Buyout, max 12 ex, Max Lv 42',
+        watching: false,
+      },
+    ],
     // Database state
     dbSort: 'relevance',
     dbTradeable: false,
@@ -2312,26 +2634,47 @@
     filterDefense: 'All',
     filterWeapon: 'All',
     filterGold: '500+',
-    filterWaystoneMin: 11,
     filterLiveEco: true,
+    filterAutoUpdatePrice: true,
+    filterCloudSynced: false,
+    filterBuildSynced: false,
+    filterSearchQuery: '',
+    filterModifiedOnly: false,
+    filterChancing: 'Top Chase',
+    filterRitualOmens: 'Jackpot',
+    filterDeliriumEmotions: 'Highlight',
+    filterBreach: 'Show',
+    filterExpedition: 'Highlight',
+    filterRareTier: 'Tier 4–5',
+    filterSalvage: '2S/18%+',
+    filterWaystoneMin: 11,
+    filterWaystoneDynamic: true,
+    filterPinScope: 'Chance',
     filterTheme: 'aperture',
     filterBeams: 'High & Jackpot',
-    filterSound: 'Crisp',
+    filterSound: 'Voice Callouts',
     filterShowHidden: true,
     filterInstalled: false,
     filterPins: [
-      { name: 'Stellar Amulet', action: 'Jackpot', tone: 'warn', rarity: 'normal' },
-      { name: 'Omen of Whittling', action: 'Jackpot', tone: 'warn', rarity: 'currency' },
-      { name: 'Soul Core of Azcapa', action: 'Show', tone: 'good', rarity: 'currency' },
-      { name: 'Heavy Belt', action: 'Show', tone: 'good', rarity: 'normal' },
+      { name: 'Stellar Amulet', action: 'Jackpot', tone: 'warn', rarity: 'normal', scope: 'Chance' },
+      { name: 'Omen of Whittling', action: 'Jackpot', tone: 'warn', rarity: 'currency', scope: 'Any' },
+      { name: 'Soul Core of Azcapa', action: 'Show', tone: 'good', rarity: 'currency', scope: 'Any' },
+      { name: 'Heavy Belt', action: 'Show', tone: 'good', rarity: 'normal', scope: 'Chance' },
+      { name: 'Astramentis', action: 'Jackpot', tone: 'warn', rarity: 'unique', scope: 'Unique/Rare' },
     ],
     // Dungeons, Notebook, Settings
     runPaused: false,
     runDiscarded: false,
+    runCostEx: 28,
+    runLiquidOnly: true,
+    showListedSnapshot: true,
+    activeDungeonRegex: 'hc_safe',
     runDrops: [
-      { kind: 'Currency', tone: 'warn', name: 'Exalted Orb', qty: 4, each: 1.0 },
-      { kind: 'Currency', tone: 'warn', name: 'Chaos Orb', qty: 3, each: 13.4 },
-      { kind: 'Currency', tone: 'warn', name: 'Distilled Greed', qty: 2, each: 12.0 },
+      { kind: 'Currency', tone: 'warn', name: 'Exalted Orb', qty: 6, each: 1.0, liquid: true },
+      { kind: 'Currency', tone: 'warn', name: 'Chaos Orb', qty: 4, each: 13.4, liquid: true },
+      { kind: 'Currency', tone: 'warn', name: 'Distilled Greed', qty: 3, each: 12.0, liquid: true },
+      { kind: 'Augment', tone: 'good', name: 'Soul Core of Azcapa', qty: 1, each: 64.0, liquid: true },
+      { kind: 'Rare', tone: 'accent', name: 'Linen Belt', qty: 1, each: 45.0, liquid: false },
     ],
     rankingsSort: 'value',
     noteSize: 'md',
@@ -2349,6 +2692,8 @@
       { stack: [], index: -1, origin: null },
       ctx.proto?.wikiNav || {},
     );
+    merged.mutedSellers = Array.isArray(ctx.proto?.mutedSellers) ? ctx.proto.mutedSellers : [...DEFAULT_PROTO.mutedSellers];
+    merged.savedSearches = Array.isArray(ctx.proto?.savedSearches) ? ctx.proto.savedSearches : DEFAULT_PROTO.savedSearches;
     return merged;
   }
 
@@ -2475,14 +2820,30 @@
     {
       id: 'rd_market_price',
       column: 'rd-market',
-      name: 'Market › Price Check (Smart Inline Price, Pseudo-Stats & Outlier Guard)',
+      name: 'Market › Price Check (Roll Badges, Crafted Potential & Pin/Hide Base)',
       filePath: 'Market / Price Check',
-      description: 'Smart inline price badge next to identified item header, clickable Linen Belt & Soul Core of Azcapa links, fair-value cluster (1 outlier excluded), and Smart pseudo-stat resistance grouping.',
+      description: 'Quiet right-aligned P1 · 94% / S1 · 100% / P2 · 81% roll-perfection badges, 320 DPS -> 461 Potential (Q20 + Runes) with Match Potential toggle, Filter: Pin / Hide Base micro-action, and 3x lowball cluster note.',
       tag: 'Ctrl + D',
       tagTone: 'info',
       scope: 'tabs',
       section: 'market',
       subtab: 'price',
+    },
+    {
+      id: 'rd_market_price_currency',
+      column: 'rd-market',
+      name: 'Market › Price Check (Alva Exchange Stack Multipliers)',
+      filePath: 'Market / Price Check / Alva Exchange',
+      description: 'Stackable currency Price Check with interactive 1x | 10x | 20x | Stack multipliers, Est. Gold Fee, Liquidity readout, and live Alva Exchange ratio depth.',
+      tag: 'Alva Exchange',
+      tagTone: 'good',
+      scope: 'tabs',
+      section: 'market',
+      subtab: 'price',
+      protoInit: {
+        priceCheckItem: 'chaos_orb_alva',
+        alvaStackTier: '10x',
+      },
     },
     {
       id: 'rd_market_price_rail',
@@ -2500,9 +2861,9 @@
     {
       id: 'rd_market_search',
       column: 'rd-market',
-      name: 'Market › Search (Shorthand, Smart Presets & Equippability)',
+      name: 'Market › Search (PoB2 Import, Slot Upgrades & Shorthand)',
       filePath: 'Market / Search',
-      description: 'Shorthand syntax parser (belt life 80 res 60 <=50ex !corrupted), 1-click Smart Weight Presets, AND/COUNT/WEIGHT/NOT pills, and progressive Offense/Defense/Equippability caps.',
+      description: 'Import PoB2 Code with equipped gear & 1-click Shop Slot Upgrade chips, shorthand syntax parser, Smart Weight Presets, AND/COUNT/WEIGHT/NOT pills, and character equippability caps.',
       tag: 'Ctrl + S',
       tagTone: 'info',
       scope: 'tabs',
@@ -2512,9 +2873,9 @@
     {
       id: 'rd_market_results',
       column: 'rd-market',
-      name: 'Market › Results (Best Value Score/ex, P1/S1 Tiers & Wiki Links)',
+      name: 'Market › Results (Roll-Perfection Badges, Mute Seller & Best Value)',
       filePath: 'Market / Results',
-      description: '0-HTTP Exalt-normalized Best Value (Score/ex) ranking across ex/chaos/div listings, P1/S1 mod tiers, Open P/S badges, and clickable inline Wiki links.',
+      description: '0-HTTP Exalt-normalized Best Value (Score/ex) ranking, right-aligned P1 · 94% / S1 · 100% / S2 · 81% roll badges, Mute Seller action, and clickable inline Wiki links.',
       tag: 'Best Value',
       tagTone: 'good',
       scope: 'tabs',
@@ -2524,9 +2885,9 @@
     {
       id: 'rd_market_results_outlier',
       column: 'rd-market',
-      name: 'Market › Results (Price-Fixer Low Outlier Warning)',
+      name: 'Market › Results (Mute Seller & 3x Lowball Cluster Guard)',
       filePath: 'Market / Results / Outlier Guard',
-      description: 'Subtle Low outlier badge deprioritizing stale whisper-only bait below the Instant-Buyout floor, with clear explanation inside the Inspector.',
+      description: 'Subtle Low outlier badge + "3x lowball listings from 1 acct" cluster note and 1-click Mute Seller action with undoable hidden-seller bar.',
       tag: 'Outlier Guard',
       tagTone: 'warn',
       scope: 'tabs',
@@ -2537,11 +2898,11 @@
     {
       id: 'rd_market_history',
       column: 'rd-market',
-      name: 'Market › History & Saved Searches',
+      name: 'Market › Saved & History (Folders, Share/Import & Live Watch Max 3)',
       filePath: 'Market / History',
-      description: 'Full 1-column Saved Searches and Recent Searches with inline Wiki links and 24px section gaps.',
-      tag: 'History',
-      tagTone: 'neutral',
+      description: 'Saved Search Folders (All / Leveling / Early Maps / Endgame), Share / Import Folder tray, and interactive Live Watch (Max 3) toggles with 2/3 active counter.',
+      tag: 'Live Watch 2/3',
+      tagTone: 'good',
       scope: 'tabs',
       section: 'market',
       subtab: 'history',
@@ -2666,9 +3027,9 @@
     {
       id: 'rd_dungeons_live',
       column: 'rd-dungeons-notes',
-      name: 'Dungeons › Live Run Monitor (1-Column)',
+      name: 'Dungeons › Live Run (Net Liquid Div/Hr, Listed Tabs & Stash Regex)',
       filePath: 'Dungeons / Live Run',
-      description: 'Open Active Map Masthead with 26px focal timer stacked cleanly above Session Loot open KPI strip, 1-row quick drops, and loot log.',
+      description: 'Net-of-Cost Liquid Div/Hr (Run Cost + Liquid Only filter), My Listed Tabs Value snapshot button, and Saved Stash Regex 1-click paste chips (<246 chars).',
       tag: 'F7 / F8',
       tagTone: 'good',
       scope: 'tabs',
@@ -2702,9 +3063,9 @@
     {
       id: 'rd_filters_templates',
       column: 'rd-filters',
-      name: 'Filters › Templates & Build Focus',
+      name: 'Filters › Templates (All Defense Focus, Sync Build & PoE2 Cloud)',
       filePath: 'Filters / Templates',
-      description: 'Predesigned PoE2 strictness templates with 1-click Install to PoE2 and optional Defense & Weapon build focus.',
+      description: 'All 7 defense focus pills (All | Armour | Evasion | ES | AR+EV | AR+ES | EV+ES), Sync from Build button, and Sync to PoE2 Cloud beside Install to PoE2.',
       tag: '1-Click Install',
       tagTone: 'good',
       scope: 'tabs',
@@ -2714,9 +3075,9 @@
     {
       id: 'rd_filters_customize',
       column: 'rd-filters',
-      name: 'Filters › Plain-English Rule Customization',
+      name: 'Filters › Customize (Search, N Modified Undo, Chancing & Split Mechanics)',
       filePath: 'Filters / Customize',
-      description: 'Simple 4-state priority pills (Jackpot / Highlight / Show / Hide), live economy auto-tiering, Waystone tier cutoff, and Pinned Overrides.',
+      description: 'Rule search (>=3:1 border), N modified diff filter with per-row Undo, Chancing Bases preview, split Ritual/Delirium/Breach/Expedition rows, Rare Tier 4-5/5, Salvage, Dynamic Waystone floor & rarity-scoped Pins.',
       tag: 'Customize',
       tagTone: 'info',
       scope: 'tabs',
@@ -2726,9 +3087,9 @@
     {
       id: 'rd_filters_style',
       column: 'rd-filters',
-      name: 'Filters › Visual Themes & Built-In Sounds',
+      name: 'Filters › Style & Sound (Test Sound & Voice Callouts)',
       filePath: 'Filters / Style & Sound',
-      description: '6 built-in visual ground-label themes with live drop-plate swatches, Label Size, Light Beams, Minimap Icons, and zero-bloat PoE2 alert sounds.',
+      description: '6 built-in visual ground-label themes, Test Sound button, and Voice Callouts sound pack pill alongside Crisp/Classic/Subtle/Muted.',
       tag: 'Style & Sound',
       tagTone: 'info',
       scope: 'tabs',
@@ -2738,9 +3099,9 @@
     {
       id: 'rd_filters_preview',
       column: 'rd-filters',
-      name: 'Filters › Live Ground Preview & Clipboard Tester',
+      name: 'Filters › Preview (Plain-English Summary & Chancing Target)',
       filePath: 'Filters / Preview',
-      description: 'Simulated dark Wraeclast ground canvas with Hold Alt toggle, exact compiled drop plates, and 1-click Hide/Show overrides.',
+      description: 'Plain-English rule summary band + simulated Wraeclast ground preview with Normal Stellar Amulet -> Chances Astramentis target preview.',
       tag: 'Simulator',
       tagTone: 'good',
       scope: 'tabs',
@@ -2770,6 +3131,25 @@
       scope: 'tabs',
       section: 'settings',
       subtab: 'customisations',
+    },
+    {
+      id: 'rd_watch_hit_stash',
+      column: 'rd-overlays',
+      name: 'Live Search Watch Hit & Stash Cell Highlight',
+      filePath: 'Floating Overlays / [WATCH] Hit + 12×12 / 24×24 Quad Grid',
+      description: 'Floating [WATCH] live search hit card with 1-click Hideout button and roll-perfection badges paired with an interactive 12×12 / 24×24 Quad stash cell indicator.',
+      tag: 'WATCH + Stash',
+      tagTone: 'good',
+      scope: 'overlays',
+      dims: '720×340',
+      section: 'market',
+      subtab: 'results',
+      protoInit: {
+        watchPopupMode: true,
+        stashGridMode: '12x12',
+        stashCellCol: 7,
+        stashCellRow: 4,
+      },
     },
     {
       id: 'rd_popovers',
@@ -3190,6 +3570,29 @@
         ? `<button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-popup-back title="Collapse back to Minimal Beside-Item Popup">${svg('arrowLeft', 'rd-svg rd-svg--xs')}<span>Minimal Popup</span></button>`
         : '';
 
+      const renderFilterBaseMicro = (baseName) => {
+        const pins = Array.isArray(proto.filterPins) ? proto.filterPins : DEFAULT_PROTO.filterPins;
+        const found = pins.find((p) => p.name.toLowerCase() === baseName.toLowerCase());
+        const isPinned = Boolean(found && found.action !== 'Hide');
+        const isHidden = Boolean(found && found.action === 'Hide');
+        return `
+          <span class="rd-filter-micro" data-el="Price Check › Filter Pin/Hide Base">
+            <span class="rd-filter-micro__lbl">Filter:</span>
+            <button type="button" class="rd-btn rd-btn--xs ${isPinned ? 'rd-btn--accent' : 'rd-btn--ghost'}" aria-pressed="${isPinned}" data-rd-base-filter="pin:${escapeAttr(baseName)}">${svg('pin', 'rd-svg rd-svg--xs')}<span>${isPinned ? 'Base Pinned' : 'Pin Base'}</span></button>
+            <button type="button" class="rd-btn rd-btn--xs ${isHidden ? 'rd-btn--danger' : 'rd-btn--ghost'}" aria-pressed="${isHidden}" data-rd-base-filter="hide:${escapeAttr(baseName)}"><span>${isHidden ? 'Base Hidden' : 'Hide Base'}</span></button>
+          </span>
+        `;
+      };
+
+      const renderSampleSwitcher = (activeId) => `
+        <div class="rd-tabs" role="tablist" aria-label="Price Check item sample" data-el="Price Check › Sample Switcher">
+          <button type="button" role="tab" aria-selected="${activeId === 'stormstring_bow'}" class="rd-tab-btn${activeId === 'stormstring_bow' ? ' is-on' : ''}" data-rd-pc-sample="stormstring_bow">Weapon</button>
+          <button type="button" role="tab" aria-selected="${activeId === 'woe_wrap'}" class="rd-tab-btn${activeId === 'woe_wrap' ? ' is-on' : ''}" data-rd-pc-sample="woe_wrap">Armour</button>
+          <button type="button" role="tab" aria-selected="${activeId === 'bramble_bond'}" class="rd-tab-btn${activeId === 'bramble_bond' ? ' is-on' : ''}" data-rd-pc-sample="bramble_bond">Belt</button>
+          <button type="button" role="tab" aria-selected="${activeId === 'chaos_orb_alva'}" class="rd-tab-btn${activeId === 'chaos_orb_alva' ? ' is-on' : ''}" data-rd-pc-sample="chaos_orb_alva">Currency</button>
+        </div>
+      `;
+
       if (proto.priceCheckItem === 'unid_ornate_plate') {
         const unidInlinePrice = getSmartItemPrice({
           name: 'Ornate Plate — Unidentified (Tier 4)',
@@ -3217,8 +3620,11 @@
               </div>
               <div class="rd-row rd-row--tight">
                 ${backToPopupBtn}
-                <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-pc-sample="bramble_bond">Inspect identified sample</button>
+                <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-pc-sample="stormstring_bow">Inspect identified sample</button>
               </div>
+            </div>
+            <div class="rd-masthead__constraints">
+              ${renderFilterBaseMicro('Ornate Plate')}
             </div>
           </header>
 
@@ -3235,14 +3641,118 @@
         `;
       }
 
+      if (proto.priceCheckItem === 'chaos_orb_alva') {
+        const tier = ALVA_STACK_TIERS.find((t) => t.id === proto.alvaStackTier) || ALVA_STACK_TIERS[1];
+        const [liqLabel, liqVol] = tier.liquidity.split(' · ');
+        const chaosPrice = getSmartItemPrice({ name: 'Chaos Orb', identified: true, rarity: 'currency' });
+        return `
+          <div class="rd-section">
+            <div class="rd-row">
+              ${renderSampleSwitcher('chaos_orb_alva')}
+              ${backToPopupBtn || '<span class="rd-sec-meta">Alva Currency Exchange</span>'}
+            </div>
+
+            <header class="rd-masthead rd-masthead--rare" data-el="Price Check › Stackable Currency Hero">
+            <div class="rd-masthead__head">
+              <span class="rd-masthead__art rd-masthead__art--rare rd-txt-warn">
+                ${svg('gem', 'rd-svg')}
+              </span>
+              <div class="rd-masthead__main">
+                <div class="rd-masthead__top">
+                  <h2 class="rd-masthead__title rd-txt-warn">Chaos Orb</h2>
+                  ${renderInlinePriceBadge(chaosPrice, proto)}
+                  <span class="rd-chip rd-chip--accent">Alva Exchange</span>
+                  <span class="rd-chip">Stack 50 in tab</span>
+                </div>
+                <div class="rd-spec-strip">
+                  <span>Unit Rate <strong>${escapeHtml(tier.unitRate)}</strong></span>
+                  <span>1 div ≈ <strong>24.4 chaos</strong></span>
+                  <span>Multiplier <strong>${tier.qty}×</strong></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="rd-masthead__constraints" data-el="Price Check › Alva Stack Multipliers">
+              <span class="rd-masthead__filters-lbl rd-txt-accent">Alva Stack</span>
+              <div class="rd-tabs" role="tablist" aria-label="Alva Exchange stack multiplier">
+                ${ALVA_STACK_TIERS.map(
+                  (t) => `
+                    <button type="button" role="tab" aria-selected="${proto.alvaStackTier === t.id}" class="rd-tab-btn${proto.alvaStackTier === t.id ? ' is-on' : ''}" data-rd-alva-tier="${t.id}">${escapeHtml(t.label)}</button>
+                  `,
+                ).join('')}
+              </div>
+              ${renderFilterBaseMicro('Chaos Orb')}
+            </div>
+          </header>
+          </div>
+
+          <section class="rd-sheet" data-el="Price Check › Alva Exchange Quote & Orderbook">
+            <div class="rd-kpi-strip">
+              <div class="rd-kpi-cell">
+                <span class="rd-kpi-cell__k">Alva quote (${tier.qty}×)</span>
+                <span class="rd-kpi-cell__v rd-txt-warn">${escapeHtml(tier.totalPrice)}</span>
+                <span class="rd-delta">${escapeHtml(tier.delta)} · ${escapeHtml(tier.unitRate)}</span>
+              </div>
+              <div class="rd-kpi-cell">
+                <span class="rd-kpi-cell__k">Est. Gold Fee</span>
+                <span class="rd-kpi-cell__v">${escapeHtml(tier.goldFee)}</span>
+                <span class="rd-age-col">250 Gold / unit</span>
+              </div>
+              <div class="rd-kpi-cell">
+                <span class="rd-kpi-cell__k">Liquidity</span>
+                <span class="rd-kpi-cell__v rd-txt-${tier.liquidityTone}">${escapeHtml(liqLabel)}</span>
+                <span class="rd-age-col">${escapeHtml(liqVol || 'Instant fill')} · Alva fill</span>
+              </div>
+            </div>
+
+            <div class="rd-list-rows rd-list-rows--inset-dot" data-el="Price Check › Alva Ratio Depth">
+              ${tier.orders
+                .map(
+                  (ord, idx) => `
+                    <div class="rd-listing-row">
+                      <span class="rd-leading-dot"><span class="rd-dot rd-dot--${idx === 0 ? 'good' : 'muted'}"></span></span>
+                      <span class="rd-price-col">${escapeHtml(ord.ratio)}</span>
+                      <span class="rd-seller-col rd-txt-strong">${escapeHtml(ord.desk)} <span class="rd-age-col">(${escapeHtml(ord.stock)})</span></span>
+                      <span class="rd-age-col">Fee ${escapeHtml(ord.fee)}</span>
+                      <button type="button" class="rd-btn rd-btn--xs ${idx === 0 ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-copy-btn="Ratio copied">Copy ratio</button>
+                    </div>
+                  `,
+                )
+                .join('')}
+            </div>
+
+            <div class="rd-row">
+              <span class="rd-age-col">Alva Exchange rates refreshed 12s ago · 0 whisper friction</span>
+              <button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-copy-btn="Copied Alva order">Copy ${tier.qty}× Alva Ratio</button>
+            </div>
+          </section>
+        `;
+      }
+
+      const isBow = proto.priceCheckItem === 'stormstring_bow';
       const isWoeWrap = proto.priceCheckItem === 'woe_wrap';
-      const enabledCount = proto.stats.filter((s) => s.on).length;
-      const matchCount = Math.max(8, (isWoeWrap ? 36 : 64) - (enabledCount - 2) * 12);
-      const estLow = isWoeWrap ? Math.max(12, 18 + (enabledCount - 3) * 3) : 85 + (enabledCount - 2) * 11;
-      const estHigh = isWoeWrap ? estLow + 7 : estLow + 10;
+      const activeStats = isBow
+        ? proto.stats
+        : proto.stats.some((s) => s.id === 'phys_pct')
+          ? [
+              { id: 'life', label: '+# to maximum Life (94)', min: 80, step: 5, on: true, tier: 'P1', rollPct: 94 },
+              { id: 'eleres', label: '+#% Total Elemental Resistance (Pseudo, 68%)', min: 55, step: 5, on: true, tier: 'S1', rollPct: 100 },
+              { id: 'spirit', label: '+# to Spirit (34)', min: 28, step: 2, on: true, tier: 'P2', rollPct: 81 },
+              { id: 'stun', label: '#% increased Stun Threshold against Heavy Stun (28%)', min: 22, step: 2, on: false, tier: 'S3', rollPct: 64 },
+            ]
+          : proto.stats;
+      const enabledCount = activeStats.filter((s) => s.on).length;
+      const matchPot = Boolean(proto.matchPotential);
+      const matchCount = Math.max(6, (isBow ? (matchPot ? 19 : 34) : isWoeWrap ? (matchPot ? 22 : 36) : 64) - (enabledCount - 2) * 8);
+      const estLow = isBow
+        ? (matchPot ? 245 : 145) + (enabledCount - 2) * 18
+        : isWoeWrap
+          ? Math.max(12, (matchPot ? 38 : 18) + (enabledCount - 3) * 4)
+          : 85 + (enabledCount - 2) * 11;
+      const estHigh = isBow ? estLow + 30 : isWoeWrap ? estLow + 9 : estLow + 10;
       const estRangeLabel = `${estLow}–${estHigh} ex`;
-      const itemTitle = isWoeWrap ? 'Woe Wrap' : 'Bramble Bond';
-      const itemBase = isWoeWrap ? 'Ornate Plate' : 'Linen Belt';
+      const itemTitle = isBow ? 'Stormstring' : isWoeWrap ? 'Woe Wrap' : 'Bramble Bond';
+      const itemBase = isBow ? 'Expert Dualstring Bow' : isWoeWrap ? 'Ornate Plate' : 'Linen Belt';
       const smartHeaderPrice = getSmartItemPrice({
         name: itemTitle,
         identified: true,
@@ -3250,68 +3760,89 @@
         evaluatedPrice: estRangeLabel,
       });
       const tradeObj = TRADE_MODES.find((m) => m.id === proto.tradeMode) || TRADE_MODES[0];
+      const hasPotential = isBow || isWoeWrap;
+      const potentialHeadline = isBow ? '320 DPS → 461 Potential' : '486 Armour → 682 Potential';
+      const potentialDetail = isBow ? '2× Greater Iron Rune (+44%)' : '2× Greater Iron Rune (+40%)';
 
       return `
-        <header class="rd-masthead rd-masthead--rare" data-el="Price Check › Item Title Hero">
+        <div class="rd-section">
+          <div class="rd-row">
+            ${renderSampleSwitcher(proto.priceCheckItem)}
+            <div class="rd-row rd-row--tight" data-el="Price Check › Quick Links">
+              ${backToPopupBtn}
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--good" data-rd-quick-log="${escapeAttr(itemTitle)}" data-rd-copy-btn="Logged">${svg('plus', 'rd-svg rd-svg--xs')}<span>Log drop</span></button>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-wiki-link="${isBow ? 'expert_dualstring_bow' : isWoeWrap ? 'heroic_armour' : 'linen_belt'}">Wiki</button>
+            </div>
+          </div>
+
+          <header class="rd-masthead rd-masthead--rare" data-el="Price Check › Item Title Hero">
           <div class="rd-masthead__head">
             <span class="rd-masthead__art rd-masthead__art--rare">
-              ${isWoeWrap
-                ? `<span class="rd-txt-rare">${svg('shield', 'rd-svg')}</span>`
-                : `<img src="/renders/icons/b_linen_belt.png" alt="Linen Belt" width="40" height="40" />`}
+              ${isBow
+                ? `<span class="rd-txt-rare">${svg('swords', 'rd-svg')}</span>`
+                : isWoeWrap
+                  ? `<span class="rd-txt-rare">${svg('shield', 'rd-svg')}</span>`
+                  : `<span class="rd-txt-rare">${svg('tag', 'rd-svg')}</span>`}
             </span>
             <div class="rd-masthead__main">
               <div class="rd-masthead__top">
                 <h2 class="rd-masthead__title rd-txt-rare">${escapeHtml(itemTitle)}</h2>
                 ${renderInlinePriceBadge(smartHeaderPrice, proto)}
-                <span class="rd-masthead__base">${isWoeWrap ? escapeHtml(itemBase) : linkExactOrText('Linen Belt')}</span>
+                <span class="rd-masthead__base">${isWoeWrap ? escapeHtml(itemBase) : linkExactOrText(itemBase)}</span>
                 <span class="rd-chip rd-chip--rare">Rare</span>
-                <span class="rd-chip rd-chip--good">${linkExactOrText('Soul Core of Azcapa')}</span>
+                <span class="rd-chip rd-chip--good">${linkExactOrText(isBow ? 'Greater Iron Rune' : 'Soul Core of Azcapa')}</span>
               </div>
               <div class="rd-spec-strip">
-                <span>iLvl <strong>${isWoeWrap ? 79 : 78}</strong></span>
-                ${isWoeWrap
-                  ? `<span>Armour <strong>486</strong></span><span><strong>1</strong> Open P · <strong>0</strong> Open S</span>`
-                  : `<span>Anoint <strong>${linkExactOrText('Open Mind')}</strong></span><span><strong>1</strong> Open P · <strong>1</strong> Open S</span>`}
+                <span>iLvl <strong>${isBow ? 79 : isWoeWrap ? 79 : 78}</strong></span>
+                ${isBow
+                  ? `<span>pDPS <strong>${matchPot ? '461 (Q20+Runes)' : '320'}</strong></span><span><strong>0</strong> Open P · <strong>1</strong> Open S</span>`
+                  : isWoeWrap
+                    ? `<span>Armour <strong>${matchPot ? '682 (Q20+Runes)' : '486'}</strong></span><span><strong>1</strong> Open P · <strong>0</strong> Open S</span>`
+                    : `<span>Anoint <strong>${linkExactOrText('Open Mind')}</strong></span><span><strong>1</strong> Open P · <strong>1</strong> Open S</span>`}
               </div>
-            </div>
-            <div class="rd-row rd-row--tight" data-el="Price Check › Quick Links">
-              ${backToPopupBtn}
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--good" data-rd-quick-log="${escapeAttr(itemTitle)}" data-rd-copy-btn="Logged">
-                ${svg('plus', 'rd-svg rd-svg--xs')}
-                <span>Log drop</span>
-              </button>
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-wiki-link="${isWoeWrap ? 'heroic_armour' : 'linen_belt'}">Wiki</button>
             </div>
           </div>
 
+          ${hasPotential ? `
+            <div class="rd-potential-strip" data-el="Price Check › Max Crafted Potential (Q20 + Runes)">
+              <div class="rd-potential-copy" title="${escapeAttr(potentialDetail)}">
+                <span class="rd-potential-val${matchPot ? ' is-active' : ''}">${escapeHtml(potentialHeadline)}</span>
+                <span class="rd-chip rd-chip--mono">Q20 + Runes</span>
+              </div>
+              <button type="button" class="rd-filter-chip rd-filter-chip--sm${matchPot ? ' is-on' : ''}" aria-pressed="${matchPot}" data-rd-toggle-potential>
+                ${svg('sliders', 'rd-svg rd-svg--xs')}
+                <span>Match Potential</span>
+              </button>
+            </div>
+          ` : ''}
+
           <div class="rd-masthead__constraints" data-el="Price Check › Item Constraints">
             <span class="rd-masthead__filters-lbl rd-txt-rare">Filters</span>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--good">iLvl ${isWoeWrap ? '79+' : '78+'}</button>
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--good">iLvl ${isWoeWrap || isBow ? '79+' : '78+'}</button>
             <button type="button" class="rd-btn rd-btn--xs rd-btn--bad">NOT Corrupted</button>
-            <button type="button" class="rd-btn rd-btn--xs">Open P: 1+</button>
-            <button type="button" class="rd-btn rd-btn--xs">Collapse Sellers</button>
+            ${renderFilterBaseMicro(itemBase)}
           </div>
         </header>
+        </div>
 
         <section class="rd-sheet" data-el="Price Check › Full-Width Estimate & Seller Listings">
           <div class="rd-val-header">
             <div class="rd-val-primary">
               <div class="rd-row rd-row--start rd-row--nowrap">
-                <span class="rd-caption">Fair-value cluster</span>
-                <span class="rd-delta">${isWoeWrap ? '+9.4% vs 7d' : '+14.2% vs 7d'}</span>
-                <span class="rd-chip rd-chip--warn">1 outlier excluded</span>
+                <span class="rd-caption">${matchPot && hasPotential ? 'Crafted potential cluster' : 'Fair-value cluster'}</span>
+                <span class="rd-delta">${isBow ? '+11.8% vs 7d' : isWoeWrap ? '+9.4% vs 7d' : '+14.2% vs 7d'}</span>
               </div>
               <span class="rd-kpi-figure">${estRangeLabel}</span>
             </div>
             <div class="rd-trend" data-el="Price Check › 7-Day Trend Graph">
-              <span class="rd-trend__end">${isWoeWrap ? '16 ex' : '78 ex'}</span>
+              <span class="rd-trend__end">${isBow ? '132 ex' : isWoeWrap ? '16 ex' : '78 ex'}</span>
               <svg class="rd-trend__svg" viewBox="0 0 100 30" preserveAspectRatio="none" role="img" aria-label="7-day price trend rising">
                 <title>7-day price rising</title>
                 <path d="M2,25 L22,22 L42,19 L62,14 L80,9 L98,5 L98,29 L2,29 Z" fill="var(--rd-good-soft)" />
                 <polyline fill="none" stroke="var(--rd-good)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="2,25 22,22 42,19 62,14 80,9 98,5" />
                 <circle cx="98" cy="5" r="2.6" fill="var(--rd-good)" />
               </svg>
-              <span class="rd-trend__end rd-trend__end--now">${isWoeWrap ? '21 ex' : '92 ex'}</span>
+              <span class="rd-trend__end rd-trend__end--now">${estLow} ex</span>
             </div>
             <button type="button" class="rd-btn rd-btn--sm" data-rd-open-overlay="popovers" data-el="Price Check › Trade Status Selector">
               <span>${escapeHtml(tradeObj.short)}</span>
@@ -3322,28 +3853,28 @@
           <div class="rd-list-rows rd-list-rows--inset-dot" data-el="Price Check › Full-Width Seller Listings">
             <div class="rd-listing-row">
               <span class="rd-leading-dot"><span class="rd-dot rd-dot--warn" title="Whisper-only price outlier"></span></span>
-              <span class="rd-price-col">${isWoeWrap ? '5 ex' : '22 ex'}</span>
-              <span class="rd-seller-col"><span class="rd-txt-strong">FixerVault</span> <span class="rd-chip rd-chip--warn">Low outlier</span></span>
+              <span class="rd-price-col">${isBow ? '35 ex' : isWoeWrap ? '5 ex' : '22 ex'}</span>
+              <span class="rd-seller-col"><span class="rd-txt-strong">FixerVault</span> <span class="rd-chip rd-chip--warn">3× lowball · 1 acct</span></span>
               <span class="rd-age-col">Whisper · 4d</span>
-              <button type="button" class="rd-btn rd-btn--xs" data-rd-copy-btn="Whisper sent">Whisper</button>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-mute-seller="FixerVault">${proto.mutedSellers.includes('FixerVault') ? 'Muted' : 'Mute'}</button>
             </div>
             <div class="rd-listing-row">
               <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Instant Buyout"></span></span>
               <span class="rd-price-col">${estLow} ex</span>
-              <span class="rd-seller-col rd-txt-strong">${isWoeWrap ? 'IronBastion' : 'EmberKeep'}</span>
+              <span class="rd-seller-col rd-txt-strong">${isBow ? 'DeadeyeForge' : isWoeWrap ? 'IronBastion' : 'EmberKeep'}</span>
               <span class="rd-age-col">Buyout · ${isWoeWrap ? '6m' : '18m'}</span>
               <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
             </div>
             <div class="rd-listing-row">
               <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Instant Buyout"></span></span>
-              <span class="rd-price-col">${isWoeWrap ? `${estLow + 2} ex` : '7 chaos'}</span>
-              <span class="rd-seller-col"><span class="rd-txt-strong">${isWoeWrap ? 'WraeclastForge' : 'WraeclastShop'}</span>${isWoeWrap ? '' : ' <span class="rd-age-col">(≈94 ex)</span>'}</span>
+              <span class="rd-price-col">${isBow ? `${estLow + 14} ex` : isWoeWrap ? `${estLow + 2} ex` : '7 chaos'}</span>
+              <span class="rd-seller-col"><span class="rd-txt-strong">${isBow ? 'VaalFletcher' : isWoeWrap ? 'WraeclastForge' : 'WraeclastShop'}</span>${!isBow && !isWoeWrap ? ' <span class="rd-age-col">(≈94 ex)</span>' : ''}</span>
               <span class="rd-age-col">Buyout · ${isWoeWrap ? '24m' : '2h'}</span>
               <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
             </div>
             <div class="rd-listing-row">
               <span class="rd-leading-dot"><span class="rd-dot rd-dot--good" title="Instant Buyout"></span></span>
-              <span class="rd-price-col">${isWoeWrap ? `${estLow + 5} ex` : `${estLow + 12} ex`}</span>
+              <span class="rd-price-col">${isBow ? `${estLow + 26} ex` : isWoeWrap ? `${estLow + 5} ex` : `${estLow + 12} ex`}</span>
               <span class="rd-seller-col rd-txt-strong">${isWoeWrap ? 'OriathVault' : 'VaalMerchant'}</span>
               <span class="rd-age-col">Buyout · ${isWoeWrap ? '1h' : '3h'}</span>
               <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Traveling">Travel</button>
@@ -3379,7 +3910,7 @@
           </div>
 
           <div class="rd-stat-list" data-el="Price Check › Stat Filter Rows">
-            ${proto.stats
+            ${activeStats
               .map(
                 (st) => `
                   <div class="rd-stat-row${st.on ? ' is-on' : ''}">
@@ -3389,6 +3920,7 @@
                       </button>
                       <span class="rd-stat-txt">${linkWikiHtml(st.label, { seen: pcSeen })}</span>
                     </div>
+                    ${renderRollBadge(st.tier, st.rollPct)}
                     <span class="rd-stepper">
                       <button type="button" class="rd-stepper__btn" data-rd-stat-step="${st.id}:-1" aria-label="Decrease minimum for ${escapeAttr(st.label)}">${svg('minus', 'rd-svg rd-svg--xs')}</button>
                       <input type="text" inputmode="numeric" class="rd-stepper__input" data-rd-stat-input="${st.id}" value="${st.min}" aria-label="Minimum value for ${escapeAttr(st.label)}" />
@@ -3407,7 +3939,7 @@
       `;
     }
 
-    /* ---------- 2. MARKET › SEARCH (Shorthand, Smart Presets, AND/COUNT/WEIGHT/NOT & Equippability) ---------- */
+    /* ---------- 2. MARKET › SEARCH (PoB2 Import, Shorthand, Smart Presets, AND/COUNT/WEIGHT/NOT & Equippability) ---------- */
     if (section === 'market' && subtab === 'search') {
       const tradeObj = TRADE_MODES.find((m) => m.id === proto.tradeMode) || TRADE_MODES[0];
       const activeSmart = SMART_WEIGHT_PRESETS.find((p) => p.id === proto.smartPreset) || SMART_WEIGHT_PRESETS[0];
@@ -3416,11 +3948,16 @@
       const eq = proto.eqFilters;
 
       return `
-        <section class="rd-sheet rd-sheet--compact" data-el="Market Search › Shorthand & Smart Presets">
+        <section class="rd-sheet rd-sheet--compact" data-el="Market Search › Shorthand, PoB2 Import & Smart Presets">
           <div class="rd-field">
             <div class="rd-row">
               <label class="rd-label" for="rdMarketQuery">Shorthand query, item name, or base type</label>
-              <span class="rd-sec-meta">Instant parser</span>
+              <div class="rd-row rd-row--tight">
+                <button type="button" class="rd-btn rd-btn--xs ${proto.pobImportOpen ? 'rd-btn--accent' : ''}" aria-expanded="${Boolean(proto.pobImportOpen)}" data-rd-toggle-pob>
+                  ${svg('download', 'rd-svg rd-svg--xs')}
+                  <span>Import PoB2 Code</span>
+                </button>
+              </div>
             </div>
             <input
               id="rdMarketQuery"
@@ -3436,6 +3973,47 @@
               <button type="button" class="rd-code-btn" data-rd-shorthand="boots ms 25 res 50 spirit 20 <=1div">boots ms 25 res 50 &lt;=1div</button>
             </div>
           </div>
+
+          ${proto.pobImportOpen ? `
+            <div class="rd-inline-tray" data-el="Market Search › PoB2 Code Import Tray">
+              <div class="rd-row">
+                <span class="rd-caption">Paste Path of Building 2 share code to pre-fill equipped gear &amp; attribute caps</span>
+                <button type="button" class="rd-code-btn" data-rd-pob-load>Load sample Deadeye</button>
+              </div>
+              <div class="rd-inline-tray__row">
+                <input
+                  type="text"
+                  class="rd-input rd-input--sm"
+                  data-rd-pob-input
+                  value="${escapeAttr(proto.pobCodeDraft || '')}"
+                  placeholder="eNrtW1tv2zYU_isE..."
+                  aria-label="Path of Building 2 export code"
+                />
+                <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-pob-load>Import build</button>
+              </div>
+            </div>
+          ` : ''}
+
+          ${proto.pobImported ? `
+            <div class="rd-band" data-el="Market Search › PoB2 Equipped Gear & Shop Slot Upgrade">
+              <div class="rd-row">
+                <span class="rd-band__title">PoB2 Build: ${escapeHtml(POB2_SAMPLE_BUILD.name)}</span>
+                <span class="rd-sec-meta">1-click Shop Slot Upgrade</span>
+              </div>
+              <span class="rd-age-col">${escapeHtml(POB2_SAMPLE_BUILD.summary)}</span>
+              <div class="rd-cat-strip">
+                ${POB2_SAMPLE_BUILD.slots
+                  .map(
+                    (sl) => `
+                      <button type="button" class="rd-filter-chip rd-filter-chip--sm${proto.pobActiveSlot === sl.id ? ' is-on' : ''}" aria-pressed="${proto.pobActiveSlot === sl.id}" data-rd-pob-slot="${sl.id}" title="Equipped: ${escapeAttr(sl.current)}">
+                        ${escapeHtml(sl.chipLabel)}
+                      </button>
+                    `,
+                  )
+                  .join('')}
+              </div>
+            </div>
+          ` : ''}
 
           ${parsedTokens.length ? `
             <div class="rd-cat-strip" data-el="Market Search › Parsed Shorthand Tokens">
@@ -3550,13 +4128,14 @@
       `;
     }
 
-    /* ---------- 3. MARKET › RESULTS (0-HTTP Multi-Sort, Inline Wiki Links, P1/S1 Tiers & Outlier Guard) ---------- */
+    /* ---------- 3. MARKET › RESULTS (0-HTTP Multi-Sort, Roll Badges, Mute Seller & Outlier Guard) ---------- */
     if (section === 'market' && subtab === 'results') {
       const sorted = sortMarketListings(MARKET_RESULTS_DATA, proto.sortMode);
       const sel = sorted.find((x) => x.id === proto.marketResultId) || sorted[0];
       const tradeObj = TRADE_MODES.find((m) => m.id === proto.tradeMode) || TRADE_MODES[0];
       const activeSortObj = MARKET_SORT_MODES.find((m) => m.id === proto.sortMode) || MARKET_SORT_MODES[0];
       const inspectorSeen = new Set();
+      const isSelMuted = proto.mutedSellers.includes(sel.seller);
 
       return `
         <div class="rd-group rd-group--fill">
@@ -3586,6 +4165,13 @@
             </div>
           </div>
 
+          ${proto.mutedSellers.length ? `
+            <div class="rd-undo-bar" role="status" data-el="Market Results › Muted Sellers Undo Bar">
+              <span class="rd-subtext">Muted ${proto.mutedSellers.length} seller account${proto.mutedSellers.length > 1 ? 's' : ''} (${escapeHtml(proto.mutedSellers.join(', '))}).</span>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-unmute-all>Undo mute</button>
+            </div>
+          ` : ''}
+
           <div class="rd-master-detail">
             <div class="rd-list-col" data-el="Market Results › Ranked Listings">
               <div class="rd-row rd-row--nowrap">
@@ -3594,8 +4180,9 @@
               </div>
               <div class="rd-scroll-pane rd-scroll-pane--list">
                 ${sorted
-                  .map(
-                    (item) => `
+                  .map((item) => {
+                    const itemMuted = proto.mutedSellers.includes(item.seller);
+                    return `
                       <button type="button" class="rd-match-row${item.id === sel.id ? ' is-selected' : ''}" data-rd-market-item="${item.id}" aria-pressed="${item.id === sel.id}">
                         <span class="rd-match-thumb rd-match-thumb--${item.isOutlier ? 'bad' : 'warn'}"><img src="${item.base === 'Heroic Armour' ? '/renders/icons/b_chain_mail.png' : '/renders/icons/b_linen_belt.png'}" alt="" width="28" height="28" /></span>
                         <div class="rd-match-body">
@@ -3604,15 +4191,17 @@
                             <span class="rd-price-col rd-price-col--end">${escapeHtml(item.price)}</span>
                           </div>
                           <div class="rd-match-meta">
-                            ${item.isOutlier
-                              ? `<span class="rd-match-tag rd-chip--warn">Low outlier</span>`
-                              : `<span class="rd-match-tag rd-chip--accent">${item.valuePerEx.toFixed(2)}/ex</span>`}
+                            ${itemMuted
+                              ? `<span class="rd-match-tag rd-chip--bad">Muted</span>`
+                              : item.isOutlier
+                                ? `<span class="rd-match-tag rd-chip--warn">Low outlier</span>`
+                                : `<span class="rd-match-tag rd-chip--accent">${item.valuePerEx.toFixed(2)}/ex</span>`}
                             <span class="rd-match-reason">Score ${item.score}${item.currency !== 'ex' ? ` · ≈${item.normEx} ex` : ''} · ${escapeHtml(item.age)}</span>
                           </div>
                         </div>
                       </button>
-                    `,
-                  )
+                    `;
+                  })
                   .join('')}
               </div>
             </div>
@@ -3639,26 +4228,18 @@
 
               <div class="rd-scroll-pane">
                 ${sel.isOutlier ? `
-                  <div class="rd-band rd-band--warn" data-el="Market Results › Price Outlier Explanation">
-                    <div class="rd-row rd-row--start rd-row--tight">
+                  <div class="rd-band rd-band--warn" data-el="Market Results › Price Outlier & Cluster Note">
+                    <div class="rd-row rd-row--start rd-row--nowrap rd-row--tight">
                       ${svg('alertTriangle', 'rd-svg rd-svg--xs rd-txt-warn')}
-                      <span class="rd-band__title rd-txt-warn">Low price outlier — likely price-fixer bait</span>
+                      <span class="rd-band__title rd-txt-warn">${escapeHtml(sel.clusterNote || '3× lowball listings from 1 acct')}</span>
                     </div>
                     <div class="rd-band__line">${escapeHtml(sel.outlierReason)}</div>
                   </div>
                 ` : ''}
 
-                <ul class="rd-mod-list" data-el="Market Results › Tiered Modifiers with Wiki Links">
+                <ul class="rd-mod-list" data-el="Market Results › Tiered Modifiers with Roll-Perfection Badges">
                   ${sel.mods
-                    .map(([txt, tier]) => {
-                      const tierCls =
-                        tier === 'P1' || tier === 'S1'
-                          ? ' rd-tier-tag--top'
-                          : tier === 'Anoint' || tier === 'Corrupted'
-                            ? ' rd-tier-tag--anoint'
-                            : '';
-                      return `<li class="rd-mod-line"><span>${linkWikiHtml(txt, { seen: inspectorSeen })}</span><span class="rd-tier-tag${tierCls}">${escapeHtml(tier)}</span></li>`;
-                    })
+                    .map(([txt, tier, rollPct]) => `<li class="rd-mod-line"><span>${linkWikiHtml(txt, { seen: inspectorSeen })}</span>${renderRollBadge(tier, rollPct)}</li>`)
                     .join('')}
                 </ul>
 
@@ -3679,11 +4260,17 @@
                   <span class="rd-detail-sub">${escapeHtml(sel.seller)} — ${escapeHtml(sel.buyout)} (${escapeHtml(sel.age)})</span>
                   <span class="rd-price-col rd-price-col--end">${escapeHtml(sel.price)}${sel.currency !== 'ex' ? ` (≈${sel.normEx} ex)` : ''}</span>
                 </div>
-                <div class="rd-row rd-row--tight rd-row--start">
-                  ${sel.buyout === 'Instant buyout'
-                    ? `<button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-copy-btn="Traveling">Travel to Hideout</button>`
-                    : ''}
-                  <button type="button" class="rd-btn rd-btn--sm${sel.buyout !== 'Instant buyout' ? ' rd-btn--primary' : ''}" data-rd-copy-btn="Whisper sent">Whisper seller</button>
+                <div class="rd-row">
+                  <div class="rd-row rd-row--tight rd-row--start">
+                    ${sel.buyout === 'Instant buyout'
+                      ? `<button type="button" class="rd-btn rd-btn--sm rd-btn--primary" data-rd-copy-btn="Traveling">Travel to Hideout</button>`
+                      : ''}
+                    <button type="button" class="rd-btn rd-btn--sm${sel.buyout !== 'Instant buyout' ? ' rd-btn--primary' : ''}" data-rd-copy-btn="Whisper sent">Whisper seller</button>
+                  </div>
+                  <button type="button" class="rd-btn rd-btn--xs ${isSelMuted ? 'rd-btn--danger' : 'rd-btn--ghost'}" data-rd-mute-seller="${escapeAttr(sel.seller)}" title="Hide listings from ${escapeAttr(sel.seller)}">
+                    ${svg('volumeX', 'rd-svg rd-svg--xs')}
+                    <span>${isSelMuted ? 'Muted' : 'Mute seller'}</span>
+                  </button>
                 </div>
               </div>
             </div>
@@ -3692,10 +4279,23 @@
       `;
     }
 
-    /* ---------- 4. MARKET › HISTORY ---------- */
+    /* ---------- 4. MARKET › HISTORY & SAVED SEARCHES ---------- */
     if (section === 'market' && subtab === 'history') {
       const seen = new Set();
+      const savedAll = Array.isArray(proto.savedSearches) ? proto.savedSearches : DEFAULT_PROTO.savedSearches;
+      const activeWatchCount = savedAll.filter((s) => s.watching).length;
+      const activeFolder = proto.savedFolder || 'All';
+      const visibleSaved = activeFolder === 'All' ? savedAll : savedAll.filter((s) => s.folder === activeFolder);
+
       const historyItems = [
+        {
+          titleHtml: `<span class="rd-txt-rare rd-txt-strong">Stormstring</span> <span class="rd-txt-muted">(${linkExactOrText('Expert Dualstring Bow')})</span>`,
+          price: getSmartItemPrice({ name: 'Stormstring', identified: true, rarity: 'rare', evaluatedPrice: '145–175 ex' }),
+          identified: true,
+          date: 'Dec 31',
+          actAttr: 'data-rd-pc-open="stormstring_bow"',
+          actLabel: 'Price check',
+        },
         {
           titleHtml: `<span class="rd-txt-rare rd-txt-strong">Woe Wrap</span> <span class="rd-txt-muted">(Ornate Plate)</span>`,
           price: getSmartItemPrice({ name: 'Woe Wrap', identified: true, rarity: 'rare', evaluatedPrice: '18–25 ex' }),
@@ -3720,35 +4320,85 @@
           actAttr: 'data-rd-pc-open="unid_ornate_plate"',
           actLabel: 'Inspect',
         },
-        {
-          titleHtml: `<span class="rd-txt-unique rd-txt-strong">${linkExactOrText('The Coming Calamity')}</span> <span class="rd-txt-muted">(${linkExactOrText('Heroic Armour')})</span>`,
-          price: getSmartItemPrice({ name: 'The Coming Calamity', identified: true, rarity: 'unique' }),
-          identified: true,
-          date: 'Dec 30',
-          actAttr: 'data-rd-nav="market:results"',
-          actLabel: 'Open',
-        },
       ];
 
       return `
-        <section class="rd-section" data-el="Market History › Saved Searches">
-          <h3 class="rd-sec-title">Saved searches</h3>
+        <section class="rd-section" data-el="Market History › Saved Searches, Folders & Live Watch">
+          <div class="rd-row">
+            <div class="rd-row rd-row--tight">
+              <h3 class="rd-sec-title">Saved searches</h3>
+              <span class="rd-chip ${activeWatchCount >= 3 ? 'rd-chip--warn' : 'rd-chip--good'} rd-chip--mono" data-el="Market History › Live Watch Counter">
+                ${svg('bell', 'rd-svg rd-svg--xs')}
+                <span>Live Watch · ${activeWatchCount}/3 active</span>
+              </span>
+            </div>
+            <button type="button" class="rd-btn rd-btn--xs ${proto.shareImportOpen ? 'rd-btn--accent' : ''}" aria-expanded="${Boolean(proto.shareImportOpen)}" data-rd-toggle-share-folder>
+              ${svg('share2', 'rd-svg rd-svg--xs')}
+              <span>Share / Import Folder</span>
+            </button>
+          </div>
+
+          <div class="rd-cat-strip" role="group" aria-label="Saved search folders" data-el="Market History › Saved Search Folders">
+            ${SAVED_SEARCH_FOLDERS.map(
+              (f) => `
+                <button type="button" class="rd-filter-chip rd-filter-chip--sm${activeFolder === f ? ' is-on' : ''}" aria-pressed="${activeFolder === f}" data-rd-saved-folder="${escapeAttr(f)}">
+                  ${escapeHtml(f)}
+                </button>
+              `,
+            ).join('')}
+          </div>
+
+          ${proto.shareImportOpen ? `
+            <div class="rd-inline-tray" data-el="Market History › Share / Import Folder Tray">
+              <div class="rd-row">
+                <span class="rd-caption">Export “${escapeHtml(activeFolder)}” folder or paste a teammate’s folder code</span>
+                <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Copied code">Copy folder share code</button>
+              </div>
+              <div class="rd-inline-tray__row">
+                <input
+                  type="text"
+                  class="rd-input rd-input--sm"
+                  data-rd-share-input
+                  value="${escapeAttr(proto.shareImportDraft || '')}"
+                  placeholder="exui-folder:v2:Endgame:eyJzZWFyY2hlcyI6W119"
+                  aria-label="Import saved search folder code"
+                />
+                <button type="button" class="rd-btn rd-btn--xs" data-rd-import-folder>Import folder</button>
+              </div>
+            </div>
+          ` : ''}
+
           <div class="rd-sheet rd-sheet--flush-list">
             <div class="rd-list-rows">
-              <div class="rd-listing-row">
-                <div class="rd-col rd-col--fill">
-                  <div class="rd-seller-col rd-txt-strong">${linkWikiHtml('Linen Belt — Eff. Life + Spirit + Open Mind', { seen })}</div>
-                  <div class="rd-age-col">WEIGHT min 110, max 100 ex, Collapse Sellers, Best Value (Score/ex)</div>
-                </div>
-                <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-nav="market:results">Run search</button>
-              </div>
-              <div class="rd-listing-row">
-                <div class="rd-col rd-col--fill">
-                  <div class="rd-seller-col rd-txt-strong">${linkWikiHtml('Expert Dualstring Bow — >= 420 pDPS + Greater Iron Rune', { seen })}</div>
-                  <div class="rd-age-col">Buyout + In Person, max 3 div, Max Dex 212, sorted by Total DPS</div>
-                </div>
-                <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-nav="market:results">Run search</button>
-              </div>
+              ${visibleSaved
+                .map((s) => {
+                  const atMax = !s.watching && activeWatchCount >= 3;
+                  return `
+                    <div class="rd-listing-row">
+                      <div class="rd-col rd-col--fill">
+                        <div class="rd-txt-strong">${linkWikiHtml(s.title, { seen })}</div>
+                        <div class="rd-row rd-row--start rd-row--tight">
+                          <span class="rd-chip">${escapeHtml(s.folder)}</span>
+                          <span class="rd-age-col">${escapeHtml(s.meta)}</span>
+                        </div>
+                      </div>
+                      <div class="rd-watch-ctrl">
+                        <span class="rd-watch-lbl${s.watching ? ' is-on' : ''}">${s.watching ? 'Watching' : atMax ? 'Max 3' : 'Watch'}</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked="${Boolean(s.watching)}"
+                          aria-label="Toggle Live Watch for ${escapeAttr(s.title)}"
+                          class="rd-switch"
+                          ${atMax ? 'disabled title="Max 3 Live Watches active — pause one first"' : ''}
+                          data-rd-toggle-watch="${escapeAttr(s.id)}"
+                        ><span class="rd-switch__knob"></span></button>
+                        <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-nav="market:results">Run</button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')}
             </div>
           </div>
         </section>
@@ -4070,9 +4720,22 @@
 
     /* ---------- 10. DUNGEONS › LIVE RUN ---------- */
     if (section === 'dungeons' && subtab === 'live') {
-      const totalVal = proto.runDrops.reduce((acc, d) => acc + d.qty * d.each, 0);
+      const runCost = Math.max(0, Number(proto.runCostEx || 0));
+      const liquidOnly = Boolean(proto.runLiquidOnly);
+      const visibleDrops = liquidOnly ? proto.runDrops.filter((d) => d.liquid !== false) : proto.runDrops;
+      const grossAllEx = proto.runDrops.reduce((acc, d) => acc + d.qty * d.each, 0);
+      const grossLiquidEx = proto.runDrops
+        .filter((d) => d.liquid !== false)
+        .reduce((acc, d) => acc + d.qty * d.each, 0);
+      const activeGrossEx = liquidOnly ? grossLiquidEx : grossAllEx;
+      const netEx = Math.max(0, activeGrossEx - runCost);
+      const netLiquidEx = Math.max(0, grossLiquidEx - runCost);
+      const netLiquidDivHr = ((netLiquidEx / 168) * 3600) / DIV_TO_EX;
+      const grossExPerHr = Math.round((activeGrossEx / 168) * 3600);
+      const liquidCount = proto.runDrops.filter((d) => d.liquid !== false).reduce((acc, d) => acc + d.qty, 0);
       const totalItems = proto.runDrops.reduce((acc, d) => acc + d.qty, 0);
-      const exPerHr = Math.round((totalVal / 168) * 3600);
+      const activeRegex =
+        DUNGEON_STASH_REGEX_CHIPS.find((r) => r.id === proto.activeDungeonRegex) || DUNGEON_STASH_REGEX_CHIPS[0];
 
       return `
         <header class="rd-section" data-el="Dungeons Live › Active Dungeon Hero">
@@ -4107,49 +4770,119 @@
               <button type="button" class="rd-btn rd-btn--sm rd-btn--ghost rd-txt-bad" data-rd-run-discard>Discard</button>
             </div>
             <div class="rd-row rd-row--tight">
-              <span class="rd-chip rd-chip--good">Auto-detect</span>
+              <button type="button" class="rd-btn rd-btn--xs ${proto.showListedSnapshot ? 'rd-btn--accent' : ''}" aria-pressed="${Boolean(proto.showListedSnapshot)}" data-rd-toggle-snapshot>
+                <span>My Listed Tabs Value</span>
+              </button>
               <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-copy-btn="Pinned">Pin HUD</button>
             </div>
           </div>
         </header>
 
-        <section class="rd-sheet" data-el="Dungeons Live › Session Loot & Quick Drop Logger">
+        <section class="rd-sheet" data-el="Dungeons Live › Net-of-Cost Liquid Div/Hr & Quick Drop Logger">
+          <div class="rd-row">
+            <div class="rd-cost-ctrl" data-el="Dungeons Live › Run Cost Stepper">
+              <span class="rd-caption">Run Cost</span>
+              <span class="rd-stepper">
+                <button type="button" class="rd-stepper__btn" data-rd-run-cost="-5" aria-label="Decrease map run cost">${svg('minus', 'rd-svg rd-svg--xs')}</button>
+                <span class="rd-cost-val">${runCost} ex</span>
+                <button type="button" class="rd-stepper__btn" data-rd-run-cost="5" aria-label="Increase map run cost">${svg('plus', 'rd-svg rd-svg--xs')}</button>
+              </span>
+            </div>
+            <div class="rd-row rd-row--tight">
+              <button type="button" class="rd-filter-chip rd-filter-chip--sm${liquidOnly ? ' is-on' : ''}" aria-pressed="${liquidOnly}" data-rd-switch="runLiquidOnly">
+                Liquid Only
+              </button>
+              <span class="rd-sec-meta">${liquidOnly ? 'Excludes illiquid rares' : 'Includes all drops'}</span>
+            </div>
+          </div>
+
           <div class="rd-kpi-strip">
             <div class="rd-kpi-cell">
-              <span class="rd-kpi-cell__k">Run value</span>
-              <span class="rd-kpi-cell__v rd-txt-warn">${totalVal.toFixed(1)} ex</span>
+              <span class="rd-kpi-cell__k">Net Liquid Div/Hr</span>
+              <span class="rd-kpi-cell__v rd-txt-good">${netLiquidDivHr.toFixed(1)} div/hr</span>
+              <span class="rd-age-col">Gross ${grossExPerHr.toLocaleString()} ex/hr</span>
             </div>
             <div class="rd-kpi-cell">
-              <span class="rd-kpi-cell__k">Rate per hour</span>
-              <span class="rd-kpi-cell__v rd-txt-good">${exPerHr.toLocaleString()} ex/hr</span>
+              <span class="rd-kpi-cell__k">Net run value</span>
+              <span class="rd-kpi-cell__v rd-txt-warn">${netEx.toFixed(1)} ex</span>
+              <span class="rd-age-col">${activeGrossEx.toFixed(1)} − ${runCost} ex cost</span>
             </div>
             <div class="rd-kpi-cell">
               <span class="rd-kpi-cell__k">Drops logged</span>
-              <span class="rd-kpi-cell__v">${totalItems} items</span>
+              <span class="rd-kpi-cell__v">${liquidCount} liquid</span>
+              <span class="rd-age-col">${totalItems} total items</span>
             </div>
           </div>
 
+          ${proto.showListedSnapshot ? `
+            <div class="rd-band" data-el="Dungeons Live › My Listed Tabs Value Snapshot">
+              <div class="rd-row">
+                <span class="rd-band__title">My Listed Tabs Value · <strong class="rd-txt-warn">42.8 div</strong> <span class="rd-age-col">(13,996 ex · Snapshot 1m ago)</span></span>
+                <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-copy-btn="Refreshed">Refresh</button>
+              </div>
+              <div class="rd-snapshot-grid">
+                <div class="rd-snapshot-cell">
+                  <span class="rd-meta-cell__k">Currency &amp; Alva</span>
+                  <span class="rd-meta-cell__v">18.4 div</span>
+                </div>
+                <div class="rd-snapshot-cell">
+                  <span class="rd-meta-cell__k">Omens &amp; Cores</span>
+                  <span class="rd-meta-cell__v">11.2 div</span>
+                </div>
+                <div class="rd-snapshot-cell">
+                  <span class="rd-meta-cell__k">Gear &amp; Jewels</span>
+                  <span class="rd-meta-cell__v">13.2 div</span>
+                </div>
+              </div>
+            </div>
+          ` : ''}
+
           <div class="rd-row rd-row--start rd-row--tight">
-            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Divine Orb:327:Currency:orange">+ Divine</button>
-            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Exalted Orb:1:Currency:warn">+ Exalted</button>
-            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Chaos Orb:13.4:Currency:warn">+ Chaos</button>
-            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Distilled Greed:12:Currency:warn">+ Greed</button>
-            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Soul Core of Azcapa:64:Augment:good">+ Azcapa</button>
-            <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-add-drop="Ingenuity:4087:Unique:orange">+ Unique</button>
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Divine Orb:327:Currency:orange:1">+ Divine</button>
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Exalted Orb:1:Currency:warn:1">+ Exalted</button>
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Chaos Orb:13.4:Currency:warn:1">+ Chaos</button>
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Distilled Greed:12:Currency:warn:1">+ Greed</button>
+            <button type="button" class="rd-btn rd-btn--xs" data-rd-add-drop="Soul Core of Azcapa:64:Augment:good:1">+ Azcapa</button>
+            <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-add-drop="Ingenuity:4087:Unique:orange:0">+ Unique</button>
           </div>
 
           <div class="rd-list-rows rd-list-rows--inset-badge">
-            ${proto.runDrops
+            ${visibleDrops
               .map(
                 (d) => `
                   <div class="rd-listing-row">
                     <span class="rd-chip rd-chip--${d.tone} rd-leading-badge">${escapeHtml(d.kind)}</span>
-                    <span class="rd-seller-col rd-txt-strong">${d.qty}× ${linkExactOrText(d.name)}</span>
+                    <span class="rd-seller-col rd-txt-strong">${d.qty}× ${linkExactOrText(d.name)}${d.liquid === false ? ' <span class="rd-age-col">(illiquid)</span>' : ''}</span>
                     <span class="rd-price-col rd-price-col--end">${(d.qty * d.each).toFixed(1)} ex</span>
                   </div>
                 `,
               )
               .join('')}
+          </div>
+        </section>
+
+        <section class="rd-section" data-el="Dungeons Live › Saved Stash Regex (<246 chars)">
+          <div class="rd-row">
+            <h3 class="rd-sec-title">Saved stash regex</h3>
+            <span class="rd-sec-meta">${activeRegex.regex.length}/246 chars · 1-click paste</span>
+          </div>
+          <div class="rd-sheet rd-sheet--compact">
+            <div class="rd-regex-chips">
+              ${DUNGEON_STASH_REGEX_CHIPS.map(
+                (rx) => `
+                  <button type="button" class="rd-filter-chip rd-filter-chip--sm${activeRegex.id === rx.id ? ' is-on' : ''}" aria-pressed="${activeRegex.id === rx.id}" data-rd-dungeon-regex="${rx.id}" data-rd-copy-btn="Copied (${rx.regex.length}/246)">
+                    ${escapeHtml(rx.label)}
+                  </button>
+                `,
+              ).join('')}
+            </div>
+            <div class="rd-regex-box">
+              <code class="rd-regex-code">${escapeHtml(activeRegex.regex)}</code>
+              <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-copy-btn="Copied" data-rd-copy-text="${escapeAttr(activeRegex.regex)}">
+                ${svg('copy', 'rd-svg rd-svg--xs')}
+                <span>Copy</span>
+              </button>
+            </div>
           </div>
         </section>
       `;
@@ -4158,22 +4891,22 @@
     /* ---------- 11. DUNGEONS › RANKINGS ---------- */
     if (section === 'dungeons' && subtab === 'rankings') {
       const zones = [
-        { name: 'Savannah', badge: 'Best farm', badgeTone: 'good', runs: 12, avgSec: 214, avg: '3m 34s', xp: 100, valHr: 2321, total: 1656 },
-        { name: 'Simulacrum', badge: 'Pinnacle', badgeTone: 'violet', runs: 5, avgSec: 420, avg: '7m 00s', xp: 96, valHr: 1940, total: 1131 },
-        { name: 'Steaming Springs', badge: 'Fastest', badgeTone: 'accent', runs: 8, avgSec: 118, avg: '1m 58s', xp: 100, valHr: 732, total: 192 },
+        { name: 'Savannah', badge: 'Best farm', badgeTone: 'good', runs: 12, avgSec: 214, avg: '3m 34s', xp: 100, valHr: 2321, netDivHr: 6.4, total: 1656 },
+        { name: 'Simulacrum', badge: 'Pinnacle', badgeTone: 'violet', runs: 5, avgSec: 420, avg: '7m 00s', xp: 96, valHr: 1940, netDivHr: 5.1, total: 1131 },
+        { name: 'Steaming Springs', badge: 'Fastest', badgeTone: 'accent', runs: 8, avgSec: 118, avg: '1m 58s', xp: 100, valHr: 732, netDivHr: 2.1, total: 192 },
       ];
       const sorted = [...zones].sort((a, b) => {
         if (proto.rankingsSort === 'fastest') return a.avgSec - b.avgSec;
         if (proto.rankingsSort === 'xp') return b.xp - a.xp || b.valHr - a.valHr;
         if (proto.rankingsSort === 'total') return b.total - a.total;
-        return b.valHr - a.valHr;
+        return b.netDivHr - a.netDivHr;
       });
 
       return `
         <header class="rd-row">
           <h2 class="rd-heading">Farming rankings</h2>
           <div class="rd-row rd-row--tight">
-            <button type="button" class="rd-filter-chip${proto.rankingsSort === 'value' ? ' is-on' : ''}" aria-pressed="${proto.rankingsSort === 'value'}" data-rd-rank-sort="value">Value / hr</button>
+            <button type="button" class="rd-filter-chip${proto.rankingsSort === 'value' ? ' is-on' : ''}" aria-pressed="${proto.rankingsSort === 'value'}" data-rd-rank-sort="value">Liquid Div/hr</button>
             <button type="button" class="rd-filter-chip${proto.rankingsSort === 'fastest' ? ' is-on' : ''}" aria-pressed="${proto.rankingsSort === 'fastest'}" data-rd-rank-sort="fastest">Fastest</button>
             <button type="button" class="rd-filter-chip${proto.rankingsSort === 'xp' ? ' is-on' : ''}" aria-pressed="${proto.rankingsSort === 'xp'}" data-rd-rank-sort="xp">Best XP</button>
             <button type="button" class="rd-filter-chip${proto.rankingsSort === 'total' ? ' is-on' : ''}" aria-pressed="${proto.rankingsSort === 'total'}" data-rd-rank-sort="total">Total loot</button>
@@ -4183,7 +4916,7 @@
         <section class="rd-sheet rd-sheet--compact" data-el="Dungeons Rankings › Farming Leaderboard">
           <table class="rd-table">
             <thead>
-              <tr><th>Zone</th><th class="rd-num">Runs</th><th class="rd-num">Avg time</th><th class="rd-num">XP %</th><th class="rd-num">Value / hr</th></tr>
+              <tr><th>Zone</th><th class="rd-num">Runs</th><th class="rd-num">Avg time</th><th class="rd-num">XP %</th><th class="rd-num">Net Liquid / hr</th></tr>
             </thead>
             <tbody>
               ${sorted
@@ -4194,7 +4927,7 @@
                       <td class="rd-num">${z.runs}</td>
                       <td class="rd-num">${z.avg}</td>
                       <td class="rd-num">${z.xp}%</td>
-                      <td class="rd-num${z.valHr > 1000 ? ' rd-txt-good rd-txt-strong' : ''}">${z.valHr.toLocaleString()} ex</td>
+                      <td class="rd-num${z.netDivHr >= 5 ? ' rd-txt-good rd-txt-strong' : ''}">${z.netDivHr.toFixed(1)} div/hr</td>
                     </tr>
                   `,
                 )
@@ -4213,11 +4946,11 @@
           <div class="rd-sheet rd-sheet--compact">
             <table class="rd-table">
               <thead>
-                <tr><th>Zone</th><th class="rd-num">Duration</th><th class="rd-num">Result</th><th class="rd-num">Loot value</th></tr>
+                <tr><th>Zone</th><th class="rd-num">Duration</th><th class="rd-num">Result</th><th class="rd-num">Net value</th></tr>
               </thead>
               <tbody>
-                <tr><td class="rd-txt-strong">Savannah (T15)</td><td class="rd-num">3m 34s</td><td class="rd-num rd-txt-good">1 portal</td><td class="rd-num rd-txt-warn">138 ex</td></tr>
-                <tr><td class="rd-txt-strong">${linkExactOrText('Simulacrum')} (Wave 15)</td><td class="rd-num">7m 00s</td><td class="rd-num rd-txt-good">Cleared</td><td class="rd-num rd-txt-warn">327 ex</td></tr>
+                <tr><td class="rd-txt-strong">Savannah (T15)</td><td class="rd-num">3m 34s</td><td class="rd-num rd-txt-good">1 portal</td><td class="rd-num rd-txt-warn">110 ex</td></tr>
+                <tr><td class="rd-txt-strong">${linkExactOrText('Simulacrum')} (Wave 15)</td><td class="rd-num">7m 00s</td><td class="rd-num rd-txt-good">Cleared</td><td class="rd-num rd-txt-warn">295 ex</td></tr>
                 <tr><td class="rd-txt-strong">Steaming Springs (T12)</td><td class="rd-num">1m 58s</td><td class="rd-num rd-txt-good">0 deaths</td><td class="rd-num rd-txt-warn">24 ex</td></tr>
               </tbody>
             </table>
@@ -4226,27 +4959,34 @@
       `;
     }
 
-    /* ---------- 12b. LOOT FILTERS (4 TABS) ---------- */
+    /* ---------- 12b. LOOT FILTERS (EXACT 4 TABS: Templates | Customize | Style & Sound | Preview) ---------- */
     if (section === 'filters') {
       const templates = [
         { id: 'campaign', name: 'Campaign & Leveling', badge: 'Soft', tone: 'good', desc: 'Acts 1-6: leveling gear, flasks, charms, salvage sockets, uncut gems & all currency.' },
         { id: 'early_waystones', name: 'Early Waystones', badge: 'Semi-Strict', tone: 'info', desc: 'Waystones T1-T10: hides low clutter; highlights orbs, runes, soul cores & good rares.' },
-        { id: 'endgame_mapper', name: 'Endgame Mapper', badge: 'Strict', tone: 'warn', desc: 'Waystones T11-T16: hides small gold; highlights T3-T5 rares, high orbs, omens & tablets.' },
-        { id: 'uber_juice', name: 'Uber Juice & Speed', badge: 'Uber Strict', tone: 'bad', desc: 'Breach & pinnacles: shows only high currency, chase uniques, top waystones & T4-T5 rares.' },
+        { id: 'endgame_mapper', name: 'Endgame Mapper', badge: 'Strict', tone: 'warn', desc: 'Waystones T11-T16: hides small gold; highlights T4-T5 rares, high orbs, omens & tablets.' },
+        { id: 'uber_juice', name: 'Uber Juice & Speed', badge: 'Uber Strict', tone: 'bad', desc: 'Breach & pinnacles: shows only high currency, chase uniques, top waystones & T5 rares.' },
         { id: 'ssf_crafter', name: 'Self-Found & Crafter', badge: 'SSF', tone: 'neutral', desc: 'Self-found crafting: keeps socket/quality salvage, crafting bases, essences & runes visible.' },
       ];
       const activeTpl = templates.find((t) => t.id === proto.filterTemplate) || templates[2];
+      const tplDefaults = FILTER_TEMPLATE_DEFAULTS[activeTpl.id] || FILTER_TEMPLATE_DEFAULTS.endgame_mapper;
+      const diffKeys = Object.keys(tplDefaults);
+      const modifiedSet = new Set(diffKeys.filter((k) => proto[k] !== tplDefaults[k]));
+      const modifiedCount = modifiedSet.size;
+
       const actionBar = `
-        <div class="rd-setting-list" style="margin-bottom: 12px;" data-el="Filters › Active Profile & 1-Click Install Bar">
+        <div class="rd-setting-list" data-el="Filters › Active Profile & 1-Click Install Bar">
           <div class="rd-setting-row">
             <div class="rd-setting-copy">
               <span class="rd-setting-label">${escapeHtml(activeTpl.name)} · ${escapeHtml(activeTpl.badge)}</span>
-              <span class="rd-setting-hint">Exalted-UI.filter · Windows / Steam Proton auto-detected · ${escapeHtml(proto.filterTheme)}</span>
+              <span class="rd-setting-hint">Exalted-UI.filter · ${modifiedCount} modified</span>
             </div>
             <div class="rd-row rd-row--tight">
               <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-copy-btn="Copied">Copy</button>
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">Import</button>
-              <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost">Folder</button>
+              <button type="button" class="rd-btn rd-btn--xs ${proto.filterCloudSynced ? 'rd-btn--accent' : ''}" data-rd-filter-cloud>
+                ${svg('cloud', 'rd-svg rd-svg--xs')}
+                <span>${proto.filterCloudSynced ? 'Synced to Cloud' : 'Sync to PoE2 Cloud'}</span>
+              </button>
               <button type="button" class="rd-btn rd-btn--sm ${proto.filterInstalled ? 'rd-btn--accent' : 'rd-btn--primary'}" data-rd-filter-install>${proto.filterInstalled ? 'Reinstall to PoE2' : 'Install to PoE2'}</button>
             </div>
           </div>
@@ -4254,7 +4994,7 @@
       `;
 
       if (subtab === 'templates') {
-        const defs = ['All', 'Armour', 'Evasion', 'ES', 'Hybrid'];
+        const defs = ['All', 'Armour', 'Evasion', 'ES', 'AR+EV', 'AR+ES', 'EV+ES'];
         const weaps = ['All', 'Bows', 'Wands & Staves', 'Quarterstaves', 'Maces', 'Crossbows', 'Swords & Daggers', 'Sceptres & Spears'];
         return `
           ${actionBar}
@@ -4274,7 +5014,7 @@
                   </div>
                   <div class="rd-row rd-row--tight">
                     <button type="button" class="rd-btn rd-btn--xs ${t.id === proto.filterTemplate ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-tpl="${t.id}">${t.id === proto.filterTemplate ? 'Active' : 'Select'}</button>
-                    <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-customize="${t.id}">Customize →</button>
+                    <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-customize="${t.id}">Customize</button>
                   </div>
                 </div>
               `,
@@ -4283,15 +5023,21 @@
             </div>
           </section>
           <section class="rd-section" data-el="Filters Templates › Build Focus">
-            <h3 class="rd-sec-title">Build focus (optional)</h3>
+            <div class="rd-row">
+              <h3 class="rd-sec-title">Build focus (optional)</h3>
+              <button type="button" class="rd-btn rd-btn--xs ${proto.filterBuildSynced ? 'rd-btn--accent' : ''}" data-rd-sync-build>
+                ${svg('sliders', 'rd-svg rd-svg--xs')}
+                <span>${proto.filterBuildSynced ? 'Synced · Deadeye (EV+ES / Bows)' : 'Sync from Build'}</span>
+              </button>
+            </div>
             <div class="rd-setting-list">
-              <div class="rd-setting-row">
+              <div class="rd-setting-row rd-setting-row--stack">
                 <span class="rd-setting-label">Defense focus</span>
-                <div class="rd-row rd-row--tight">${defs.map((d) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterDefense === d ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-def="${d}">${d}</button>`).join('')}</div>
+                <div class="rd-cat-strip" data-el="Filters Templates › Defense Focus Pills">${defs.map((d) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterDefense === d ? 'rd-btn--accent' : 'rd-btn--ghost'}" aria-pressed="${proto.filterDefense === d}" data-rd-filter-def="${escapeAttr(d)}">${escapeHtml(d)}</button>`).join('')}</div>
               </div>
-              <div class="rd-setting-row">
+              <div class="rd-setting-row rd-setting-row--stack">
                 <span class="rd-setting-label">Weapon focus</span>
-                <div class="rd-cat-strip">${weaps.map((w) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterWeapon === w ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-weap="${escapeAttr(w)}">${escapeHtml(w)}</button>`).join('')}</div>
+                <div class="rd-cat-strip">${weaps.map((w) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterWeapon === w ? 'rd-btn--accent' : 'rd-btn--ghost'}" aria-pressed="${proto.filterWeapon === w}" data-rd-filter-weap="${escapeAttr(w)}">${escapeHtml(w)}</button>`).join('')}</div>
               </div>
             </div>
           </section>
@@ -4300,32 +5046,158 @@
 
       if (subtab === 'customize') {
         const goldOpts = ['All', '100+', '500+', '1,000+', '2,000+'];
+        const chancingOpts = ['Off', 'Top Chase', 'All Profitable'];
+        const tierPills = ['Jackpot', 'Highlight', 'Show', 'Hide'];
+        const rareTierOpts = ['All', 'Tier 3–5', 'Tier 4–5', 'Tier 5', 'Hide'];
+        const salvageOpts = ['Off', '2S/18%+', '1S/10%+', 'Frame Only'];
+        const pinScopes = ['Any', 'Chance', 'Unique/Rare'];
         const activePins = Array.isArray(proto.filterPins) ? proto.filterPins : DEFAULT_PROTO.filterPins;
+        const activePinScope = proto.filterPinScope || 'Chance';
+        const q = String(proto.filterSearchQuery || '').trim().toLowerCase();
+        const modOnly = Boolean(proto.filterModifiedOnly);
+
+        const rowVisCls = (key, searchTokens) => {
+          const isMod = Array.isArray(key) ? key.some((k) => modifiedSet.has(k)) : modifiedSet.has(key);
+          const matchMod = !modOnly || isMod;
+          const matchQ = !q || searchTokens.toLowerCase().includes(q);
+          return `${isMod ? ' is-modified' : ''}${matchMod && matchQ ? '' : ' is-filtered-out'}`;
+        };
+
+        const renderUndoBtn = (key) =>
+          modifiedSet.has(key)
+            ? `<button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-undo="${key}" title="Reset to ${escapeAttr(activeTpl.name)} default">${svg('rotateCcw', 'rd-svg rd-svg--xs')}<span>Undo</span></button>`
+            : '';
+
+        const mechRows = [
+          { key: 'filterRitualOmens', label: 'Ritual Omens', hint: 'Omen of Whittling, Omen of Sinistral Erasure & high-tier omens', tokens: 'ritual omens whittling mechanic' },
+          { key: 'filterDeliriumEmotions', label: 'Delirium Emotions', hint: 'Distilled Greed, Paranoia, Isolation & Simulacrum Splinters', tokens: 'delirium emotions distilled simulacrum mechanic' },
+          { key: 'filterBreach', label: 'Breach Splinters & Catalysts', hint: 'Breach Splinters, Xesht stones & Adaptive/Reaver Catalysts', tokens: 'breach splinters catalysts xesht mechanic' },
+          { key: 'filterExpedition', label: 'Expedition Logbooks & Artifacts', hint: 'Expedition Logbooks, Exotic Coinage & vendor artifacts', tokens: 'expedition logbooks artifacts coinage mechanic' },
+        ];
+
         return `
           ${actionBar}
-          <section class="rd-section" data-el="Filters Customize › Plain-English Rules">
-            <h3 class="rd-sec-title">Currency, socketables, waystones &amp; rares</h3>
-            <div class="rd-setting-list">
-              <div class="rd-setting-row">
-                <span class="rd-setting-label">Minimum gold pile (endgame)</span>
-                <div class="rd-row rd-row--tight">${goldOpts.map((g) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterGold === g ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-gold="${g}">${g}</button>`).join('')}</div>
-              </div>
-              <div class="rd-setting-row">
-                <span class="rd-setting-label">Auto-tier currencies, omens &amp; soul cores by live league prices</span>
-                <button type="button" role="switch" aria-checked="${proto.filterLiveEco}" aria-label="Auto-tier currencies, omens and soul cores by live league prices" class="rd-switch" data-rd-switch="filterLiveEco"><span class="rd-switch__knob"></span></button>
-              </div>
-              <div class="rd-setting-row">
-                <span class="rd-setting-label">Minimum Waystone tier to show</span>
-                <div class="rd-row rd-row--tight">
-                  <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-ws="-1">${svg('minus', 'rd-svg rd-svg--xs')}</button>
-                  <span class="rd-chip rd-chip--accent">Tier ${proto.filterWaystoneMin}+</span>
-                  <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-ws="1">${svg('plus', 'rd-svg rd-svg--xs')}</button>
+          <section class="rd-section" data-el="Filters Customize › Search & Modified Diff Filter">
+            <div class="rd-filter-toolbar">
+              <input
+                type="text"
+                class="rd-input rd-input--sm rd-filter-search-input"
+                value="${escapeAttr(proto.filterSearchQuery || '')}"
+                placeholder="Search rules, mechanics, chancing, salvage, waystones…"
+                aria-label="Search filter customization rules"
+              />
+              <button
+                type="button"
+                class="rd-filter-chip rd-filter-chip--sm${modOnly ? ' is-on' : ''}"
+                aria-pressed="${modOnly}"
+                data-rd-filter-mod-only
+              >
+                <span>${modifiedCount} modified</span>
+              </button>
+            </div>
+          </section>
+
+          <section class="rd-section" data-el="Filters Customize › Core Economy, Chancing & Mechanics">
+            <h3 class="rd-sec-title">Economy, chancing &amp; league mechanics</h3>
+            <div class="rd-setting-list rd-filter-rule-list">
+              <div class="rd-setting-row${rowVisCls('filterAutoUpdatePrice', 'auto update price refresh live league economy')}" data-rd-rule-tokens="auto update price refresh live league economy" data-rd-rule-mod="${modifiedSet.has('filterAutoUpdatePrice') ? '1' : '0'}">
+                <div class="rd-setting-copy">
+                  <span class="rd-setting-label">Auto-update on price refresh</span>
+                  <span class="rd-setting-hint">Re-tier currencies, omens, uniques &amp; chancing bases automatically on price updates</span>
+                </div>
+                <div class="rd-rule-controls">
+                  ${renderUndoBtn('filterAutoUpdatePrice')}
+                  <button type="button" role="switch" aria-checked="${Boolean(proto.filterAutoUpdatePrice)}" aria-label="Auto-update filter tiers on price refresh" class="rd-switch" data-rd-switch="filterAutoUpdatePrice"><span class="rd-switch__knob"></span></button>
                 </div>
               </div>
+
+              <div class="rd-setting-row rd-setting-row--stack${rowVisCls('filterChancing', 'chancing bases stellar amulet astramentis headhunter unique')}" data-rd-rule-tokens="chancing bases stellar amulet astramentis headhunter unique" data-rd-rule-mod="${modifiedSet.has('filterChancing') ? '1' : '0'}">
+                <div class="rd-row">
+                  <span class="rd-setting-label">Chancing Bases</span>
+                  <div class="rd-rule-controls">
+                    ${chancingOpts.map((opt) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterChancing === opt ? 'rd-btn--accent' : 'rd-btn--ghost'}" aria-pressed="${proto.filterChancing === opt}" data-rd-filter-set="filterChancing:${escapeAttr(opt)}">${escapeHtml(opt)}</button>`).join('')}
+                    ${renderUndoBtn('filterChancing')}
+                  </div>
+                </div>
+                <span class="rd-chancing-preview" data-el="Filters Customize › Chancing Target Preview">${escapeHtml(CHANCING_PREVIEWS[proto.filterChancing] || CHANCING_PREVIEWS['Top Chase'])}</span>
+              </div>
+
+              ${mechRows
+                .map(
+                  (m) => `
+                    <div class="rd-setting-row${rowVisCls(m.key, m.tokens)}" data-rd-rule-tokens="${escapeAttr(m.tokens)}" data-rd-rule-mod="${modifiedSet.has(m.key) ? '1' : '0'}">
+                      <div class="rd-setting-copy">
+                        <span class="rd-setting-label">${escapeHtml(m.label)}</span>
+                        <span class="rd-setting-hint">${escapeHtml(m.hint)}</span>
+                      </div>
+                      <div class="rd-rule-controls">
+                        ${tierPills.map((tp) => `<button type="button" class="rd-btn rd-btn--xs ${proto[m.key] === tp ? 'rd-btn--accent' : 'rd-btn--ghost'}" aria-pressed="${proto[m.key] === tp}" data-rd-filter-set="${m.key}:${tp}">${tp}</button>`).join('')}
+                        ${renderUndoBtn(m.key)}
+                      </div>
+                    </div>
+                  `,
+                )
+                .join('')}
+
+              <div class="rd-setting-row${rowVisCls('filterRareTier', 'rare tier 4 5 unidentified ground drop')}" data-rd-rule-tokens="rare tier 4 5 unidentified ground drop" data-rd-rule-mod="${modifiedSet.has('filterRareTier') ? '1' : '0'}">
+                <div class="rd-setting-copy">
+                  <span class="rd-setting-label">Rare Tier cutoff</span>
+                  <span class="rd-setting-hint">Highlight high-tier unidentified rare drops (Tier 4–5 / Tier 5)</span>
+                </div>
+                <div class="rd-rule-controls">
+                  ${rareTierOpts.map((rt) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterRareTier === rt ? 'rd-btn--accent' : 'rd-btn--ghost'}" aria-pressed="${proto.filterRareTier === rt}" data-rd-filter-set="filterRareTier:${escapeAttr(rt)}">${escapeHtml(rt)}</button>`).join('')}
+                  ${renderUndoBtn('filterRareTier')}
+                </div>
+              </div>
+
+              <div class="rd-setting-row${rowVisCls('filterSalvage', 'salvage 2s 18 1s 10 frame only sockets quality artificer')}" data-rd-rule-tokens="salvage 2s 18 1s 10 frame only sockets quality artificer" data-rd-rule-mod="${modifiedSet.has('filterSalvage') ? '1' : '0'}">
+                <div class="rd-setting-copy">
+                  <span class="rd-setting-label">Salvage</span>
+                  <span class="rd-setting-hint">Keep socketed or superior items for Artificer &amp; Armourer salvage</span>
+                </div>
+                <div class="rd-rule-controls">
+                  ${salvageOpts.map((sv) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterSalvage === sv ? 'rd-btn--accent' : 'rd-btn--ghost'}" aria-pressed="${proto.filterSalvage === sv}" data-rd-filter-set="filterSalvage:${escapeAttr(sv)}">${escapeHtml(sv)}</button>`).join('')}
+                  ${renderUndoBtn('filterSalvage')}
+                </div>
+              </div>
+
+              <div class="rd-setting-row${rowVisCls('filterGold', 'minimum gold pile endgame')}" data-rd-rule-tokens="minimum gold pile endgame" data-rd-rule-mod="${modifiedSet.has('filterGold') ? '1' : '0'}">
+                <span class="rd-setting-label">Minimum gold pile</span>
+                <div class="rd-rule-controls">
+                  ${goldOpts.map((g) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterGold === g ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-gold="${g}">${g}</button>`).join('')}
+                  ${renderUndoBtn('filterGold')}
+                </div>
+              </div>
+
+              <div class="rd-setting-row${rowVisCls(['filterWaystoneMin', 'filterWaystoneDynamic'], 'waystone tier dynamic zone floor map')}" data-rd-rule-tokens="waystone tier dynamic zone floor map" data-rd-rule-mod="${modifiedSet.has('filterWaystoneMin') || modifiedSet.has('filterWaystoneDynamic') ? '1' : '0'}">
+                <div class="rd-setting-copy">
+                  <span class="rd-setting-label">Waystones &amp; dynamic zone floor</span>
+                  <span class="rd-setting-hint">Auto-hides Waystones more than 2 tiers below current zone level</span>
+                </div>
+                <div class="rd-rule-controls">
+                  <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-ws="-1" aria-label="Decrease minimum Waystone tier">${svg('minus', 'rd-svg rd-svg--xs')}</button>
+                  <span class="rd-chip rd-chip--accent">Tier ${proto.filterWaystoneMin}+</span>
+                  <button type="button" class="rd-btn rd-btn--xs rd-btn--ghost" data-rd-filter-ws="1" aria-label="Increase minimum Waystone tier">${svg('plus', 'rd-svg rd-svg--xs')}</button>
+                  <span class="rd-age-col">Dynamic</span>
+                  <button type="button" role="switch" aria-checked="${Boolean(proto.filterWaystoneDynamic)}" aria-label="Enable dynamic Waystone zone floor" class="rd-switch" data-rd-switch="filterWaystoneDynamic"><span class="rd-switch__knob"></span></button>
+                  ${renderUndoBtn('filterWaystoneMin') || renderUndoBtn('filterWaystoneDynamic')}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="rd-section" data-el="Filters Customize › Rarity-Scoped Pins">
+            <div class="rd-row">
+              <h3 class="rd-sec-title">Rarity-scoped pins</h3>
+              <div class="rd-tabs" role="tablist" aria-label="New pin rarity scope">
+                ${pinScopes.map((sc) => `<button type="button" role="tab" aria-selected="${activePinScope === sc}" class="rd-tab-btn${activePinScope === sc ? ' is-on' : ''}" data-rd-pin-scope="${escapeAttr(sc)}">${escapeHtml(sc)}</button>`).join('')}
+              </div>
+            </div>
+            <div class="rd-setting-list">
               <div class="rd-setting-row rd-setting-row--stack">
                 <div class="rd-setting-copy">
-                  <span class="rd-setting-label">Quick pin items</span>
-                  <span class="rd-setting-hint">Priced currencies, omens &amp; soul cores show smart prices; plain normal bases never do</span>
+                  <span class="rd-setting-label">Quick pin items (assigns “${escapeHtml(activePinScope)}” scope)</span>
+                  <span class="rd-setting-hint">Click any pin’s scope tag below to cycle Any → Chance → Unique/Rare</span>
                 </div>
                 <div class="rd-cat-strip" data-el="Filters Customize › Quick-Pin Items">
                   ${QUICK_PIN_ITEMS.map((qp) => {
@@ -4347,12 +5219,14 @@
                     ? activePins
                         .map((pin) => {
                           const pinPrice = getSmartItemPrice({ name: pin.name, identified: true, rarity: pin.rarity });
+                          const scopeLabel = pin.scope || (pin.rarity === 'normal' ? 'Chance' : pin.rarity === 'unique' ? 'Unique/Rare' : 'Any');
                           return `
-                            <button type="button" class="rd-pin-chip rd-pin-chip--${pin.tone}" data-rd-unpin="${escapeAttr(pin.name)}" title="Remove ${escapeAttr(pin.name)} override">
+                            <span class="rd-pin-chip rd-pin-chip--${pin.tone}">
                               <span>${escapeHtml(pin.name)} · ${escapeHtml(pin.action)}</span>
+                              <button type="button" class="rd-pin-scope-tag" data-rd-cycle-pin-scope="${escapeAttr(pin.name)}" title="Cycle pin rarity scope (Any / Chance / Unique/Rare)">${escapeHtml(scopeLabel)}</button>
                               ${renderInlinePriceBadge(pinPrice, proto)}
-                              <span class="rd-pin-chip__x">${svg('winClose', 'rd-svg rd-svg--xs')}</span>
-                            </button>
+                              <button type="button" class="rd-pin-chip__x" data-rd-unpin="${escapeAttr(pin.name)}" aria-label="Remove ${escapeAttr(pin.name)} override">${svg('winClose', 'rd-svg rd-svg--xs')}</button>
+                            </span>
                           `;
                         })
                         .join('')
@@ -4373,6 +5247,7 @@
           { id: 'vaal', name: 'Vaal Crimson', sub: 'Obsidian & crimson temple accents', j: ['#fff', '#ffe6a0', '#b91c1c'], c: ['#fff1f2', '#fb7185', '#881337'], w: ['#fff5eb', '#f59e0b', '#38140e'] },
           { id: 'zen', name: 'Zen Minimal', sub: 'Calm muted stone & soft sage plates', j: ['#fff', '#f59e0b', '#b45309'], c: ['#181c18', '#a7f3d0', '#6ee7b7'], w: ['#f0fdfa', '#5eead4', '#143030'] },
         ];
+        const soundPacks = ['Crisp', 'Classic', 'Voice Callouts', 'Subtle', 'Muted'];
         return `
           ${actionBar}
           <section class="rd-section" data-el="Filters Style › Visual Color Themes">
@@ -4382,7 +5257,7 @@
                 .map(
                   (th) => `
                 <button type="button" class="rd-filter-theme-card${proto.filterTheme === th.id ? ' is-on' : ''}" data-rd-filter-theme="${th.id}">
-                  <span class="rd-setting-label">${escapeHtml(th.name)}${proto.filterTheme === th.id ? ' ✓' : ''}</span>
+                  <span class="rd-setting-label">${escapeHtml(th.name)}${proto.filterTheme === th.id ? ' · Active' : ''}</span>
                   <span class="rd-setting-hint">${escapeHtml(th.sub)}</span>
                   <div class="rd-filter-swatch-well">
                     <span class="rd-drop-pill" style="color:${th.j[0]};border-color:${th.j[1]};background:${th.j[2]}">Divine</span>
@@ -4402,29 +5277,53 @@
                 <span class="rd-setting-label">Ground light beams</span>
                 <div class="rd-row rd-row--tight">${['All Highlights', 'High & Jackpot', 'Jackpot Only', 'Off'].map((b) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterBeams === b ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-beams="${b}">${b}</button>`).join('')}</div>
               </div>
-              <div class="rd-setting-row">
-                <span class="rd-setting-label">Built-in PoE2 drop sounds</span>
-                <div class="rd-row rd-row--tight">${['Crisp', 'Classic', 'Subtle', 'Muted'].map((s) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterSound === s ? 'rd-btn--accent' : 'rd-btn--ghost'}" data-rd-filter-sound="${s}">${s}</button>`).join('')}</div>
+              <div class="rd-setting-row rd-setting-row--stack">
+                <div class="rd-row">
+                  <div class="rd-setting-copy">
+                    <span class="rd-setting-label">Sound pack</span>
+                    <span class="rd-setting-hint">${proto.filterSound === 'Voice Callouts' ? 'Spoken callouts for Divine, Omen, Chase Unique & Tier 15+ Waystones' : 'Built-in PoE2 drop alerts with zero external audio files required'}</span>
+                  </div>
+                  <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-test-sound data-rd-copy-btn="Played" ${proto.filterSound === 'Muted' ? 'disabled' : ''}>
+                    ${svg('volume2', 'rd-svg rd-svg--xs')}
+                    <span>Test Sound</span>
+                  </button>
+                </div>
+                <div class="rd-cat-strip">
+                  ${soundPacks.map((s) => `<button type="button" class="rd-btn rd-btn--xs ${proto.filterSound === s ? 'rd-btn--accent' : 'rd-btn--ghost'}" aria-pressed="${proto.filterSound === s}" data-rd-filter-sound="${escapeAttr(s)}">${escapeHtml(s)}</button>`).join('')}
+                </div>
               </div>
             </div>
           </section>
         `;
       }
 
+      const chancingOn = proto.filterChancing !== 'Off';
       const drops = [
         { name: 'Divine Orb', identified: true, rarity: 'currency', shown: true, rule: 'Jackpot Currency · Red Star · Alert #6', style: 'color:#fff;border-color:#f43f5e;background:#9f1239' },
-        { name: 'Omen of Whittling', identified: true, rarity: 'currency', shown: true, rule: 'High Ritual Omen · Red Diamond · Alert #6', style: 'color:#fff;border-color:#fb7185;background:#7f1d1d' },
+        { name: 'Omen of Whittling', identified: true, rarity: 'currency', shown: proto.filterRitualOmens !== 'Hide', rule: `Ritual Omens (${proto.filterRitualOmens}) · Red Diamond · Alert #6`, style: 'color:#fff;border-color:#fb7185;background:#7f1d1d' },
+        { name: 'Stellar Amulet', identified: true, rarity: 'normal', shown: chancingOn, rule: chancingOn ? 'Normal Stellar Amulet → Chances Astramentis (~142 div)' : 'HIDDEN · Chancing Bases set to Off', style: 'color:#fef9c3;border-color:#f59e0b;background:#1f1a12' },
         { name: 'Exalted Orb', identified: true, rarity: 'currency', shown: true, rule: 'Mid Crafting Currency · Yellow Circle · Alert #1', style: 'color:#12161e;border-color:#f5c260;background:#eab350' },
-        { name: 'Waystone (Tier 15)', identified: true, rarity: 'waystone', shown: true, rule: 'Top Endgame Waystone (T15+) · Cyan Square · Alert #1', style: 'color:#fff;border-color:#38bdf8;background:#0e2e44' },
-        { name: 'Ornate Plate (Tier 4)', identified: false, rarity: 'rare', shown: true, rule: 'Tier 4-5 Unidentified Rare · No inline price until identified', style: 'color:#fef3c7;border-color:#facc15;background:#2a2210' },
+        { name: 'Waystone (Tier 15)', identified: true, rarity: 'waystone', shown: true, rule: `Waystone Tier ${proto.filterWaystoneMin}+ (${proto.filterWaystoneDynamic ? 'Dynamic zone floor' : 'Static floor'}) · Cyan Square`, style: 'color:#fff;border-color:#38bdf8;background:#0e2e44' },
+        { name: 'Ornate Plate (Tier 4)', identified: false, rarity: 'rare', shown: proto.filterRareTier !== 'Tier 5' && proto.filterRareTier !== 'Hide', rule: `Unidentified Rare (${proto.filterRareTier}) · No inline price until identified`, style: 'color:#fef3c7;border-color:#facc15;background:#2a2210' },
         { name: 'Soul Core of Azcapa', identified: true, rarity: 'currency', shown: true, rule: 'Endgame Runes & Soul Cores · Purple Diamond · Alert #1', style: 'color:#f4eeff;border-color:#c084fc;background:#2e164a' },
-        { name: 'Stellar Amulet', identified: true, rarity: 'normal', shown: true, rule: 'Pinned Chancing Base · Normal base (no inline price)', style: 'color:#fef9c3;border-color:#f59e0b;background:#1f1a12' },
-        { name: '340 Gold', identified: true, rarity: 'normal', shown: false, rule: 'HIDDEN · Gold below 500+ threshold', style: 'color:#e8ce88;border-color:#8c6e30;background:#121418' },
+        { name: '340 Gold', identified: true, rarity: 'normal', shown: proto.filterGold === 'All' || proto.filterGold === '100+', rule: `HIDDEN · Gold below ${proto.filterGold} threshold`, style: 'color:#e8ce88;border-color:#8c6e30;background:#121418' },
       ];
       const shownDropsCount = drops.filter((d) => d.shown).length;
       const hiddenDropsCount = drops.length - shownDropsCount;
+      const plainSummary = `Using ${activeTpl.name} (${activeTpl.badge}) with ${proto.filterDefense} defenses and ${proto.filterWeapon} weapons. Chancing Bases: ${proto.filterChancing} (Normal Stellar Amulet → Chances Astramentis). Showing ${proto.filterRareTier} unidentified rares, ${proto.filterSalvage} salvage items, and Tier ${proto.filterWaystoneMin}+ Waystones${proto.filterWaystoneDynamic ? ' with dynamic zone floor' : ''}. Ritual Omens set to ${proto.filterRitualOmens}; sound pack ${proto.filterSound}.`;
+
       return `
         ${actionBar}
+        <section class="rd-section" data-el="Filters Preview › Plain-English Rule Summary">
+          <div class="rd-sheet rd-sheet--compact">
+            <div class="rd-row">
+              <h3 class="rd-sec-title">Plain-English rule summary</h3>
+              <span class="rd-sec-meta">${modifiedCount} custom overrides</span>
+            </div>
+            <p class="rd-subtext">${escapeHtml(plainSummary)}</p>
+          </div>
+        </section>
+
         <section class="rd-section" data-el="Filters Preview › Ground Loot Simulator">
           <div class="rd-row">
             <h3 class="rd-sec-title">Live ground preview · ${shownDropsCount} shown, ${hiddenDropsCount} hidden</h3>
@@ -4634,7 +5533,7 @@
         <div class="rd-setting-list">
           <div class="rd-setting-row">
             <div class="rd-row rd-row--start rd-row--nowrap">
-              <span class="rd-setting-label rd-kpi-inline">Exalted-UI v0.0.19</span>
+              <span class="rd-setting-label rd-kpi-inline">Exalted-UI v0.0.20</span>
               <span class="rd-chip rd-chip--good">Auto-update on</span>
             </div>
             <div class="rd-row rd-row--tight">
@@ -4914,6 +5813,122 @@
     `;
   }
 
+  /* ---------- Floating Live Search Watch Hit & 12×12 / 24×24 Quad Stash Cell Highlight ---------- */
+
+  function renderWatchStashPopupMarkup(proto) {
+    const isQuad = proto.stashGridMode === '24x24';
+    const cols = isQuad ? 24 : 12;
+    const rawCol = Number(proto.stashCellCol || (isQuad ? 14 : 7));
+    const rawRow = Number(proto.stashCellRow || (isQuad ? 9 : 4));
+    const col = Math.max(1, Math.min(cols - 1, rawCol));
+    const row = Math.max(1, Math.min(cols, rawRow));
+
+    const cellsHtml = [];
+    for (let r = 1; r <= cols; r += 1) {
+      for (let c = 1; c <= cols; c += 1) {
+        const isHitPrimary = r === row && c === col;
+        const isHitSecond = r === row && c === col + 1;
+        const cls = isHitPrimary ? ' is-hit' : isHitSecond ? ' is-hit-alt' : '';
+        cellsHtml.push(
+          `<button type="button" class="rd-stash-cell${cls}" data-rd-stash-cell="${c}:${r}" aria-label="Stash column ${c}, row ${r}" title="Col ${c}, Row ${r}"></button>`,
+        );
+      }
+    }
+
+    const watchCardHtml = proto.watchDismissed
+      ? `
+        <div class="rd-price-popup__closed" role="status" data-el="Live Search Watch Hit › Dismissed State">
+          <span class="rd-subtext">[WATCH] alert dismissed · Live Watch still listening (2/3 active)</span>
+          <button type="button" class="rd-btn rd-btn--xs rd-btn--accent" data-rd-watch-reopen>Replay Watch Hit</button>
+        </div>
+      `
+      : `
+        <div class="rd-watch-card" role="dialog" aria-label="Live search watch hit alert" data-el="Floating [WATCH] Hit Card">
+          <div class="rd-watch-card__head">
+            <div class="rd-row rd-row--tight">
+              <span class="rd-chip rd-chip--accent rd-chip--mono">[WATCH]</span>
+              <span class="rd-setting-label">Endgame · Linen Belt</span>
+            </div>
+            <div class="rd-row rd-row--tight">
+              <span class="rd-age-col">2s ago</span>
+              <button type="button" class="rd-win-btn rd-win-btn--close" data-rd-watch-dismiss aria-label="Dismiss watch hit">
+                ${svg('winClose', 'rd-svg rd-svg--xs')}
+              </button>
+            </div>
+          </div>
+
+          <div class="rd-watch-card__item">
+            <span class="rd-match-thumb rd-match-thumb--warn rd-txt-rare">${svg('tag', 'rd-svg')}</span>
+            <div class="rd-col rd-col--fill">
+              <div class="rd-row">
+                <span class="rd-detail-title rd-txt-rare">Pyre Buckle</span>
+                <span class="rd-price-col rd-price-col--end">78 ex</span>
+              </div>
+              <div class="rd-row">
+                <span class="rd-age-col">Linen Belt · iLvl 79</span>
+                <span class="rd-delta">-14% vs floor</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="rd-watch-card__mods" data-el="Floating [WATCH] Hit Card › Top Mods">
+            <div class="rd-watch-card__mod"><span>+108 to maximum Life</span>${renderRollBadge('P1', 96)}</div>
+            <div class="rd-watch-card__mod"><span>+34 to Spirit</span>${renderRollBadge('P1', 100)}</div>
+            <div class="rd-watch-card__mod"><span>+46% to Fire Resistance</span>${renderRollBadge('S1', 94)}</div>
+            <div class="rd-watch-card__mod"><span>26% increased Ignite Magnitude</span>${renderRollBadge('S2', 81)}</div>
+          </div>
+
+          <div class="rd-watch-card__foot">
+            <div class="rd-col">
+              <span class="rd-detail-sub rd-txt-strong">EmberKeep</span>
+              <span class="rd-age-col">Instant buyout · Tab “Trade Dump”</span>
+            </div>
+            <div class="rd-row rd-row--tight">
+              <button type="button" class="rd-btn rd-btn--xs ${proto.watchMuted ? 'rd-btn--danger' : 'rd-btn--ghost'}" data-rd-watch-mute>
+                ${svg('volumeX', 'rd-svg rd-svg--xs')}
+                <span>${proto.watchMuted ? 'Muted' : 'Mute'}</span>
+              </button>
+              <button type="button" class="rd-btn rd-btn--sm ${proto.watchTraveling ? 'rd-btn--good' : 'rd-btn--primary'}" data-rd-watch-hideout>
+                <span>${proto.watchTraveling ? 'In Hideout' : 'Hideout'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+
+    return `
+      <div class="rd-watch-scene">
+        ${watchCardHtml}
+        <div class="rd-stash-card" role="region" aria-label="Stash cell highlight indicator" data-el="Floating Stash Cell Indicator (12×12 / 24×24 Quad)">
+          <div class="rd-stash-card__head">
+            <div class="rd-row rd-row--tight rd-row--nowrap">
+              ${svg('grid', 'rd-svg rd-svg--xs rd-txt-accent')}
+              <span class="rd-setting-label rd-kpi-inline">Stash highlight</span>
+            </div>
+            <div class="rd-tabs" role="tablist" aria-label="Stash grid size">
+              <button type="button" role="tab" aria-selected="${!isQuad}" class="rd-tab-btn${!isQuad ? ' is-on' : ''}" data-rd-stash-mode="12x12">12×12</button>
+              <button type="button" role="tab" aria-selected="${isQuad}" class="rd-tab-btn${isQuad ? ' is-on' : ''}" data-rd-stash-mode="24x24">24×24 Quad</button>
+            </div>
+          </div>
+
+          <div class="rd-row">
+            <span class="rd-detail-sub">Tab “Trade Dump” · <strong class="rd-txt-accent">Col ${col}, Row ${row}</strong></span>
+            <span class="rd-chip rd-chip--mono">${isQuad ? '24×24 Quad' : '12×12'} · 2×1</span>
+          </div>
+
+          <div class="rd-stash-grid" style="--rd-stash-cols:${cols}" data-el="Stash Cell Grid (${isQuad ? '24×24 Quad' : '12×12'})">
+            ${cellsHtml.join('')}
+          </div>
+
+          <div class="rd-stash-foot">
+            <span class="rd-age-col">Pyre Buckle · 78 ex${proto.watchTraveling ? ' · Ready in Hideout' : ''}</span>
+            <span class="rd-age-col">Click cell to move</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   /* ---------- Full Window Renderer & Live Action Wiring ---------- */
 
   function renderRedesignWindow(opts) {
@@ -4942,16 +5957,19 @@
     const effectiveOverlay = proto?.liveOverlay !== undefined && proto?.liveOverlay !== null ? proto.liveOverlay : overlay;
 
     const curProto = getProto({ proto });
-    const isPopupStage = Boolean(curProto.pricePopupMode);
+    const isWatchStage = Boolean(curProto.watchPopupMode);
+    const isPopupStage = Boolean(curProto.pricePopupMode || isWatchStage);
 
     const win = document.createElement('div');
     win.className = `rd-win${rail ? ' is-rail' : ''}${isPopupStage ? ' rd-win--popup-stage' : ''}`;
     win.dataset.rdTheme = theme;
     win.dataset.rdAccent = accent;
     win.dataset.rdSize = size;
-    win.dataset.el = isPopupStage
-      ? `Beside-Item Price Popup (${curProto.pricePopupVariant === 'unidentified' ? 'Unidentified' : 'Identified'})`
-      : `Window (${activeGroup.label} › ${activeTab.label})`;
+    win.dataset.el = isWatchStage
+      ? 'Floating Watch Hit & Stash Cell Highlight'
+      : isPopupStage
+        ? `Beside-Item Price Popup (${curProto.pricePopupVariant === 'unidentified' ? 'Unidentified' : 'Identified'})`
+        : `Window (${activeGroup.label} › ${activeTab.label})`;
 
     const renderGroupHtml = (g) => {
       const isActive = g.id === activeGroup.id;
@@ -5006,9 +6024,11 @@
       (activeGroup.id === 'market' && activeTab.id === 'search') ||
       (activeGroup.id === 'filters' && activeTab.id === 'customize');
 
-    win.innerHTML = isPopupStage
-      ? renderMinimalPricePopupMarkup(curProto)
-      : `
+    win.innerHTML = isWatchStage
+      ? renderWatchStashPopupMarkup(curProto)
+      : isPopupStage
+        ? renderMinimalPricePopupMarkup(curProto)
+        : `
       <div class="rd-shell">
         <aside class="rd-side" data-el="Left Sidebar (${rail ? 'Icon-Only Rail' : 'Expanded Tree'})">
           <div class="rd-side__brand" data-el="Sidebar › Brand & Collapse Header">
@@ -5086,7 +6106,7 @@
               <span class="rd-foot__item"><span class="rd-foot__key">Ctrl+W</span><span>Database</span></span>
               <span class="rd-foot__item"><span class="rd-foot__key">F7/F8</span><span>Dungeons</span></span>
             </div>
-            <span class="rd-foot__ver">v0.0.19</span>
+            <span class="rd-foot__ver">v0.0.20</span>
           </footer>
         </section>
       </div>
@@ -5154,7 +6174,175 @@
         }
         const pcSample = ev.target.closest('[data-rd-pc-sample]');
         if (pcSample) {
-          onAction({ type: 'protoPatch', patch: { priceCheckItem: pcSample.dataset.rdPcSample } });
+          const nextItem = pcSample.dataset.rdPcSample;
+          const nextStats =
+            nextItem === 'stormstring_bow'
+              ? [
+                  { id: 'phys_pct', label: '#% increased Physical Damage (154%)', min: 135, step: 5, on: true, tier: 'P1', rollPct: 94 },
+                  { id: 'aps', label: '#% increased Attack Speed (21%)', min: 17, step: 1, on: true, tier: 'S1', rollPct: 100 },
+                  { id: 'flat_phys', label: 'Adds # to # Physical Damage (28–51)', min: 30, step: 2, on: true, tier: 'P2', rollPct: 81 },
+                  { id: 'crit', label: '+#% to Critical Damage Bonus (38%)', min: 30, step: 2, on: false, tier: 'S2', rollPct: 78 },
+                ]
+              : [
+                  { id: 'life', label: '+# to maximum Life (94)', min: 80, step: 5, on: true, tier: 'P1', rollPct: 94 },
+                  { id: 'eleres', label: '+#% Total Elemental Resistance (Pseudo, 68%)', min: 55, step: 5, on: true, tier: 'S1', rollPct: 100 },
+                  { id: 'spirit', label: '+# to Spirit (34)', min: 28, step: 2, on: true, tier: 'P2', rollPct: 81 },
+                  { id: 'stun', label: '#% increased Stun Threshold against Heavy Stun (28%)', min: 22, step: 2, on: false, tier: 'S3', rollPct: 64 },
+                ];
+          onAction({ type: 'protoPatch', patch: { priceCheckItem: nextItem, stats: nextStats, pricePreset: 'smart' } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-toggle-potential]')) {
+          onAction({ type: 'protoPatch', patch: { matchPotential: !curProto.matchPotential } });
+          return;
+        }
+        const alvaTierBtn = ev.target.closest('[data-rd-alva-tier]');
+        if (alvaTierBtn) {
+          onAction({ type: 'protoPatch', patch: { alvaStackTier: alvaTierBtn.dataset.rdAlvaTier } });
+          return;
+        }
+        const baseFilterBtn = ev.target.closest('[data-rd-base-filter]');
+        if (baseFilterBtn) {
+          const [mode, baseName] = baseFilterBtn.dataset.rdBaseFilter.split(':');
+          const curPins = Array.isArray(curProto.filterPins) ? [...curProto.filterPins] : [...DEFAULT_PROTO.filterPins];
+          const idx = curPins.findIndex((p) => p.name.toLowerCase() === baseName.toLowerCase());
+          const targetAction = mode === 'hide' ? 'Hide' : 'Show';
+          if (idx >= 0 && curPins[idx].action === targetAction) {
+            curPins.splice(idx, 1);
+          } else if (idx >= 0) {
+            curPins[idx] = Object.assign({}, curPins[idx], {
+              action: targetAction,
+              tone: mode === 'hide' ? 'danger' : 'good',
+            });
+          } else {
+            curPins.push({
+              name: baseName,
+              action: targetAction,
+              tone: mode === 'hide' ? 'danger' : 'good',
+              rarity: 'normal',
+              scope: 'Any',
+            });
+          }
+          onAction({ type: 'protoPatch', patch: { filterPins: curPins, filterInstalled: false } });
+          return;
+        }
+        const muteSellerBtn = ev.target.closest('[data-rd-mute-seller]');
+        if (muteSellerBtn) {
+          const seller = muteSellerBtn.dataset.rdMuteSeller;
+          const nextMuted = curProto.mutedSellers.includes(seller)
+            ? curProto.mutedSellers.filter((s) => s !== seller)
+            : [...curProto.mutedSellers, seller];
+          onAction({ type: 'protoPatch', patch: { mutedSellers: nextMuted, lastMutedSeller: seller } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-unmute-all]')) {
+          onAction({ type: 'protoPatch', patch: { mutedSellers: [], lastMutedSeller: null } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-toggle-pob]')) {
+          onAction({ type: 'protoPatch', patch: { pobImportOpen: !curProto.pobImportOpen } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-pob-load]')) {
+          onAction({
+            type: 'protoPatch',
+            patch: {
+              pobImported: true,
+              pobImportOpen: false,
+              pobActiveSlot: 'belt',
+              eqFilters: Object.assign({}, curProto.eqFilters, { maxLv: '88', maxStr: '96', maxDex: '212' }),
+            },
+          });
+          return;
+        }
+        const pobSlotBtn = ev.target.closest('[data-rd-pob-slot]');
+        if (pobSlotBtn) {
+          const slot = POB2_SAMPLE_BUILD.slots.find((s) => s.id === pobSlotBtn.dataset.rdPobSlot);
+          if (slot) {
+            onAction({
+              type: 'protoPatch',
+              patch: {
+                pobActiveSlot: slot.id,
+                marketQuery: slot.query,
+                smartPreset: slot.preset,
+                statGroupMode: 'WEIGHT',
+                eqFilters: Object.assign({}, curProto.eqFilters, slot.eq),
+              },
+            });
+          }
+          return;
+        }
+        const savedFolderBtn = ev.target.closest('[data-rd-saved-folder]');
+        if (savedFolderBtn) {
+          onAction({ type: 'protoPatch', patch: { savedFolder: savedFolderBtn.dataset.rdSavedFolder } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-toggle-share-folder]')) {
+          onAction({ type: 'protoPatch', patch: { shareImportOpen: !curProto.shareImportOpen } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-import-folder]')) {
+          const curSaved = Array.isArray(curProto.savedSearches) ? [...curProto.savedSearches] : [...DEFAULT_PROTO.savedSearches];
+          const targetFolder = curProto.savedFolder && curProto.savedFolder !== 'All' ? curProto.savedFolder : 'Endgame';
+          if (!curSaved.some((s) => s.id === 'ss_imported_shared')) {
+            curSaved.unshift({
+              id: 'ss_imported_shared',
+              folder: targetFolder,
+              title: 'Imported: Solar Amulet — +2 Projectile Skills + Spirit',
+              meta: 'Imported folder code · Instant Buyout, max 2 div',
+              watching: false,
+            });
+          }
+          onAction({
+            type: 'protoPatch',
+            patch: { savedSearches: curSaved, shareImportOpen: false, shareImportDraft: '' },
+          });
+          return;
+        }
+        const toggleWatchBtn = ev.target.closest('[data-rd-toggle-watch]');
+        if (toggleWatchBtn && !toggleWatchBtn.disabled) {
+          const targetId = toggleWatchBtn.dataset.rdToggleWatch;
+          const curSaved = Array.isArray(curProto.savedSearches) ? curProto.savedSearches.map((s) => Object.assign({}, s)) : [];
+          const activeCount = curSaved.filter((s) => s.watching).length;
+          const hit = curSaved.find((s) => s.id === targetId);
+          if (hit) {
+            if (hit.watching) {
+              hit.watching = false;
+            } else if (activeCount < 3) {
+              hit.watching = true;
+            }
+          }
+          onAction({ type: 'protoPatch', patch: { savedSearches: curSaved } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-watch-dismiss]')) {
+          onAction({ type: 'protoPatch', patch: { watchDismissed: true } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-watch-reopen]')) {
+          onAction({ type: 'protoPatch', patch: { watchDismissed: false, watchTraveling: false } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-watch-hideout]')) {
+          onAction({ type: 'protoPatch', patch: { watchTraveling: !curProto.watchTraveling } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-watch-mute]')) {
+          onAction({ type: 'protoPatch', patch: { watchMuted: !curProto.watchMuted } });
+          return;
+        }
+        const stashModeBtn = ev.target.closest('[data-rd-stash-mode]');
+        if (stashModeBtn) {
+          const nextMode = stashModeBtn.dataset.rdStashMode;
+          const nextCol = nextMode === '24x24' ? 14 : 7;
+          const nextRow = nextMode === '24x24' ? 9 : 4;
+          onAction({ type: 'protoPatch', patch: { stashGridMode: nextMode, stashCellCol: nextCol, stashCellRow: nextRow } });
+          return;
+        }
+        const stashCellBtn = ev.target.closest('[data-rd-stash-cell]');
+        if (stashCellBtn) {
+          const [c, r] = stashCellBtn.dataset.rdStashCell.split(':').map(Number);
+          onAction({ type: 'protoPatch', patch: { stashCellCol: c, stashCellRow: r } });
           return;
         }
         const pcOpen = ev.target.closest('[data-rd-pc-open]');
@@ -5177,8 +6365,22 @@
               tone: 'good',
               rarity: 'normal',
             };
-            curPins.push(Object.assign({}, def));
+            curPins.push(Object.assign({}, def, { scope: curProto.filterPinScope || 'Any' }));
           }
+          onAction({ type: 'protoPatch', patch: { filterPins: curPins, filterInstalled: false } });
+          return;
+        }
+        const cyclePinScopeBtn = ev.target.closest('[data-rd-cycle-pin-scope]');
+        if (cyclePinScopeBtn) {
+          ev.stopPropagation();
+          const targetName = cyclePinScopeBtn.dataset.rdCyclePinScope;
+          const order = ['Any', 'Chance', 'Unique/Rare'];
+          const curPins = (Array.isArray(curProto.filterPins) ? curProto.filterPins : DEFAULT_PROTO.filterPins).map((p) => {
+            if (p.name !== targetName) return p;
+            const curSc = p.scope || 'Any';
+            const nextSc = order[(order.indexOf(curSc) + 1) % order.length];
+            return Object.assign({}, p, { scope: nextSc });
+          });
           onAction({ type: 'protoPatch', patch: { filterPins: curPins, filterInstalled: false } });
           return;
         }
@@ -5237,8 +6439,35 @@
         }
 
         // 4. Silent in-place button feedback (AS-W04)
+        const testSoundBtn = ev.target.closest('[data-rd-test-sound]');
+        if (testSoundBtn && !testSoundBtn.disabled) {
+          playFilterPreviewSound(curProto.filterSound);
+        }
+
+        const dungeonRxBtn = ev.target.closest('[data-rd-dungeon-regex]');
+        if (dungeonRxBtn) {
+          const rxId = dungeonRxBtn.dataset.rdDungeonRegex;
+          const rxObj = DUNGEON_STASH_REGEX_CHIPS.find((r) => r.id === rxId);
+          if (rxObj) {
+            try {
+              navigator.clipboard?.writeText?.(rxObj.regex);
+            } catch {
+              /* clipboard optional */
+            }
+          }
+          onAction({ type: 'protoPatch', patch: { activeDungeonRegex: rxId } });
+          return;
+        }
+
         const copyBtn = ev.target.closest('[data-rd-copy-btn]');
         if (copyBtn) {
+          if (copyBtn.dataset.rdCopyText) {
+            try {
+              navigator.clipboard?.writeText?.(copyBtn.dataset.rdCopyText);
+            } catch {
+              /* clipboard optional */
+            }
+          }
           const doneLabel = copyBtn.dataset.rdCopyBtn;
           if (!copyBtn.dataset.origHtml) copyBtn.dataset.origHtml = copyBtn.innerHTML;
           copyBtn.classList.add('is-done');
@@ -5248,7 +6477,7 @@
             if (copyBtn.dataset.origHtml) copyBtn.innerHTML = copyBtn.dataset.origHtml;
           }, 2200);
           if (copyBtn.dataset.rdQuickLog) {
-            onAction({ type: 'addDrop', name: copyBtn.dataset.rdQuickLog, each: 90, kind: 'Rare', tone: 'warn' });
+            onAction({ type: 'addDrop', name: copyBtn.dataset.rdQuickLog, each: 90, kind: 'Rare', tone: 'warn', liquid: false });
           }
           return;
         }
@@ -5383,8 +6612,19 @@
 
         const addDrop = ev.target.closest('[data-rd-add-drop]');
         if (addDrop) {
-          const [name, each, kind, tone] = addDrop.dataset.rdAddDrop.split(':');
-          onAction({ type: 'addDrop', name, each: Number(each), kind, tone });
+          const [name, each, kind, tone, liq] = addDrop.dataset.rdAddDrop.split(':');
+          onAction({ type: 'addDrop', name, each: Number(each), kind, tone, liquid: liq !== '0' });
+          return;
+        }
+
+        if (ev.target.closest('[data-rd-toggle-snapshot]')) {
+          onAction({ type: 'protoPatch', patch: { showListedSnapshot: !curProto.showListedSnapshot } });
+          return;
+        }
+        const runCostBtn = ev.target.closest('[data-rd-run-cost]');
+        if (runCostBtn) {
+          const nextCost = Math.max(0, Math.min(500, (curProto.runCostEx || 0) + Number(runCostBtn.dataset.rdRunCost)));
+          onAction({ type: 'protoPatch', patch: { runCostEx: nextCost } });
           return;
         }
 
@@ -5417,9 +6657,53 @@
           onAction({ type: 'protoPatch', patch: { filterInstalled: true } });
           return;
         }
+        if (ev.target.closest('[data-rd-filter-cloud]')) {
+          onAction({ type: 'protoPatch', patch: { filterCloudSynced: !curProto.filterCloudSynced } });
+          return;
+        }
+        if (ev.target.closest('[data-rd-sync-build]')) {
+          onAction({
+            type: 'protoPatch',
+            patch: {
+              filterDefense: POB2_SAMPLE_BUILD.defense,
+              filterWeapon: POB2_SAMPLE_BUILD.weapon,
+              filterBuildSynced: true,
+              filterInstalled: false,
+            },
+          });
+          return;
+        }
+        if (ev.target.closest('[data-rd-filter-mod-only]')) {
+          onAction({ type: 'protoPatch', patch: { filterModifiedOnly: !curProto.filterModifiedOnly } });
+          return;
+        }
+        const fSet = ev.target.closest('[data-rd-filter-set]');
+        if (fSet) {
+          const sepIdx = fSet.dataset.rdFilterSet.indexOf(':');
+          const key = fSet.dataset.rdFilterSet.slice(0, sepIdx);
+          const val = fSet.dataset.rdFilterSet.slice(sepIdx + 1);
+          onAction({ type: 'protoPatch', patch: { [key]: val, filterInstalled: false } });
+          return;
+        }
+        const fUndo = ev.target.closest('[data-rd-filter-undo]');
+        if (fUndo) {
+          const key = fUndo.dataset.rdFilterUndo;
+          const defs = FILTER_TEMPLATE_DEFAULTS[curProto.filterTemplate] || FILTER_TEMPLATE_DEFAULTS.endgame_mapper;
+          if (Object.prototype.hasOwnProperty.call(defs, key)) {
+            onAction({ type: 'protoPatch', patch: { [key]: defs[key], filterInstalled: false } });
+          }
+          return;
+        }
+        const fPinScope = ev.target.closest('[data-rd-pin-scope]');
+        if (fPinScope) {
+          onAction({ type: 'protoPatch', patch: { filterPinScope: fPinScope.dataset.rdPinScope } });
+          return;
+        }
         const fTpl = ev.target.closest('[data-rd-filter-tpl]');
         if (fTpl) {
-          onAction({ type: 'protoPatch', patch: { filterTemplate: fTpl.dataset.rdFilterTpl, filterInstalled: false } });
+          const tplId = fTpl.dataset.rdFilterTpl;
+          const defs = FILTER_TEMPLATE_DEFAULTS[tplId] || FILTER_TEMPLATE_DEFAULTS.endgame_mapper;
+          onAction({ type: 'protoPatch', patch: Object.assign({ filterTemplate: tplId, filterInstalled: false }, defs) });
           return;
         }
         const fCust = ev.target.closest('[data-rd-filter-customize]');
@@ -5430,12 +6714,12 @@
         }
         const fDef = ev.target.closest('[data-rd-filter-def]');
         if (fDef) {
-          onAction({ type: 'protoPatch', patch: { filterDefense: fDef.dataset.rdFilterDef, filterInstalled: false } });
+          onAction({ type: 'protoPatch', patch: { filterDefense: fDef.dataset.rdFilterDef, filterBuildSynced: false, filterInstalled: false } });
           return;
         }
         const fWeap = ev.target.closest('[data-rd-filter-weap]');
         if (fWeap) {
-          onAction({ type: 'protoPatch', patch: { filterWeapon: fWeap.dataset.rdFilterWeap, filterInstalled: false } });
+          onAction({ type: 'protoPatch', patch: { filterWeapon: fWeap.dataset.rdFilterWeap, filterBuildSynced: false, filterInstalled: false } });
           return;
         }
         const fGold = ev.target.closest('[data-rd-filter-gold]');
@@ -5445,7 +6729,7 @@
         }
         const fWs = ev.target.closest('[data-rd-filter-ws]');
         if (fWs) {
-          const next = Math.max(1, Math.min(15, (proto.filterWaystoneMin || 11) + Number(fWs.dataset.rdFilterWs)));
+          const next = Math.max(1, Math.min(15, (curProto.filterWaystoneMin || 11) + Number(fWs.dataset.rdFilterWs)));
           onAction({ type: 'protoPatch', patch: { filterWaystoneMin: next, filterInstalled: false } });
           return;
         }
@@ -5535,6 +6819,36 @@
         });
       });
 
+      const filterSearchInput = win.querySelector('.rd-filter-search-input');
+      if (filterSearchInput) {
+        filterSearchInput.addEventListener('input', () => {
+          const raw = filterSearchInput.value;
+          onAction({ type: 'filterQueryLive', value: raw });
+          const lowQ = raw.trim().toLowerCase();
+          const modOnly = Boolean(getProto({ proto }).filterModifiedOnly);
+          win.querySelectorAll('.rd-filter-rule-list [data-rd-rule-tokens]').forEach((row) => {
+            const tokens = (row.dataset.rdRuleTokens || '').toLowerCase();
+            const isMod = row.dataset.rdRuleMod === '1';
+            const visible = (!modOnly || isMod) && (!lowQ || tokens.includes(lowQ));
+            row.classList.toggle('is-filtered-out', !visible);
+          });
+        });
+      }
+
+      const pobInput = win.querySelector('[data-rd-pob-input]');
+      if (pobInput) {
+        pobInput.addEventListener('input', () => {
+          curProto.pobCodeDraft = pobInput.value;
+        });
+      }
+
+      const shareInput = win.querySelector('[data-rd-share-input]');
+      if (shareInput) {
+        shareInput.addEventListener('input', () => {
+          curProto.shareImportDraft = shareInput.value;
+        });
+      }
+
       const marketInput = win.querySelector('.rd-market-shorthand-input');
       if (marketInput) {
         marketInput.addEventListener('input', () => {
@@ -5621,6 +6935,7 @@
   }
 
   window.ExaltedRedesign = {
+    VERSION: WORKBENCH_VERSION,
     NAV_TREE,
     ACCENTS,
     DEFAULT_PROTO,

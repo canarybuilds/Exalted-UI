@@ -1629,7 +1629,7 @@ mod tests {
         assert_eq!(cfg.saved_search_folder_names(), vec!["Endgame", "Leveling"]);
         assert_eq!(cfg.searches_in_folder("Leveling").len(), 1);
 
-        let exported = export_saved_folder_string("Endgame", &[s2.clone()]);
+        let exported = export_saved_folder_string("Endgame", std::slice::from_ref(&s2));
         assert!(exported.starts_with("exui1:"));
         let (folder_name, imported) = import_saved_folder_bundle(&exported).unwrap();
         assert_eq!(folder_name, "Endgame");

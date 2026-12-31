@@ -12848,7 +12848,7 @@ pub fn is_fixed_identity_tradeable_parsed(item: &ParsedPoe2Item) -> bool {
         .as_deref()
         .unwrap_or("")
         .to_ascii_lowercase();
-    if low_name.starts_with("uncut ")
+    low_name.starts_with("uncut ")
         || low_name.contains("tablet")
         || low_name.contains("soul core")
         || low_name.contains("rune")
@@ -12872,10 +12872,6 @@ pub fn is_fixed_identity_tradeable_parsed(item: &ParsedPoe2Item) -> bool {
         || low_class == "vault keys"
         || low_class == "incubators"
         || low_class == "talismans"
-    {
-        return true;
-    }
-    false
 }
 
 /// Smart inline price helper for a `ParsedPoe2Item`:

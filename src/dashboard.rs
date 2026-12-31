@@ -12901,10 +12901,9 @@ impl DashboardRuntime {
             if show_interactive && pop_to_front {
                 self.obscured_by_other_app = false;
                 self.focus_overlay_window();
-            } else if z_policy == WindowZPolicy::Normal && fg_ctx == ForegroundContext::OtherApp {
-                self.obscured_by_other_app = true;
             } else {
-                self.obscured_by_other_app = false;
+                self.obscured_by_other_app =
+                    z_policy == WindowZPolicy::Normal && fg_ctx == ForegroundContext::OtherApp;
             }
             self.last_applied_z_policy = Some(z_policy);
             self.last_z_sync = Instant::now();

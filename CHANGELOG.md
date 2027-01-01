@@ -4,6 +4,23 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.22] - 2027-01-02
+
+### Added
+- **Live Economy Pricing in Loot Filters (Default-On + Dedicated `Filters → Pricing` Tab — `src/loot_filter.rs`, `src/dashboard.rs`):**
+  - Enabled live economy pricing (`live_economy_auto_tier`) by default across all 5 filter templates with automatic backwards-compatible config migration (`#[serde(default)]`).
+  - Added configurable pricing thresholds (`PriceJackpotThreshold`, `PriceHighlightThreshold`, `PriceHideFloor`, `PriceUniqueThreshold`) plus independent currency/league-item and unique/chancing toggles, safe low-value price floor hiding (never hiding quest items, pinnacle keys, jackpot currency, unknown-price drops, or pinned overrides), and per-row diff/Undo support.
+  - Added a dedicated **Pricing** sub-tab inside **Filters** showing the live league Divine rate, priced tier counts, 1-click **Refresh prices**, all pricing toggles and threshold pills, and a scrollable live priced items breakdown (**Jackpot**, **Highlight**, **Uniques**, **Hidden**) with formatted prices and 1-click **Hide** / **Show** pinning — plus smart live inline price display in **Filter Preview**.
+- **Automatic PoE2 Account Filter Sync & 1-Click PoE2 Site Helper (`src/poe_auth.rs`, `src/loot_filter.rs`, `src/dashboard.rs`):**
+  - Added automatic PoE2 account filter syncing (adopt-or-create and update-in-place via the official GGG Item Filter API when authenticated with OAuth, with anti-401-spam guards) triggered on connect, filter install, strictness cycle, and economy refresh, alongside a 1-click **PoE2 Site** button that copies the compiled filter and opens the official Path of Exile 2 Item Filters page.
+
+### Fixed
+- **PoE2 Loot Filter BaseType Validation & Compact Line Chunking (`src/poe2_filter_basetypes.rs`, `src/loot_filter.rs`):**
+  - Added a verified PoE2 1.0 BaseType allowlist so every emitted `BaseType ==` rule uses only real Path of Exile 2 item bases, and chunked live-economy, unique, and chancing `BaseType ==` rules into `<= 24` items per block so PoE2 parses and loads installed filters cleanly without syntax errors.
+- **Linux X11 / Proton Clickability & Virtual Input Classification (`src/dashboard.rs`, `src/input.rs`, `src/capture.rs`, `src/main.rs`):**
+  - Fixed Exalted-UI windows and minimal beside-item Price Check popups failing to receive mouse clicks when running over Path of Exile 2 on Linux X11 / Steam Proton / Moonlight remote streaming.
+  - Fixed virtual keyboards (Sunshine/uinput) being misclassified as controllers in Linux evdev detection and surfaced controller Price Check shortcuts clearly in **Settings**.
+
 ## [0.0.21] - 2026-12-31
 
 ### Changed

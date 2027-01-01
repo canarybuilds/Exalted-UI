@@ -1,5 +1,15 @@
 # What's New in Exalted-UI
 
+## [0.0.22] - 2027-01-02
+
+### New
+- **Live Economy Pricing in Loot Filters (enabled by default + new Pricing tab):** Live league pricing is now turned on by default for every filter template, automatically highlighting valuable currency, omens, runes, tablets, catalysts, fragments, uniques, and chancing bases as league prices move. Open **Filters → Pricing** to adjust Jackpot, Highlight, Low-Value Hide Floor, and Unique cutoffs, toggle categories, refresh live rates, inspect every priced item by tier with one-click Hide/Show pins, and preview smart item prices inside **Filter Preview**.
+- **Automatic PoE2 Account Filter Sync + PoE2 Site Helper:** When signed in to your Path of Exile 2 account, Exalted-UI automatically keeps your online filter updated on install, strictness switch, and economy refresh, with a one-click **PoE2 Site** button to copy your compiled filter and jump straight to your Path of Exile 2 Item Filters page.
+
+### Fixed
+- **Loot filter load reliability in Path of Exile 2:** Validated every emitted item base against Path of Exile 2's real base-type list and split long live-economy rules into compact blocks so Path of Exile 2 loads your filter cleanly without errors.
+- **Linux mouse clickability & controller shortcut visibility:** Fixed Exalted-UI windows and Price Check popups not accepting mouse clicks over Steam Proton or remote streaming (Moonlight/Sunshine), fixed virtual keyboards being misdetected as gamepads, and surfaced controller Price Check shortcuts directly in Settings.
+
 ## [0.0.21] - 2026-12-31
 
 ### Improved

@@ -987,6 +987,168 @@ impl PinRarityScope {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceJackpotThreshold {
+    #[default]
+    Auto,
+    Ex50,
+    Ex100,
+    Div1,
+    Div2,
+}
+
+impl PriceJackpotThreshold {
+    pub const ALL: &'static [PriceJackpotThreshold] = &[
+        Self::Auto,
+        Self::Ex50,
+        Self::Ex100,
+        Self::Div1,
+        Self::Div2,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Ex50 => "50+ ex",
+            Self::Ex100 => "100+ ex",
+            Self::Div1 => "1+ div",
+            Self::Div2 => "2+ div",
+        }
+    }
+
+    pub fn cutoff_ex(self, div_ex: f64) -> f64 {
+        let div = div_ex.max(20.0);
+        match self {
+            Self::Auto => (div * 0.45).max(80.0),
+            Self::Ex50 => 50.0,
+            Self::Ex100 => 100.0,
+            Self::Div1 => div,
+            Self::Div2 => div * 2.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceHighlightThreshold {
+    #[default]
+    Auto,
+    Ex5,
+    Ex10,
+    Ex25,
+    Ex50,
+}
+
+impl PriceHighlightThreshold {
+    pub const ALL: &'static [PriceHighlightThreshold] = &[
+        Self::Auto,
+        Self::Ex5,
+        Self::Ex10,
+        Self::Ex25,
+        Self::Ex50,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Ex5 => "5+ ex",
+            Self::Ex10 => "10+ ex",
+            Self::Ex25 => "25+ ex",
+            Self::Ex50 => "50+ ex",
+        }
+    }
+
+    pub fn cutoff_ex(self, div_ex: f64) -> f64 {
+        let div = div_ex.max(20.0);
+        match self {
+            Self::Auto => (div * 0.04).max(8.0),
+            Self::Ex5 => 5.0,
+            Self::Ex10 => 10.0,
+            Self::Ex25 => 25.0,
+            Self::Ex50 => 50.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceHideFloor {
+    #[default]
+    Off,
+    Ex1,
+    Ex3,
+    Ex5,
+    Ex10,
+}
+
+impl PriceHideFloor {
+    pub const ALL: &'static [PriceHideFloor] = &[
+        Self::Off,
+        Self::Ex1,
+        Self::Ex3,
+        Self::Ex5,
+        Self::Ex10,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Ex1 => "< 1 ex",
+            Self::Ex3 => "< 3 ex",
+            Self::Ex5 => "< 5 ex",
+            Self::Ex10 => "< 10 ex",
+        }
+    }
+
+    pub fn max_hidden_ex(self) -> Option<f64> {
+        match self {
+            Self::Off => None,
+            Self::Ex1 => Some(1.0),
+            Self::Ex3 => Some(3.0),
+            Self::Ex5 => Some(5.0),
+            Self::Ex10 => Some(10.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceUniqueThreshold {
+    Div05,
+    Div1,
+    #[default]
+    Div2,
+    Div5,
+}
+
+impl PriceUniqueThreshold {
+    pub const ALL: &'static [PriceUniqueThreshold] = &[
+        Self::Div05,
+        Self::Div1,
+        Self::Div2,
+        Self::Div5,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Div05 => "0.5+ div",
+            Self::Div1 => "1+ div",
+            Self::Div2 => "2+ div",
+            Self::Div5 => "5+ div",
+        }
+    }
+
+    pub fn cutoff_div(self) -> f64 {
+        match self {
+            Self::Div05 => 0.5,
+            Self::Div1 => 1.0,
+            Self::Div2 => 2.0,
+            Self::Div5 => 5.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedItemRule {
     pub base_type: String,
@@ -1019,16 +1181,29 @@ pub struct LootFilterProfile {
     pub defense_focus: BuildDefenseFocus,
     pub weapon_focus: BuildWeaponFocus,
 
-    // Group 1: Currency & Gold
+    // Group 1: Currency & Gold + Live Economy Pricing
     pub gold_min: GoldThreshold,
     pub basic_currency: RuleTier,
     pub mid_currency: RuleTier,
     pub high_currency: RuleTier,
+    #[serde(default = "default_true")]
     pub live_economy_auto_tier: bool,
     #[serde(default = "default_true")]
     pub auto_update_on_economy_refresh: bool,
     #[serde(default)]
     pub last_auto_synced_label: Option<String>,
+    #[serde(default)]
+    pub pricing_jackpot_threshold: PriceJackpotThreshold,
+    #[serde(default)]
+    pub pricing_highlight_threshold: PriceHighlightThreshold,
+    #[serde(default)]
+    pub pricing_hide_below: PriceHideFloor,
+    #[serde(default)]
+    pub pricing_unique_threshold: PriceUniqueThreshold,
+    #[serde(default = "default_true")]
+    pub pricing_price_currency: bool,
+    #[serde(default = "default_true")]
+    pub pricing_price_uniques: bool,
 
     // Group 2: Special Crafting, Socketables & Split Mechanics
     pub basic_runes: RuleTier,
@@ -1111,6 +1286,12 @@ impl LootFilterProfile {
                 live_economy_auto_tier: true,
                 auto_update_on_economy_refresh: true,
                 last_auto_synced_label: None,
+                pricing_jackpot_threshold: PriceJackpotThreshold::Auto,
+                pricing_highlight_threshold: PriceHighlightThreshold::Auto,
+                pricing_hide_below: PriceHideFloor::Off,
+                pricing_unique_threshold: PriceUniqueThreshold::Div2,
+                pricing_price_currency: true,
+                pricing_price_uniques: true,
                 basic_runes: RuleTier::Highlight,
                 endgame_runes_and_cores: RuleTier::Jackpot,
                 emotions_omens_catalysts: RuleTier::Highlight,
@@ -1160,6 +1341,12 @@ impl LootFilterProfile {
                 live_economy_auto_tier: true,
                 auto_update_on_economy_refresh: true,
                 last_auto_synced_label: None,
+                pricing_jackpot_threshold: PriceJackpotThreshold::Auto,
+                pricing_highlight_threshold: PriceHighlightThreshold::Auto,
+                pricing_hide_below: PriceHideFloor::Off,
+                pricing_unique_threshold: PriceUniqueThreshold::Div2,
+                pricing_price_currency: true,
+                pricing_price_uniques: true,
                 basic_runes: RuleTier::Show,
                 endgame_runes_and_cores: RuleTier::Jackpot,
                 emotions_omens_catalysts: RuleTier::Highlight,
@@ -1209,6 +1396,12 @@ impl LootFilterProfile {
                 live_economy_auto_tier: true,
                 auto_update_on_economy_refresh: true,
                 last_auto_synced_label: None,
+                pricing_jackpot_threshold: PriceJackpotThreshold::Auto,
+                pricing_highlight_threshold: PriceHighlightThreshold::Auto,
+                pricing_hide_below: PriceHideFloor::Off,
+                pricing_unique_threshold: PriceUniqueThreshold::Div2,
+                pricing_price_currency: true,
+                pricing_price_uniques: true,
                 basic_runes: RuleTier::Hide,
                 endgame_runes_and_cores: RuleTier::Highlight,
                 emotions_omens_catalysts: RuleTier::Highlight,
@@ -1258,6 +1451,12 @@ impl LootFilterProfile {
                 live_economy_auto_tier: true,
                 auto_update_on_economy_refresh: true,
                 last_auto_synced_label: None,
+                pricing_jackpot_threshold: PriceJackpotThreshold::Auto,
+                pricing_highlight_threshold: PriceHighlightThreshold::Auto,
+                pricing_hide_below: PriceHideFloor::Off,
+                pricing_unique_threshold: PriceUniqueThreshold::Div2,
+                pricing_price_currency: true,
+                pricing_price_uniques: true,
                 basic_runes: RuleTier::Hide,
                 endgame_runes_and_cores: RuleTier::Highlight,
                 emotions_omens_catalysts: RuleTier::Highlight,
@@ -1304,9 +1503,15 @@ impl LootFilterProfile {
                 basic_currency: RuleTier::Show,
                 mid_currency: RuleTier::Highlight,
                 high_currency: RuleTier::Jackpot,
-                live_economy_auto_tier: false,
+                live_economy_auto_tier: true,
                 auto_update_on_economy_refresh: true,
                 last_auto_synced_label: None,
+                pricing_jackpot_threshold: PriceJackpotThreshold::Auto,
+                pricing_highlight_threshold: PriceHighlightThreshold::Auto,
+                pricing_hide_below: PriceHideFloor::Off,
+                pricing_unique_threshold: PriceUniqueThreshold::Div2,
+                pricing_price_currency: true,
+                pricing_price_uniques: true,
                 basic_runes: RuleTier::Show,
                 endgame_runes_and_cores: RuleTier::Jackpot,
                 emotions_omens_catalysts: RuleTier::Highlight,
@@ -1470,10 +1675,28 @@ impl LootFilterProfile {
             push("basic_currency", "Basic orbs & shards", self.basic_currency.label().into(), def.basic_currency.label().into());
         }
         if self.live_economy_auto_tier != def.live_economy_auto_tier {
-            push("live_economy_auto_tier", "Live economy auto-tier", on_off(self.live_economy_auto_tier), on_off(def.live_economy_auto_tier));
+            push("live_economy_auto_tier", "Live economy pricing", on_off(self.live_economy_auto_tier), on_off(def.live_economy_auto_tier));
         }
         if self.auto_update_on_economy_refresh != def.auto_update_on_economy_refresh {
             push("auto_update_on_economy_refresh", "Auto-sync on price refresh", on_off(self.auto_update_on_economy_refresh), on_off(def.auto_update_on_economy_refresh));
+        }
+        if self.pricing_jackpot_threshold != def.pricing_jackpot_threshold {
+            push("pricing_jackpot_threshold", "Jackpot price cutoff", self.pricing_jackpot_threshold.label().into(), def.pricing_jackpot_threshold.label().into());
+        }
+        if self.pricing_highlight_threshold != def.pricing_highlight_threshold {
+            push("pricing_highlight_threshold", "Highlight price cutoff", self.pricing_highlight_threshold.label().into(), def.pricing_highlight_threshold.label().into());
+        }
+        if self.pricing_hide_below != def.pricing_hide_below {
+            push("pricing_hide_below", "Hide below price floor", self.pricing_hide_below.label().into(), def.pricing_hide_below.label().into());
+        }
+        if self.pricing_unique_threshold != def.pricing_unique_threshold {
+            push("pricing_unique_threshold", "Unique jackpot cutoff", self.pricing_unique_threshold.label().into(), def.pricing_unique_threshold.label().into());
+        }
+        if self.pricing_price_currency != def.pricing_price_currency {
+            push("pricing_price_currency", "Price currency & mechanics", on_off(self.pricing_price_currency), on_off(def.pricing_price_currency));
+        }
+        if self.pricing_price_uniques != def.pricing_price_uniques {
+            push("pricing_price_uniques", "Price uniques & chancing", on_off(self.pricing_price_uniques), on_off(def.pricing_price_uniques));
         }
         if self.endgame_runes_and_cores != def.endgame_runes_and_cores {
             push("endgame_runes_and_cores", "Endgame runes & Soul Cores", self.endgame_runes_and_cores.label().into(), def.endgame_runes_and_cores.label().into());
@@ -1578,6 +1801,18 @@ impl LootFilterProfile {
             "auto_update_on_economy_refresh" => {
                 self.auto_update_on_economy_refresh = def.auto_update_on_economy_refresh
             }
+            "pricing_jackpot_threshold" => {
+                self.pricing_jackpot_threshold = def.pricing_jackpot_threshold
+            }
+            "pricing_highlight_threshold" => {
+                self.pricing_highlight_threshold = def.pricing_highlight_threshold
+            }
+            "pricing_hide_below" => self.pricing_hide_below = def.pricing_hide_below,
+            "pricing_unique_threshold" => {
+                self.pricing_unique_threshold = def.pricing_unique_threshold
+            }
+            "pricing_price_currency" => self.pricing_price_currency = def.pricing_price_currency,
+            "pricing_price_uniques" => self.pricing_price_uniques = def.pricing_price_uniques,
             "endgame_runes_and_cores" => {
                 self.endgame_runes_and_cores = def.endgame_runes_and_cores
             }
@@ -2099,18 +2334,67 @@ impl LootFilterStore {
     }
 }
 
+/// Single live-priced item row shown in the Filter Pricing breakdown UI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PricedFilterItem {
+    pub base_type: String,
+    pub category: String,
+    pub note: String,
+    pub price_ex: f64,
+    pub price_div: f64,
+}
+
+/// Formats a live item price cleanly in Divines (`>= 1 div`) or Exalted Orbs (`< 1 div`).
+pub fn format_filter_price(price_ex: f64, div_ex: f64) -> String {
+    let div = div_ex.max(20.0);
+    let price_div = price_ex / div;
+    if price_div >= 10.0 {
+        format!("{:.0} div", price_div)
+    } else if price_div >= 0.95 {
+        let r = (price_div * 10.0).round() / 10.0;
+        if (r - r.round()).abs() < 0.05 {
+            format!("{:.0} div", r.round())
+        } else {
+            format!("{:.1} div", r)
+        }
+    } else if price_ex >= 10.0 {
+        format!("{:.0} ex", price_ex.round())
+    } else if price_ex >= 1.0 {
+        let r = (price_ex * 10.0).round() / 10.0;
+        if (r - r.round()).abs() < 0.05 {
+            format!("{:.0} ex", r.round())
+        } else {
+            format!("{:.1} ex", r)
+        }
+    } else {
+        format!("{:.2} ex", price_ex.max(0.01))
+    }
+}
+
 /// Live-economy currency & unique-base promotions derived directly from Exalted-UI's cached `EconomyDatabase`.
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
 pub struct EconomyTierPromotions {
+    pub divine_to_exalted: f64,
+    pub jackpot_cutoff_ex: f64,
+    pub highlight_cutoff_ex: f64,
+    pub hide_below_ex: Option<f64>,
+    pub unique_cutoff_div: f64,
     pub jackpot_bases: Vec<String>,
     pub highlight_bases: Vec<String>,
-    /// Unique `BaseType`s whose *minimum* known unique value is `>= 2.0 div` (guaranteed jackpot!).
+    /// Verified low-value tradeable `BaseType`s strictly below `pricing_hide_below` (when enabled).
+    pub hidden_bases: Vec<String>,
+    /// Unique `BaseType`s whose *minimum* known unique value meets `unique_cutoff_div` (guaranteed jackpot!).
     pub guaranteed_jackpot_unique_bases: Vec<String>,
-    /// Unique `BaseType`s with `max_val >= 2.0 div && min_val < 2.0 div` (variable multi-unique check!).
+    /// Unique `BaseType`s with `max_val >= unique_cutoff_div && min_val < unique_cutoff_div` (variable multi-unique check!).
     pub multi_unique_check_bases: Vec<String>,
-    /// World-drop unique `BaseType`s whose best unique trades `>= 5.0 div` (for `ChancingRule::AllProfitable`).
+    /// World-drop unique `BaseType`s whose best unique trades `>= max(unique_cutoff_div * 2, 5.0 div)`.
     pub profitable_chancing_bases: Vec<String>,
+    /// Sorted live-priced entries for the Filters → Pricing UI breakdown.
+    pub jackpot_items: Vec<PricedFilterItem>,
+    pub highlight_items: Vec<PricedFilterItem>,
+    pub hidden_items: Vec<PricedFilterItem>,
+    pub unique_items: Vec<PricedFilterItem>,
 }
 
 /// Builds a lookup table mapping lowercase unique name -> clean single `BaseType` from static wiki data.
@@ -2184,18 +2468,40 @@ pub fn chancing_target_preview(base_type: &str, eco: Option<&EconomyDatabase>) -
     Some(format!("Chances {}", uniques[0]))
 }
 
+#[allow(dead_code)]
 pub fn extract_economy_promotions(eco: Option<&EconomyDatabase>) -> EconomyTierPromotions {
-    let mut out = EconomyTierPromotions::default();
+    extract_economy_promotions_for_profile(&LootFilterProfile::default(), eco)
+}
+
+pub fn extract_economy_promotions_for_profile(
+    profile: &LootFilterProfile,
+    eco: Option<&EconomyDatabase>,
+) -> EconomyTierPromotions {
+    let div_ex = eco.map(|e| e.divine_to_exalted.max(20.0)).unwrap_or(200.0);
+    let jackpot_ex = profile.pricing_jackpot_threshold.cutoff_ex(div_ex);
+    let highlight_ex = profile
+        .pricing_highlight_threshold
+        .cutoff_ex(div_ex)
+        .min(jackpot_ex);
+    let hide_below_ex = profile.pricing_hide_below.max_hidden_ex();
+    let unique_cutoff_div = profile.pricing_unique_threshold.cutoff_div();
+    let chancing_cutoff_div = (unique_cutoff_div * 2.5).max(5.0);
+
+    let mut out = EconomyTierPromotions {
+        divine_to_exalted: div_ex,
+        jackpot_cutoff_ex: jackpot_ex,
+        highlight_cutoff_ex: highlight_ex,
+        hide_below_ex,
+        unique_cutoff_div,
+        ..Default::default()
+    };
     let Some(eco) = eco else {
         return out;
     };
-    let div_ex = eco.divine_to_exalted.max(20.0);
-    let jackpot_ex = (div_ex * 0.45).max(80.0);
-    let highlight_ex = (div_ex * 0.04).max(8.0);
     let mut seen: HashSet<String> = HashSet::new();
 
     let (unique_to_base, _base_to_uniques) = wiki_unique_base_lookup();
-    let mut unique_prices_by_base: HashMap<&'static str, Vec<f64>> = HashMap::new();
+    let mut unique_prices_by_base: HashMap<&'static str, Vec<(String, f64)>> = HashMap::new();
 
     for entry in &eco.items {
         let name = sanitize_quoted_literal(&entry.name);
@@ -2211,9 +2517,13 @@ pub fn extract_economy_promotions(eco: Option<&EconomyDatabase>) -> EconomyTierP
                     unique_prices_by_base
                         .entry(verified_base)
                         .or_default()
-                        .push(entry.primary_value_div);
+                        .push((name.clone(), entry.primary_value_div));
                 }
             }
+            continue;
+        }
+
+        if !profile.pricing_price_currency {
             continue;
         }
 
@@ -2254,35 +2564,87 @@ pub fn extract_economy_promotions(eco: Option<&EconomyDatabase>) -> EconomyTierP
             continue;
         }
         let ex_val = entry.primary_value_div * div_ex;
+        if ex_val <= 0.0 {
+            continue;
+        }
+        let item_row = PricedFilterItem {
+            base_type: verified_name.to_string(),
+            category: entry.category.clone(),
+            note: String::new(),
+            price_ex: ex_val,
+            price_div: entry.primary_value_div,
+        };
         if ex_val >= jackpot_ex {
             out.jackpot_bases.push(verified_name.to_string());
+            out.jackpot_items.push(item_row);
         } else if ex_val >= highlight_ex {
             out.highlight_bases.push(verified_name.to_string());
+            out.highlight_items.push(item_row);
+        } else if let Some(floor_ex) = hide_below_ex {
+            let is_protected_jackpot = POE2_JACKPOT_CURRENCY
+                .iter()
+                .any(|j| j.eq_ignore_ascii_case(verified_name));
+            if !is_protected_jackpot && ex_val < floor_ex {
+                out.hidden_bases.push(verified_name.to_string());
+                out.hidden_items.push(item_row);
+            }
         }
     }
 
-    for (base_type, prices) in unique_prices_by_base {
-        if prices.is_empty() {
-            continue;
-        }
-        let min_val = prices.iter().copied().fold(f64::INFINITY, f64::min);
-        let max_val = prices.iter().copied().fold(0.0_f64, f64::max);
-        if min_val >= 2.0 {
-            out.guaranteed_jackpot_unique_bases
-                .push(base_type.to_string());
-        } else if max_val >= 2.0 && min_val < 2.0 {
-            out.multi_unique_check_bases.push(base_type.to_string());
-        }
-        if max_val >= 5.0 {
-            out.profitable_chancing_bases.push(base_type.to_string());
+    if profile.pricing_price_uniques {
+        for (base_type, entries) in unique_prices_by_base {
+            if entries.is_empty() {
+                continue;
+            }
+            let min_val = entries
+                .iter()
+                .map(|(_, v)| *v)
+                .fold(f64::INFINITY, f64::min);
+            let (best_name, max_val) = entries
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(n, v)| (n.clone(), *v))
+                .unwrap_or_default();
+            if min_val >= unique_cutoff_div {
+                out.guaranteed_jackpot_unique_bases
+                    .push(base_type.to_string());
+                out.unique_items.push(PricedFilterItem {
+                    base_type: base_type.to_string(),
+                    category: "Unique".to_string(),
+                    note: format!("Guaranteed · {best_name}"),
+                    price_ex: max_val * div_ex,
+                    price_div: max_val,
+                });
+            } else if max_val >= unique_cutoff_div && min_val < unique_cutoff_div {
+                out.multi_unique_check_bases.push(base_type.to_string());
+                out.unique_items.push(PricedFilterItem {
+                    base_type: base_type.to_string(),
+                    category: "Unique".to_string(),
+                    note: format!("Check · {best_name}"),
+                    price_ex: max_val * div_ex,
+                    price_div: max_val,
+                });
+            }
+            if max_val >= chancing_cutoff_div {
+                out.profitable_chancing_bases.push(base_type.to_string());
+            }
         }
     }
 
     out.jackpot_bases.sort();
     out.highlight_bases.sort();
+    out.hidden_bases.sort();
     out.guaranteed_jackpot_unique_bases.sort();
     out.multi_unique_check_bases.sort();
     out.profitable_chancing_bases.sort();
+    out.jackpot_items
+        .sort_by(|a, b| b.price_ex.total_cmp(&a.price_ex).then_with(|| a.base_type.cmp(&b.base_type)));
+    out.highlight_items
+        .sort_by(|a, b| b.price_ex.total_cmp(&a.price_ex).then_with(|| a.base_type.cmp(&b.base_type)));
+    out.hidden_items
+        .sort_by(|a, b| a.price_ex.total_cmp(&b.price_ex).then_with(|| a.base_type.cmp(&b.base_type)));
+    out.unique_items
+        .sort_by(|a, b| b.price_div.total_cmp(&a.price_div).then_with(|| a.base_type.cmp(&b.base_type)));
     out
 }
 
@@ -2891,8 +3253,23 @@ fn compile_poe2_filter_inner(
         return out;
     }
 
-    let promos = extract_economy_promotions(eco);
+    let promos = extract_economy_promotions_for_profile(profile, eco);
     let (eff_ritual, eff_delirium, eff_breach, eff_expedition) = profile.effective_mechanic_tiers();
+
+    if profile.live_economy_auto_tier {
+        let floor_txt = match promos.hide_below_ex {
+            Some(f) => format!("< {:.0} ex hidden", f),
+            None => "hide floor Off".to_string(),
+        };
+        out.push_str(&format!(
+            "# Live Economy Pricing: ON (1 Div = {:.0} ex | Jackpot >= {:.0} ex | Highlight >= {:.0} ex | Unique >= {} | {})\n\n",
+            promos.divine_to_exalted,
+            promos.jackpot_cutoff_ex,
+            promos.highlight_cutoff_ex,
+            profile.pricing_unique_threshold.label(),
+            floor_txt
+        ));
+    }
 
     // ── Section 1: Safety Invariants (Never Hide Quest Items, Pinnacle Keys, Mirror/Divine) ──
     out.push_str("# [01] Safety Invariants (Quest Items, Pinnacle Keys, Jackpot Orbs)\n");
@@ -2987,6 +3364,41 @@ fn compile_poe2_filter_inner(
                 true,
                 Some("currency_hi"),
             );
+        }
+        if let Some(floor_ex) = promos.hide_below_ex {
+            if !promos.hidden_bases.is_empty() {
+                let hidden_chunks = promos.hidden_bases.chunks(AUTO_TIER_CHUNK);
+                let hidden_total = hidden_chunks.len();
+                for (idx, chunk) in hidden_chunks.enumerate() {
+                    let label = if hidden_total > 1 {
+                        format!(
+                            "Live Economy Price Floor (< {:.0} ex) ({}/{})",
+                            floor_ex,
+                            idx + 1,
+                            hidden_total
+                        )
+                    } else {
+                        format!("Live Economy Price Floor (< {:.0} ex)", floor_ex)
+                    };
+                    let mut conds = vec![
+                        econ_classes.to_string(),
+                        format!("BaseType == {}", fmt_owned_quoted_list(chunk)),
+                    ];
+                    if profile.base_template == FilterTemplateId::Campaign {
+                        conds.push("AreaLevel >= 65".to_string());
+                    }
+                    emit(
+                        &mut out,
+                        &label,
+                        false,
+                        &conds,
+                        pal.currency_low,
+                        RuleTier::Hide,
+                        false,
+                        None,
+                    );
+                }
+            }
         }
     }
 
@@ -7396,5 +7808,90 @@ Minimal # Minimal Rare Armour
         assert!(upgraded.auto_sync_to_poe2_account);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn live_economy_pricing_defaults_enabled_and_custom_thresholds_work_safely() {
+        // Every built-in template enables live economy pricing by default!
+        for &tpl in FilterTemplateId::ALL {
+            let p = LootFilterProfile::from_template(tpl);
+            assert!(p.live_economy_auto_tier, "template {:?} must enable pricing by default", tpl);
+            assert!(p.pricing_price_currency);
+            assert!(p.pricing_price_uniques);
+        }
+
+        let mk = |name: &str, cat: &str, div: f64| EconomyItem {
+            name: name.to_string(),
+            category: cat.to_string(),
+            variant: None,
+            primary_value_div: div,
+            volume_div: 50.0,
+            max_volume_currency: "div".to_string(),
+            max_volume_rate: div,
+            sparkline_change: 0.0,
+            sparkline: vec![],
+        };
+        let eco = EconomyDatabase {
+            league: "Conquerors of Wraeclast".to_string(),
+            fetched_epoch_s: 1,
+            divine_to_exalted: 200.0,
+            divine_to_chaos: 20.0,
+            items: vec![
+                mk("Divine Orb", "Currency", 1.0),                     // 200 ex
+                mk("Omen of Dextral Erasure", "Ritual", 0.30),         // 60 ex
+                mk("Omen of Whittling", "Ritual", 0.06),               // 12 ex
+                mk("Omen of Refreshment", "Ritual", 0.002),            // 0.4 ex
+                mk("Astramentis", "UniqueAccessories", 120.0),         // 120 div
+                mk("Headhunter", "UniqueAccessories", 1.2),            // 1.2 div
+            ],
+        };
+
+        let mut prof = LootFilterProfile::from_template(FilterTemplateId::EndgameMapper);
+        prof.pricing_jackpot_threshold = PriceJackpotThreshold::Ex50;
+        prof.pricing_highlight_threshold = PriceHighlightThreshold::Ex10;
+        prof.pricing_hide_below = PriceHideFloor::Ex3;
+        prof.pricing_unique_threshold = PriceUniqueThreshold::Div1;
+
+        let promos = extract_economy_promotions_for_profile(&prof, Some(&eco));
+        assert!(promos.jackpot_bases.contains(&"Omen of Dextral Erasure".to_string()));
+        assert!(promos.highlight_bases.contains(&"Omen of Whittling".to_string()));
+        assert!(promos.hidden_bases.contains(&"Omen of Refreshment".to_string()));
+        assert!(!promos.hidden_bases.contains(&"Divine Orb".to_string()));
+        assert!(promos.guaranteed_jackpot_unique_bases.contains(&"Heavy Belt".to_string()));
+        assert!(!promos.jackpot_items.is_empty());
+        assert!(!promos.hidden_items.is_empty());
+        assert!(!promos.unique_items.is_empty());
+
+        // Compiled filter validates cleanly, promotes 60 ex omen, hides 0.4 ex omen, NEVER hides Divine Orb or Pinned!
+        let compiled = compile_poe2_filter(&prof, Some(&eco));
+        validate_poe2_filter_text(&compiled).expect("priced filter must validate");
+        assert!(compiled.contains("Live Economy Pricing: ON"));
+        assert!(compiled.contains("Live Economy Price Floor (< 3 ex)"));
+
+        let cheap_omen = make_drop("Omen of Refreshment", "Omen", SimRarity::Normal, 75, 79);
+        assert!(!evaluate_drop(&prof, &cheap_omen, Some(&eco)).shown);
+
+        let mid_omen = make_drop("Omen of Whittling", "Omen", SimRarity::Normal, 75, 79);
+        assert_eq!(evaluate_drop(&prof, &mid_omen, Some(&eco)).tier, RuleTier::Highlight);
+
+        let high_omen = make_drop("Omen of Dextral Erasure", "Omen", SimRarity::Normal, 75, 79);
+        assert_eq!(evaluate_drop(&prof, &high_omen, Some(&eco)).tier, RuleTier::Jackpot);
+
+        // User pin overrides low-value hide floor!
+        prof.pin_item("Omen of Refreshment", PinnedItemAction::AlwaysShow);
+        assert!(evaluate_drop(&prof, &cheap_omen, Some(&eco)).shown);
+
+        // Diff tracking + 1-click Undo work on every new pricing option!
+        let diffs = prof.modified_fields_vs_template();
+        assert!(diffs.iter().any(|d| d.key == "pricing_jackpot_threshold"));
+        assert!(diffs.iter().any(|d| d.key == "pricing_highlight_threshold"));
+        assert!(diffs.iter().any(|d| d.key == "pricing_hide_below"));
+        assert!(diffs.iter().any(|d| d.key == "pricing_unique_threshold"));
+        assert!(prof.revert_field_to_template("pricing_hide_below"));
+        assert_eq!(prof.pricing_hide_below, PriceHideFloor::Off);
+
+        assert_eq!(format_filter_price(364.0, 364.0), "1 div");
+        assert_eq!(format_filter_price(24.0, 364.0), "24 ex");
+        assert_eq!(format_filter_price(0.45, 364.0), "0.45 ex");
     }
 }

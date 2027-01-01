@@ -53,14 +53,16 @@ use crate::input::PopupGamepadEvent;
 use crate::item_editor::{search_augments, AugmentKind};
 use crate::loot_filter::{
     chancing_target_preview, cloud_filter_content_hash, compile_poe2_filter_for_cloud,
-    detect_poe2_filter_dir, evaluate_default_preview, evaluate_drop, import_existing_filter_file,
+    detect_poe2_filter_dir, evaluate_default_preview, evaluate_drop,
+    extract_economy_promotions_for_profile, format_filter_price, import_existing_filter_file,
     install_profile_to_dir, list_existing_poe2_filters, maybe_auto_sync_installed_filter,
     preview_sound_pack, spec_from_parsed_item, sync_filter_to_poe2_cloud,
     validate_poe2_filter_text, BeamLevel, BuildDefenseFocus, BuildWeaponFocus, ChancingRule,
     CloudFilterSyncError, CloudFilterSyncOutcome, FilterTemplateId, FilterThemeId, GoldThreshold,
-    IconLevel, LabelScale, NormalMagicRule, PinRarityScope, PinnedItemAction, RareGearRule,
-    RuleTier, SalvageMode, SoundPack, SoundVolume, UncutGemMinLevel,
-    POE2_ACCOUNT_FILTERS_WEB_URL, QUICK_PIN_SUGGESTIONS,
+    IconLevel, LabelScale, NormalMagicRule, PinRarityScope, PinnedItemAction, PriceHideFloor,
+    PriceHighlightThreshold, PriceJackpotThreshold, PriceUniqueThreshold, RareGearRule, RuleTier,
+    SalvageMode, SoundPack, SoundVolume, UncutGemMinLevel, POE2_ACCOUNT_FILTERS_WEB_URL,
+    QUICK_PIN_SUGGESTIONS,
 };
 use crate::map_check::{analyze_waystone, build_safe_waystone_regex, WaystoneReport};
 use crate::parser::{build_deterministic_comparison, ItemCategory, ParsedPoe2Item, StatId};
@@ -900,6 +902,7 @@ impl DashboardTab {
 pub enum LootFilterSubTab {
     Templates,
     Customize,
+    Pricing,
     Style,
     Preview,
 }
@@ -908,9 +911,18 @@ impl LootFilterSubTab {
     const ALL: &'static [(LootFilterSubTab, &'static str)] = &[
         (LootFilterSubTab::Templates, "Templates"),
         (LootFilterSubTab::Customize, "Customize"),
+        (LootFilterSubTab::Pricing, "Pricing"),
         (LootFilterSubTab::Style, "Style & Sound"),
         (LootFilterSubTab::Preview, "Preview"),
     ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterPricingTierView {
+    Jackpot,
+    Highlight,
+    Uniques,
+    Hidden,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1620,6 +1632,14 @@ enum UiAction {
     SetFilterMidCurrency(RuleTier),
     SetFilterHighCurrency(RuleTier),
     ToggleFilterLiveEconomyTier,
+    SetFilterPriceJackpot(PriceJackpotThreshold),
+    SetFilterPriceHighlight(PriceHighlightThreshold),
+    SetFilterPriceHideFloor(PriceHideFloor),
+    SetFilterPriceUniqueMin(PriceUniqueThreshold),
+    ToggleFilterPriceCurrency,
+    ToggleFilterPriceUniques,
+    SetFilterPricingTierView(FilterPricingTierView),
+    RefreshFilterEconomyPrices,
     SetFilterBasicRunes(RuleTier),
     SetFilterEndgameRunes(RuleTier),
     SetFilterEssences(RuleTier),
@@ -2634,6 +2654,8 @@ pub struct DashboardState {
     pub filter_subtab: LootFilterSubTab,
     pub filter_templates_scroll: usize,
     pub filter_customize_scroll: usize,
+    pub filter_pricing_scroll: usize,
+    pub filter_pricing_tier_view: FilterPricingTierView,
     pub filter_preview_scroll: usize,
     pub filter_pin_query: String,
     pub filter_show_hidden_preview: bool,
@@ -2813,6 +2835,8 @@ impl DashboardState {
             filter_subtab: LootFilterSubTab::Templates,
             filter_templates_scroll: 0,
             filter_customize_scroll: 0,
+            filter_pricing_scroll: 0,
+            filter_pricing_tier_view: FilterPricingTierView::Jackpot,
             filter_preview_scroll: 0,
             filter_pin_query: String::new(),
             filter_show_hidden_preview: true,
@@ -8544,6 +8568,16 @@ impl DashboardRuntime {
                                 self.state.filter_customize_scroll.saturating_sub(1);
                         }
                     }
+                    LootFilterSubTab::Pricing => {
+                        let max_s = 60usize;
+                        if down {
+                            self.state.filter_pricing_scroll =
+                                (self.state.filter_pricing_scroll + 1).min(max_s);
+                        } else {
+                            self.state.filter_pricing_scroll =
+                                self.state.filter_pricing_scroll.saturating_sub(1);
+                        }
+                    }
                     LootFilterSubTab::Preview => {
                         let max_s = 10usize;
                         if down {
@@ -12077,6 +12111,49 @@ impl DashboardRuntime {
                 let p = self.state.widgets.loot_filters.active_mut();
                 p.live_economy_auto_tier = !p.live_economy_auto_tier;
                 let _ = save_widgets_config(&self.state.widgets);
+            }
+            UiAction::SetFilterPriceJackpot(val) => {
+                let p = self.state.widgets.loot_filters.active_mut();
+                p.pricing_jackpot_threshold = val;
+                p.live_economy_auto_tier = true;
+                let _ = save_widgets_config(&self.state.widgets);
+            }
+            UiAction::SetFilterPriceHighlight(val) => {
+                let p = self.state.widgets.loot_filters.active_mut();
+                p.pricing_highlight_threshold = val;
+                p.live_economy_auto_tier = true;
+                let _ = save_widgets_config(&self.state.widgets);
+            }
+            UiAction::SetFilterPriceHideFloor(val) => {
+                let p = self.state.widgets.loot_filters.active_mut();
+                p.pricing_hide_below = val;
+                p.live_economy_auto_tier = true;
+                let _ = save_widgets_config(&self.state.widgets);
+            }
+            UiAction::SetFilterPriceUniqueMin(val) => {
+                let p = self.state.widgets.loot_filters.active_mut();
+                p.pricing_unique_threshold = val;
+                p.live_economy_auto_tier = true;
+                let _ = save_widgets_config(&self.state.widgets);
+            }
+            UiAction::ToggleFilterPriceCurrency => {
+                let p = self.state.widgets.loot_filters.active_mut();
+                p.pricing_price_currency = !p.pricing_price_currency;
+                let _ = save_widgets_config(&self.state.widgets);
+            }
+            UiAction::ToggleFilterPriceUniques => {
+                let p = self.state.widgets.loot_filters.active_mut();
+                p.pricing_price_uniques = !p.pricing_price_uniques;
+                let _ = save_widgets_config(&self.state.widgets);
+            }
+            UiAction::SetFilterPricingTierView(view) => {
+                self.state.filter_pricing_tier_view = view;
+                self.state.filter_pricing_scroll = 0;
+            }
+            UiAction::RefreshFilterEconomyPrices => {
+                self.state.status_banner =
+                    Some("Refreshing live Path of Exile 2 league prices…".to_string());
+                self.ensure_economy_loaded(true);
             }
             UiAction::SetFilterBasicRunes(t) => {
                 self.state.widgets.loot_filters.active_mut().basic_runes = t;
@@ -30781,7 +30858,7 @@ fn draw_filter_pill_strip<T: Copy + PartialEq>(
     active: T,
     label_fn: impl Fn(T) -> &'static str,
     action_fn: impl Fn(T) -> UiAction,
-) {
+) -> f64 {
     let font = "Cantarell Bold 8.6";
     let gap = 4.0;
     let h = 23.0;
@@ -30790,7 +30867,8 @@ fn draw_filter_pill_strip<T: Copy + PartialEq>(
         .map(|&it| (measure_single_line_width(cr, label_fn(it), font) + 18.0).max(40.0))
         .collect();
     let total_w: f64 = widths.iter().sum::<f64>() + gap * (items.len().saturating_sub(1) as f64);
-    let mut cx = right_edge - total_w;
+    let left_edge = right_edge - total_w;
+    let mut cx = left_edge;
     for (&it, &bw) in items.iter().zip(widths.iter()) {
         let on = it == active;
         let tone = if on {
@@ -30801,6 +30879,7 @@ fn draw_filter_pill_strip<T: Copy + PartialEq>(
         draw_toned_button(cr, hitboxes, hover_pos, cx, y, bw, h, label_fn(it), tone, action_fn(it));
         cx += bw + gap;
     }
+    left_edge
 }
 
 fn render_tab_loot_filter(
@@ -31031,8 +31110,13 @@ fn render_tab_loot_filter(
     } else {
         String::new()
     };
+    let pricing_meta = if profile.live_economy_auto_tier {
+        "  ·  Live pricing on"
+    } else {
+        "  ·  Pricing off"
+    };
     let sub_line = format!(
-        "{}.filter  ·  {}  ·  {}{cloud_meta}",
+        "{}.filter  ·  {}  ·  {}{pricing_meta}{cloud_meta}",
         profile.file_stem,
         folder.source_label,
         profile.theme.label()
@@ -31125,6 +31209,9 @@ fn render_tab_loot_filter(
         }
         LootFilterSubTab::Customize => {
             render_filter_customize_tab(cr, hitboxes, state, x, content_y, w, content_h)
+        }
+        LootFilterSubTab::Pricing => {
+            render_filter_pricing_tab(cr, hitboxes, state, x, content_y, w, content_h)
         }
         LootFilterSubTab::Style => {
             render_filter_style_tab(cr, hitboxes, state, x, content_y, w, content_h)
@@ -32736,6 +32823,462 @@ fn render_filter_style_tab(
     Ok(())
 }
 
+fn render_filter_pricing_tab(
+    cr: &CairoCtx,
+    hitboxes: &mut Vec<HitBox>,
+    state: &DashboardState,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> Result<()> {
+    let pal = active_palette();
+    let p = state.widgets.loot_filters.active();
+    let promos = extract_economy_promotions_for_profile(p, state.economy.as_ref());
+    let mut cy = y;
+
+    // ── Row 1: Compact Live Economy Rate + Refresh Strip ──
+    let rate_line = if let Some(ref eco) = state.economy {
+        let floor_txt = match promos.hide_below_ex {
+            Some(f) => format!("  ·  {} hidden (< {:.0} ex)", promos.hidden_items.len(), f),
+            None => String::new(),
+        };
+        format!(
+            "{}  ·  1 Div = {:.0} ex  ·  {} jackpot, {} highlight, {} uniques{floor_txt}",
+            eco.league,
+            promos.divine_to_exalted,
+            promos.jackpot_items.len(),
+            promos.highlight_items.len(),
+            promos.unique_items.len(),
+        )
+    } else {
+        "Live league prices loading… defaults apply automatically once synced.".to_string()
+    };
+    let ref_lbl = "Refresh prices";
+    let ref_w = (measure_single_line_width(cr, ref_lbl, "Cantarell Bold 8.4").ceil() + 20.0)
+        .max(106.0);
+    draw_text_single_line(
+        cr,
+        x + 2.0,
+        cy + 5.0,
+        (w - ref_w - 14.0).max(160.0),
+        &rate_line,
+        "Cantarell Bold 8.3",
+        pal.ink,
+    );
+    draw_toned_button(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        x + w - ref_w,
+        cy + 1.0,
+        ref_w,
+        24.0,
+        ref_lbl,
+        ButtonTone::Neutral,
+        UiAction::RefreshFilterEconomyPrices,
+    );
+    cy += 30.0;
+
+    // ── Section 1: Live Pricing Options Card (Clean 1-Column Operate Rows) ──
+    let pad = 12.0;
+    let compact_h = h < 395.0;
+    let row_h: f64 = if compact_h { 25.0 } else { 28.0 };
+    let lbl_y_off = ((row_h - 14.0) / 2.0).max(3.0);
+    let tog_y_off = ((row_h - 20.0) / 2.0).max(2.0);
+    let pill_y_off = ((row_h - 23.0) / 2.0).max(1.0);
+    let opts_h = 8.0 * row_h + 6.0;
+    draw_card_surface(cr, x, cy, w, opts_h, pal.surface, pal.line, 8.0)?;
+    let right_x = x + w - pad;
+    let mut ry = cy + 3.0;
+
+    // 1. Master enable live economy pricing toggle
+    draw_text_single_line(
+        cr,
+        x + pad,
+        ry + lbl_y_off,
+        (w - 76.0).max(140.0),
+        "Enable live economy pricing (auto-tiers drops by current league value)",
+        "Cantarell Bold 8.3",
+        pal.ink,
+    );
+    draw_toggle_switch(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        right_x - 36.0,
+        ry + tog_y_off,
+        p.live_economy_auto_tier,
+        UiAction::ToggleFilterLiveEconomyTier,
+    )?;
+    draw_divider(cr, x + pad, right_x, ry + row_h, &pal)?;
+    ry += row_h;
+
+    // 2. Auto-update installed filter when league prices refresh
+    let auto_lbl = match p.last_auto_synced_label.as_deref() {
+        Some(stamp) if !stamp.is_empty() => {
+            format!("Auto-update installed filter when league prices shift  ·  {stamp}")
+        }
+        _ => "Auto-update installed filter when league prices shift".to_string(),
+    };
+    draw_text_single_line(
+        cr,
+        x + pad,
+        ry + lbl_y_off,
+        (w - 76.0).max(140.0),
+        &auto_lbl,
+        "Cantarell 8.2",
+        if p.live_economy_auto_tier { pal.ink } else { pal.ink_3 },
+    );
+    draw_toggle_switch(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        right_x - 36.0,
+        ry + tog_y_off,
+        p.auto_update_on_economy_refresh,
+        UiAction::ToggleFilterAutoUpdateEconomy,
+    )?;
+    draw_divider(cr, x + pad, right_x, ry + row_h, &pal)?;
+    ry += row_h;
+
+    // 3. Price currency, omens, runes, tablets & fragments
+    draw_text_single_line(
+        cr,
+        x + pad,
+        ry + lbl_y_off,
+        (w - 76.0).max(140.0),
+        "Price currency, omens, runes, tablets, catalysts & fragments",
+        "Cantarell 8.2",
+        if p.live_economy_auto_tier { pal.ink } else { pal.ink_3 },
+    );
+    draw_toggle_switch(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        right_x - 36.0,
+        ry + tog_y_off,
+        p.pricing_price_currency,
+        UiAction::ToggleFilterPriceCurrency,
+    )?;
+    draw_divider(cr, x + pad, right_x, ry + row_h, &pal)?;
+    ry += row_h;
+
+    // 4. Price high-value uniques & chancing bases
+    draw_text_single_line(
+        cr,
+        x + pad,
+        ry + lbl_y_off,
+        (w - 76.0).max(140.0),
+        "Price high-value uniques & profitable chancing bases",
+        "Cantarell 8.2",
+        if p.live_economy_auto_tier { pal.ink } else { pal.ink_3 },
+    );
+    draw_toggle_switch(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        &pal,
+        right_x - 36.0,
+        ry + tog_y_off,
+        p.pricing_price_uniques,
+        UiAction::ToggleFilterPriceUniques,
+    )?;
+    draw_divider(cr, x + pad, right_x, ry + row_h, &pal)?;
+    ry += row_h;
+
+    // 5. Jackpot tier cutoff
+    let jp_left = draw_filter_pill_strip(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        right_x,
+        ry + pill_y_off,
+        PriceJackpotThreshold::ALL,
+        p.pricing_jackpot_threshold,
+        PriceJackpotThreshold::label,
+        UiAction::SetFilterPriceJackpot,
+    );
+    let jp_lbl = format!("Jackpot minimum ({:.0}+ ex)", promos.jackpot_cutoff_ex.round());
+    draw_text_single_line(
+        cr,
+        x + pad,
+        ry + lbl_y_off,
+        (jp_left - (x + pad) - 10.0).max(80.0),
+        &jp_lbl,
+        "Cantarell 8.2",
+        if p.live_economy_auto_tier { pal.ink } else { pal.ink_3 },
+    );
+    draw_divider(cr, x + pad, right_x, ry + row_h, &pal)?;
+    ry += row_h;
+
+    // 6. Highlight tier cutoff
+    let hi_left = draw_filter_pill_strip(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        right_x,
+        ry + pill_y_off,
+        PriceHighlightThreshold::ALL,
+        p.pricing_highlight_threshold,
+        PriceHighlightThreshold::label,
+        UiAction::SetFilterPriceHighlight,
+    );
+    let hi_lbl = format!("Highlight minimum ({:.0}+ ex)", promos.highlight_cutoff_ex.round());
+    draw_text_single_line(
+        cr,
+        x + pad,
+        ry + lbl_y_off,
+        (hi_left - (x + pad) - 10.0).max(80.0),
+        &hi_lbl,
+        "Cantarell 8.2",
+        if p.live_economy_auto_tier { pal.ink } else { pal.ink_3 },
+    );
+    draw_divider(cr, x + pad, right_x, ry + row_h, &pal)?;
+    ry += row_h;
+
+    // 7. Hide cheap drops below floor
+    let fl_left = draw_filter_pill_strip(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        right_x,
+        ry + pill_y_off,
+        PriceHideFloor::ALL,
+        p.pricing_hide_below,
+        PriceHideFloor::label,
+        UiAction::SetFilterPriceHideFloor,
+    );
+    draw_text_single_line(
+        cr,
+        x + pad,
+        ry + lbl_y_off,
+        (fl_left - (x + pad) - 10.0).max(80.0),
+        "Hide low-value currency & league drops",
+        "Cantarell 8.2",
+        if p.live_economy_auto_tier { pal.ink } else { pal.ink_3 },
+    );
+    draw_divider(cr, x + pad, right_x, ry + row_h, &pal)?;
+    ry += row_h;
+
+    // 8. Unique jackpot cutoff (last row — omit bottom divider!)
+    let uq_left = draw_filter_pill_strip(
+        cr,
+        hitboxes,
+        state.hover_pos,
+        right_x,
+        ry + pill_y_off,
+        PriceUniqueThreshold::ALL,
+        p.pricing_unique_threshold,
+        PriceUniqueThreshold::label,
+        UiAction::SetFilterPriceUniqueMin,
+    );
+    draw_text_single_line(
+        cr,
+        x + pad,
+        ry + lbl_y_off,
+        (uq_left - (x + pad) - 10.0).max(80.0),
+        "Unique jackpot base minimum",
+        "Cantarell 8.2",
+        if p.live_economy_auto_tier && p.pricing_price_uniques {
+            pal.ink
+        } else {
+            pal.ink_3
+        },
+    );
+
+    cy += opts_h + 8.0;
+
+    // ── Section 2: Live Priced Items Breakdown (Scrollable 1-Column Table) ──
+    let rem_h = (y + h - cy).max(0.0);
+    if rem_h < 62.0 {
+        return Ok(());
+    }
+    draw_card_surface(cr, x, cy, w, rem_h, pal.surface, pal.line, 8.0)?;
+
+    let tier_tabs = [
+        (
+            FilterPricingTierView::Jackpot,
+            format!("Jackpot ({})", promos.jackpot_items.len()),
+        ),
+        (
+            FilterPricingTierView::Highlight,
+            format!("Highlight ({})", promos.highlight_items.len()),
+        ),
+        (
+            FilterPricingTierView::Uniques,
+            format!("Uniques ({})", promos.unique_items.len()),
+        ),
+        (
+            FilterPricingTierView::Hidden,
+            format!("Hidden ({})", promos.hidden_items.len()),
+        ),
+    ];
+    let mut px = x + pad;
+    let py = cy + 7.0;
+    for (view, lbl) in &tier_tabs {
+        let bw =
+            (measure_single_line_width(cr, lbl, "Cantarell Bold 8.4").ceil() + 20.0).max(80.0);
+        let active_v = state.filter_pricing_tier_view == *view;
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            px,
+            py,
+            bw,
+            22.0,
+            lbl,
+            if active_v {
+                ButtonTone::AccentSoft
+            } else {
+                ButtonTone::Neutral
+            },
+            UiAction::SetFilterPricingTierView(*view),
+        );
+        px += bw + 6.0;
+    }
+
+    let list_y = cy + 35.0;
+    draw_divider(cr, x + pad, right_x, list_y - 2.0, &pal)?;
+
+    let items = match state.filter_pricing_tier_view {
+        FilterPricingTierView::Jackpot => &promos.jackpot_items,
+        FilterPricingTierView::Highlight => &promos.highlight_items,
+        FilterPricingTierView::Uniques => &promos.unique_items,
+        FilterPricingTierView::Hidden => &promos.hidden_items,
+    };
+
+    if !p.live_economy_auto_tier {
+        draw_text_single_line(
+            cr,
+            x + pad,
+            list_y + 10.0,
+            w - pad * 2.0,
+            "Live economy pricing is turned off for this filter — enable the toggle above to auto-tier drops by price.",
+            "Cantarell 8.1",
+            pal.ink_3,
+        );
+        return Ok(());
+    }
+    if items.is_empty() {
+        let empty_msg = match state.filter_pricing_tier_view {
+            FilterPricingTierView::Hidden if p.pricing_hide_below == PriceHideFloor::Off => {
+                "Low-value price floor is Off — choose < 1 ex, < 3 ex, < 5 ex, or < 10 ex above to hide cheap drops."
+            }
+            _ if state.economy.is_none() => {
+                "Click Refresh prices above to load live league prices."
+            }
+            _ => "No items currently fall in this price tier for your selected cutoffs.",
+        };
+        draw_text_single_line(
+            cr,
+            x + pad,
+            list_y + 10.0,
+            w - pad * 2.0,
+            empty_msg,
+            "Cantarell 8.1",
+            pal.ink_3,
+        );
+        return Ok(());
+    }
+
+    let item_row_h = 25.0;
+    let avail_h = (cy + rem_h - list_y - 4.0).max(item_row_h);
+    let vis_cap = (avail_h / item_row_h).floor().max(1.0) as usize;
+    let max_scroll = items.len().saturating_sub(vis_cap);
+    let scroll = state.filter_pricing_scroll.min(max_scroll);
+    let mut iry = list_y + 2.0;
+    let list_bottom = cy + rem_h - 4.0;
+
+    for (idx, item) in items.iter().skip(scroll).take(vis_cap).enumerate() {
+        if iry + item_row_h > list_bottom + 2.0 {
+            break;
+        }
+        let price_txt = format_filter_price(item.price_ex, promos.divine_to_exalted);
+        let pin_w = 52.0;
+        let pin_x = right_x - pin_w - 6.0;
+        let price_w = inline_price_tag_width(cr, &price_txt);
+        let price_col_w = 70.0_f64.max(price_w);
+        let price_x = pin_x - 8.0 - price_w;
+
+        let name_txt = if item.note.is_empty() {
+            item.base_type.clone()
+        } else {
+            format!("{}  ·  {}", item.base_type, item.note)
+        };
+        let cat_w = if w < 600.0 { 72.0 } else { 88.0 };
+        let cat_x = pin_x - 8.0 - price_col_w - 10.0 - cat_w;
+        let name_w = (cat_x - (x + pad) - 8.0).max(110.0);
+
+        draw_text_single_line(
+            cr,
+            x + pad,
+            iry + 5.0,
+            name_w,
+            &name_txt,
+            "Cantarell Bold 8.1",
+            pal.ink,
+        );
+        draw_text_single_line(
+            cr,
+            cat_x,
+            iry + 5.0,
+            cat_w,
+            &item.category,
+            "Cantarell 7.8",
+            pal.ink_3,
+        );
+        let _ = draw_inline_price_tag(cr, price_x, iry + 3.0, &price_txt, &pal)?;
+
+        let (btn_lbl, btn_tone, pin_act) =
+            if state.filter_pricing_tier_view == FilterPricingTierView::Hidden {
+                ("Show", ButtonTone::GoodSoft, PinnedItemAction::AlwaysShow)
+            } else {
+                ("Hide", ButtonTone::BadSoft, PinnedItemAction::AlwaysHide)
+            };
+        draw_toned_button(
+            cr,
+            hitboxes,
+            state.hover_pos,
+            pin_x,
+            iry + 2.0,
+            pin_w,
+            20.0,
+            btn_lbl,
+            btn_tone,
+            UiAction::PinFilterItem {
+                base_type: item.base_type.clone(),
+                action: pin_act,
+            },
+        );
+        if idx + 1 < vis_cap && scroll + idx + 1 < items.len() {
+            draw_divider(cr, x + pad, right_x - 6.0, iry + item_row_h, &pal)?;
+        }
+        iry += item_row_h;
+    }
+
+    if max_scroll > 0 {
+        let sb_x = x + w - 9.0;
+        let sb_h = (list_bottom - list_y).max(20.0);
+        rounded_rect(cr, sb_x, list_y, 3.5, sb_h, 1.8);
+        cr.set_source_rgba(pal.line.0, pal.line.1, pal.line.2, 0.55);
+        cr.fill()?;
+        let ratio = (vis_cap as f64 / items.len() as f64).clamp(0.16, 0.90);
+        let th = (sb_h * ratio).max(16.0);
+        let ty = list_y + (sb_h - th) * (scroll as f64 / max_scroll as f64);
+        rounded_rect(cr, sb_x, ty, 3.5, th, 1.8);
+        let tc = if pal.is_dark() { pal.line_hover } else { pal.ink_3 };
+        cr.set_source_rgba(tc.0, tc.1, tc.2, 0.92);
+        cr.fill()?;
+    }
+
+    Ok(())
+}
+
 fn render_filter_preview_tab(
     cr: &CairoCtx,
     hitboxes: &mut Vec<HitBox>,
@@ -32847,12 +33390,28 @@ fn render_filter_preview_tab(
             Some(ch) => format!("Base: {}  ·  Chances {ch}", eval.base_type),
             None => format!("Base: {}  ·  Copied from PoE2", eval.base_type),
         };
+        let tested_price = if state.widgets.show_inline_item_prices {
+            crate::trade::smart_inline_price_for_parsed_item(
+                parsed,
+                None,
+                state.economy.as_ref(),
+                &state.widgets.core_currency,
+            )
+            .map(|s| compact_inline_price_label(&s))
+        } else {
+            None
+        };
+        let base_line = if let Some(ref ptxt) = tested_price {
+            format!("{base_note}  ·  {ptxt}")
+        } else {
+            base_note
+        };
         draw_text_single_line(
             cr,
             info_x,
             cy + 27.0,
             info_w,
-            &base_note,
+            &base_line,
             "Cantarell 7.7",
             pal.ink_3,
         );
@@ -40630,29 +41189,79 @@ mod tests {
         state.interactive = true;
         state.tab = DashboardTab::LootFilter;
 
-        // Render all 4 sub-tabs in both Dark & Light at 960x620 and 760x560 without panics
+        // Render all 5 sub-tabs in both Dark & Light at 960x620 and 760x560 without panics
+        let dump_dir = std::env::var("EXALTED_DUMP_PRICING_DIR").ok();
+        if dump_dir.is_some() {
+            // Seed representative live economy prices when capturing visual audit renders
+            let entries = [
+                ("Divine Orb", "currency", 364.0),
+                ("Mirror of Kalandra", "currency", 48000.0),
+                ("Perfect Jeweller's Orb", "currency", 195.0),
+                ("Omen of Whittling", "omens", 420.0),
+                ("Omen of Erasure", "omens", 140.0),
+                ("Greater Essence of Speed", "essences", 42.0),
+                ("Soul Core of Azcapa", "soul_cores", 85.0),
+                ("Breachstone", "fragments", 34.0),
+                ("Exalted Orb", "currency", 1.0),
+                ("Orb of Alchemy", "currency", 0.35),
+                ("Orb of Augmentation", "currency", 0.08),
+            ];
+            let items = entries
+                .into_iter()
+                .map(|(name, cat, ex)| crate::trade::EconomyItem {
+                    name: name.into(),
+                    category: cat.into(),
+                    variant: None,
+                    primary_value_div: ex / 364.0,
+                    volume_div: 500.0,
+                    max_volume_currency: "exalted".into(),
+                    max_volume_rate: ex,
+                    sparkline_change: 2.5,
+                    sparkline: vec![],
+                })
+                .collect();
+            state.economy = Some(crate::trade::EconomyDatabase {
+                league: "Conquerors of Wraeclast".into(),
+                fetched_epoch_s: 1_766_000_000,
+                divine_to_exalted: 364.0,
+                divine_to_chaos: 25.0,
+                items,
+            });
+        }
         for &sub in &[
             LootFilterSubTab::Templates,
             LootFilterSubTab::Customize,
+            LootFilterSubTab::Pricing,
             LootFilterSubTab::Style,
             LootFilterSubTab::Preview,
         ] {
             state.filter_subtab = sub;
             for dark in [true, false] {
                 state.widgets.dark_mode = dark;
-                let mut surf = ImageSurface::create(Format::ARgb32, 960, 620).unwrap();
-                let hbs = render_interactive_dashboard_into(&mut surf, &state, 0.94).unwrap();
-                assert!(
-                    hbs.iter()
-                        .any(|h| matches!(h.action, UiAction::InstallLootFilter)),
-                    "Install to PoE2 CTA must stay visible on {:?}",
-                    sub
-                );
-                assert!(
-                    hbs.iter()
-                        .any(|h| matches!(h.action, UiAction::SelectTab(DashboardTab::LootFilter))),
-                    "Filters sidebar entry must render cleanly"
-                );
+                for (w, h, tag) in [(960, 620, "960x620"), (760, 560, "760x560")] {
+                    let mut surf = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+                    let hbs = render_interactive_dashboard_into(&mut surf, &state, 0.94).unwrap();
+                    assert!(
+                        hbs.iter()
+                            .any(|h| matches!(h.action, UiAction::InstallLootFilter)),
+                        "Install to PoE2 CTA must stay visible on {:?} ({tag})",
+                        sub
+                    );
+                    assert!(
+                        hbs.iter()
+                            .any(|h| matches!(h.action, UiAction::SelectTab(DashboardTab::LootFilter))),
+                        "Filters sidebar entry must render cleanly"
+                    );
+                    if sub == LootFilterSubTab::Pricing {
+                        if let Some(ref dir) = dump_dir {
+                            let mode = if dark { "dark" } else { "light" };
+                            let path = std::path::Path::new(dir)
+                                .join(format!("filter_pricing_{mode}_{tag}.png"));
+                            let mut f = std::fs::File::create(path).unwrap();
+                            surf.write_to_png(&mut f).unwrap();
+                        }
+                    }
+                }
             }
         }
 
@@ -42094,7 +42703,35 @@ Item Level: 75
             .any(|h| matches!(h.action, UiAction::SetFilterPinScope(PinRarityScope::NormalChance))));
         state.filter_customize_search.clear();
 
-        // 3) Style & Sound: ▶ Test audition + Voice Callouts
+        // 3) Pricing: live economy pricing options & tier breakdown
+        state.filter_subtab = LootFilterSubTab::Pricing;
+        let (_, price_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(price_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ToggleFilterLiveEconomyTier)));
+        assert!(price_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::SetFilterPriceJackpot(PriceJackpotThreshold::Ex100))));
+        assert!(price_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::SetFilterPriceHighlight(PriceHighlightThreshold::Ex10))));
+        assert!(price_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::SetFilterPriceHideFloor(PriceHideFloor::Ex3))));
+        assert!(price_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::SetFilterPriceUniqueMin(PriceUniqueThreshold::Div1))));
+        assert!(price_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ToggleFilterPriceCurrency)));
+        assert!(price_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ToggleFilterPriceUniques)));
+        assert!(price_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::RefreshFilterEconomyPrices)));
+
+        // 4) Style & Sound: ▶ Test audition + Voice Callouts
         state.filter_subtab = LootFilterSubTab::Style;
         let (_, style_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
         assert!(style_hbs

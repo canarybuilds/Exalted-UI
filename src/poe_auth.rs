@@ -58,6 +58,8 @@ pub struct PoeSession {
     #[serde(default)]
     account_name: Option<String>,
     #[serde(default)]
+    oauth_access_token: Option<String>,
+    #[serde(default)]
     connected_at_epoch_s: u64,
 }
 
@@ -68,6 +70,7 @@ impl fmt::Debug for PoeSession {
             .field("account_name", &self.account_name)
             .field("poesessid", &"[REDACTED]")
             .field("has_cf_clearance", &self.cf_clearance.is_some())
+            .field("has_oauth_token", &self.oauth_access_token.is_some())
             .field("connected_at_epoch_s", &self.connected_at_epoch_s)
             .finish()
     }
@@ -78,6 +81,9 @@ impl Drop for PoeSession {
         zeroize_string(&mut self.poesessid);
         if let Some(ref mut cf) = self.cf_clearance {
             zeroize_string(cf);
+        }
+        if let Some(ref mut tok) = self.oauth_access_token {
+            zeroize_string(tok);
         }
     }
 }
@@ -111,6 +117,7 @@ impl PoeSession {
             cf_clearance: clean_cf,
             user_agent: clean_ua,
             account_name: None,
+            oauth_access_token: None,
             connected_at_epoch_s: now_epoch_s(),
         })
     }
@@ -119,6 +126,12 @@ impl PoeSession {
         self.account_name = account_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s.chars().count() <= 64);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_oauth_access_token(mut self, token: Option<String>) -> Self {
+        self.oauth_access_token = token.and_then(|t| sanitize_oauth_bearer_token(&t));
         self
     }
 
@@ -136,7 +149,7 @@ impl PoeSession {
     }
 
     /// Build the `Cookie` header ONLY if `url` passes the strict official PoE2 Item Filter
-    /// cloud API allowlist (`https://api.pathofexile.com/item-filter` with optional `?validate=true`).
+    /// cloud API allowlist (`https://api.pathofexile.com/item-filter[/<id>][?validate=true]`).
     /// Returns `None` for every other host, scheme, or path.
     #[allow(dead_code)]
     pub fn cookie_header_for_item_filter_api(&self, url: &str) -> Option<String> {
@@ -144,6 +157,18 @@ impl PoeSession {
             return None;
         }
         self.build_cookie_value()
+    }
+
+    /// Build the `Authorization: Bearer ...` header ONLY when an OAuth access token is present
+    /// and `url` passes the strict official PoE2 Item Filter cloud API allowlist.
+    #[allow(dead_code)]
+    pub fn bearer_header_for_item_filter_api(&self, url: &str) -> Option<String> {
+        if !is_poe_item_filter_api_url(url) {
+            return None;
+        }
+        self.oauth_access_token
+            .as_deref()
+            .map(|tok| format!("Bearer {tok}"))
     }
 
     fn build_cookie_value(&self) -> Option<String> {
@@ -186,10 +211,11 @@ pub fn is_poe_session_allowed_url(url: &str) -> bool {
 }
 
 /// Strict domain & path allowlist for the official Path of Exile 2 Item Filter cloud API.
-/// Permits ONLY encrypted HTTPS calls to `https://api.pathofexile.com/item-filter`
-/// (with optional `?validate=true`).
+/// Permits ONLY encrypted HTTPS calls to `https://api.pathofexile.com/item-filter` or
+/// `https://api.pathofexile.com/item-filter/<safe_id>` (each with optional `?validate=true`).
 #[allow(dead_code)]
 pub fn is_poe_item_filter_api_url(url: &str) -> bool {
+    const BASE: &str = "https://api.pathofexile.com/item-filter";
     let trimmed = url.trim();
     if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
         || trimmed.contains('@')
@@ -198,8 +224,49 @@ pub fn is_poe_item_filter_api_url(url: &str) -> bool {
     {
         return false;
     }
-    trimmed == "https://api.pathofexile.com/item-filter"
-        || trimmed == "https://api.pathofexile.com/item-filter?validate=true"
+    let Some(rest) = trimmed.strip_prefix(BASE) else {
+        return false;
+    };
+    let (path_part, query_part) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    if let Some(q) = query_part {
+        if q != "validate=true" {
+            return false;
+        }
+    }
+    if path_part.is_empty() {
+        return true;
+    }
+    let Some(id) = path_part.strip_prefix('/') else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[allow(dead_code)]
+fn sanitize_oauth_bearer_token(raw: &str) -> Option<String> {
+    let t = raw
+        .trim()
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.trim().strip_prefix("bearer "))
+        .unwrap_or(raw.trim())
+        .trim();
+    if t.len() < 16 || t.len() > 4096 {
+        return None;
+    }
+    if !t
+        .bytes()
+        .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'\\' | b';'))
+    {
+        return None;
+    }
+    Some(t.to_string())
 }
 
 /// Validate a `POESESSID` token (strict URL-safe token chars; blocks whitespace, control chars,
@@ -2269,6 +2336,18 @@ mod tests {
         assert!(is_poe_item_filter_api_url(
             "https://api.pathofexile.com/item-filter?validate=true"
         ));
+        assert!(is_poe_item_filter_api_url(
+            "https://api.pathofexile.com/item-filter/784DB0cP"
+        ));
+        assert!(is_poe_item_filter_api_url(
+            "https://api.pathofexile.com/item-filter/784DB0cP?validate=true"
+        ));
+        assert!(!is_poe_item_filter_api_url(
+            "https://api.pathofexile.com/item-filter/784DB0cP/extra"
+        ));
+        assert!(!is_poe_item_filter_api_url(
+            "https://api.pathofexile.com/item-filter/../profile"
+        ));
         assert!(!is_poe_item_filter_api_url(
             "http://api.pathofexile.com/item-filter?validate=true"
         ));
@@ -2290,15 +2369,27 @@ mod tests {
             None,
             None,
         )
-        .expect("valid session");
+        .expect("valid session")
+        .with_oauth_access_token(Some("oauth_test_token_1234567890abcdef".to_string()));
         assert!(sess
             .cookie_header_for_item_filter_api(
-                "https://api.pathofexile.com/item-filter?validate=true"
+                "https://api.pathofexile.com/item-filter/784DB0cP?validate=true"
             )
             .is_some());
+        assert_eq!(
+            sess.bearer_header_for_item_filter_api(
+                "https://api.pathofexile.com/item-filter/784DB0cP?validate=true"
+            )
+            .as_deref(),
+            Some("Bearer oauth_test_token_1234567890abcdef")
+        );
+        assert!(sess
+            .bearer_header_for_item_filter_api("https://evil.example.com/item-filter")
+            .is_none());
         assert!(sess
             .cookie_header_for_item_filter_api("https://evil.example.com/item-filter")
             .is_none());
+        assert!(!format!("{sess:?}").contains("oauth_test_token_1234567890abcdef"));
     }
 
     #[test]

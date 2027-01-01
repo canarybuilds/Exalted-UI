@@ -1980,6 +1980,10 @@ pub fn maybe_auto_sync_installed_filter(
 }
 
 /// Persistent collection of templates + user-saved/imported filter profiles stored in `widgets.json`.
+fn default_auto_sync_account() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LootFilterStore {
@@ -1988,6 +1992,20 @@ pub struct LootFilterStore {
     pub custom_poe2_dir: Option<String>,
     pub last_installed_path: Option<String>,
     pub last_installed_profile_id: Option<String>,
+    /// Automatically sync the active filter to the connected Path of Exile 2 account whenever
+    /// installed, switched, or refreshed with live league prices.
+    #[serde(default = "default_auto_sync_account")]
+    pub auto_sync_to_poe2_account: bool,
+    /// Saved GGG online item filter ID so subsequent syncs update the same filter in place
+    /// instead of creating duplicate filters on the player's PoE2 account.
+    #[serde(default)]
+    pub cloud_filter_id: Option<String>,
+    /// FNV-1a hash of the last cloud-safe filter text successfully synced to the PoE2 account.
+    #[serde(default)]
+    pub cloud_synced_hash: Option<u64>,
+    /// Compact status stamp from the last successful PoE2 account cloud sync.
+    #[serde(default)]
+    pub last_cloud_synced_label: Option<String>,
 }
 
 impl Default for LootFilterStore {
@@ -2002,6 +2020,10 @@ impl Default for LootFilterStore {
             custom_poe2_dir: None,
             last_installed_path: None,
             last_installed_profile_id: None,
+            auto_sync_to_poe2_account: true,
+            cloud_filter_id: None,
+            cloud_synced_hash: None,
+            last_cloud_synced_label: None,
         }
     }
 }
@@ -6138,13 +6160,105 @@ pub fn preview_sound_pack(pack: SoundPack, volume: SoundVolume) {
     }
 }
 
-const POE2_CLOUD_FILTER_API_URL: &str = "https://api.pathofexile.com/item-filter?validate=true";
+pub const POE2_ACCOUNT_FILTERS_WEB_URL: &str = "https://pathofexile2.com/my-account/item-filters";
+const POE2_CLOUD_FILTER_API_BASE: &str = "https://api.pathofexile.com/item-filter";
+const POE2_CLOUD_FILTER_API_CREATE_URL: &str = "https://api.pathofexile.com/item-filter?validate=true";
 
-fn parse_cloud_filter_sync_response(status: u16, body: &str, filter_name: &str) -> Result<String> {
+/// Successful Path of Exile 2 account cloud sync outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudFilterSyncOutcome {
+    pub filter_id: Option<String>,
+    pub filter_name: String,
+    pub content_hash: u64,
+    pub accepted_pending: bool,
+    pub updated_existing: bool,
+    pub message: String,
+}
+
+/// Structured error from Path of Exile 2 account cloud filter sync so automatic background sync
+/// can stop retrying cleanly when GGG requires an official OAuth `account:item_filter` app token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudFilterSyncError {
+    NeedsOAuthScope { status: u16, message: String },
+    RateLimited(String),
+    ValidationRejected(String),
+    Other(String),
+}
+
+impl std::fmt::Display for CloudFilterSyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NeedsOAuthScope { message, .. }
+            | Self::RateLimited(message)
+            | Self::ValidationRejected(message)
+            | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Computes the deterministic FNV-1a hash of the cloud-safe compiled filter text for deduplication.
+pub fn cloud_filter_content_hash(
+    profile: &LootFilterProfile,
+    eco: Option<&EconomyDatabase>,
+) -> u64 {
+    let text = compile_poe2_filter_for_cloud(profile, eco);
+    fnv1a_64(text.as_bytes())
+}
+
+fn sanitize_ggg_filter_id(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 64 {
+        return None;
+    }
+    if !t
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// Inspects a `GET /item-filter` JSON response to adopt an existing PoE2 online filter with the
+/// same name so Exalted-UI updates it in place instead of creating duplicates.
+fn find_existing_poe2_cloud_filter_id(list_json: &str, filter_name: &str) -> Option<String> {
+    let val = serde_json::from_str::<serde_json::Value>(list_json).ok()?;
+    let arr = val.get("filters").and_then(|v| v.as_array())?;
+    for entry in arr {
+        let realm_ok = entry
+            .get("realm")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.eq_ignore_ascii_case("poe2"));
+        let name_ok = entry
+            .get("filter_name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case(filter_name.trim()));
+        if realm_ok && name_ok {
+            if let Some(id) = entry
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(sanitize_ggg_filter_id)
+            {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn parse_cloud_filter_sync_response(
+    status: u16,
+    body: &str,
+    filter_name: &str,
+    content_hash: u64,
+    fallback_id: Option<&str>,
+    updated_existing: bool,
+) -> std::result::Result<CloudFilterSyncOutcome, CloudFilterSyncError> {
     match status {
-        200 | 201 => {
-            let server_name = serde_json::from_str::<serde_json::Value>(body)
-                .ok()
+        200 | 201 | 202 => {
+            let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+            let server_name = parsed
+                .as_ref()
                 .and_then(|v| {
                     v.pointer("/filter/filter_name")
                         .or_else(|| v.get("filter_name"))
@@ -6153,13 +6267,37 @@ fn parse_cloud_filter_sync_response(status: u16, body: &str, filter_name: &str) 
                 })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| filter_name.to_string());
-            Ok(format!(
-                "Synced \"{server_name}\" to Path of Exile 2 Cloud (server validated)"
-            ))
+            let server_id = parsed
+                .as_ref()
+                .and_then(|v| {
+                    v.pointer("/filter/id")
+                        .or_else(|| v.get("id"))
+                        .and_then(|s| s.as_str())
+                        .and_then(sanitize_ggg_filter_id)
+                })
+                .or_else(|| fallback_id.and_then(sanitize_ggg_filter_id));
+            let accepted_pending = status == 202;
+            let verb = if updated_existing { "Updated" } else { "Synced" };
+            let suffix = if accepted_pending {
+                "server processing"
+            } else {
+                "server validated"
+            };
+            Ok(CloudFilterSyncOutcome {
+                filter_id: server_id,
+                filter_name: server_name.clone(),
+                content_hash,
+                accepted_pending,
+                updated_existing,
+                message: format!("{verb} \"{server_name}\" on your Path of Exile 2 account ({suffix})"),
+            })
         }
-        401 | 403 => Err(anyhow!(
-            "PoE2 Cloud Sync requires official GGG OAuth `account:item_filter` write permission (HTTP {status}). Local disk install works immediately without cloud OAuth."
-        )),
+        401 | 403 => Err(CloudFilterSyncError::NeedsOAuthScope {
+            status,
+            message: format!(
+                "GGG requires an approved OAuth item-filter app permission for direct account uploads (HTTP {status}). Local filter is installed; use PoE2 Site to paste directly to your account."
+            ),
+        }),
         400 | 422 => {
             let msg = serde_json::from_str::<serde_json::Value>(body)
                 .ok()
@@ -6171,54 +6309,55 @@ fn parse_cloud_filter_sync_response(status: u16, body: &str, filter_name: &str) 
                 })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Filter syntax or name rejected by GGG server".to_string());
-            Err(anyhow!("PoE2 server validation rejected filter: {msg}"))
+            Err(CloudFilterSyncError::ValidationRejected(format!(
+                "PoE2 server validation rejected filter: {msg}"
+            )))
         }
-        429 => Err(anyhow!(
-            "Path of Exile API rate limit reached (HTTP 429) — wait a moment before retrying cloud sync."
+        429 => Err(CloudFilterSyncError::RateLimited(
+            "Path of Exile API rate limit reached (HTTP 429) — wait a moment before retrying account sync."
+                .to_string(),
         )),
-        other => Err(anyhow!(
-            "PoE2 Cloud Sync failed with HTTP {other} — local filter install remains available."
-        )),
+        other => Err(CloudFilterSyncError::Other(format!(
+            "PoE2 account sync failed with HTTP {other} — local filter install remains active."
+        ))),
     }
 }
 
-/// Opt-in 1-click PoE2 Cloud Sync posting `{ "filter_name", "realm": "poe2", "filter" }`
-/// to `https://api.pathofexile.com/item-filter?validate=true` with strict domain locking,
-/// `redirects(0)`, cloud-safe built-in alert sounds, and zero token leakage.
-#[allow(dead_code)]
+fn apply_item_filter_api_auth(
+    req: ureq::Request,
+    url: &str,
+    session: &crate::poe_auth::PoeSession,
+) -> std::result::Result<ureq::Request, CloudFilterSyncError> {
+    if let Some(bearer) = session.bearer_header_for_item_filter_api(url) {
+        return Ok(req.set("Authorization", &bearer).set("Accept", "application/json"));
+    }
+    if let Some(cookie) = session.cookie_header_for_item_filter_api(url) {
+        return Ok(req.set("Cookie", &cookie).set("Accept", "application/json"));
+    }
+    Err(CloudFilterSyncError::Other(
+        "Blocked PoE2 Cloud Sync request by strict item-filter API domain lock.".to_string(),
+    ))
+}
+
+/// Official PoE2 Account Cloud Sync (adopt-or-create + update-in-place) against
+/// `https://api.pathofexile.com/item-filter` with strict domain locking, `redirects(0)`,
+/// cloud-safe built-in alert sounds, zero duplicate filter creation, and zero token leakage.
 pub fn sync_filter_to_poe2_cloud(
     profile: &LootFilterProfile,
     eco: Option<&EconomyDatabase>,
     session: &crate::poe_auth::PoeSession,
-) -> Result<String> {
+    existing_filter_id: Option<&str>,
+) -> std::result::Result<CloudFilterSyncOutcome, CloudFilterSyncError> {
     let filter_text = compile_poe2_filter_for_cloud(profile, eco);
     validate_poe2_filter_text(&filter_text).map_err(|errs| {
-        anyhow!(
-            "Local filter validation blocked cloud sync ({} error(s)): {}",
+        CloudFilterSyncError::ValidationRejected(format!(
+            "Local filter validation blocked account sync ({} error(s)): {}",
             errs.len(),
             errs.first().cloned().unwrap_or_default()
-        )
+        ))
     })?;
-
-    let cookie = session
-        .cookie_header_for_item_filter_api(POE2_CLOUD_FILTER_API_URL)
-        .ok_or_else(|| {
-            anyhow!("Blocked PoE2 Cloud Sync request by strict item-filter API domain lock.")
-        })?;
-
-    let filter_name = sanitize_filter_file_stem(&profile.name);
-    let payload = serde_json::json!({
-        "filter_name": filter_name,
-        "realm": "poe2",
-        "description": format!(
-            "Exalted-UI {} ({})",
-            profile.base_template.title(),
-            profile.theme.label()
-        ),
-        "type": "Normal",
-        "public": false,
-        "filter": filter_text,
-    });
+    let content_hash = fnv1a_64(filter_text.as_bytes());
+    let filter_name = sanitize_filter_file_stem(&profile.file_stem);
 
     let mut builder = crate::actions::http_agent_builder()
         .redirects(0)
@@ -6228,28 +6367,119 @@ pub fn sync_filter_to_poe2_cloud(
     }
     let agent = builder.build();
 
-    match agent
-        .post(POE2_CLOUD_FILTER_API_URL)
-        .set("Cookie", &cookie)
-        .set("Accept", "application/json")
-        .send_json(payload)
-    {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.into_string().unwrap_or_default();
-            parse_cloud_filter_sync_response(status, &body, &filter_name)
-        }
-        Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
-            parse_cloud_filter_sync_response(code, &body, &filter_name)
-        }
-        Err(ureq::Error::Transport(t)) => {
-            let scrubbed = crate::trade::sanitize_trade_error_text(&t.to_string());
-            Err(anyhow!(
-                "Could not reach api.pathofexile.com for Cloud Sync ({scrubbed})"
-            ))
+    // Step 1: Adopt an existing PoE2 online filter by name before creating, so we never spawn
+    // duplicate filters on the player's Path of Exile 2 account.
+    let mut target_id = existing_filter_id.and_then(sanitize_ggg_filter_id);
+    if target_id.is_none() {
+        let list_req = apply_item_filter_api_auth(
+            agent.get(POE2_CLOUD_FILTER_API_BASE),
+            POE2_CLOUD_FILTER_API_BASE,
+            session,
+        )?;
+        match list_req.call() {
+            Ok(resp) if resp.status() == 200 => {
+                let body = resp.into_string().unwrap_or_default();
+                target_id = find_existing_poe2_cloud_filter_id(&body, &filter_name);
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.into_string().unwrap_or_default();
+                if matches!(status, 401 | 403 | 429) {
+                    return parse_cloud_filter_sync_response(
+                        status,
+                        &body,
+                        &filter_name,
+                        content_hash,
+                        None,
+                        false,
+                    );
+                }
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let body = resp.into_string().unwrap_or_default();
+                if matches!(code, 401 | 403 | 429) {
+                    return parse_cloud_filter_sync_response(
+                        code,
+                        &body,
+                        &filter_name,
+                        content_hash,
+                        None,
+                        false,
+                    );
+                }
+            }
+            Err(ureq::Error::Transport(t)) => {
+                let scrubbed = crate::trade::sanitize_trade_error_text(&t.to_string());
+                return Err(CloudFilterSyncError::Other(format!(
+                    "Could not reach api.pathofexile.com for account sync ({scrubbed})"
+                )));
+            }
         }
     }
+
+    let description = format!(
+        "Exalted-UI {} ({})",
+        profile.base_template.title(),
+        profile.theme.label()
+    );
+
+    // Step 2: Update existing online filter in place (never setting `public: true`), or create once.
+    let send_upsert = |id_opt: Option<&str>| -> std::result::Result<(u16, String), CloudFilterSyncError> {
+        let (url, payload) = match id_opt {
+            Some(id) => (
+                format!("{POE2_CLOUD_FILTER_API_BASE}/{id}?validate=true"),
+                serde_json::json!({
+                    "filter_name": filter_name,
+                    "realm": "poe2",
+                    "description": description,
+                    "type": "Normal",
+                    "filter": filter_text,
+                }),
+            ),
+            None => (
+                POE2_CLOUD_FILTER_API_CREATE_URL.to_string(),
+                serde_json::json!({
+                    "filter_name": filter_name,
+                    "realm": "poe2",
+                    "description": description,
+                    "type": "Normal",
+                    "public": false,
+                    "filter": filter_text,
+                }),
+            ),
+        };
+        let req = apply_item_filter_api_auth(agent.post(&url), &url, session)?;
+        match req.send_json(payload) {
+            Ok(resp) => Ok((resp.status(), resp.into_string().unwrap_or_default())),
+            Err(ureq::Error::Status(code, resp)) => {
+                Ok((code, resp.into_string().unwrap_or_default()))
+            }
+            Err(ureq::Error::Transport(t)) => {
+                let scrubbed = crate::trade::sanitize_trade_error_text(&t.to_string());
+                Err(CloudFilterSyncError::Other(format!(
+                    "Could not reach api.pathofexile.com for account sync ({scrubbed})"
+                )))
+            }
+        }
+    };
+
+    if let Some(ref id) = target_id {
+        let (status, body) = send_upsert(Some(id))?;
+        if status != 404 {
+            return parse_cloud_filter_sync_response(
+                status,
+                &body,
+                &filter_name,
+                content_hash,
+                Some(id),
+                true,
+            );
+        }
+        // Saved filter ID was deleted on the website — fall back once to creating a fresh one.
+    }
+
+    let (status, body) = send_upsert(None)?;
+    parse_cloud_filter_sync_response(status, &body, &filter_name, content_hash, None, false)
 }
 
 /// Lists existing `.filter` files inside the PoE2 filter folder for 1-click import.
@@ -7105,25 +7335,65 @@ Minimal # Minimal Rare Armour
         assert!(prev_wav.starts_with(b"RIFF") && &prev_wav[8..12] == b"WAVE");
         preview_sound_pack(SoundPack::VoiceCallouts, SoundVolume::Normal);
 
-        // Cloud sync response parser handles 200/400/401/403/429 cleanly
+        // Cloud sync response parser handles 200/202/400/401/403/429 + ID adoption cleanly
         let ok = parse_cloud_filter_sync_response(
             200,
-            r#"{"filter":{"filter_name":"Exalted-UI"}}"#,
+            r#"{"filter":{"id":"784DB0cP","filter_name":"Exalted-UI"}}"#,
             "Exalted-UI",
+            12345,
+            None,
+            false,
         )
         .unwrap();
-        assert!(ok.contains("Exalted-UI") && ok.contains("server validated"));
-        let err401 = parse_cloud_filter_sync_response(401, "Unauthorized", "Exalted-UI").unwrap_err();
-        assert!(err401.to_string().contains("account:item_filter"));
+        assert_eq!(ok.filter_id.as_deref(), Some("784DB0cP"));
+        assert!(ok.message.contains("Exalted-UI") && ok.message.contains("server validated"));
+        let ok202 = parse_cloud_filter_sync_response(
+            202,
+            r#"{"filter":{"id":"784DB0cP","filter_name":"Exalted-UI"}}"#,
+            "Exalted-UI",
+            12345,
+            Some("784DB0cP"),
+            true,
+        )
+        .unwrap();
+        assert!(ok202.accepted_pending && ok202.updated_existing);
+        assert!(ok202.message.contains("Updated") && ok202.message.contains("server processing"));
+
+        let adopted = find_existing_poe2_cloud_filter_id(
+            r#"{"filters":[{"id":"poe1id","realm":"pc","filter_name":"Exalted-UI"},{"id":"poe2id","realm":"poe2","filter_name":"exalted-ui"}]}"#,
+            "Exalted-UI",
+        );
+        assert_eq!(adopted.as_deref(), Some("poe2id"));
+
+        let err401 = parse_cloud_filter_sync_response(
+            401,
+            "Unauthorized",
+            "Exalted-UI",
+            12345,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err401, CloudFilterSyncError::NeedsOAuthScope { status: 401, .. }));
         let err400 = parse_cloud_filter_sync_response(
             400,
             r#"{"error":{"message":"Invalid BaseType on line 4"}}"#,
             "Exalted-UI",
+            12345,
+            None,
+            false,
         )
         .unwrap_err();
+        assert!(matches!(err400, CloudFilterSyncError::ValidationRejected(_)));
         assert!(err400.to_string().contains("Invalid BaseType"));
-        let err429 = parse_cloud_filter_sync_response(429, "", "Exalted-UI").unwrap_err();
+        let err429 =
+            parse_cloud_filter_sync_response(429, "", "Exalted-UI", 12345, None, false).unwrap_err();
+        assert!(matches!(err429, CloudFilterSyncError::RateLimited(_)));
         assert!(err429.to_string().contains("rate limit"));
+
+        // Upgrading from older widgets.json defaults auto_sync_to_poe2_account = true
+        let upgraded: LootFilterStore = serde_json::from_str("{}").expect("default store upgrade");
+        assert!(upgraded.auto_sync_to_poe2_account);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

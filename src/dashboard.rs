@@ -52,13 +52,15 @@ use crate::client_log::normalize_slot_name;
 use crate::input::PopupGamepadEvent;
 use crate::item_editor::{search_augments, AugmentKind};
 use crate::loot_filter::{
-    chancing_target_preview, detect_poe2_filter_dir, evaluate_default_preview, evaluate_drop,
-    import_existing_filter_file, install_profile_to_dir, list_existing_poe2_filters,
-    maybe_auto_sync_installed_filter, preview_sound_pack, spec_from_parsed_item,
-    sync_filter_to_poe2_cloud, BeamLevel, BuildDefenseFocus, BuildWeaponFocus, ChancingRule,
-    FilterTemplateId, FilterThemeId, GoldThreshold, IconLevel, LabelScale, NormalMagicRule,
-    PinRarityScope, PinnedItemAction, RareGearRule, RuleTier, SalvageMode, SoundPack, SoundVolume,
-    UncutGemMinLevel, QUICK_PIN_SUGGESTIONS,
+    chancing_target_preview, cloud_filter_content_hash, compile_poe2_filter_for_cloud,
+    detect_poe2_filter_dir, evaluate_default_preview, evaluate_drop, import_existing_filter_file,
+    install_profile_to_dir, list_existing_poe2_filters, maybe_auto_sync_installed_filter,
+    preview_sound_pack, spec_from_parsed_item, sync_filter_to_poe2_cloud,
+    validate_poe2_filter_text, BeamLevel, BuildDefenseFocus, BuildWeaponFocus, ChancingRule,
+    CloudFilterSyncError, CloudFilterSyncOutcome, FilterTemplateId, FilterThemeId, GoldThreshold,
+    IconLevel, LabelScale, NormalMagicRule, PinRarityScope, PinnedItemAction, RareGearRule,
+    RuleTier, SalvageMode, SoundPack, SoundVolume, UncutGemMinLevel,
+    POE2_ACCOUNT_FILTERS_WEB_URL, QUICK_PIN_SUGGESTIONS,
 };
 use crate::map_check::{analyze_waystone, build_safe_waystone_regex, WaystoneReport};
 use crate::parser::{build_deterministic_comparison, ItemCategory, ParsedPoe2Item, StatId};
@@ -213,6 +215,8 @@ enum TradeWorkReq {
         profile: Box<crate::loot_filter::LootFilterProfile>,
         eco: Option<EconomyDatabase>,
         session: crate::poe_auth::PoeSession,
+        existing_filter_id: Option<String>,
+        is_auto: bool,
     },
     ValueMerchantTabs {
         account: String,
@@ -273,7 +277,10 @@ enum TradeWorkResp {
     UpdateInstallDone(Result<String, String>),
     PoeLoginDone(Result<crate::poe_auth::PoeSession, String>),
     HideoutTravelDone(Result<crate::trade::HideoutTravelOutcome, String>),
-    FilterCloudSyncDone(Result<String, String>),
+    FilterCloudSyncDone {
+        is_auto: bool,
+        result: std::result::Result<CloudFilterSyncOutcome, CloudFilterSyncError>,
+    },
     MerchantTabsDone(Result<MerchantTabValuation, String>),
     LiveWatchesPolled {
         updated: Vec<LiveSearchWatch>,
@@ -582,10 +589,19 @@ fn spawn_trade_worker(
                         profile,
                         eco,
                         session,
+                        existing_filter_id,
+                        is_auto,
                     } => {
-                        let res = sync_filter_to_poe2_cloud(&profile, eco.as_ref(), &session)
-                            .map_err(|e| format!("{e}"));
-                        let _ = bg_resp_tx.send(TradeWorkResp::FilterCloudSyncDone(res));
+                        let result = sync_filter_to_poe2_cloud(
+                            &profile,
+                            eco.as_ref(),
+                            &session,
+                            existing_filter_id.as_deref(),
+                        );
+                        let _ = bg_resp_tx.send(TradeWorkResp::FilterCloudSyncDone {
+                            is_auto,
+                            result,
+                        });
                         notify_fd(wake_write_fd);
                     }
                     TradeWorkReq::ValueMerchantTabs {
@@ -1652,6 +1668,8 @@ enum UiAction {
     ApplyPob2SlotUpgrade(usize),
     SyncFilterFromBuild,
     SyncFilterToCloud,
+    CopyAndOpenPoe2CloudFilters,
+    ToggleFilterAutoSyncAccount,
     FocusFilterCustomizeSearch,
     ClearFilterCustomizeSearch,
     ToggleFilterCustomizeDiffOnly,
@@ -2639,6 +2657,8 @@ pub struct DashboardState {
     pub filter_customize_diff_only: bool,
     pub filter_pin_scope: PinRarityScope,
     pub filter_cloud_syncing: bool,
+    pub filter_cloud_sync_pending: bool,
+    pub filter_cloud_oauth_blocked: bool,
     pub runs_liquid_only: bool,
     pub runs_merchant_tabs_loading: bool,
     pub runs_merchant_tabs: Option<MerchantTabValuation>,
@@ -2816,6 +2836,8 @@ impl DashboardState {
             filter_customize_diff_only: false,
             filter_pin_scope: PinRarityScope::Any,
             filter_cloud_syncing: false,
+            filter_cloud_sync_pending: false,
+            filter_cloud_oauth_blocked: false,
             runs_liquid_only: false,
             runs_merchant_tabs_loading: false,
             runs_merchant_tabs: None,
@@ -5407,6 +5429,46 @@ impl DashboardRuntime {
         }
     }
 
+    fn maybe_auto_sync_filter_to_poe2_account(&mut self, force_manual: bool) -> bool {
+        if !self.state.poe_connected {
+            return false;
+        }
+        if !force_manual
+            && (!self.state.widgets.loot_filters.auto_sync_to_poe2_account
+                || self.state.filter_cloud_oauth_blocked)
+        {
+            return false;
+        }
+        let active_snap = self.state.widgets.loot_filters.active().clone();
+        let cloud_hash = cloud_filter_content_hash(&active_snap, self.state.economy.as_ref());
+        if !force_manual
+            && self.state.widgets.loot_filters.cloud_synced_hash == Some(cloud_hash)
+        {
+            return false;
+        }
+        if self.state.filter_cloud_syncing {
+            self.state.filter_cloud_sync_pending = true;
+            return true;
+        }
+        let Some(session) = crate::poe_auth::load_poe_session() else {
+            return false;
+        };
+        if force_manual {
+            self.state.filter_cloud_oauth_blocked = false;
+        }
+        self.state.filter_cloud_syncing = true;
+        self.state.filter_cloud_sync_pending = false;
+        let existing_filter_id = self.state.widgets.loot_filters.cloud_filter_id.clone();
+        let _ = self.trade_tx.send(TradeWorkReq::SyncFilterCloud {
+            profile: Box::new(active_snap),
+            eco: self.state.economy.clone(),
+            session,
+            existing_filter_id,
+            is_auto: !force_manual,
+        });
+        true
+    }
+
     fn cycle_filter_strictness_live(&mut self) {
         self.state.widgets.loot_filters.ensure_seeded();
         let cur_id = self.state.widgets.loot_filters.active_profile_id.clone();
@@ -5434,7 +5496,12 @@ impl DashboardRuntime {
             self.state.widgets.loot_filters.last_installed_profile_id = Some(next_id);
         }
         let _ = save_widgets_config(&self.state.widgets);
-        let msg = format!("Filter → {prof_name} (reload in PoE2 Options > Game)");
+        let synced_account = self.maybe_auto_sync_filter_to_poe2_account(false);
+        let msg = if synced_account {
+            format!("Filter → {prof_name} (syncing to your PoE2 account…)")
+        } else {
+            format!("Filter → {prof_name} (reload in PoE2 Options > Game)")
+        };
         self.state.status_banner = Some(msg.clone());
         let _ = self
             .effect_tx
@@ -5564,6 +5631,24 @@ impl DashboardRuntime {
                         if !announce {
                             self.state.status_banner = Some(auto_msg);
                         }
+                    }
+                    // Whenever connected to PoE2 and a filter is already installed, keep the
+                    // account filter automatically synced with the latest live economy prices too.
+                    let has_installed_filter = self
+                        .state
+                        .widgets
+                        .loot_filters
+                        .last_installed_profile_id
+                        .is_some()
+                        || self
+                            .state
+                            .widgets
+                            .loot_filters
+                            .active()
+                            .installed_hash
+                            .is_some();
+                    if has_installed_filter {
+                        self.maybe_auto_sync_filter_to_poe2_account(false);
                     }
                     if announce {
                         self.state.status_banner =
@@ -5973,6 +6058,9 @@ impl DashboardRuntime {
                         self.state.poe_connected = false;
                         self.state.poe_account_name = None;
                         self.state.poe_connect_prompt = true;
+                        self.state.filter_cloud_syncing = false;
+                        self.state.filter_cloud_sync_pending = false;
+                        self.state.filter_cloud_oauth_blocked = false;
                         self.state.poe_last_error = Some(msg.clone());
                         if matches!(
                             self.state.tab,
@@ -5994,15 +6082,43 @@ impl DashboardRuntime {
                 }
                 self.dirty = true;
             }
-            TradeWorkResp::FilterCloudSyncDone(result) => {
+            TradeWorkResp::FilterCloudSyncDone { is_auto, result } => {
                 self.state.filter_cloud_syncing = false;
+                let had_pending = self.state.filter_cloud_sync_pending;
+                self.state.filter_cloud_sync_pending = false;
                 match result {
-                    Ok(msg) => {
-                        self.state.filter_last_install_notice = Some(msg.clone());
-                        self.state.status_banner = Some(msg);
+                    Ok(outcome) => {
+                        self.state.filter_cloud_oauth_blocked = false;
+                        if let Some(id) = outcome.filter_id {
+                            self.state.widgets.loot_filters.cloud_filter_id = Some(id);
+                        }
+                        self.state.widgets.loot_filters.cloud_synced_hash =
+                            Some(outcome.content_hash);
+                        self.state.widgets.loot_filters.last_cloud_synced_label =
+                            Some(chrono::Local::now().format("Cloud synced %H:%M").to_string());
+                        let _ = save_widgets_config(&self.state.widgets);
+                        self.state.filter_last_install_notice = Some(outcome.message.clone());
+                        self.state.status_banner = Some(outcome.message);
+                        if had_pending {
+                            self.maybe_auto_sync_filter_to_poe2_account(false);
+                        }
+                    }
+                    Err(CloudFilterSyncError::NeedsOAuthScope { message, .. }) => {
+                        // Stop background retries for this session so Exalted-UI never spams GGG
+                        // with repeated 401/403 responses; user can still click PoE2 Site anytime.
+                        self.state.filter_cloud_oauth_blocked = true;
+                        if !is_auto || self.state.tab == DashboardTab::LootFilter {
+                            self.state.filter_last_install_notice = Some(message.clone());
+                            self.state.status_banner = Some(message);
+                        }
                     }
                     Err(err) => {
-                        self.state.status_banner = Some(format!("Cloud Sync failed: {err}"));
+                        let msg = format!("PoE2 account sync failed: {err}");
+                        if !is_auto {
+                            self.state.status_banner = Some(msg);
+                        } else {
+                            self.state.filter_last_install_notice = Some(msg);
+                        }
                     }
                 }
                 self.dirty = true;
@@ -6084,6 +6200,8 @@ impl DashboardRuntime {
         self.state.poe_connect_prompt = false;
         self.state.poe_last_error = None;
         self.state.poe_in_demand_listing_id = None;
+        self.state.filter_cloud_oauth_blocked = false;
+        self.state.filter_cloud_sync_pending = false;
         let who = self
             .state
             .poe_account_name
@@ -6093,15 +6211,45 @@ impl DashboardRuntime {
         let _ = self
             .trade_tx
             .send(TradeWorkReq::SyncPoeSession(Some(sess)));
+        let has_installed_filter = self
+            .state
+            .widgets
+            .loot_filters
+            .last_installed_profile_id
+            .is_some()
+            || self
+                .state
+                .widgets
+                .loot_filters
+                .active()
+                .installed_hash
+                .is_some();
+        let started_filter_sync = if has_installed_filter {
+            self.maybe_auto_sync_filter_to_poe2_account(false)
+        } else {
+            false
+        };
         if let Some(return_tab) = self.state.poe_return_tab.take() {
             self.state.tab = return_tab;
-            self.state.status_banner = Some(format!(
-                "Path of Exile 2 account{who} connected — click Hideout on your listing to travel."
-            ));
+            self.state.status_banner = Some(if started_filter_sync {
+                format!(
+                    "Path of Exile 2 account{who} connected — syncing your active filter & Hideout travel is ready."
+                )
+            } else {
+                format!(
+                    "Path of Exile 2 account{who} connected — click Hideout on your listing to travel."
+                )
+            });
         } else {
-            self.state.status_banner = Some(format!(
-                "Path of Exile 2 account{who} connected — Hideout travel is ready."
-            ));
+            self.state.status_banner = Some(if started_filter_sync {
+                format!(
+                    "Path of Exile 2 account{who} connected — syncing your active filter to your account."
+                )
+            } else {
+                format!(
+                    "Path of Exile 2 account{who} connected — Hideout travel is ready."
+                )
+            });
         }
         if self.state.interactive {
             self.focus_overlay_window();
@@ -11478,6 +11626,9 @@ impl DashboardRuntime {
                 self.state.poe_last_error = None;
                 self.state.poe_return_tab = None;
                 self.state.poe_in_demand_listing_id = None;
+                self.state.filter_cloud_syncing = false;
+                self.state.filter_cloud_sync_pending = false;
+                self.state.filter_cloud_oauth_blocked = false;
                 let _ = self.trade_tx.send(TradeWorkReq::SyncPoeSession(None));
                 self.state.status_banner = Some(
                     "Path of Exile 2 account disconnected and local session wiped.".to_string(),
@@ -11811,10 +11962,18 @@ impl DashboardRuntime {
                         } else {
                             ""
                         };
-                        let msg = format!(
-                            "Installed {fname} ({} rules verified) to {}{bak_note} — select it in PoE2 Options -> Game -> Item Filter",
-                            out.validation.block_count, folder.source_label
-                        );
+                        let started_cloud = self.maybe_auto_sync_filter_to_poe2_account(false);
+                        let msg = if started_cloud {
+                            format!(
+                                "Installed {fname} ({} rules verified) to {}{bak_note} & syncing to your PoE2 account…",
+                                out.validation.block_count, folder.source_label
+                            )
+                        } else {
+                            format!(
+                                "Installed {fname} ({} rules verified) to {}{bak_note} — select it in PoE2 Options -> Game -> Item Filter",
+                                out.validation.block_count, folder.source_label
+                            )
+                        };
                         self.state.filter_last_install_notice = Some(msg.clone());
                         self.state.status_banner = Some(msg);
                     }
@@ -12309,26 +12468,53 @@ impl DashboardRuntime {
             UiAction::SyncFilterToCloud => {
                 if !self.state.poe_connected {
                     self.state.status_banner = Some(
-                        "Connect your Path of Exile 2 account in Settings → General to use Cloud Sync."
+                        "Connect your Path of Exile 2 account in Settings → General to sync filters."
                             .to_string(),
                     );
                 } else if !self.state.filter_cloud_syncing {
-                    match crate::poe_auth::load_poe_session() {
-                        Some(session) => {
-                            self.state.filter_cloud_syncing = true;
-                            self.state.status_banner =
-                                Some("Syncing filter to Path of Exile 2 cloud...".to_string());
-                            let _ = self.trade_tx.send(TradeWorkReq::SyncFilterCloud {
-                                profile: Box::new(self.state.widgets.loot_filters.active().clone()),
-                                eco: self.state.economy.clone(),
-                                session,
-                            });
-                        }
-                        None => {
-                            self.state.status_banner = Some(
-                                "PoE2 session expired — reconnect in Settings → General.".to_string(),
-                            );
-                        }
+                    if self.maybe_auto_sync_filter_to_poe2_account(true) {
+                        self.state.status_banner =
+                            Some("Syncing filter to your Path of Exile 2 account…".to_string());
+                    } else {
+                        self.state.status_banner = Some(
+                            "PoE2 session expired — reconnect in Settings → General.".to_string(),
+                        );
+                    }
+                }
+            }
+            UiAction::CopyAndOpenPoe2CloudFilters => {
+                let active_snapshot = self.state.widgets.loot_filters.active().clone();
+                let filter_text =
+                    compile_poe2_filter_for_cloud(&active_snapshot, self.state.economy.as_ref());
+                match validate_poe2_filter_text(&filter_text) {
+                    Ok(_) => {
+                        let _ = self.effect_tx.send(DashboardEffect::CopyText(filter_text));
+                        let _ = open_url(POE2_ACCOUNT_FILTERS_WEB_URL);
+                        let msg = "Copied validated filter & opened Path of Exile 2 account filters — paste and Save to sync to your account."
+                            .to_string();
+                        self.state.filter_last_install_notice = Some(msg.clone());
+                        self.state.status_banner = Some(msg);
+                    }
+                    Err(errs) => {
+                        let msg = format!(
+                            "Filter validation blocked copy: {}",
+                            errs.first().cloned().unwrap_or_default()
+                        );
+                        self.state.status_banner = Some(msg);
+                    }
+                }
+            }
+            UiAction::ToggleFilterAutoSyncAccount => {
+                let next = !self.state.widgets.loot_filters.auto_sync_to_poe2_account;
+                self.state.widgets.loot_filters.auto_sync_to_poe2_account = next;
+                let _ = save_widgets_config(&self.state.widgets);
+                if next && self.state.poe_connected {
+                    self.state.filter_cloud_oauth_blocked = false;
+                    if self.maybe_auto_sync_filter_to_poe2_account(false) {
+                        self.state.status_banner = Some(
+                            "Auto-sync to PoE2 account enabled — syncing your active filter…"
+                                .to_string(),
+                        );
                     }
                 }
             }
@@ -30710,10 +30896,22 @@ fn render_tab_loot_filter(
         "Install to PoE2"
     };
     let inst_w = (measure_single_line_width(cr, install_lbl, "Cantarell Bold 8.4") + 22.0).max(114.0);
-    let cloud_lbl = if state.filter_cloud_syncing {
-        "Syncing…"
+    let cloud_up_to_date = state.poe_connected
+        && state.widgets.loot_filters.cloud_synced_hash.is_some()
+        && state.widgets.loot_filters.cloud_synced_hash
+            == Some(cloud_filter_content_hash(profile, state.economy.as_ref()));
+    let (cloud_lbl, cloud_tone, cloud_action) = if state.filter_cloud_syncing {
+        ("Syncing…", ButtonTone::AccentSoft, UiAction::SyncFilterToCloud)
+    } else if state.filter_cloud_oauth_blocked {
+        (
+            "PoE2 Site",
+            ButtonTone::AccentSoft,
+            UiAction::CopyAndOpenPoe2CloudFilters,
+        )
+    } else if cloud_up_to_date {
+        ("Synced", ButtonTone::GoodSoft, UiAction::SyncFilterToCloud)
     } else {
-        "Cloud Sync"
+        ("Cloud Sync", ButtonTone::AccentSoft, UiAction::SyncFilterToCloud)
     };
     let cloud_w = if state.poe_connected {
         (measure_single_line_width(cr, cloud_lbl, "Cantarell Bold 8.0") + 16.0).max(76.0)
@@ -30785,8 +30983,8 @@ fn render_tab_loot_filter(
             cloud_w,
             26.0,
             cloud_lbl,
-            ButtonTone::AccentSoft,
-            UiAction::SyncFilterToCloud,
+            cloud_tone,
+            cloud_action,
         );
     }
     draw_toned_button(
@@ -30822,8 +31020,19 @@ fn render_tab_loot_filter(
         "Cantarell Bold 8.9",
         pal.ink,
     );
+    let cloud_meta = if !state.poe_connected {
+        String::new()
+    } else if state.filter_cloud_syncing {
+        "  ·  Syncing to PoE2 account…".to_string()
+    } else if let Some(ref stamp) = state.widgets.loot_filters.last_cloud_synced_label {
+        format!("  ·  {stamp}")
+    } else if state.widgets.loot_filters.auto_sync_to_poe2_account {
+        "  ·  Auto-sync on".to_string()
+    } else {
+        String::new()
+    };
     let sub_line = format!(
-        "{}.filter  ·  {}  ·  {}",
+        "{}.filter  ·  {}  ·  {}{cloud_meta}",
         profile.file_stem,
         folder.source_label,
         profile.theme.label()
@@ -31207,6 +31416,7 @@ enum CustomizeRowKind {
     BasicCurrency,
     LiveEconomyToggle,
     AutoUpdateEconomyToggle,
+    AutoSyncAccountToggle,
     EndgameRunes,
     BasicRunes,
     RitualOmens,
@@ -31276,6 +31486,7 @@ impl CustomizeRowKind {
             Self::BasicCurrency => "basic orbs shards transmute wisdom augment",
             Self::LiveEconomyToggle => "auto tier live league prices economy",
             Self::AutoUpdateEconomyToggle => "auto update installed filter league prices shift sync",
+            Self::AutoSyncAccountToggle => "auto sync poe2 account cloud online filter connected",
             Self::EndgameRunes => "endgame runes vaal soul cores socketables",
             Self::BasicRunes => "basic runes lesser normal socketables",
             Self::RitualOmens => "ritual omens crafting mechanic",
@@ -31454,6 +31665,7 @@ fn render_filter_customize_tab(
             CustomizeRowKind::BasicCurrency,
             CustomizeRowKind::LiveEconomyToggle,
             CustomizeRowKind::AutoUpdateEconomyToggle,
+            CustomizeRowKind::AutoSyncAccountToggle,
             CustomizeRowKind::SectionHeader("2. League mechanics & socketables"),
             CustomizeRowKind::EndgameRunes,
             CustomizeRowKind::BasicRunes,
@@ -31684,6 +31896,34 @@ fn render_filter_customize_tab(
                     cy + 7.0,
                     p.auto_update_on_economy_refresh,
                     UiAction::ToggleFilterAutoUpdateEconomy,
+                )?;
+                draw_divider(cr, x + pad, right_x, cy + row_h, &pal)?;
+            }
+            CustomizeRowKind::AutoSyncAccountToggle => {
+                let lbl = match state.widgets.loot_filters.last_cloud_synced_label.as_deref() {
+                    Some(stamp) if !stamp.is_empty() => format!(
+                        "Auto-sync filter to connected PoE2 account  ·  {stamp}"
+                    ),
+                    _ => "Auto-sync filter to connected PoE2 account".to_string(),
+                };
+                draw_text_single_line(
+                    cr,
+                    x + pad,
+                    cy + 8.0,
+                    (ctrl_right_x - x - pad - 48.0).max(150.0),
+                    &lbl,
+                    "Cantarell 8.4",
+                    pal.ink,
+                );
+                draw_toggle_switch(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    &pal,
+                    ctrl_right_x - 36.0,
+                    cy + 7.0,
+                    state.widgets.loot_filters.auto_sync_to_poe2_account,
+                    UiAction::ToggleFilterAutoSyncAccount,
                 )?;
                 draw_divider(cr, x + pad, right_x, cy + row_h, &pal)?;
             }
@@ -41794,8 +42034,22 @@ Item Level: 75
         assert!(tpl_hbs.iter().any(|h| matches!(h.action, UiAction::SyncFilterFromBuild)));
         assert!(tpl_hbs.iter().any(|h| matches!(h.action, UiAction::SyncFilterToCloud)));
 
-        // 2) Customize: search input, "N modified" diff filter chip, per-row Undo, chancing, split mechanics, salvage, auto waystone floor, rarity scope
+        // When GGG blocks direct cookie OAuth upload, header swaps cleanly to 1-click PoE2 Site helper
+        state.filter_cloud_oauth_blocked = true;
+        let (_, blocked_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(blocked_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::CopyAndOpenPoe2CloudFilters)));
+        state.filter_cloud_oauth_blocked = false;
+
+        // 2) Customize: search input, "N modified" diff filter chip, per-row Undo, chancing, split mechanics, salvage, auto waystone floor, rarity scope, auto-sync PoE2 account toggle
         state.filter_subtab = LootFilterSubTab::Customize;
+        state.filter_customize_search = "account".into();
+        let (_, acct_hbs) = render_interactive_dashboard(&state, 0.94).unwrap();
+        assert!(acct_hbs
+            .iter()
+            .any(|h| matches!(h.action, UiAction::ToggleFilterAutoSyncAccount)));
+        state.filter_customize_search.clear();
         state.widgets.loot_filters.active_mut().ritual_omens = RuleTier::Jackpot;
         state.widgets.loot_filters.active_mut().chancing_bases = ChancingRule::AllProfitable;
         state.filter_customize_diff_only = true;

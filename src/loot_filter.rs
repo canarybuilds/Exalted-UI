@@ -6667,7 +6667,7 @@ fn parse_cloud_filter_sync_response(
     updated_existing: bool,
 ) -> std::result::Result<CloudFilterSyncOutcome, CloudFilterSyncError> {
     match status {
-        200 | 201 | 202 => {
+        200..=202 => {
             let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
             let server_name = parsed
                 .as_ref()

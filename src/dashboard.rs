@@ -13497,7 +13497,10 @@ impl DashboardRuntime {
         let was_mapped = self.mapped;
         let prev_shape = self.input_shape;
         let size_changed = w != self.width || h != self.height;
+        #[cfg(target_os = "linux")]
         let pos_changed = x != prev_x || y != prev_y;
+        #[cfg(not(target_os = "linux"))]
+        let _ = (prev_x, prev_y);
         let want_shape = if show_interactive {
             InputShape::FullWindow
         } else if hud_bar_w > 0 && hud_bar_h > 0 {
@@ -42915,9 +42918,11 @@ Item Level: 75
         );
         for (w, h) in [(680, 520), (960, 620), (1280, 760)] {
             for show_ctrl in [false, true] {
-                let mut wcfg = WidgetsConfig::default();
-                wcfg.window_width = w;
-                wcfg.window_height = h;
+                let wcfg = WidgetsConfig {
+                    window_width: w,
+                    window_height: h,
+                    ..Default::default()
+                };
                 let mut state = DashboardState::new(wcfg, vec![], None);
                 state.interactive = true;
                 state.tab = DashboardTab::Settings;

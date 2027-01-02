@@ -36630,7 +36630,7 @@ fn render_campaign_rewards_body(
                 b.chaos_res_uncapped,
             )
         });
-        if let Some(ref bw) = zmeta
+        if let Some(bw) = zmeta
             .meta
             .boss_warning
             .as_ref()

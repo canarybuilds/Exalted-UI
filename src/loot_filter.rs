@@ -2755,7 +2755,7 @@ impl LootFilterStore {
 /// Sort order for the `Filters -> Pricing` breakdown rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-#[allow(dead_code)]
+#[allow(dead_code, clippy::enum_variant_names)]
 pub enum PricingSortMode {
     #[default]
     ValueDesc,

@@ -910,9 +910,10 @@ Area has patches of Burning Ground";
             ));
         }
         let avg_us = t0.elapsed().as_micros() as f64 / f64::from(iters);
+        let budget_us = if cfg!(debug_assertions) { 10_000.0 } else { 1000.0 };
         assert!(
-            avg_us < 1000.0,
-            "analyze_waystone_for_profile exceeded <1ms budget: {avg_us:.1} µs/call"
+            avg_us < budget_us,
+            "analyze_waystone_for_profile exceeded budget ({budget_us:.0} µs): {avg_us:.1} µs/call"
         );
 
         // Chaos & Poison mods MUST be ignored for CI, while Burning Ground escalates to Deadly for ES recharge!

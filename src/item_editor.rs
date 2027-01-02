@@ -957,13 +957,12 @@ pub fn infer_existing_augments<S: AsRef<str>>(rune_lines: &[S]) -> Vec<AugmentKi
             AugmentKind::SoulCoreAtmohua
         } else if low.contains("freeze threshold") || low.contains("taken as cold") {
             AugmentKind::SoulCoreHayoxi
-        } else if low.contains("increased spell damage") && val >= 28.0 {
-            AugmentKind::GreaterIronRune
-        } else if (low.contains("increased physical damage")
-            || low.contains("increased armour")
-            || low.contains("increased evasion")
-            || low.contains("increased energy shield"))
-            && (17.5..=19.0).contains(&val)
+        } else if (low.contains("increased spell damage") && val >= 28.0)
+            || ((low.contains("increased physical damage")
+                || low.contains("increased armour")
+                || low.contains("increased evasion")
+                || low.contains("increased energy shield"))
+                && (17.5..=19.0).contains(&val))
         {
             AugmentKind::GreaterIronRune
         } else if low.contains("increased physical damage")

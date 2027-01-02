@@ -3063,9 +3063,7 @@ pub fn format_cost_ex_div(cost_ex: f64, eco: Option<&EconomyDatabase>) -> String
             }
         })
         .unwrap_or(200.0);
-    if cost_ex >= div_to_ex * 0.95 {
-        format!("~{:.0} ex ({:.2} div)", cost_ex.round(), cost_ex / div_to_ex)
-    } else if cost_ex >= 25.0 {
+    if cost_ex >= 25.0 || cost_ex >= div_to_ex * 0.95 {
         format!("~{:.0} ex ({:.2} div)", cost_ex.round(), cost_ex / div_to_ex)
     } else if cost_ex >= 10.0 {
         format!("~{:.0} ex", cost_ex.round())
@@ -3979,9 +3977,10 @@ Item Level: 80
             std::hint::black_box(CraftAdvisorReport::analyze(&item, Some(&eco)));
         }
         let avg_us = t0.elapsed().as_micros() as f64 / f64::from(iters);
+        let budget_us = if cfg!(debug_assertions) { 10_000.0 } else { 1000.0 };
         assert!(
-            avg_us < 1000.0,
-            "CraftAdvisorReport::analyze exceeded <1ms budget: {avg_us:.1} µs/call"
+            avg_us < budget_us,
+            "CraftAdvisorReport::analyze exceeded budget ({budget_us:.0} µs): {avg_us:.1} µs/call"
         );
 
         assert_eq!(rep.prefixes_used, 2);

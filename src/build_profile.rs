@@ -743,6 +743,7 @@ impl SavedBuildLibrary {
     /// 1) Active `SavedBuildLibrary` variant (`equipped_items`),
     /// 2) `EquippedGearStore[char_name]`,
     /// 3) `EquippedGearStore["default"]`.
+    ///
     /// For `Ring` candidates, returns BOTH `("Ring 1", r1)` and `("Ring 2", r2)` whenever present!
     pub fn resolve_equipped_for_slot(
         &self,
@@ -3255,9 +3256,10 @@ Item Level: 70
             std::hint::black_box(lib.evaluate_candidate(&bad_amulet, None, &store));
         }
         let avg_us = t0.elapsed().as_micros() as f64 / f64::from(iters);
+        let budget_us = if cfg!(debug_assertions) { 10_000.0 } else { 1000.0 };
         assert!(
-            avg_us < 1000.0,
-            "evaluate_candidate exceeded <1ms budget: {avg_us:.1} µs/call"
+            avg_us < budget_us,
+            "evaluate_candidate exceeded budget ({budget_us:.0} µs): {avg_us:.1} µs/call"
         );
         assert!(am_eval.primary.has_hard_break);
         assert!(am_eval

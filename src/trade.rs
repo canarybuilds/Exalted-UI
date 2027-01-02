@@ -6478,9 +6478,7 @@ impl PriceCheckState {
             .unwrap_or((300.0, 25.0));
 
         if unid_non_currency {
-            let default_corrupted = if item.is_corrupted && eval_mode != BaseEvalMode::TrueBase {
-                CorruptedFilter::Yes
-            } else if item.is_corrupted {
+            let default_corrupted = if item.is_corrupted {
                 CorruptedFilter::Yes
             } else if matches!(
                 item.category,

@@ -6,6 +6,7 @@ mod capture;
 mod client_log;
 mod clipboard;
 mod config;
+pub mod craft_advisor;
 mod dashboard;
 mod input;
 mod item_editor;

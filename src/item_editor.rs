@@ -1,5 +1,5 @@
 use crate::parser::{ParsedPoe2Item, StatId};
-use crate::trade::TradeListing;
+use crate::trade::{EconomyDatabase, TradeListing};
 
 /// Reverse-stripped clean base vs. maxed crafted potential (`Q20% + max Iron Runes`) for
 /// apples-to-apples comparisons across uncrafted drops and finished Trade2 listings.
@@ -480,7 +480,57 @@ pub fn compute_listing_potential(listing: &TradeListing) -> Option<NormalizedIte
     )
 }
 
-/// Real Path of Exile 2 Runes & Soul Cores for Exiled Exchange 2's interactive Augment + Q20% Editor!
+/// Equipment slot context for PoE2 1.0 slot-specific Greater Runes & Vaal Soul Cores
+/// (e.g. *Greater Iron Rune* grants `+30% Spell Damage` on Wands/Staves vs `+18% local Phys` on
+/// Martial Weapons; Vaal Soul Cores vary across Helm / Body / Gloves / Boots / Focus).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum SocketSlotContext {
+    MartialWeapon,
+    CasterWeapon,
+    Helm,
+    BodyArmour,
+    Gloves,
+    Boots,
+    ShieldOrFocus,
+}
+
+#[allow(dead_code)]
+impl SocketSlotContext {
+    pub fn from_item(item: &ParsedPoe2Item) -> Self {
+        if item.slot == "Weapon" {
+            let wc = item.weapon_class.as_deref().unwrap_or("").to_ascii_lowercase();
+            let ic = item.item_class.as_deref().unwrap_or("").to_ascii_lowercase();
+            if matches!(wc.as_str(), "wand" | "staff" | "sceptre")
+                || matches!(ic.as_str(), "wands" | "staves" | "sceptres")
+            {
+                Self::CasterWeapon
+            } else {
+                Self::MartialWeapon
+            }
+        } else {
+            match item.slot.as_str() {
+                "Helm" => Self::Helm,
+                "Body Armour" => Self::BodyArmour,
+                "Gloves" => Self::Gloves,
+                "Boots" => Self::Boots,
+                "Shield / Offhand" => Self::ShieldOrFocus,
+                _ => Self::BodyArmour,
+            }
+        }
+    }
+
+    pub const fn is_weapon(self) -> bool {
+        matches!(self, Self::MartialWeapon | Self::CasterWeapon)
+    }
+
+    pub const fn is_caster_weapon(self) -> bool {
+        matches!(self, Self::CasterWeapon)
+    }
+}
+
+/// Real Path of Exile 2 1.0 Runes, Greater Runes & Slot-Aware Vaal Soul Cores
+/// for Exalted-UI's interactive Augment + Q20% Editor and Craft Advisor!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AugmentKind {
     Empty,
@@ -495,8 +545,33 @@ pub enum AugmentKind {
     SoulCoreTacati, // +15% Chaos Dmg (weapon) / +7% Chaos Res (armour)
     SoulCoreCitaq,  // +30% Ele Dmg w/ Attacks (weapon) / +5% All Ele Res (armour)
     SoulCoreAzcapa, // +15 Spirit (weapon) / +10% Item Rarity (armour)
+    // PoE2 1.0 Greater Runes
+    GreaterIronRune,
+    GreaterDesertRune,
+    GreaterGlacialRune,
+    GreaterStormRune,
+    GreaterBodyRune,
+    GreaterMindRune,
+    GreaterRebirthRune,
+    GreaterStoneRune,
+    GreaterVisionRune,
+    GreaterInspirationRune,
+    // PoE2 1.0 Slot-Specific Vaal Soul Cores
+    SoulCoreTopotante,
+    SoulCoreQuipolatl,
+    SoulCoreZalatl,
+    SoulCoreHayoxi,
+    SoulCoreAtmohua,
+    SoulCoreAtziri,
+    SoulCoreJiquani,
+    SoulCorePuhuarte,
+    SoulCoreTzamoto,
+    SoulCoreXopec,
+    SoulCoreOpiloti,
+    SoulCoreCholotl,
 }
 
+#[allow(dead_code)]
 impl AugmentKind {
     pub const ALL: &'static [AugmentKind] = &[
         AugmentKind::Empty,
@@ -511,6 +586,28 @@ impl AugmentKind {
         AugmentKind::SoulCoreTacati,
         AugmentKind::SoulCoreCitaq,
         AugmentKind::SoulCoreAzcapa,
+        AugmentKind::GreaterIronRune,
+        AugmentKind::GreaterDesertRune,
+        AugmentKind::GreaterGlacialRune,
+        AugmentKind::GreaterStormRune,
+        AugmentKind::GreaterBodyRune,
+        AugmentKind::GreaterMindRune,
+        AugmentKind::GreaterRebirthRune,
+        AugmentKind::GreaterStoneRune,
+        AugmentKind::GreaterVisionRune,
+        AugmentKind::GreaterInspirationRune,
+        AugmentKind::SoulCoreTopotante,
+        AugmentKind::SoulCoreQuipolatl,
+        AugmentKind::SoulCoreZalatl,
+        AugmentKind::SoulCoreHayoxi,
+        AugmentKind::SoulCoreAtmohua,
+        AugmentKind::SoulCoreAtziri,
+        AugmentKind::SoulCoreJiquani,
+        AugmentKind::SoulCorePuhuarte,
+        AugmentKind::SoulCoreTzamoto,
+        AugmentKind::SoulCoreXopec,
+        AugmentKind::SoulCoreOpiloti,
+        AugmentKind::SoulCoreCholotl,
     ];
 
     pub fn short_label(self) -> &'static str {
@@ -527,47 +624,410 @@ impl AugmentKind {
             AugmentKind::SoulCoreTacati => "Tacati Core",
             AugmentKind::SoulCoreCitaq => "Citaqualotl",
             AugmentKind::SoulCoreAzcapa => "Azcapa Core",
+            AugmentKind::GreaterIronRune => "Greater Iron Rune",
+            AugmentKind::GreaterDesertRune => "Greater Desert Rune",
+            AugmentKind::GreaterGlacialRune => "Greater Glacial Rune",
+            AugmentKind::GreaterStormRune => "Greater Storm Rune",
+            AugmentKind::GreaterBodyRune => "Greater Body Rune",
+            AugmentKind::GreaterMindRune => "Greater Mind Rune",
+            AugmentKind::GreaterRebirthRune => "Greater Rebirth Rune",
+            AugmentKind::GreaterStoneRune => "Greater Stone Rune",
+            AugmentKind::GreaterVisionRune => "Greater Vision Rune",
+            AugmentKind::GreaterInspirationRune => "Greater Inspiration",
+            AugmentKind::SoulCoreTopotante => "Topotante Core",
+            AugmentKind::SoulCoreQuipolatl => "Quipolatl Core",
+            AugmentKind::SoulCoreZalatl => "Zalatl Core",
+            AugmentKind::SoulCoreHayoxi => "Hayoxi Core",
+            AugmentKind::SoulCoreAtmohua => "Atmohua Core",
+            AugmentKind::SoulCoreAtziri => "Atziri Soul Core",
+            AugmentKind::SoulCoreJiquani => "Jiquani Core",
+            AugmentKind::SoulCorePuhuarte => "Puhuarte Core",
+            AugmentKind::SoulCoreTzamoto => "Tzamoto Core",
+            AugmentKind::SoulCoreXopec => "Xopec Core",
+            AugmentKind::SoulCoreOpiloti => "Opiloti Core",
+            AugmentKind::SoulCoreCholotl => "Cholotl Core",
+        }
+    }
+
+    /// Official PoE2 Currency Exchange / `EconomyDatabase` name for live pricing.
+    pub fn canonical_item_name(self) -> &'static str {
+        match self {
+            AugmentKind::Empty => "",
+            AugmentKind::IronRune => "Iron Rune",
+            AugmentKind::DesertRune => "Desert Rune",
+            AugmentKind::GlacialRune => "Glacial Rune",
+            AugmentKind::StormRune => "Storm Rune",
+            AugmentKind::BodyRune => "Body Rune",
+            AugmentKind::MindRune => "Mind Rune",
+            AugmentKind::RebirthRune => "Rebirth Rune",
+            AugmentKind::StoneRune => "Stone Rune",
+            AugmentKind::SoulCoreTacati => "Soul Core of Tacati",
+            AugmentKind::SoulCoreCitaq => "Soul Core of Citaqualotl",
+            AugmentKind::SoulCoreAzcapa => "Soul Core of Azcapa",
+            AugmentKind::GreaterIronRune => "Greater Iron Rune",
+            AugmentKind::GreaterDesertRune => "Greater Desert Rune",
+            AugmentKind::GreaterGlacialRune => "Greater Glacial Rune",
+            AugmentKind::GreaterStormRune => "Greater Storm Rune",
+            AugmentKind::GreaterBodyRune => "Greater Body Rune",
+            AugmentKind::GreaterMindRune => "Greater Mind Rune",
+            AugmentKind::GreaterRebirthRune => "Greater Rebirth Rune",
+            AugmentKind::GreaterStoneRune => "Greater Stone Rune",
+            AugmentKind::GreaterVisionRune => "Greater Vision Rune",
+            AugmentKind::GreaterInspirationRune => "Greater Inspiration Rune",
+            AugmentKind::SoulCoreTopotante => "Soul Core of Topotante",
+            AugmentKind::SoulCoreQuipolatl => "Soul Core of Quipolatl",
+            AugmentKind::SoulCoreZalatl => "Soul Core of Zalatl",
+            AugmentKind::SoulCoreHayoxi => "Soul Core of Hayoxi",
+            AugmentKind::SoulCoreAtmohua => "Soul Core of Atmohua",
+            AugmentKind::SoulCoreAtziri => "Soul Core of Atziri",
+            AugmentKind::SoulCoreJiquani => "Soul Core of Jiquani",
+            AugmentKind::SoulCorePuhuarte => "Soul Core of Puhuarte",
+            AugmentKind::SoulCoreTzamoto => "Soul Core of Tzamoto",
+            AugmentKind::SoulCoreXopec => "Soul Core of Xopec",
+            AugmentKind::SoulCoreOpiloti => "Soul Core of Opiloti",
+            AugmentKind::SoulCoreCholotl => "Soul Core of Cholotl",
+        }
+    }
+
+    pub const fn is_soul_core(self) -> bool {
+        matches!(
+            self,
+            AugmentKind::SoulCoreTacati
+                | AugmentKind::SoulCoreCitaq
+                | AugmentKind::SoulCoreAzcapa
+                | AugmentKind::SoulCoreTopotante
+                | AugmentKind::SoulCoreQuipolatl
+                | AugmentKind::SoulCoreZalatl
+                | AugmentKind::SoulCoreHayoxi
+                | AugmentKind::SoulCoreAtmohua
+                | AugmentKind::SoulCoreAtziri
+                | AugmentKind::SoulCoreJiquani
+                | AugmentKind::SoulCorePuhuarte
+                | AugmentKind::SoulCoreTzamoto
+                | AugmentKind::SoulCoreXopec
+                | AugmentKind::SoulCoreOpiloti
+                | AugmentKind::SoulCoreCholotl
+        )
+    }
+
+    pub const fn is_greater_rune(self) -> bool {
+        matches!(
+            self,
+            AugmentKind::GreaterIronRune
+                | AugmentKind::GreaterDesertRune
+                | AugmentKind::GreaterGlacialRune
+                | AugmentKind::GreaterStormRune
+                | AugmentKind::GreaterBodyRune
+                | AugmentKind::GreaterMindRune
+                | AugmentKind::GreaterRebirthRune
+                | AugmentKind::GreaterStoneRune
+                | AugmentKind::GreaterVisionRune
+                | AugmentKind::GreaterInspirationRune
+        )
+    }
+
+    /// Estimated market value in Exalted Orbs from `EconomyDatabase` (with offline league baseline).
+    pub fn estimated_price_ex(self, eco: Option<&EconomyDatabase>) -> f64 {
+        if self == AugmentKind::Empty {
+            return 0.0;
+        }
+        let div_to_ex = eco
+            .map(|e| {
+                if e.divine_to_exalted > 1.0 {
+                    e.divine_to_exalted
+                } else {
+                    200.0
+                }
+            })
+            .unwrap_or(200.0);
+        let cname = self.canonical_item_name();
+        if let Some(db) = eco {
+            if let Some(hit) = db.find_fixed_identity(cname, None, false) {
+                if hit.primary_value_div > 0.0 {
+                    return hit.primary_value_div * div_to_ex;
+                }
+            }
+        }
+        match self {
+            AugmentKind::SoulCoreAtziri => 180.0,
+            AugmentKind::SoulCoreAzcapa => 55.0,
+            AugmentKind::SoulCoreCitaq => 24.0,
+            AugmentKind::SoulCoreZalatl | AugmentKind::SoulCoreJiquani => 28.0,
+            AugmentKind::SoulCoreQuipolatl
+            | AugmentKind::SoulCorePuhuarte
+            | AugmentKind::SoulCoreTzamoto
+            | AugmentKind::SoulCoreXopec => 20.0,
+            _ if self.is_soul_core() => 15.0,
+            _ if self.is_greater_rune() => 3.0,
+            _ => 0.5,
+        }
+    }
+
+    /// Exact PoE2 1.0 slot-aware modifier summary across Martial Weapons, Caster Wands/Staves,
+    /// Helmets, Body Armours, Gloves, Boots, and Shields/Foci.
+    pub fn effect_summary_for_slot(self, slot: SocketSlotContext) -> &'static str {
+        use SocketSlotContext::*;
+        match (self, slot) {
+            (AugmentKind::Empty, _) => "No socketed rune",
+            (AugmentKind::IronRune, CasterWeapon) => "+25% increased Spell Damage",
+            (AugmentKind::IronRune, MartialWeapon) => "+20% local Physical Damage",
+            (AugmentKind::IronRune, _) => "+20% Armour / Evasion / ES",
+
+            (AugmentKind::GreaterIronRune, CasterWeapon) => "+30% increased Spell Damage",
+            (AugmentKind::GreaterIronRune, MartialWeapon) => "+18% local Physical Damage",
+            (AugmentKind::GreaterIronRune, _) => "+18% Armour / Evasion / ES",
+
+            (AugmentKind::DesertRune, MartialWeapon | CasterWeapon) => "Adds 7-11 Fire Damage",
+            (AugmentKind::DesertRune, _) => "+12% Fire Resistance",
+            (AugmentKind::GreaterDesertRune, CasterWeapon) => "Gain 10% Damage as Extra Fire",
+            (AugmentKind::GreaterDesertRune, MartialWeapon) => "Adds 13-16 Fire Damage",
+            (AugmentKind::GreaterDesertRune, _) => "+14% Fire Resistance",
+
+            (AugmentKind::GlacialRune, MartialWeapon | CasterWeapon) => "Adds 6-10 Cold Damage",
+            (AugmentKind::GlacialRune, _) => "+12% Cold Resistance",
+            (AugmentKind::GreaterGlacialRune, CasterWeapon) => "Gain 10% Damage as Extra Cold",
+            (AugmentKind::GreaterGlacialRune, MartialWeapon) => "Adds 12-15 Cold Damage",
+            (AugmentKind::GreaterGlacialRune, _) => "+14% Cold Resistance",
+
+            (AugmentKind::StormRune, MartialWeapon | CasterWeapon) => "Adds 1-20 Lightning Damage",
+            (AugmentKind::StormRune, _) => "+12% Lightning Resistance",
+            (AugmentKind::GreaterStormRune, CasterWeapon) => "Gain 10% Damage as Extra Lightning",
+            (AugmentKind::GreaterStormRune, MartialWeapon) => "Adds 1-30 Lightning Damage",
+            (AugmentKind::GreaterStormRune, _) => "+14% Lightning Resistance",
+
+            (AugmentKind::BodyRune, MartialWeapon | CasterWeapon) => "Leeches 2.5% Phys as Life",
+            (AugmentKind::BodyRune, _) => "+25 Maximum Life",
+            (AugmentKind::GreaterBodyRune, CasterWeapon) => "+30 Maximum Energy Shield",
+            (AugmentKind::GreaterBodyRune, MartialWeapon) => "Leeches 3% Phys as Life",
+            (AugmentKind::GreaterBodyRune, _) => "+35 Maximum Life",
+
+            (AugmentKind::MindRune, MartialWeapon | CasterWeapon) => "Leeches 2.5% Phys as Mana",
+            (AugmentKind::MindRune, _) => "+25 Maximum Mana",
+            (AugmentKind::GreaterMindRune, CasterWeapon) => "+40 Maximum Mana",
+            (AugmentKind::GreaterMindRune, MartialWeapon) => "Leeches 3% Phys as Mana",
+            (AugmentKind::GreaterMindRune, _) => "+35 Maximum Mana",
+
+            (AugmentKind::RebirthRune, MartialWeapon | CasterWeapon) => "+20 Life per Enemy Killed",
+            (AugmentKind::RebirthRune, _) => "+0.3% Life Regen/s",
+            (AugmentKind::GreaterRebirthRune, CasterWeapon) => "+15% Mana Regeneration Rate",
+            (AugmentKind::GreaterRebirthRune, MartialWeapon) => "+30 Life per Enemy Killed",
+            (AugmentKind::GreaterRebirthRune, _) => "+0.4% Life Regen/s",
+
+            (AugmentKind::StoneRune, MartialWeapon | CasterWeapon) => "+25% Stun Buildup",
+            (AugmentKind::StoneRune, _) => "+40 Stun Threshold",
+            (AugmentKind::GreaterStoneRune, CasterWeapon) => "+25% Stun Threshold",
+            (AugmentKind::GreaterStoneRune, MartialWeapon) => "+30% Stun Buildup",
+            (AugmentKind::GreaterStoneRune, _) => "+60 Stun Threshold",
+
+            (AugmentKind::GreaterVisionRune, CasterWeapon) => "+16% Crit Chance for Spells",
+            (AugmentKind::GreaterVisionRune, MartialWeapon) => "+110 Accuracy Rating",
+            (AugmentKind::GreaterVisionRune, _) => "+10% Life & Mana Flask Recovery",
+
+            (AugmentKind::GreaterInspirationRune, MartialWeapon | CasterWeapon) => {
+                "+16% Mana Regeneration Rate"
+            }
+            (AugmentKind::GreaterInspirationRune, _) => "+15% Elemental Ailment Threshold",
+
+            // Slot-specific Vaal Soul Cores
+            (AugmentKind::SoulCoreTacati, MartialWeapon | CasterWeapon) => "Adds Chaos Dmg / Poison",
+            (AugmentKind::SoulCoreTacati, _) => "+7% Chaos Resistance",
+
+            (AugmentKind::SoulCoreCitaq, CasterWeapon) => "+30% Elemental Spell Damage",
+            (AugmentKind::SoulCoreCitaq, MartialWeapon) => "+30% Ele Dmg w/ Attacks",
+            (AugmentKind::SoulCoreCitaq, _) => "+5% All Elemental Res",
+
+            (AugmentKind::SoulCoreAzcapa, MartialWeapon | CasterWeapon) => "+15 Spirit",
+            (AugmentKind::SoulCoreAzcapa, Gloves) => "+10% Gold Found & Item Rarity",
+            (AugmentKind::SoulCoreAzcapa, _) => "+10% Item Rarity",
+
+            (AugmentKind::SoulCoreTopotante, MartialWeapon) => "+15% Elemental Penetration",
+            (AugmentKind::SoulCoreTopotante, CasterWeapon) => "+25% Elemental Ailment Chance",
+            (AugmentKind::SoulCoreTopotante, Boots) => "+25% Elemental Ailment Threshold",
+            (AugmentKind::SoulCoreTopotante, _) => "+15% Elemental Ailment Threshold",
+
+            (AugmentKind::SoulCoreQuipolatl, MartialWeapon) => "+5% Local Attack Speed",
+            (AugmentKind::SoulCoreQuipolatl, CasterWeapon) => "+6% Cast Speed",
+            (AugmentKind::SoulCoreQuipolatl, Gloves) => "+4% Attack & Cast Speed",
+            (AugmentKind::SoulCoreQuipolatl, Boots) => "+5% Movement Speed",
+            (AugmentKind::SoulCoreQuipolatl, _) => "-10% Slowing Potency on You",
+
+            (AugmentKind::SoulCoreZalatl, MartialWeapon) => "+20 Mana per Enemy Killed",
+            (AugmentKind::SoulCoreZalatl, CasterWeapon) => "+8% Cast Speed & +15 Mana",
+            (AugmentKind::SoulCoreZalatl, Helm | BodyArmour | ShieldOrFocus) => "+2% Maximum Mana",
+            (AugmentKind::SoulCoreZalatl, Gloves | Boots) => "+30 Maximum Mana",
+
+            (AugmentKind::SoulCoreHayoxi, MartialWeapon) => "+25% Freeze Buildup",
+            (AugmentKind::SoulCoreHayoxi, CasterWeapon) => "+25% Cold Exposure Magnitude",
+            (AugmentKind::SoulCoreHayoxi, Helm) => "+25% Freeze Threshold",
+            (AugmentKind::SoulCoreHayoxi, BodyArmour) => "5% Phys Dmg Taken as Cold",
+            (AugmentKind::SoulCoreHayoxi, Gloves | Boots | ShieldOrFocus) => "+30% Freeze Threshold",
+
+            (AugmentKind::SoulCoreAtmohua, MartialWeapon) => "Convert 20% Attr Req to STR",
+            (AugmentKind::SoulCoreAtmohua, CasterWeapon) => "Convert 20% Attr Req to INT",
+            (AugmentKind::SoulCoreAtmohua, _) => "Convert 20% Attribute Requirements",
+
+            (AugmentKind::SoulCoreAtziri, MartialWeapon) => "+10% Culling Strike Threshold",
+            (AugmentKind::SoulCoreAtziri, CasterWeapon) => "+1 Level of Corrupted Skill Gems",
+            (AugmentKind::SoulCoreAtziri, Helm) => "+1% All Maximum Elemental Res",
+            (AugmentKind::SoulCoreAtziri, BodyArmour) => "+25 to Spirit",
+            (AugmentKind::SoulCoreAtziri, Gloves | Boots | ShieldOrFocus) => {
+                "+8% Chaos Res & +1% Max Chaos Res"
+            }
+
+            (AugmentKind::SoulCoreJiquani, MartialWeapon) => "Recover 2% Life on Kill",
+            (AugmentKind::SoulCoreJiquani, CasterWeapon) => "Recover 2% Mana on Kill",
+            (AugmentKind::SoulCoreJiquani, BodyArmour) => "+3% Maximum Life",
+            (AugmentKind::SoulCoreJiquani, _) => "+2% Maximum Life",
+
+            (AugmentKind::SoulCorePuhuarte, MartialWeapon) => "+30% Chance to Ignite",
+            (AugmentKind::SoulCorePuhuarte, CasterWeapon) => "+15% Fire Penetration",
+            (AugmentKind::SoulCorePuhuarte, _) => "+1% Maximum Fire Resistance",
+
+            (AugmentKind::SoulCoreTzamoto, MartialWeapon) => "+25% Freeze Buildup",
+            (AugmentKind::SoulCoreTzamoto, CasterWeapon) => "+15% Cold Penetration",
+            (AugmentKind::SoulCoreTzamoto, _) => "+1% Maximum Cold Resistance",
+
+            (AugmentKind::SoulCoreXopec, MartialWeapon) => "+30% Chance to Shock",
+            (AugmentKind::SoulCoreXopec, CasterWeapon) => "+15% Lightning Penetration",
+            (AugmentKind::SoulCoreXopec, _) => "+1% Maximum Lightning Resistance",
+
+            (AugmentKind::SoulCoreOpiloti, MartialWeapon) => "15% Chance to Poison & Bleed",
+            (AugmentKind::SoulCoreOpiloti, CasterWeapon) => "+15% Curse Effect Duration",
+            (AugmentKind::SoulCoreOpiloti, _) => "+15% Charm Charges Gained",
+
+            (AugmentKind::SoulCoreCholotl, MartialWeapon | CasterWeapon) => "+20% Projectile Speed",
+            (AugmentKind::SoulCoreCholotl, _) => "+10 to Dexterity",
         }
     }
 
     pub fn effect_summary(self, is_weapon: bool) -> &'static str {
-        match (self, is_weapon) {
-            (AugmentKind::Empty, _) => "No socketed rune",
-            (AugmentKind::IronRune, true) => "+20% local Physical Damage",
-            (AugmentKind::IronRune, false) => "+20% Armour / Evasion / ES",
-            (AugmentKind::DesertRune, true) => "Adds 7-11 Fire Damage",
-            (AugmentKind::DesertRune, false) => "+12% Fire Resistance",
-            (AugmentKind::GlacialRune, true) => "Adds 6-10 Cold Damage",
-            (AugmentKind::GlacialRune, false) => "+12% Cold Resistance",
-            (AugmentKind::StormRune, true) => "Adds 1-20 Lightning Damage",
-            (AugmentKind::StormRune, false) => "+12% Lightning Resistance",
-            (AugmentKind::BodyRune, true) => "Leeches 2.5% Phys as Life",
-            (AugmentKind::BodyRune, false) => "+25 Maximum Life",
-            (AugmentKind::MindRune, true) => "Leeches 2.5% Phys as Mana",
-            (AugmentKind::MindRune, false) => "+25 Maximum Mana",
-            (AugmentKind::RebirthRune, true) => "+20 Life per Enemy Killed",
-            (AugmentKind::RebirthRune, false) => "+0.3% Life Regen/s",
-            (AugmentKind::StoneRune, true) => "+25% Stun Buildup",
-            (AugmentKind::StoneRune, false) => "+40 Stun Threshold",
-            (AugmentKind::SoulCoreTacati, true) => "Adds Chaos Dmg / Poison",
-            (AugmentKind::SoulCoreTacati, false) => "+7% Chaos Resistance",
-            (AugmentKind::SoulCoreCitaq, true) => "+30% Ele Dmg w/ Attacks",
-            (AugmentKind::SoulCoreCitaq, false) => "+5% All Elemental Res",
-            (AugmentKind::SoulCoreAzcapa, true) => "+15 Spirit",
-            (AugmentKind::SoulCoreAzcapa, false) => "+10% Item Rarity",
-        }
+        let ctx = if is_weapon {
+            SocketSlotContext::MartialWeapon
+        } else {
+            SocketSlotContext::BodyArmour
+        };
+        self.effect_summary_for_slot(ctx)
     }
 }
 
+/// Infer currently socketed `AugmentKind` entries from an item's parsed `(rune)` modifier lines
+/// so destructive Soul Core / Greater Rune overwrites can warn the player before socketing.
+pub fn infer_existing_augments<S: AsRef<str>>(rune_lines: &[S]) -> Vec<AugmentKind> {
+    let mut out = Vec::with_capacity(rune_lines.len());
+    for raw in rune_lines {
+        let low = raw.as_ref().to_ascii_lowercase();
+        let val = extract_first_number(&low).unwrap_or(0.0);
+        let aug = if low.contains("all maximum elemental resistances")
+            || low.contains("corrupted skill gems")
+            || low.contains("culling strike")
+            || (low.contains("to spirit") && val >= 20.0)
+        {
+            AugmentKind::SoulCoreAtziri
+        } else if low.contains("to spirit") || low.contains("rarity of items found") {
+            AugmentKind::SoulCoreAzcapa
+        } else if low.contains("all elemental resistances")
+            || low.contains("elemental damage with attacks")
+        {
+            AugmentKind::SoulCoreCitaq
+        } else if low.contains("chaos resistance") || low.contains("chaos damage") {
+            AugmentKind::SoulCoreTacati
+        } else if low.contains("maximum fire resistance") || low.contains("fire penetration") {
+            AugmentKind::SoulCorePuhuarte
+        } else if low.contains("maximum cold resistance") || low.contains("cold penetration") {
+            AugmentKind::SoulCoreTzamoto
+        } else if low.contains("maximum lightning resistance")
+            || low.contains("lightning penetration")
+        {
+            AugmentKind::SoulCoreXopec
+        } else if low.contains("elemental penetration")
+            || low.contains("elemental ailment threshold")
+        {
+            AugmentKind::SoulCoreTopotante
+        } else if low.contains("movement speed")
+            || low.contains("attack and cast speed")
+            || low.contains("slowing potency")
+            || low.contains("attack speed")
+        {
+            AugmentKind::SoulCoreQuipolatl
+        } else if low.contains("% increased maximum mana") || low.contains("cast speed") {
+            AugmentKind::SoulCoreZalatl
+        } else if low.contains("% increased maximum life") || low.contains("recover 2% life") {
+            AugmentKind::SoulCoreJiquani
+        } else if low.contains("convert") && low.contains("attribute") {
+            AugmentKind::SoulCoreAtmohua
+        } else if low.contains("freeze threshold") || low.contains("taken as cold") {
+            AugmentKind::SoulCoreHayoxi
+        } else if low.contains("increased spell damage") && val >= 28.0 {
+            AugmentKind::GreaterIronRune
+        } else if (low.contains("increased physical damage")
+            || low.contains("increased armour")
+            || low.contains("increased evasion")
+            || low.contains("increased energy shield"))
+            && (17.5..=19.0).contains(&val)
+        {
+            AugmentKind::GreaterIronRune
+        } else if low.contains("increased physical damage")
+            || low.contains("increased armour")
+            || low.contains("increased evasion")
+            || low.contains("increased energy shield")
+        {
+            AugmentKind::IronRune
+        } else if low.contains("fire resistance") {
+            if val >= 13.5 {
+                AugmentKind::GreaterDesertRune
+            } else {
+                AugmentKind::DesertRune
+            }
+        } else if low.contains("cold resistance") {
+            if val >= 13.5 {
+                AugmentKind::GreaterGlacialRune
+            } else {
+                AugmentKind::GlacialRune
+            }
+        } else if low.contains("lightning resistance") {
+            if val >= 13.5 {
+                AugmentKind::GreaterStormRune
+            } else {
+                AugmentKind::StormRune
+            }
+        } else if low.contains("to maximum life") {
+            if val >= 30.0 {
+                AugmentKind::GreaterBodyRune
+            } else {
+                AugmentKind::BodyRune
+            }
+        } else if low.contains("to maximum mana") {
+            if val >= 30.0 {
+                AugmentKind::GreaterMindRune
+            } else {
+                AugmentKind::MindRune
+            }
+        } else if low.contains("stun") {
+            if val >= 28.0 {
+                AugmentKind::GreaterStoneRune
+            } else {
+                AugmentKind::StoneRune
+            }
+        } else {
+            continue;
+        };
+        out.push(aug);
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct ItemEditorState {
     pub is_weapon: bool,
     pub is_armour: bool,
+    pub slot_context: SocketSlotContext,
     pub base_quality: u32,
     pub simulate_q20: bool,
     pub slots_visible: bool,
     pub picking_slot_count: bool,
     pub sockets: Vec<AugmentKind>,
+    pub existing_augments: Vec<AugmentKind>,
     pub base_phys_dps: f64,
     pub base_ele_dps: f64,
     pub base_aps: f64,
@@ -578,17 +1038,21 @@ pub struct ItemEditorState {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct SimulatedStats {
     pub quality: u32,
     pub phys_dps: f64,
     pub ele_dps: f64,
     pub total_dps: f64,
+    pub spell_dmg_bonus_pct: f64,
     pub armour: f64,
     pub evasion: f64,
     pub energy_shield: f64,
     pub bonus_notes: Vec<String>,
+    pub overwrite_warnings: Vec<String>,
 }
 
+#[allow(dead_code)]
 impl ItemEditorState {
     pub fn from_item(item: &ParsedPoe2Item) -> Self {
         let is_weapon = item.slot == "Weapon";
@@ -596,15 +1060,19 @@ impl ItemEditorState {
             item.slot.as_str(),
             "Body Armour" | "Helm" | "Gloves" | "Boots" | "Shield / Offhand"
         );
+        let slot_context = SocketSlotContext::from_item(item);
+        let existing_augments = infer_existing_augments(&item.rune_mod_lines);
         Self {
             is_weapon,
             is_armour,
+            slot_context,
             base_quality: item.quality.unwrap_or(0),
             simulate_q20: false,
             // Rune/augment slots stay hidden by default until the player chooses how many to add!
             slots_visible: false,
             picking_slot_count: false,
             sockets: Vec::new(),
+            existing_augments,
             base_phys_dps: item.stats.get(&StatId::PhysDps).copied().unwrap_or(0.0),
             base_ele_dps: item.stats.get(&StatId::EleDps).copied().unwrap_or(0.0),
             base_aps: item.stats.get(&StatId::AttacksPerSecond).copied().unwrap_or(1.2),
@@ -646,9 +1114,47 @@ impl ItemEditorState {
         }
     }
 
+    /// Warn when replacing an already-socketed expensive Vaal Soul Core (`>= 12 ex`) in PoE2 1.0,
+    /// where overwriting a socket permanently destroys the previous socketable!
+    pub fn socket_overwrite_warning(
+        &self,
+        slot_idx: usize,
+        new_aug: AugmentKind,
+        eco: Option<&EconomyDatabase>,
+    ) -> Option<String> {
+        let old = *self.existing_augments.get(slot_idx)?;
+        if old == AugmentKind::Empty || new_aug == AugmentKind::Empty || old == new_aug {
+            return None;
+        }
+        let price_ex = old.estimated_price_ex(eco);
+        if old.is_soul_core() || price_ex >= 12.0 {
+            Some(format!(
+                "Replacing {} (~{:.0} ex) permanently destroys the existing socketable!",
+                old.canonical_item_name(),
+                price_ex.round()
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn all_overwrite_warnings(&self, eco: Option<&EconomyDatabase>) -> Vec<String> {
+        let mut out = Vec::new();
+        for (idx, &new_aug) in self.sockets.iter().enumerate() {
+            if let Some(w) = self.socket_overwrite_warning(idx, new_aug, eco) {
+                out.push(w);
+            }
+        }
+        out
+    }
+
     /// Compute projected Weapon DPS or Armour/EV/ES with simulated Q20% and socketed Runes/Soul Cores!
     /// Follows PoE2's multiplicative quality formula (`base * (1 + quality/100)`).
     pub fn simulate(&self) -> SimulatedStats {
+        self.simulate_with_economy(None)
+    }
+
+    pub fn simulate_with_economy(&self, eco: Option<&EconomyDatabase>) -> SimulatedStats {
         let target_q = if self.simulate_q20 {
             self.base_quality.max(20)
         } else {
@@ -658,50 +1164,82 @@ impl ItemEditorState {
 
         let mut added_local_pct = 0.0;
         let mut added_ele_avg = 0.0;
+        let mut added_aps_pct = 0.0;
+        let mut spell_dmg_bonus_pct = 0.0;
         let mut bonus_notes: Vec<String> = Vec::new();
 
         for &aug in &self.sockets {
-            match (aug, self.is_weapon) {
+            match (aug, self.slot_context) {
                 (AugmentKind::Empty, _) => {}
-                (AugmentKind::IronRune, true) => added_local_pct += 20.0,
-                (AugmentKind::IronRune, false) => added_local_pct += 20.0,
-                (AugmentKind::DesertRune, true) => added_ele_avg += 9.0,
-                (AugmentKind::GlacialRune, true) => added_ele_avg += 8.0,
-                (AugmentKind::StormRune, true) => added_ele_avg += 10.5,
-                (other, is_w) => bonus_notes.push(other.effect_summary(is_w).to_string()),
+                (AugmentKind::IronRune, SocketSlotContext::CasterWeapon) => {
+                    spell_dmg_bonus_pct += 25.0;
+                    bonus_notes.push("+25% increased Spell Damage".to_string());
+                }
+                (AugmentKind::IronRune, _) => added_local_pct += 20.0,
+                (AugmentKind::GreaterIronRune, SocketSlotContext::CasterWeapon) => {
+                    spell_dmg_bonus_pct += 30.0;
+                    bonus_notes.push("+30% increased Spell Damage".to_string());
+                }
+                (AugmentKind::GreaterIronRune, _) => added_local_pct += 18.0,
+                (AugmentKind::DesertRune, SocketSlotContext::MartialWeapon) => added_ele_avg += 9.0,
+                (AugmentKind::GreaterDesertRune, SocketSlotContext::MartialWeapon) => {
+                    added_ele_avg += 14.5;
+                }
+                (AugmentKind::GlacialRune, SocketSlotContext::MartialWeapon) => {
+                    added_ele_avg += 8.0;
+                }
+                (AugmentKind::GreaterGlacialRune, SocketSlotContext::MartialWeapon) => {
+                    added_ele_avg += 13.5;
+                }
+                (AugmentKind::StormRune, SocketSlotContext::MartialWeapon) => {
+                    added_ele_avg += 10.5;
+                }
+                (AugmentKind::GreaterStormRune, SocketSlotContext::MartialWeapon) => {
+                    added_ele_avg += 15.5;
+                }
+                (AugmentKind::SoulCoreQuipolatl, SocketSlotContext::MartialWeapon) => {
+                    added_aps_pct += 5.0;
+                    bonus_notes.push("+5% Local Attack Speed".to_string());
+                }
+                (other, ctx) => bonus_notes.push(other.effect_summary_for_slot(ctx).to_string()),
             }
         }
 
-        let phys_mod_ratio = if added_local_pct > 0.0 {
+        let phys_mod_ratio = if added_local_pct > 0.0 && self.is_weapon {
             (100.0 + self.base_inc_phys + added_local_pct) / (100.0 + self.base_inc_phys).max(100.0)
         } else {
             1.0
         };
+        let aps_mult = 1.0 + added_aps_pct / 100.0;
 
-        let phys_dps = self.base_phys_dps * q_ratio * phys_mod_ratio;
-        let ele_dps = self.base_ele_dps + added_ele_avg * self.base_aps;
+        let phys_dps = self.base_phys_dps * q_ratio * phys_mod_ratio * aps_mult;
+        let ele_dps = (self.base_ele_dps + added_ele_avg * self.base_aps) * aps_mult;
         let total_dps = phys_dps + ele_dps;
 
-        let def_mult = q_ratio * (1.0 + added_local_pct / 100.0);
+        let def_pct = if self.is_armour { added_local_pct } else { 0.0 };
+        let def_mult = q_ratio * (1.0 + def_pct / 100.0);
         let armour = (self.base_armour * def_mult).round();
         let evasion = (self.base_evasion * def_mult).round();
         let energy_shield = (self.base_es * def_mult).round();
+        let overwrite_warnings = self.all_overwrite_warnings(eco);
 
         SimulatedStats {
             quality: target_q,
             phys_dps,
             ele_dps,
             total_dps,
+            spell_dmg_bonus_pct,
             armour,
             evasion,
             energy_shield,
             bonus_notes,
+            overwrite_warnings,
         }
     }
 }
 
-/// Filter Runes & Soul Cores by name or stat effect (e.g. "fire", "life", "spirit", "stun", "empty").
-pub fn search_augments(query: &str, is_weapon: bool) -> Vec<AugmentKind> {
+/// Slot-aware filter across PoE2 1.0 Runes, Greater Runes, and Vaal Soul Cores.
+pub fn search_augments_for_slot(query: &str, slot: SocketSlotContext) -> Vec<AugmentKind> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return AugmentKind::ALL.to_vec();
@@ -711,23 +1249,36 @@ pub fn search_augments(query: &str, is_weapon: bool) -> Vec<AugmentKind> {
         .iter()
         .copied()
         .filter(|&aug| {
-            let extra = match aug {
-                AugmentKind::Empty => "clear none remove empty no rune",
-                AugmentKind::SoulCoreTacati
-                | AugmentKind::SoulCoreCitaq
-                | AugmentKind::SoulCoreAzcapa => "soul core",
-                _ => "rune",
+            let extra = if aug == AugmentKind::Empty {
+                "clear none remove empty no rune"
+            } else if aug.is_soul_core() {
+                "soul core vaal"
+            } else if aug.is_greater_rune() {
+                "greater rune"
+            } else {
+                "rune"
             };
             let hay = format!(
-                "{} {} {}",
+                "{} {} {} {}",
                 aug.short_label(),
-                aug.effect_summary(is_weapon),
+                aug.canonical_item_name(),
+                aug.effect_summary_for_slot(slot),
                 extra
             )
             .to_ascii_lowercase();
             tokens.iter().all(|tok| hay.contains(tok))
         })
         .collect()
+}
+
+/// Filter Runes & Soul Cores by name or stat effect (e.g. "fire", "life", "spirit", "stun", "empty").
+pub fn search_augments(query: &str, is_weapon: bool) -> Vec<AugmentKind> {
+    let ctx = if is_weapon {
+        SocketSlotContext::MartialWeapon
+    } else {
+        SocketSlotContext::BodyArmour
+    };
+    search_augments_for_slot(query, ctx)
 }
 
 #[cfg(test)]
@@ -779,11 +1330,22 @@ Item Level: 25";
     #[test]
     fn searches_and_sets_augments_directly_by_name_or_stat() {
         assert_eq!(search_augments("", true).len(), AugmentKind::ALL.len());
-        assert_eq!(search_augments("fire", false), vec![AugmentKind::DesertRune]);
-        assert_eq!(search_augments("stun", false), vec![AugmentKind::StoneRune]);
-        assert_eq!(search_augments("spirit", true), vec![AugmentKind::SoulCoreAzcapa]);
+        let fire_armour = search_augments("fire", false);
+        assert_eq!(fire_armour.first(), Some(&AugmentKind::DesertRune));
+        assert!(fire_armour.contains(&AugmentKind::GreaterDesertRune));
+        assert!(fire_armour.contains(&AugmentKind::SoulCorePuhuarte));
+
+        let stun_armour = search_augments("stun", false);
+        assert_eq!(stun_armour.first(), Some(&AugmentKind::StoneRune));
+        assert!(stun_armour.contains(&AugmentKind::GreaterStoneRune));
+
+        assert_eq!(
+            search_augments("spirit", true),
+            vec![AugmentKind::SoulCoreAzcapa]
+        );
         assert_eq!(search_augments("clear", true), vec![AugmentKind::Empty]);
-        assert_eq!(search_augments("soul core", false).len(), 3);
+        assert!(search_augments("soul core", false).len() >= 15);
+        assert!(search_augments("greater rune", true).len() >= 10);
 
         let clip = "Item Class: Body Armours\nRarity: Rare\nTest Vest\nChain Mail\n--------\nArmour: 100\n--------\nItem Level: 10";
         let item = parse_poe2_item(clip, None);
@@ -793,6 +1355,85 @@ Item Level: 25";
         ed.set_socket(1, AugmentKind::IronRune);
         assert_eq!(ed.sockets[0], AugmentKind::StoneRune);
         assert_eq!(ed.sockets[1], AugmentKind::IronRune);
+    }
+
+    #[test]
+    fn models_greater_runes_slot_aware_soul_cores_and_expensive_overwrite_warning() {
+        // 1) Greater Iron Rune on Wand grants +30% Spell Damage vs +18% local Phys on Martial Weapon!
+        let wand_clip = "\
+Item Class: Wands
+Rarity: Rare
+Storm Weaver
+Attuned Wand
+--------
+Item Level: 80
+--------
+Sockets: S
+--------
++85% increased Spell Damage";
+        let wand = parse_poe2_item(wand_clip, None);
+        let mut wand_ed = ItemEditorState::from_item(&wand);
+        assert_eq!(wand_ed.slot_context, SocketSlotContext::CasterWeapon);
+        assert_eq!(
+            AugmentKind::GreaterIronRune.effect_summary_for_slot(wand_ed.slot_context),
+            "+30% increased Spell Damage"
+        );
+        assert_eq!(
+            AugmentKind::GreaterIronRune.effect_summary_for_slot(SocketSlotContext::MartialWeapon),
+            "+18% local Physical Damage"
+        );
+        wand_ed.set_slot_count(1);
+        wand_ed.set_socket(0, AugmentKind::GreaterIronRune);
+        let wand_sim = wand_ed.simulate();
+        assert!((wand_sim.spell_dmg_bonus_pct - 30.0).abs() < 0.01);
+
+        // 2) Vaal Soul Cores change across Helm / Body / Gloves / Boots / Focus
+        assert_eq!(
+            AugmentKind::SoulCoreAtziri.effect_summary_for_slot(SocketSlotContext::Helm),
+            "+1% All Maximum Elemental Res"
+        );
+        assert_eq!(
+            AugmentKind::SoulCoreAtziri.effect_summary_for_slot(SocketSlotContext::BodyArmour),
+            "+25 to Spirit"
+        );
+        assert_eq!(
+            AugmentKind::SoulCoreQuipolatl.effect_summary_for_slot(SocketSlotContext::Boots),
+            "+5% Movement Speed"
+        );
+        assert_eq!(
+            AugmentKind::SoulCoreQuipolatl.effect_summary_for_slot(SocketSlotContext::Gloves),
+            "+4% Attack & Cast Speed"
+        );
+
+        // 3) Destructive overwrite warning when replacing an existing expensive Soul Core!
+        let socketed_weapon = "\
+Item Class: Two Hand Swords
+Rarity: Rare
+Apex Edge
+Broad Greatsword
+--------
+Physical Damage: 150-250
+Attacks per Second: 1.30
+--------
+Sockets: S S
+--------
+Item Level: 82
+--------
++15 to Spirit (rune)
+20% increased Physical Damage (rune)";
+        let sw = parse_poe2_item(socketed_weapon, None);
+        let mut sw_ed = ItemEditorState::from_item(&sw);
+        assert_eq!(
+            sw_ed.existing_augments,
+            vec![AugmentKind::SoulCoreAzcapa, AugmentKind::IronRune]
+        );
+        sw_ed.set_slot_count(2);
+        sw_ed.set_socket(0, AugmentKind::GreaterIronRune);
+        sw_ed.set_socket(1, AugmentKind::GreaterIronRune);
+        let sw_sim = sw_ed.simulate();
+        // Overwriting Slot 0 (Soul Core of Azcapa ~55 ex) warns; Slot 1 (cheap Iron Rune) does not!
+        assert_eq!(sw_sim.overwrite_warnings.len(), 1);
+        assert!(sw_sim.overwrite_warnings[0].contains("Soul Core of Azcapa"));
     }
 
     #[test]

@@ -8131,10 +8131,12 @@ pub fn compute_pinnacle_card_entry_cost(
     if let Some(db) = eco {
         for &(key_name, qty) in card.entry_keys {
             let unit_div = db
-                .find_fixed_identity(key_name, None, false)
-                .or_else(|| db.find_exact(key_name, None))
-                .map(|it| it.primary_value_div)
-                .filter(|&v| v > 0.0);
+                .lookup_lower(key_name)
+                .filter(|it| {
+                    it.primary_value_div > 0.0
+                        && !it.category.to_ascii_lowercase().contains("unique")
+                })
+                .map(|it| it.primary_value_div);
             if let Some(d) = unit_div {
                 let line_ex = d * div_ex * f64::from(qty.max(1));
                 sum_ex += line_ex;
@@ -8153,10 +8155,12 @@ pub fn compute_pinnacle_card_entry_cost(
     let splinter_alt_ex = eco.and_then(|db| {
         let (spl_name, spl_qty) = card.entry_fallback_splinters?;
         let spl_div = db
-            .find_fixed_identity(spl_name, None, false)
-            .or_else(|| db.find_exact(spl_name, None))?
+            .lookup_lower(spl_name)
+            .filter(|it| {
+                it.primary_value_div > 0.0 && !it.category.to_ascii_lowercase().contains("unique")
+            })?
             .primary_value_div;
-        (spl_div > 0.0).then_some(spl_div * div_ex * f64::from(spl_qty))
+        Some(spl_div * div_ex * f64::from(spl_qty))
     });
 
     let all_primary_priced = !card.entry_keys.is_empty() && matched_keys == card.entry_keys.len();
@@ -8272,11 +8276,9 @@ pub fn emotion_price_ex(
             if cand.is_empty() {
                 continue;
             }
-            if let Some(hit) = db
-                .find_fixed_identity(cand, None, false)
-                .or_else(|| db.find_exact(cand, None))
-                .filter(|hit| hit.primary_value_div > 0.0)
-            {
+            if let Some(hit) = db.lookup_lower(cand).filter(|hit| {
+                hit.primary_value_div > 0.0 && !hit.category.to_ascii_lowercase().contains("unique")
+            }) {
                 return (hit.primary_value_div * div_ex, true);
             }
         }
@@ -8299,6 +8301,40 @@ pub struct PricedAnointRecommendation {
     pub archetype_score: i32,
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    let nlen = nb.len();
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < nlen && hb[i + j].to_ascii_lowercase() == nb[j] {
+                j += 1;
+            }
+            if j == nlen {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn recipe_contains_ci(recipe: &AnointRecipe, needle_lower: &str) -> bool {
+    contains_ascii_ci(recipe.notable, needle_lower)
+        || contains_ascii_ci(recipe.archetype, needle_lower)
+        || recipe.stats.iter().any(|s| contains_ascii_ci(s, needle_lower))
+}
+
 /// Scores an [`AnointRecipe`] against the player's [`AnointBuildArchetype`].
 #[allow(dead_code)]
 pub fn score_anoint_for_archetype(
@@ -8308,13 +8344,6 @@ pub fn score_anoint_for_archetype(
     if archetype == AnointBuildArchetype::All {
         return 50;
     }
-    let blob = format!(
-        "{} {} {}",
-        recipe.notable,
-        recipe.archetype,
-        recipe.stats.join(" ")
-    )
-    .to_ascii_lowercase();
 
     let keywords: &[(&str, i32)] = match archetype {
         AnointBuildArchetype::All => &[],
@@ -8383,11 +8412,11 @@ pub fn score_anoint_for_archetype(
 
     let mut score = 0i32;
     for &(kw, weight) in keywords {
-        if blob.contains(kw) {
+        if recipe_contains_ci(recipe, kw) {
             score += weight;
         }
     }
-    if blob.contains("universal") {
+    if recipe_contains_ci(recipe, "universal") {
         score += 16;
     }
     score
@@ -8439,17 +8468,106 @@ pub fn price_anoint_recipe(
     }
 }
 
+fn emotion_slot_idx(emotion_short: &str) -> Option<usize> {
+    match emotion_short.trim().as_bytes() {
+        b"Ire" | b"ire" => Some(0),
+        b"Guilt" | b"guilt" => Some(1),
+        b"Greed" | b"greed" => Some(2),
+        b"Paranoia" | b"paranoia" => Some(3),
+        b"Envy" | b"envy" => Some(4),
+        b"Disgust" | b"disgust" => Some(5),
+        b"Despair" | b"despair" => Some(6),
+        b"Fear" | b"fear" => Some(7),
+        b"Suffering" | b"suffering" => Some(8),
+        b"Isolation" | b"isolation" => Some(9),
+        _ => None,
+    }
+}
+
+fn build_emotion_price_table(eco: Option<&crate::trade::EconomyDatabase>) -> [(f64, bool); 10] {
+    const NAMES: [&str; 10] = [
+        "Ire",
+        "Guilt",
+        "Greed",
+        "Paranoia",
+        "Envy",
+        "Disgust",
+        "Despair",
+        "Fear",
+        "Suffering",
+        "Isolation",
+    ];
+    let mut out = [(0.0, false); 10];
+    let mut i = 0;
+    while i < 10 {
+        out[i] = emotion_price_ex(NAMES[i], eco);
+        i += 1;
+    }
+    out
+}
+
+fn price_anoint_with_table(
+    recipe: &'static AnointRecipe,
+    archetype_score: i32,
+    div_ex: f64,
+    emo_table: &[(f64, bool); 10],
+    eco: Option<&crate::trade::EconomyDatabase>,
+) -> PricedAnointRecommendation {
+    let mut cost_ex = 0.0_f64;
+    let mut live_hits = 0usize;
+    for emo in recipe.emotions {
+        let (p_ex, is_live) = match emotion_slot_idx(emo) {
+            Some(idx) => emo_table[idx],
+            None => emotion_price_ex(emo, eco),
+        };
+        cost_ex += p_ex;
+        if is_live {
+            live_hits += 1;
+        }
+    }
+    let is_live_priced = live_hits == 3;
+    let cost_div = cost_ex / div_ex;
+    let tier = if cost_ex < 10.0 {
+        AnointBudgetTier::Budget
+    } else if cost_ex <= 80.0 {
+        AnointBudgetTier::ValueMidgame
+    } else {
+        AnointBudgetTier::BisChase
+    };
+    let prefix = if is_live_priced { "" } else { "~" };
+    let cost_label = format!("{prefix}{}", format_compact_ex_or_div(cost_ex, div_ex));
+    let decanter_sequence = format!(
+        "[1st {} · 2nd {} · 3rd {}]",
+        recipe.emotions[0], recipe.emotions[1], recipe.emotions[2]
+    );
+    PricedAnointRecommendation {
+        recipe,
+        tier,
+        cost_ex,
+        cost_div,
+        is_live_priced,
+        cost_label,
+        decanter_sequence,
+        archetype_score,
+    }
+}
+
 /// Ranks matching [`AnointRecipe`] entries for `archetype` with live 3-Emotion `EconomyDatabase` pricing.
 #[allow(dead_code)]
 pub fn recommend_anoints_for_archetype(
     archetype: AnointBuildArchetype,
     eco: Option<&crate::trade::EconomyDatabase>,
 ) -> Vec<PricedAnointRecommendation> {
-    let mut list: Vec<PricedAnointRecommendation> = anoint_recipes()
-        .iter()
-        .map(|r| price_anoint_recipe(r, archetype, eco))
-        .filter(|rec| archetype == AnointBuildArchetype::All || rec.archetype_score > 0)
-        .collect();
+    let div_ex = eco.map(|e| e.divine_to_exalted.max(20.0)).unwrap_or(200.0);
+    let emo_table = build_emotion_price_table(eco);
+    let mut list: Vec<PricedAnointRecommendation> = Vec::with_capacity(anoint_recipes().len());
+    for r in anoint_recipes() {
+        let sc = score_anoint_for_archetype(r, archetype);
+        if archetype != AnointBuildArchetype::All && sc <= 0 {
+            continue;
+        }
+        list.push(price_anoint_with_table(r, sc, div_ex, &emo_table, eco));
+    }
     list.sort_by(|a, b| {
         b.archetype_score
             .cmp(&a.archetype_score)

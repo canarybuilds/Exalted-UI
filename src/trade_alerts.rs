@@ -261,6 +261,39 @@ impl Default for TradeQuickMacro {
     }
 }
 
+impl From<&crate::widgets::TradeQuickMacro> for TradeQuickMacro {
+    fn from(m: &crate::widgets::TradeQuickMacro) -> Self {
+        Self {
+            label: m.label.clone(),
+            template: m.template.clone(),
+            auto_dismiss: m.auto_dismiss,
+            is_command: m.is_command,
+        }
+    }
+}
+
+impl From<crate::widgets::TradeQuickMacro> for TradeQuickMacro {
+    fn from(m: crate::widgets::TradeQuickMacro) -> Self {
+        Self {
+            label: m.label,
+            template: m.template,
+            auto_dismiss: m.auto_dismiss,
+            is_command: m.is_command,
+        }
+    }
+}
+
+impl From<&TradeQuickMacro> for crate::widgets::TradeQuickMacro {
+    fn from(m: &TradeQuickMacro) -> Self {
+        Self {
+            label: m.label.clone(),
+            template: m.template.clone(),
+            auto_dismiss: m.auto_dismiss,
+            is_command: m.is_command,
+        }
+    }
+}
+
 /// Default customizable quick macros for **Selling** trade cards.
 pub fn default_selling_quick_macros() -> Vec<TradeQuickMacro> {
     vec![

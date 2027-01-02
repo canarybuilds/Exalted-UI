@@ -5,12 +5,12 @@
 //! logging (auto-captured price checks + 1-click currency buttons). Zero memory reading.
 
 use anyhow::Result;
-use chrono::Local;
+use chrono::{DateTime, FixedOffset, Local};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -525,11 +525,297 @@ pub fn runs_meta_path() -> PathBuf {
     config_dir().join("runs_meta.json")
 }
 
+/// How a boss kill inside a dungeon/map run was verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BossKillSource {
+    /// Verified via PoE2 `"Output Dialogue to Chat"` boss death voice line in `Client.txt`.
+    DialogueVerified,
+    /// Inferred automatically when a boss-exclusive chase drop was price-checked during the run.
+    DropInferred,
+    /// Toggled via the 1-click `Boss ✓` pill in `Dungeons › Live Run` / `History`.
+    #[default]
+    ManualToggle,
+}
+
+impl BossKillSource {
+    #[allow(dead_code)]
+    pub const fn label(self) -> &'static str {
+        match self {
+            BossKillSource::DialogueVerified => "Dialogue",
+            BossKillSource::DropInferred => "Drop",
+            BossKillSource::ManualToggle => "Manual",
+        }
+    }
+}
+
+/// Recorded boss kill metadata for an active or completed dungeon run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BossKillEvent {
+    pub boss: String,
+    pub split_secs: f64,
+    pub source: BossKillSource,
+}
+
+/// MapWatch-grade session boundary, between-map Hideout turnaround, and Trade-overlap telemetry.
+#[derive(Debug, Clone, Default)]
+pub struct SessionTelemetry {
+    /// Unix epoch seconds marking the start of the active farming session (`New Session` boundary).
+    /// Completed runs remain untouched in the 400-run `RunHistoryStore` while session KPIs aggregate
+    /// only runs completed at or after `session_started_epoch_s`!
+    pub session_started_epoch_s: u64,
+    /// Active timer while standing in Town/Hideout between completed runs (paused automatically on AFK).
+    pub hideout_started: Option<Instant>,
+    /// Accumulated seconds spent in Town/Hideout between runs during this session.
+    pub between_runs_hideout_secs: f64,
+    /// Subset of `between_runs_hideout_secs` overlapping active trade whispers / hideout visitors.
+    pub trade_whisper_hideout_secs: f64,
+    pub session_boss_kills: u32,
+    pub session_deaths: u32,
+    pub session_level_ups: u32,
+    pub is_afk: bool,
+    trade_activity_until: Option<Instant>,
+}
+
+impl SessionTelemetry {
+    /// Flush any in-flight `hideout_started` segment into `between_runs_hideout_secs` (and trade overlap).
+    pub fn flush_hideout_segment(&mut self) {
+        if let Some(started) = self.hideout_started.take() {
+            if !self.is_afk {
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(started).as_secs_f64();
+                if dt > 0.0 {
+                    self.between_runs_hideout_secs += dt;
+                    if let Some(until) = self.trade_activity_until {
+                        if until > started {
+                            let overlap_end = if now < until { now } else { until };
+                            let overlap =
+                                overlap_end.saturating_duration_since(started).as_secs_f64();
+                            self.trade_whisper_hideout_secs += overlap.min(dt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Begin tracking between-map hideout turnaround if not already running and not AFK.
+    pub fn begin_hideout_segment(&mut self) {
+        if !self.is_afk && self.hideout_started.is_none() {
+            self.hideout_started = Some(Instant::now());
+        }
+    }
+
+    /// Note a trade whisper, trade acceptance, or hideout visitor (`30s` attribution window).
+    pub fn note_trade_activity(&mut self) {
+        self.trade_activity_until = Some(Instant::now() + Duration::from_secs(30));
+    }
+
+    /// Live between-run hideout seconds including any currently ticking non-AFK segment.
+    pub fn live_between_runs_hideout_secs(&self) -> f64 {
+        let extra = if self.is_afk {
+            0.0
+        } else {
+            self.hideout_started
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0)
+        };
+        (self.between_runs_hideout_secs + extra).max(0.0)
+    }
+}
+
+/// Curated `[SCENE] Set Source [...]` Boss Arena -> canonical Boss Name mappings (`<1 µs`).
+pub const BOSS_ARENA_SCENES: &[(&str, &str)] = &[
+    ("Crux of Nothingness", "The Arbiter of Ash"),
+    ("The Burning Monolith", "The Arbiter of Ash"),
+    ("Twisted Domain", "Xesht, We That Are One"),
+    ("Runic Stronghold", "Olroth, Origin of the Fall"),
+    ("Expedition Boss Arena", "Olroth, Origin of the Fall"),
+    ("Crux of the Mists", "The King in the Mists"),
+    ("The King's Crux", "The King in the Mists"),
+    ("Simulacrum", "Kosis & Omniphobia"),
+    ("Temple of Chaos", "The Trialmaster"),
+    ("The Trialmaster's Arena", "The Trialmaster"),
+    ("Sanctum of the Sekhemas", "Zarokh, the Temporal"),
+    ("Trial of the Sekhemas", "Zarokh, the Temporal"),
+    ("Ogham Manor", "Count Geonor"),
+    ("The Dreadnought Vanguard", "Jamanra, the Abomination"),
+    ("The Black Chambers", "Doryani, Royal Thaumaturge"),
+    ("Utzaal", "Viper Napuatzi"),
+    ("Heart of the Tribe", "Tavakai, Chieftain"),
+    ("Wolvenhold", "Oswin, the Dread Warden"),
+    ("Howling Caves", "The Abominable Yeti"),
+];
+
+pub fn detect_boss_arena_scene(scene_name: &str) -> Option<&'static str> {
+    let s = scene_name.trim();
+    if s.is_empty() {
+        return None;
+    }
+    BOSS_ARENA_SCENES
+        .iter()
+        .find(|(arena, _)| arena.eq_ignore_ascii_case(s))
+        .map(|(_, boss)| *boss)
+}
+
+type BossDialogueSpec = (&'static str, &'static str, &'static [&'static str]);
+
+const BOSS_DEATH_DIALOGUE_SPECS: &[BossDialogueSpec] = &[
+    (
+        "count geonor",
+        "Count Geonor",
+        &["oriath", "forgive", "free", "madness", "mercy", "curse", "my love", "cold"],
+    ),
+    (
+        "geonor, the putrid wolf",
+        "Count Geonor",
+        &["oriath", "forgive", "free", "madness", "mercy", "curse", "my love"],
+    ),
+    (
+        "jamanra",
+        "Jamanra, the Abomination",
+        &["faridun", "desert", "winds", "asala", "betrayed", "sand", "impossible", "people"],
+    ),
+    (
+        "doryani",
+        "Doryani, Royal Thaumaturge",
+        &["atziri", "vaal", "cataclysm", "fascinating", "yield", "stand down", "enough", "humanity"],
+    ),
+    (
+        "the arbiter of ash",
+        "The Arbiter of Ash",
+        &["ash", "flame", "judgment", "cinders", "ember", "extinguished", "impossible", "worthy"],
+    ),
+    (
+        "arbiter of ash",
+        "The Arbiter of Ash",
+        &["ash", "flame", "judgment", "cinders", "ember", "extinguished", "impossible", "worthy"],
+    ),
+    (
+        "xesht",
+        "Xesht, We That Are One",
+        &["we fall", "hands", "domain", "severed", "breach", "unmade", "silence", "void"],
+    ),
+    (
+        "olroth",
+        "Olroth, Origin of the Fall",
+        &["kalguur", "stars", "curse", "sleep", "rest", "runes", "vorana", "freed"],
+    ),
+    (
+        "zarokh",
+        "Zarokh, the Temporal",
+        &["time", "hourglass", "sands", "sekhema", "eternity", "unwinds", "moment", "clock"],
+    ),
+    (
+        "the trialmaster",
+        "The Trialmaster",
+        &["chaos", "worthy", "victor", "fate", "impress", "defeated", "master"],
+    ),
+    (
+        "the king in the mists",
+        "The King in the Mists",
+        &["mists", "freythorn", "ritual", "nameless", "woods", "return", "forest"],
+    ),
+    (
+        "viper napuatzi",
+        "Viper Napuatzi",
+        &["legion", "vaal", "venom", "empire", "spears", "queen"],
+    ),
+    (
+        "tavakai",
+        "Tavakai, Chieftain",
+        &["karui", "tukohama", "hinekora", "ancestors", "tribe", "jade"],
+    ),
+    (
+        "ignagduk",
+        "Ignagduk, the Bog Witch",
+        &["bog", "flames", "spirits", "rot", "witch"],
+    ),
+    (
+        "blackjaw",
+        "Blackjaw, the Remnant",
+        &["burn", "furnace", "core", "ash"],
+    ),
+];
+
+/// Detect an opt-in `"Output Dialogue to Chat"` Boss Death voice line in `Client.txt` (`<1 µs`).
+pub fn detect_boss_death_dialogue(line: &str) -> Option<&'static str> {
+    if !line.contains(": ") || line.contains("] : ") || line.contains("] @") {
+        return None;
+    }
+    static DIALOGUE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = DIALOGUE_RE
+        .get_or_init(|| Regex::new(r"\] ([^:@%#\[\]]{3,42}):\s+(.+)$").unwrap());
+    let caps = re.captures(line.trim_end_matches('\r'))?;
+    let speaker = caps.get(1)?.as_str().trim().to_ascii_lowercase();
+    let speech = caps.get(2)?.as_str().trim().to_ascii_lowercase();
+
+    for &(prefix, canonical_boss, cues) in BOSS_DEATH_DIALOGUE_SPECS {
+        if (speaker == prefix || speaker.starts_with(prefix))
+            && cues.iter().any(|cue| speech.contains(cue))
+        {
+            return Some(canonical_boss);
+        }
+    }
+    None
+}
+
+/// Infer a Pinnacle Boss kill when a boss-exclusive chase drop is `Ctrl+D` price-checked inside the run.
+pub fn infer_boss_from_exclusive_drop(item_name: &str) -> Option<&'static str> {
+    let primary = item_name
+        .split(" — ")
+        .next()
+        .unwrap_or(item_name)
+        .trim()
+        .strip_suffix(" (Unique)")
+        .unwrap_or_else(|| item_name.split(" — ").next().unwrap_or(item_name).trim())
+        .to_ascii_lowercase();
+
+    match primary.as_str() {
+        "morior invictus" | "solus ipse" | "ab aeterno" | "sine aequo" | "sacred flame"
+        | "prism of belief" | "arbiter's ignition" => Some("The Arbiter of Ash"),
+        "hand of wisdom and action"
+        | "xoph's blood"
+        | "the pandemonius"
+        | "choir of the storm"
+        | "controlled metamorphosis"
+        | "uul-netol's embrace"
+        | "skin of the loyal" => Some("Xesht, We That Are One"),
+        "olroth's resolve" | "heroic tragedy" | "svalinn" | "keeper of the arc" => {
+            Some("Olroth, Origin of the Fall")
+        }
+        "ingenuity" | "from nothing" | "pragmatism" | "burden of shadows" => {
+            Some("The King in the Mists")
+        }
+        "temporalis" | "against the darkness" | "sandstorm visage" | "sekhema's resolve" => {
+            Some("Zarokh, the Temporal")
+        }
+        "mahuxotl's machination"
+        | "the adorned"
+        | "hateforge"
+        | "glimpse of chaos"
+        | "zerphi's genesis" => Some("The Trialmaster"),
+        "megalomaniac" | "strugglescream" | "melting maelstrom" | "assailum" => {
+            Some("Kosis & Omniphobia")
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct RunMetaStore {
     liquid_only_min_ex: f64,
     completed_entry_costs: HashMap<u64, f64>,
+    session_started_epoch_s: u64,
+    between_runs_hideout_secs: f64,
+    trade_whisper_hideout_secs: f64,
+    session_boss_kills: u32,
+    session_deaths: u32,
+    session_level_ups: u32,
+    completed_boss_kills: HashMap<u64, BossKillEvent>,
+    completed_boss_encounters: HashMap<u64, String>,
+    completed_ended_epoch_s: HashMap<u64, u64>,
 }
 
 fn load_run_meta_store() -> RunMetaStore {
@@ -776,6 +1062,20 @@ pub struct DungeonRunTracker {
     pub liquid_only_min_ex: f64,
     /// Persisted per-run entry cost map keyed by `CompletedDungeonRun::id`.
     pub completed_entry_costs: HashMap<u64, f64>,
+    /// MapWatch-grade session boundary, between-run Hideout timer, and Efficiency % telemetry.
+    pub telemetry: SessionTelemetry,
+    /// Detected boss arena encounter inside the currently active run (`[SCENE] Set Source [...]`).
+    pub active_boss_encountered: Option<String>,
+    /// Verified or manually toggled boss kill inside the currently active run.
+    pub active_boss_kill: Option<BossKillEvent>,
+    /// Persisted boss kill records keyed by `CompletedDungeonRun::id`.
+    pub completed_boss_kills: HashMap<u64, BossKillEvent>,
+    /// Persisted boss encounter names keyed by `CompletedDungeonRun::id`.
+    pub completed_boss_encounters: HashMap<u64, String>,
+    /// Completion Unix epoch timestamps keyed by `CompletedDungeonRun::id`.
+    pub completed_ended_epoch_s: HashMap<u64, u64>,
+    /// When true, opt-in `"Output Dialogue to Chat"` boss death voice lines mark `DialogueVerified` kills.
+    pub dialogue_boss_kills_enabled: bool,
     pub current_zone_code: String,
     pub current_zone_name: String,
     pub current_area_level: u32,
@@ -784,11 +1084,22 @@ pub struct DungeonRunTracker {
     pending_instance_id: Option<u64>,
     pending_waystone: Option<(Instant, LinkedWaystoneMeta)>,
     last_player_level: u32,
+    party_members_in_instance: BTreeSet<String>,
+    known_other_players: BTreeSet<String>,
+    inferred_self_char_name: Option<String>,
+    last_session_undo: Option<SessionTelemetry>,
 }
 
 impl DungeonRunTracker {
     pub fn new(store: RunHistoryStore) -> Self {
         let meta = load_run_meta_store();
+        let now_s = crate::wealth::now_epoch_s();
+        let default_session_start = crate::wealth::perth_awst_midnight_epoch_s(now_s);
+        let session_started_epoch_s = if meta.session_started_epoch_s > 0 {
+            meta.session_started_epoch_s
+        } else {
+            default_session_start
+        };
         Self {
             store,
             active: None,
@@ -796,6 +1107,23 @@ impl DungeonRunTracker {
             active_entry_cost_ex: 0.0,
             liquid_only_min_ex: meta.liquid_only_min_ex.max(0.0),
             completed_entry_costs: meta.completed_entry_costs,
+            telemetry: SessionTelemetry {
+                session_started_epoch_s,
+                hideout_started: None,
+                between_runs_hideout_secs: meta.between_runs_hideout_secs.max(0.0),
+                trade_whisper_hideout_secs: meta.trade_whisper_hideout_secs.max(0.0),
+                session_boss_kills: meta.session_boss_kills,
+                session_deaths: meta.session_deaths,
+                session_level_ups: meta.session_level_ups,
+                is_afk: false,
+                trade_activity_until: None,
+            },
+            active_boss_encountered: None,
+            active_boss_kill: None,
+            completed_boss_kills: meta.completed_boss_kills,
+            completed_boss_encounters: meta.completed_boss_encounters,
+            completed_ended_epoch_s: meta.completed_ended_epoch_s,
+            dialogue_boss_kills_enabled: true,
             current_zone_code: String::new(),
             current_zone_name: "Unknown".to_string(),
             current_area_level: 1,
@@ -804,6 +1132,10 @@ impl DungeonRunTracker {
             pending_instance_id: None,
             pending_waystone: None,
             last_player_level: 1,
+            party_members_in_instance: BTreeSet::new(),
+            known_other_players: BTreeSet::new(),
+            inferred_self_char_name: None,
+            last_session_undo: None,
         }
     }
 
@@ -816,6 +1148,13 @@ impl DungeonRunTracker {
             active_entry_cost_ex: 0.0,
             liquid_only_min_ex: 0.0,
             completed_entry_costs: HashMap::new(),
+            telemetry: SessionTelemetry::default(),
+            active_boss_encountered: None,
+            active_boss_kill: None,
+            completed_boss_kills: HashMap::new(),
+            completed_boss_encounters: HashMap::new(),
+            completed_ended_epoch_s: HashMap::new(),
+            dialogue_boss_kills_enabled: true,
             current_zone_code: String::new(),
             current_zone_name: "Unknown".to_string(),
             current_area_level: 1,
@@ -824,6 +1163,10 @@ impl DungeonRunTracker {
             pending_instance_id: None,
             pending_waystone: None,
             last_player_level: 1,
+            party_members_in_instance: BTreeSet::new(),
+            known_other_players: BTreeSet::new(),
+            inferred_self_char_name: None,
+            last_session_undo: None,
         }
     }
 
@@ -906,29 +1249,96 @@ impl DungeonRunTracker {
         run.net_ex_per_hour_with_cost(self.completed_entry_cost(run.id), liquid_min)
     }
 
-    /// Aggregate net profit (in Exalted Orbs) across all completed runs plus any active run.
+    /// Resolve completion Unix epoch seconds for a `CompletedDungeonRun` (using stored epoch or `id` millis).
+    pub fn run_completed_epoch_s(&self, run: &CompletedDungeonRun) -> u64 {
+        if let Some(&ep) = self.completed_ended_epoch_s.get(&run.id) {
+            return ep;
+        }
+        if run.id >= 1_000_000_000_000 {
+            run.id / 1000
+        } else if run.id >= 1_000_000_000 {
+            run.id
+        } else {
+            0
+        }
+    }
+
+    /// True when `run` finished within the current `New Session` boundary (`session_started_epoch_s`).
+    pub fn is_run_in_current_session(&self, run: &CompletedDungeonRun) -> bool {
+        self.telemetry.session_started_epoch_s == 0
+            || self.run_completed_epoch_s(run) >= self.telemetry.session_started_epoch_s
+    }
+
+    /// Return all completed runs belonging to the current play session (preserving full 400-run `store.completed`!).
+    pub fn session_runs(&self) -> Vec<&CompletedDungeonRun> {
+        self.store
+            .completed
+            .iter()
+            .filter(|r| self.is_run_in_current_session(r))
+            .collect()
+    }
+
+    /// Start a fresh farming session boundary (`New Session`), keeping all 400 historical runs intact
+    /// and storing an optimistic `Undo` snapshot (`AS-W04`).
+    #[allow(dead_code)]
+    pub fn start_new_session(&mut self) {
+        self.start_new_session_at(crate::wealth::now_epoch_s().max(1));
+    }
+
+    #[allow(dead_code)]
+    pub fn start_new_session_at(&mut self, epoch_s: u64) {
+        self.telemetry.flush_hideout_segment();
+        let is_afk = self.telemetry.is_afk;
+        self.last_session_undo = Some(self.telemetry.clone());
+        self.telemetry = SessionTelemetry {
+            session_started_epoch_s: epoch_s.max(1),
+            hideout_started: (self.in_safe_zone && self.active.is_none() && !is_afk)
+                .then(Instant::now),
+            between_runs_hideout_secs: 0.0,
+            trade_whisper_hideout_secs: 0.0,
+            session_boss_kills: 0,
+            session_deaths: 0,
+            session_level_ups: 0,
+            is_afk,
+            trade_activity_until: None,
+        };
+        self.persist_meta();
+    }
+
+    /// Restore the previous session boundary & telemetry counters after an accidental `New Session` click.
+    #[allow(dead_code)]
+    pub fn undo_new_session(&mut self) -> bool {
+        let Some(mut prev) = self.last_session_undo.take() else {
+            return false;
+        };
+        prev.is_afk = self.telemetry.is_afk;
+        prev.hideout_started =
+            (self.in_safe_zone && self.active.is_none() && !prev.is_afk).then(Instant::now);
+        self.telemetry = prev;
+        self.persist_meta();
+        true
+    }
+
+    #[allow(dead_code)]
+    pub fn can_undo_new_session(&self) -> bool {
+        self.last_session_undo.is_some()
+    }
+
+    /// Aggregate net profit (in Exalted Orbs) across current-session completed runs plus any active run.
     #[allow(dead_code)]
     pub fn session_net_profit_ex(&self, liquid_min: f64) -> f64 {
         let completed_net: f64 = self
-            .store
-            .completed
-            .iter()
+            .session_runs()
+            .into_iter()
             .map(|r| self.completed_net_profit_ex(r, liquid_min))
             .sum();
         completed_net + self.net_profit_ex(liquid_min)
     }
 
-    /// Aggregate net Exalted/hour across all completed runs plus any active run.
+    /// Aggregate net Exalted/hour across current-session completed runs plus any active run.
     #[allow(dead_code)]
     pub fn session_net_ex_per_hour(&self, liquid_min: f64) -> f64 {
-        let completed_secs: f64 = self
-            .store
-            .completed
-            .iter()
-            .map(|r| r.active_secs.max(0.0))
-            .sum();
-        let active_secs = self.active.as_ref().map(|r| r.active_secs()).unwrap_or(0.0);
-        let total_secs = completed_secs + active_secs;
+        let total_secs = self.session_active_map_secs();
         if total_secs < 3.0 {
             0.0
         } else {
@@ -936,11 +1346,181 @@ impl DungeonRunTracker {
         }
     }
 
+    /// Total active combat/mapping seconds in the current session.
+    #[allow(dead_code)]
+    pub fn session_active_map_secs(&self) -> f64 {
+        let completed_secs: f64 = self
+            .session_runs()
+            .into_iter()
+            .map(|r| r.active_secs.max(0.0))
+            .sum();
+        let active_secs = self.active.as_ref().map(|r| r.active_secs()).unwrap_or(0.0);
+        completed_secs + active_secs
+    }
+
+    /// Total mid-run town pit-stop seconds across runs in the current session.
+    #[allow(dead_code)]
+    pub fn session_in_run_town_secs(&self) -> f64 {
+        let completed_town: f64 = self
+            .session_runs()
+            .into_iter()
+            .map(|r| r.town_secs.max(0.0))
+            .sum();
+        let active_town = self.active.as_ref().map(|r| r.town_secs()).unwrap_or(0.0);
+        completed_town + active_town
+    }
+
+    /// Total combined Hideout & Town turnaround seconds (`in-run town + between-run hideout`).
+    #[allow(dead_code)]
+    pub fn session_total_hideout_secs(&self) -> f64 {
+        self.session_in_run_town_secs() + self.telemetry.live_between_runs_hideout_secs()
+    }
+
+    /// MapWatch `Efficiency %`: `Active Map / (Active Map + In-Run Town + Between-Run Hideout) * 100`.
+    #[allow(dead_code)]
+    pub fn session_efficiency_pct(&self) -> f64 {
+        let map_s = self.session_active_map_secs();
+        let hideout_s = self.session_total_hideout_secs();
+        let denom = map_s + hideout_s;
+        if denom <= 0.001 {
+            100.0
+        } else {
+            ((map_s / denom) * 100.0).clamp(0.0, 100.0)
+        }
+    }
+
+    /// Compact `Operate`-mode efficiency readout, e.g. `"76% · 38m map / 12m hideout"`.
+    #[allow(dead_code)]
+    pub fn format_session_efficiency_readout(&self) -> String {
+        let eff = self.session_efficiency_pct().round() as u32;
+        let map_s = self.session_active_map_secs();
+        let ho_s = self.session_total_hideout_secs();
+        let fmt_short = |secs: f64| -> String {
+            if secs >= 60.0 {
+                format!("{}m", (secs / 60.0).round() as u64)
+            } else {
+                format!("{}s", secs.round() as u64)
+            }
+        };
+        format!("{eff}% · {} map / {} hideout", fmt_short(map_s), fmt_short(ho_s))
+    }
+
+    #[allow(dead_code)]
+    pub fn active_boss_encountered(&self) -> Option<&str> {
+        self.active_boss_encountered.as_deref()
+    }
+
+    #[allow(dead_code)]
+    pub fn active_boss_kill(&self) -> Option<&BossKillEvent> {
+        self.active_boss_kill.as_ref()
+    }
+
+    #[allow(dead_code)]
+    pub fn completed_boss_kill(&self, run_id: u64) -> Option<&BossKillEvent> {
+        self.completed_boss_kills.get(&run_id)
+    }
+
+    #[allow(dead_code)]
+    pub fn completed_boss_encountered(&self, run_id: u64) -> Option<&str> {
+        self.completed_boss_encounters
+            .get(&run_id)
+            .map(String::as_str)
+    }
+
+    /// 1-click manual `Boss ✓` toggle on the active run (`0ms` UI action). Returns `true` if now marked killed.
+    #[allow(dead_code)]
+    pub fn toggle_active_boss_kill_manual(&mut self) -> bool {
+        if self.active_boss_kill.take().is_some() {
+            self.telemetry.session_boss_kills =
+                self.telemetry.session_boss_kills.saturating_sub(1);
+            self.persist_meta();
+            return false;
+        }
+        let Some(ref run) = self.active else {
+            return false;
+        };
+        let boss_name = self
+            .active_boss_encountered
+            .clone()
+            .unwrap_or_else(|| format!("{} Boss", run.zone_name));
+        self.active_boss_kill = Some(BossKillEvent {
+            boss: boss_name,
+            split_secs: run.active_secs(),
+            source: BossKillSource::ManualToggle,
+        });
+        self.telemetry.session_boss_kills = self.telemetry.session_boss_kills.saturating_add(1);
+        self.persist_meta();
+        true
+    }
+
+    /// Toggle `Boss ✓` on an already-completed run in History. Returns `true` if now marked killed.
+    #[allow(dead_code)]
+    pub fn toggle_completed_boss_kill_manual(&mut self, run_id: u64) -> bool {
+        if self.completed_boss_kills.remove(&run_id).is_some() {
+            self.telemetry.session_boss_kills =
+                self.telemetry.session_boss_kills.saturating_sub(1);
+            self.persist_meta();
+            return false;
+        }
+        let Some(run) = self.store.completed.iter().find(|r| r.id == run_id) else {
+            return false;
+        };
+        let boss_name = self
+            .completed_boss_encounters
+            .get(&run_id)
+            .cloned()
+            .unwrap_or_else(|| format!("{} Boss", run.zone_name));
+        let split_secs = run.active_secs;
+        let in_session = self.is_run_in_current_session(run);
+        self.completed_boss_kills.insert(
+            run_id,
+            BossKillEvent {
+                boss: boss_name,
+                split_secs,
+                source: BossKillSource::ManualToggle,
+            },
+        );
+        if in_session {
+            self.telemetry.session_boss_kills =
+                self.telemetry.session_boss_kills.saturating_add(1);
+        }
+        self.persist_meta();
+        true
+    }
+
+    fn record_active_boss_kill_once(&mut self, boss_name: &str, source: BossKillSource) -> bool {
+        if self.active_boss_kill.is_some() {
+            return false;
+        }
+        let Some(ref run) = self.active else {
+            return false;
+        };
+        if self.active_boss_encountered.is_none() {
+            self.active_boss_encountered = Some(boss_name.to_string());
+        }
+        self.active_boss_kill = Some(BossKillEvent {
+            boss: boss_name.to_string(),
+            split_secs: run.active_secs(),
+            source,
+        });
+        self.telemetry.session_boss_kills = self.telemetry.session_boss_kills.saturating_add(1);
+        true
+    }
+
     fn persist_meta(&self) {
         if self.persist {
             let meta = RunMetaStore {
                 liquid_only_min_ex: self.liquid_only_min_ex,
                 completed_entry_costs: self.completed_entry_costs.clone(),
+                session_started_epoch_s: self.telemetry.session_started_epoch_s,
+                between_runs_hideout_secs: self.telemetry.live_between_runs_hideout_secs(),
+                trade_whisper_hideout_secs: self.telemetry.trade_whisper_hideout_secs,
+                session_boss_kills: self.telemetry.session_boss_kills,
+                session_deaths: self.telemetry.session_deaths,
+                session_level_ups: self.telemetry.session_level_ups,
+                completed_boss_kills: self.completed_boss_kills.clone(),
+                completed_boss_encounters: self.completed_boss_encounters.clone(),
+                completed_ended_epoch_s: self.completed_ended_epoch_s.clone(),
             };
             let _ = save_run_meta_store(&meta);
         }
@@ -970,6 +1550,10 @@ impl DungeonRunTracker {
         static SCENE_RE: OnceLock<Regex> = OnceLock::new();
         static LOAD_RE: OnceLock<Regex> = OnceLock::new();
         static LVL_RE: OnceLock<Regex> = OnceLock::new();
+        static CHAR_JOIN_RE: OnceLock<Regex> = OnceLock::new();
+        static CHAR_LEAVE_RE: OnceLock<Regex> = OnceLock::new();
+        static SLAIN_RE: OnceLock<Regex> = OnceLock::new();
+        static WHISPER_PEER_RE: OnceLock<Regex> = OnceLock::new();
 
         let inst_re = INST_RE
             .get_or_init(|| Regex::new(r"Client-Safe Instance ID = (\d+)").unwrap());
@@ -984,8 +1568,19 @@ impl DungeonRunTracker {
         let lvl_re = LVL_RE.get_or_init(|| {
             Regex::new(r":\s*([^\s:]+)\s*\(([^)]+)\)\s+is now level\s+(\d+)").unwrap()
         });
+        let join_re = CHAR_JOIN_RE
+            .get_or_init(|| Regex::new(r"\] :\s*([^\s:]+)\s+has joined the area\.").unwrap());
+        let leave_re = CHAR_LEAVE_RE
+            .get_or_init(|| Regex::new(r"\] :\s*([^\s:]+)\s+has left the area\.").unwrap());
+        let slain_re = SLAIN_RE
+            .get_or_init(|| Regex::new(r"\] :\s*([^\s:]+)\s+has been slain\.").unwrap());
+        let whisper_re = WHISPER_PEER_RE
+            .get_or_init(|| Regex::new(r"\] @(?:From|To)\s+(?:<[^>]+>\s*)?([^\s:]+):").unwrap());
 
         self.last_player_level = player_level.max(1);
+        if let Some(explicit_name) = char_name.map(str::trim).filter(|s| !s.is_empty()) {
+            self.inferred_self_char_name = Some(explicit_name.to_string());
+        }
         let mut changed = false;
 
         for line in lines {
@@ -1009,6 +1604,47 @@ impl DungeonRunTracker {
                 continue;
             }
 
+            if line.contains(" has joined the area.") {
+                if let Some(caps) = join_re.captures(line) {
+                    if let Some(m) = caps.get(1) {
+                        let visitor = m.as_str().to_ascii_lowercase();
+                        self.party_members_in_instance.insert(visitor.clone());
+                        self.known_other_players.insert(visitor);
+                        if self.in_safe_zone {
+                            self.telemetry.note_trade_activity();
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if line.contains(" has left the area.") {
+                if let Some(caps) = leave_re.captures(line) {
+                    if let Some(m) = caps.get(1) {
+                        let visitor = m.as_str().to_ascii_lowercase();
+                        self.party_members_in_instance.remove(&visitor);
+                        self.known_other_players.insert(visitor);
+                    }
+                }
+                continue;
+            }
+
+            if line.contains("] @From ")
+                || line.contains("] @To ")
+                || line.contains("] : Trade accepted.")
+            {
+                if let Some(caps) = whisper_re.captures(line) {
+                    if let Some(m) = caps.get(1) {
+                        self.known_other_players
+                            .insert(m.as_str().to_ascii_lowercase());
+                    }
+                }
+                if self.in_safe_zone {
+                    self.telemetry.note_trade_activity();
+                }
+                continue;
+            }
+
             if let Some(caps) = scene_re.captures(line) {
                 let scene = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
                 if !is_ignored_scene_name(scene) {
@@ -1018,6 +1654,14 @@ impl DungeonRunTracker {
                         changed = true;
                     }
                     if !safe {
+                        if let Some(boss) = detect_boss_arena_scene(scene) {
+                            if self.active.is_some()
+                                && self.active_boss_encountered.as_deref() != Some(boss)
+                            {
+                                self.active_boss_encountered = Some(boss.to_string());
+                                changed = true;
+                            }
+                        }
                         if let Some(ref mut run) = self.active {
                             if run.zone_code == self.current_zone_code && run.zone_name != scene {
                                 run.zone_name = scene.to_string();
@@ -1055,22 +1699,35 @@ impl DungeonRunTracker {
             }
 
             if let Some(caps) = lvl_re.captures(line) {
-                if let Some(nlvl) = caps.get(3).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                    self.last_player_level = nlvl;
-                    if let Some(ref mut run) = self.active {
-                        run.level_ups = run.level_ups.saturating_add(1);
-                        run.xp_mult_pct =
-                            calc_xp_penalty(nlvl, run.area_level).exp_multiplier_pct;
-                        changed = true;
+                let who = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let who_low = who.to_ascii_lowercase();
+                let is_visitor = self.party_members_in_instance.contains(&who_low)
+                    || self.known_other_players.contains(&who_low);
+                if !is_visitor {
+                    if !who.is_empty() {
+                        self.inferred_self_char_name = Some(who.to_string());
+                    }
+                    if let Some(nlvl) = caps.get(3).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                        self.last_player_level = nlvl;
+                        self.telemetry.session_level_ups =
+                            self.telemetry.session_level_ups.saturating_add(1);
+                        if let Some(ref mut run) = self.active {
+                            run.level_ups = run.level_ups.saturating_add(1);
+                            run.xp_mult_pct =
+                                calc_xp_penalty(nlvl, run.area_level).exp_multiplier_pct;
+                            changed = true;
+                        }
                     }
                 }
                 continue;
             }
 
             if line.contains("] : AFK mode is now ON.") {
+                self.telemetry.flush_hideout_segment();
+                self.telemetry.is_afk = true;
                 if self.store.auto_detect {
                     if let Some(ref mut run) = self.active {
-                        if run.status == RunStatus::Running {
+                        if matches!(run.status, RunStatus::Running | RunStatus::PausedTown) {
                             run.pause(RunStatus::PausedAfk);
                             changed = true;
                         }
@@ -1080,23 +1737,69 @@ impl DungeonRunTracker {
             }
 
             if line.contains("] : AFK mode is now OFF.") {
+                self.telemetry.is_afk = false;
                 if self.store.auto_detect {
                     if let Some(ref mut run) = self.active {
-                        if run.status == RunStatus::PausedAfk && !self.in_safe_zone {
-                            run.resume();
+                        if run.status == RunStatus::PausedAfk {
+                            if self.in_safe_zone {
+                                run.pause(RunStatus::PausedTown);
+                            } else {
+                                run.resume();
+                            }
                             changed = true;
                         }
+                    } else if self.in_safe_zone {
+                        self.telemetry.begin_hideout_segment();
                     }
+                } else if self.active.is_none() && self.in_safe_zone {
+                    self.telemetry.begin_hideout_segment();
                 }
                 continue;
             }
 
             if line.contains(" has been slain.") || line.contains("] : You have been slain.") {
-                let matches_self = line.contains("] : You have been slain.")
-                    || char_name.is_some_and(|nm| line.contains(&format!("] : {nm} has been slain.")));
+                let matches_self = if line.contains("] : You have been slain.") {
+                    true
+                } else if let Some(caps) = slain_re.captures(line) {
+                    let victim = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let victim_low = victim.to_ascii_lowercase();
+                    if victim.is_empty()
+                        || self.party_members_in_instance.contains(&victim_low)
+                        || self.known_other_players.contains(&victim_low)
+                    {
+                        false
+                    } else if let Some(explicit_me) =
+                        char_name.map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        victim.eq_ignore_ascii_case(explicit_me)
+                    } else if self.party_members_in_instance.is_empty() {
+                        // Solo high-level mapper without a recent level-up in Client.txt!
+                        self.inferred_self_char_name = Some(victim.to_string());
+                        true
+                    } else {
+                        self.inferred_self_char_name
+                            .as_deref()
+                            .is_some_and(|me| victim.eq_ignore_ascii_case(me))
+                    }
+                } else {
+                    false
+                };
+
                 if matches_self {
+                    self.telemetry.session_deaths =
+                        self.telemetry.session_deaths.saturating_add(1);
                     if let Some(ref mut run) = self.active {
                         run.deaths = run.deaths.saturating_add(1);
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+
+            if self.dialogue_boss_kills_enabled {
+                if let Some(boss_name) = detect_boss_death_dialogue(line) {
+                    if self.record_active_boss_kill_once(boss_name, BossKillSource::DialogueVerified)
+                    {
                         changed = true;
                     }
                 }
@@ -1113,6 +1816,7 @@ impl DungeonRunTracker {
         instance_id: Option<u64>,
         seed: Option<u64>,
     ) {
+        self.party_members_in_instance.clear();
         let fallback_name = pretty_zone_fallback(zone_code);
         let safe = is_safe_town_or_hideout(zone_code, &fallback_name);
         self.current_zone_code = zone_code.to_string();
@@ -1129,9 +1833,14 @@ impl DungeonRunTracker {
                 if run.status == RunStatus::Running {
                     run.pause(RunStatus::PausedTown);
                 }
+            } else {
+                self.telemetry.begin_hideout_segment();
             }
             return;
         }
+
+        // Entering a combat dungeon / map -> flush between-run Hideout turnaround timer!
+        self.telemetry.flush_hideout_segment();
 
         // Entering a combat dungeon / map!
         if let Some(ref mut existing) = self.active {
@@ -1150,18 +1859,35 @@ impl DungeonRunTracker {
         // Different dungeon/instance -> cleanly archive previous run (if meaningful) & start fresh!
         if let Some(prev) = self.active.take() {
             let prev_cost = std::mem::take(&mut self.active_entry_cost_ex);
+            let prev_boss_enc = self.active_boss_encountered.take();
+            let prev_boss_kill = self.active_boss_kill.take();
             if prev.active_secs() >= 5.0
                 || !prev.loot.is_empty()
                 || prev.deaths > 0
                 || prev.level_ups > 0
+                || prev_boss_kill.is_some()
             {
                 let done = prev.to_completed();
                 if prev_cost > 0.0 {
                     self.completed_entry_costs.insert(done.id, prev_cost);
                 }
+                if let Some(enc) = prev_boss_enc {
+                    self.completed_boss_encounters.insert(done.id, enc);
+                }
+                if let Some(kill) = prev_boss_kill {
+                    self.completed_boss_kills.insert(done.id, kill);
+                }
                 self.archive_completed(done);
+            } else {
+                // Short/empty aborted run -> preserve any town/hideout seconds so turnaround stays true
+                self.telemetry.between_runs_hideout_secs += prev.town_secs();
             }
+        } else {
+            self.active_boss_encountered = None;
+            self.active_boss_kill = None;
         }
+
+        self.active_boss_encountered = detect_boss_arena_scene(&fallback_name).map(str::to_string);
 
         let category = classify_dungeon_category(zone_code, &fallback_name, area_level);
         let linked_ws = if category == DungeonCategory::EndgameMap {
@@ -1225,6 +1951,9 @@ impl DungeonRunTracker {
         let category = classify_dungeon_category(&zcode, &zname, alvl);
         let xp_pct = calc_xp_penalty(self.last_player_level, alvl).exp_multiplier_pct;
 
+        self.telemetry.flush_hideout_segment();
+        self.active_boss_encountered = detect_boss_arena_scene(&zname).map(str::to_string);
+        self.active_boss_kill = None;
         self.active = Some(ActiveDungeonRun {
             zone_code: zcode,
             zone_name: zname,
@@ -1253,26 +1982,43 @@ impl DungeonRunTracker {
     pub fn end_and_save_run(&mut self) -> Option<CompletedDungeonRun> {
         let mut run = self.active.take()?;
         let entry_cost = std::mem::take(&mut self.active_entry_cost_ex);
+        let boss_enc = self.active_boss_encountered.take();
+        let boss_kill = self.active_boss_kill.take();
         self.last_discarded = None;
         run.pause(RunStatus::PausedManual);
         let done = run.to_completed();
         if entry_cost > 0.0 {
             self.completed_entry_costs.insert(done.id, entry_cost);
         }
+        if let Some(enc) = boss_enc {
+            self.completed_boss_encounters.insert(done.id, enc);
+        }
+        if let Some(kill) = boss_kill {
+            self.completed_boss_kills.insert(done.id, kill);
+        }
         self.archive_completed(done.clone());
+        if self.in_safe_zone {
+            self.telemetry.begin_hideout_segment();
+        }
         Some(done)
     }
 
     pub fn discard_active_run(&mut self) {
         if let Some(mut run) = self.active.take() {
             run.pause(RunStatus::PausedManual);
+            self.active_boss_encountered = None;
+            self.active_boss_kill = None;
             self.last_discarded = Some(run);
+            if self.in_safe_zone {
+                self.telemetry.begin_hideout_segment();
+            }
         }
     }
 
     /// Restore the most recently discarded run (optimistic Undo per AS-W04).
     pub fn undo_discard_run(&mut self) -> bool {
         if let Some(mut prev) = self.last_discarded.take() {
+            self.telemetry.flush_hideout_segment();
             prev.resume();
             self.active = Some(prev);
             true
@@ -1282,8 +2028,18 @@ impl DungeonRunTracker {
     }
 
     fn archive_completed(&mut self, done: CompletedDungeonRun) {
+        self.completed_ended_epoch_s
+            .entry(done.id)
+            .or_insert_with(crate::wealth::now_epoch_s);
         self.store.completed.insert(0, done);
-        self.store.completed.truncate(400);
+        if self.store.completed.len() > 400 {
+            for dropped in self.store.completed.drain(400..) {
+                self.completed_entry_costs.remove(&dropped.id);
+                self.completed_boss_kills.remove(&dropped.id);
+                self.completed_boss_encounters.remove(&dropped.id);
+                self.completed_ended_epoch_s.remove(&dropped.id);
+            }
+        }
         if self.persist {
             let _ = save_run_store(&self.store);
             self.persist_meta();
@@ -1348,7 +2104,13 @@ impl DungeonRunTracker {
             return false;
         }
         let hash = hash_item_text(raw_text);
-        run.add_loot(&item.display_title(), kind, 1, estimated_ex, Some(hash))
+        let added = run.add_loot(&item.display_title(), kind, 1, estimated_ex, Some(hash));
+        if kind == DropKind::Unique {
+            if let Some(boss) = infer_boss_from_exclusive_drop(&item.name) {
+                let _ = self.record_active_boss_kill_once(boss, BossKillSource::DropInferred);
+            }
+        }
+        added
     }
 
     pub fn update_auto_logged_item_value(&mut self, raw_text: &str, estimated_ex: f64) {
@@ -1367,6 +2129,9 @@ impl DungeonRunTracker {
         if idx < self.store.completed.len() {
             let removed = self.store.completed.remove(idx);
             self.completed_entry_costs.remove(&removed.id);
+            self.completed_boss_kills.remove(&removed.id);
+            self.completed_boss_encounters.remove(&removed.id);
+            self.completed_ended_epoch_s.remove(&removed.id);
             if self.persist {
                 let _ = save_run_store(&self.store);
                 self.persist_meta();
@@ -1377,6 +2142,9 @@ impl DungeonRunTracker {
     pub fn clear_completed_runs(&mut self) {
         self.store.completed.clear();
         self.completed_entry_costs.clear();
+        self.completed_boss_kills.clear();
+        self.completed_boss_encounters.clear();
+        self.completed_ended_epoch_s.clear();
         if self.persist {
             let _ = save_run_store(&self.store);
             self.persist_meta();
@@ -1478,6 +2246,222 @@ impl DungeonRunTracker {
 
         (rows, winners)
     }
+
+    /// Format completed runs (session-only or all history) as an RFC-4180 CSV document
+    /// with Perth AWST (`UTC+8`) timestamps.
+    #[allow(dead_code)]
+    pub fn format_runs_csv(&self, session_only: bool, div_to_ex: f64) -> String {
+        export_tracker_runs_csv_string(self, session_only, div_to_ex)
+    }
+
+    /// Write completed runs CSV to `export_dir` (defaults to `~/Documents/Exalted-UI/exports/poe2-session-YYYY-MM-DD-HHMM.csv` in Perth AWST).
+    #[allow(dead_code)]
+    pub fn export_runs_csv(
+        &self,
+        export_dir: Option<&Path>,
+        session_only: bool,
+        div_to_ex: f64,
+    ) -> Result<PathBuf> {
+        export_runs_csv(self, export_dir, session_only, div_to_ex)
+    }
+
+    /// Format a Discord/Reddit-ready Markdown summary table with Perth AWST (`UTC+8`) timestamps.
+    #[allow(dead_code)]
+    pub fn format_runs_markdown_summary(&self, session_only: bool, div_to_ex: f64) -> String {
+        format_runs_markdown_summary(self, session_only, div_to_ex)
+    }
+}
+
+/// Default directory for exported session CSV reports (`~/Documents/Exalted-UI/exports/`).
+#[allow(dead_code)]
+pub fn default_runs_export_dir() -> PathBuf {
+    dirs::document_dir()
+        .unwrap_or_else(config_dir)
+        .join("Exalted-UI")
+        .join("exports")
+}
+
+fn csv_escape_field(val: &str) -> String {
+    if val.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", val.replace('"', "\"\""))
+    } else {
+        val.to_string()
+    }
+}
+
+fn perth_awst_now_filename_and_header(epoch_s: u64) -> (String, String) {
+    let offset = FixedOffset::east_opt(crate::wealth::PERTH_AWST_OFFSET_SECS as i32).unwrap();
+    if let Some(utc) = DateTime::from_timestamp(epoch_s as i64, 0) {
+        let awst = utc.with_timezone(&offset);
+        (
+            format!("poe2-session-{}.csv", awst.format("%Y-%m-%d-%H%M")),
+            format!("{} AWST (UTC+8)", awst.format("%Y-%m-%d %H:%M")),
+        )
+    } else {
+        (
+            "poe2-session-1970-01-01-0800.csv".to_string(),
+            "1970-01-01 08:00 AWST (UTC+8)".to_string(),
+        )
+    }
+}
+
+/// Serialize completed runs from `tracker` as RFC-4180 CSV with Perth AWST (`UTC+8`) timestamps.
+pub fn export_tracker_runs_csv_string(
+    tracker: &DungeonRunTracker,
+    session_only: bool,
+    div_to_ex: f64,
+) -> String {
+    let d2e = if div_to_ex > 1.0 { div_to_ex } else { 120.0 };
+    let liq_min = tracker.liquid_only_min_ex;
+    let runs: Vec<&CompletedDungeonRun> = if session_only {
+        tracker.session_runs()
+    } else {
+        tracker.store.completed.iter().collect()
+    };
+
+    let mut out = String::from(
+        "run_id,ended_awst,zone_name,category,area_level,player_level,active_secs,town_secs,portals,deaths,level_ups,boss_killed,boss_source,entry_cost_ex,gross_value_ex,net_liquid_ex,net_div,net_ex_per_hr,waystone,top_drops\n",
+    );
+
+    for r in runs {
+        let ep = tracker.run_completed_epoch_s(r);
+        let ended_awst = if ep > 0 {
+            crate::wealth::format_perth_awst_timestamp(ep)
+        } else if !r.ended_at.is_empty() {
+            format!("{} AWST", r.ended_at)
+        } else {
+            "AWST".to_string()
+        };
+        let (boss_name, boss_src) = match tracker.completed_boss_kill(r.id) {
+            Some(ev) => (ev.boss.as_str(), ev.source.label()),
+            None => ("", ""),
+        };
+        let cost = tracker.completed_entry_cost(r.id);
+        let net_ex = r.net_profit_ex_with_cost(cost, liq_min);
+        let net_div = net_ex / d2e;
+        let net_hr = r.net_ex_per_hour_with_cost(cost, liq_min);
+        let ws = r
+            .waystone
+            .as_ref()
+            .map(LinkedWaystoneMeta::short_label)
+            .unwrap_or_default();
+
+        let line = format!(
+            "{},{},{},{},{},{},{:.1},{:.1},{},{},{},{},{},{:.2},{:.2},{:.2},{:.3},{:.1},{},{}\n",
+            r.id,
+            csv_escape_field(&ended_awst),
+            csv_escape_field(&r.zone_name),
+            r.category.label(),
+            r.area_level,
+            r.player_level,
+            r.active_secs,
+            r.town_secs,
+            r.portals_used,
+            r.deaths,
+            r.level_ups,
+            csv_escape_field(boss_name),
+            boss_src,
+            cost,
+            r.total_value_ex,
+            net_ex,
+            net_div,
+            net_hr,
+            csv_escape_field(&ws),
+            csv_escape_field(&r.loot_summary_line()),
+        );
+        out.push_str(&line);
+    }
+
+    out
+}
+
+/// Write completed runs CSV to disk using a Perth AWST (`UTC+8`) timestamped filename.
+pub fn export_runs_csv(
+    tracker: &DungeonRunTracker,
+    export_dir: Option<&Path>,
+    session_only: bool,
+    div_to_ex: f64,
+) -> Result<PathBuf> {
+    let dir = export_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_runs_export_dir);
+    fs::create_dir_all(&dir)?;
+    let (fname, _) = perth_awst_now_filename_and_header(crate::wealth::now_epoch_s());
+    let path = dir.join(fname);
+    let csv = export_tracker_runs_csv_string(tracker, session_only, div_to_ex);
+    fs::write(&path, csv)?;
+    Ok(path)
+}
+
+/// Generate a 1-click Discord/Reddit Markdown session summary with Perth AWST (`UTC+8`) timestamps.
+pub fn format_runs_markdown_summary(
+    tracker: &DungeonRunTracker,
+    session_only: bool,
+    div_to_ex: f64,
+) -> String {
+    let d2e = if div_to_ex > 1.0 { div_to_ex } else { 120.0 };
+    let liq_min = tracker.liquid_only_min_ex;
+    let (_, awst_hdr) = perth_awst_now_filename_and_header(crate::wealth::now_epoch_s());
+    let runs: Vec<&CompletedDungeonRun> = if session_only {
+        tracker.session_runs()
+    } else {
+        tracker.store.completed.iter().collect()
+    };
+
+    let total_net_ex: f64 = runs
+        .iter()
+        .map(|r| tracker.completed_net_profit_ex(r, liq_min))
+        .sum();
+    let total_map_s: f64 = runs.iter().map(|r| r.active_secs.max(0.0)).sum();
+    let net_div = total_net_ex / d2e;
+    let div_per_hr = if total_map_s >= 3.0 {
+        net_div * (3600.0 / total_map_s)
+    } else {
+        0.0
+    };
+    let boss_kills = runs
+        .iter()
+        .filter(|r| tracker.completed_boss_kill(r.id).is_some())
+        .count();
+    let deaths: u32 = runs.iter().map(|r| r.deaths).sum();
+    let eff = tracker.session_efficiency_pct().round() as u32;
+
+    let mut md = String::new();
+    md.push_str(&format!(
+        "### Exalted-UI PoE2 Mapping Summary ({awst_hdr})\n\n"
+    ));
+    md.push_str(&format!(
+        "**Runs:** {} · **Net Profit:** {:.2} Div ({:.0} ex) · **Rate:** {:.2} Div/hr · **Efficiency:** {}% · **Bosses:** {} · **Deaths:** {}\n\n",
+        runs.len(),
+        net_div,
+        total_net_ex,
+        div_per_hr,
+        eff,
+        boss_kills,
+        deaths
+    ));
+    md.push_str("| Zone | Lv | Clear | Boss | Net Value | Top Drops |\n");
+    md.push_str("| :--- | :---: | :---: | :---: | ---: | :--- |\n");
+
+    for r in runs.into_iter().take(15) {
+        let boss_badge = if tracker.completed_boss_kill(r.id).is_some() {
+            "✓"
+        } else {
+            "—"
+        };
+        let net_r_ex = tracker.completed_net_profit_ex(r, liq_min);
+        md.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} |\n",
+            r.zone_name.replace('|', "/"),
+            r.area_level,
+            format_duration_mmss(r.active_secs),
+            boss_badge,
+            format_ex_value(net_r_ex, d2e),
+            r.loot_summary_line().replace('|', "/"),
+        ));
+    }
+
+    md
 }
 
 #[cfg(test)]
@@ -1647,5 +2631,193 @@ mod tests {
         t.set_completed_entry_cost(done.id, 20.0);
         assert!((t.completed_net_profit_ex(&done, 2.0) - 100.0).abs() < 1e-6);
         assert!((t.active_run_entry_cost() - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn high_level_solo_death_attributes_without_recent_levelup_while_ignoring_party_visitors() {
+        let mut t = DungeonRunTracker::new_in_memory(RunHistoryStore::default());
+
+        // Enter map solo with `char_name = None` (simulating Lv 95 mapper without recent level-up)
+        t.feed_log_lines(
+            &[
+                r#"2027/01/02 09:00:00 1 1 [DEBUG Client 1] Client-Safe Instance ID = 5001"#.into(),
+                r#"2027/01/02 09:00:00 1 1 [DEBUG Client 1] Generating level 80 area "MapSavannah" with seed 42"#.into(),
+                r#"2027/01/02 09:00:00 1 1 [INFO Client 1] [SCENE] Set Source [Savannah]"#.into(),
+            ],
+            95,
+            None,
+        );
+        // Solo death MUST be attributed!
+        assert!(t.feed_log_lines(
+            &[r#"2027/01/02 09:01:10 2 2 [INFO Client 1] : Lv95CycloneKing has been slain."#.into()],
+            95,
+            None,
+        ));
+        assert_eq!(t.active.as_ref().unwrap().deaths, 1);
+        assert_eq!(t.telemetry.session_deaths, 1);
+
+        // Now a co-op visitor joins the map and dies -> MUST BE IGNORED!
+        t.feed_log_lines(
+            &[
+                r#"2027/01/02 09:01:30 3 3 [INFO Client 1] : GlassCannonFriend has joined the area."#.into(),
+                r#"2027/01/02 09:01:45 4 4 [INFO Client 1] : GlassCannonFriend has been slain."#.into(),
+            ],
+            95,
+            None,
+        );
+        assert_eq!(t.active.as_ref().unwrap().deaths, 1);
+        assert_eq!(t.telemetry.session_deaths, 1);
+
+        // Self dies again while visitor is still present -> MUST attribute because self was learned!
+        assert!(t.feed_log_lines(
+            &[r#"2027/01/02 09:02:00 5 5 [INFO Client 1] : Lv95CycloneKing has been slain."#.into()],
+            95,
+            None,
+        ));
+        assert_eq!(t.active.as_ref().unwrap().deaths, 2);
+        assert_eq!(t.telemetry.session_deaths, 2);
+    }
+
+    #[test]
+    fn multi_signal_boss_kills_new_session_undo_mapwatch_efficiency_afk_pause_and_awst_exports() {
+        let store = RunHistoryStore {
+            completed: vec![CompletedDungeonRun {
+                id: 1_700_000_000_000, // Old historical run (epoch 1_700_000_000)
+                zone_name: "Historical Map".into(),
+                area_level: 79,
+                category: DungeonCategory::EndgameMap,
+                active_secs: 300.0,
+                total_value_ex: 500.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut t = DungeonRunTracker::new_in_memory(store);
+        assert_eq!(t.session_runs().len(), 1);
+
+        // 1) Start New Session at epoch 1_798_850_000 -> old run stays in 400-run History, excluded from Session KPIs!
+        t.start_new_session_at(1_798_850_000);
+        assert!(t.can_undo_new_session());
+        assert_eq!(t.store.completed.len(), 1, "400-run history must stay intact");
+        assert_eq!(t.session_runs().len(), 0);
+        assert!((t.session_net_profit_ex(0.0) - 0.0).abs() < 1e-6);
+
+        // Verify Undo restores previous session boundary, then re-apply New Session
+        assert!(t.undo_new_session());
+        assert_eq!(t.session_runs().len(), 1);
+        t.start_new_session_at(1_798_850_000);
+
+        // 2) Simulate 60s between-run hideout time + AFK mode pausing hideout timer!
+        t.telemetry.between_runs_hideout_secs = 60.0;
+        t.feed_log_lines(
+            &[
+                r#"2027/01/02 10:00:00 1 1 [DEBUG Client 1] Generating level 65 area "HideoutFelled" with seed 1"#.into(),
+                r#"2027/01/02 10:00:01 2 2 [INFO Client 1] : AFK mode is now ON."#.into(),
+            ],
+            92,
+            Some("Mapper"),
+        );
+        assert!(t.telemetry.is_afk);
+        assert!(t.telemetry.hideout_started.is_none(), "AFK must stop hideout timer");
+
+        // 3) Un-AFK, enter Crux of Nothingness (Boss Arena Signal 1) & trigger Dialogue Boss Kill (Signal 2)
+        t.feed_log_lines(
+            &[
+                r#"2027/01/02 10:15:00 3 3 [INFO Client 1] : AFK mode is now OFF."#.into(),
+                r#"2027/01/02 10:15:02 4 4 [DEBUG Client 1] Client-Safe Instance ID = 8888"#.into(),
+                r#"2027/01/02 10:15:02 4 4 [DEBUG Client 1] Generating level 82 area "MapPinnacle" with seed 9"#.into(),
+                r#"2027/01/02 10:15:02 4 4 [INFO Client 1] [SCENE] Set Source [Crux of Nothingness]"#.into(),
+            ],
+            92,
+            Some("Mapper"),
+        );
+        assert_eq!(t.active_boss_encountered(), Some("The Arbiter of Ash"));
+        assert!(t.active_boss_kill().is_none());
+
+        assert!(t.feed_log_lines(
+            &[r#"2027/01/02 10:18:00 5 5 [INFO Client 1] The Arbiter of Ash: Impossible... the flame is extinguished."#.into()],
+            92,
+            Some("Mapper"),
+        ));
+        assert_eq!(
+            t.active_boss_kill().map(|k| (k.boss.as_str(), k.source)),
+            Some(("The Arbiter of Ash", BossKillSource::DialogueVerified))
+        );
+        assert_eq!(t.telemetry.session_boss_kills, 1);
+
+        // Give the active run 180s active mapping + 0s in-run town; with 60s hideout -> Efficiency = 180 / 240 = 75.0%!
+        if let Some(ref mut run) = t.active {
+            run.active_started = None;
+            run.status = RunStatus::PausedManual;
+            run.active_accum = Duration::from_secs(180);
+            run.add_loot("Sacred Flame", DropKind::Unique, 1, 360.0, None);
+        }
+        assert!((t.session_efficiency_pct() - 75.0).abs() < 0.5);
+        assert_eq!(t.format_session_efficiency_readout(), "75% · 3m map / 1m hideout");
+
+        let saved = t.end_and_save_run().unwrap();
+        t.completed_ended_epoch_s.insert(saved.id, 1_798_850_500);
+        assert_eq!(t.session_runs().len(), 1);
+        assert!(t.completed_boss_kill(saved.id).is_some());
+
+        // Manual `Boss ✓` toggle on completed run works reversibly
+        assert!(!t.toggle_completed_boss_kill_manual(saved.id));
+        assert!(t.completed_boss_kill(saved.id).is_none());
+        assert!(t.toggle_completed_boss_kill_manual(saved.id));
+        assert!(t.completed_boss_kill(saved.id).is_some());
+
+        // 4) CSV & Markdown export use Perth AWST (UTC+8) timestamps and never include historical pre-session run when session_only = true
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "exalted_ui_runs_export_test_{}",
+            std::process::id()
+        ));
+        let csv_path = t.export_runs_csv(Some(&tmp_dir), true, 120.0).unwrap();
+        let csv_body = fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_body.contains("Crux of Nothingness"));
+        assert!(csv_body.contains("AWST"));
+        assert!(!csv_body.contains("Historical Map"));
+
+        let md = t.format_runs_markdown_summary(true, 120.0);
+        assert!(md.contains("AWST (UTC+8)"));
+        assert!(md.contains("Crux of Nothingness"));
+        assert!(!md.contains("Historical Map"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn drop_inferred_boss_kill_and_manual_active_boss_toggle_work_reversibly() {
+        let mut t = DungeonRunTracker::new_in_memory(RunHistoryStore::default());
+        t.manual_start_or_toggle("Sanctum of the Sekhemas", 80, 90);
+        assert_eq!(t.active_boss_encountered(), Some("Zarokh, the Temporal"));
+        assert!(t.active_boss_kill().is_none());
+
+        // 1) Manual `Boss ✓` toggle on active run -> ON then OFF
+        assert!(t.toggle_active_boss_kill_manual());
+        assert_eq!(
+            t.active_boss_kill().map(|k| k.source),
+            Some(BossKillSource::ManualToggle)
+        );
+        assert_eq!(t.telemetry.session_boss_kills, 1);
+        assert!(!t.toggle_active_boss_kill_manual());
+        assert!(t.active_boss_kill().is_none());
+        assert_eq!(t.telemetry.session_boss_kills, 0);
+
+        // 2) Auto-logging a price-checked boss-exclusive chase drop (`Temporalis`) infers boss kill!
+        let temporalis_clip = "\
+Item Class: Body Armours
+Rarity: Unique
+Temporalis
+Silk Robe
+--------
+Energy Shield: 240
+--------
+Skills have -2 seconds to Cooldown";
+        let parsed = crate::parser::parse_poe2_item(temporalis_clip, None);
+        assert!(t.maybe_auto_log_price_checked_item(temporalis_clip, &parsed, 5400.0));
+        assert_eq!(
+            t.active_boss_kill().map(|k| (k.boss.as_str(), k.source)),
+            Some(("Zarokh, the Temporal", BossKillSource::DropInferred))
+        );
+        assert_eq!(t.telemetry.session_boss_kills, 1);
     }
 }

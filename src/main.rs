@@ -2,6 +2,7 @@
 
 mod actions;
 mod build_profile;
+pub mod campaign;
 mod capture;
 mod client_log;
 mod clipboard;
@@ -21,6 +22,7 @@ mod runs;
 mod theme;
 mod trade;
 mod trade_alerts;
+pub mod wealth;
 mod widgets;
 mod wiki_data;
 mod wiki_db;

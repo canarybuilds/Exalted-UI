@@ -327,6 +327,56 @@ pub struct StashSearchPreset {
     pub query: String,
 }
 
+/// User-customizable 1-click trade whisper / chat command macro (`1 click = 1 server action` ToS-safe).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TradeQuickMacro {
+    pub label: String,
+    pub template: String,
+    pub auto_dismiss: bool,
+    pub is_command: bool,
+}
+
+impl TradeQuickMacro {
+    pub fn new(label: &str, template: &str, auto_dismiss: bool, is_command: bool) -> Self {
+        Self {
+            label: label.to_string(),
+            template: template.to_string(),
+            auto_dismiss,
+            is_command,
+        }
+    }
+
+    /// Expand `{player}`, `{item}`, and `{price}` placeholders for a live trade deal (`<1 µs`).
+    #[allow(dead_code)]
+    pub fn expand_template(&self, player: &str, item: &str, price: &str) -> String {
+        self.template
+            .replace("{player}", player.trim())
+            .replace("{item}", item.trim())
+            .replace("{price}", price.trim())
+    }
+}
+
+/// Default incoming-whisper (Selling) quick-reply macros (`Wait`, `Sold`, `Still?`, `Thanks`).
+pub fn default_selling_quick_macros() -> Vec<TradeQuickMacro> {
+    vec![
+        TradeQuickMacro::new("Wait", "1m, in map!", false, false),
+        TradeQuickMacro::new("Sold", "Sold, sorry!", true, false),
+        TradeQuickMacro::new("Still?", "Still interested in {item} ({price})?", false, false),
+        TradeQuickMacro::new("Thanks", "Thanks, GL!", false, false),
+    ]
+}
+
+/// Default outgoing-whisper (Buying) quick-action macros (`Hideout`, `Trade`, `Thanks`, `Leave`).
+pub fn default_buying_quick_macros() -> Vec<TradeQuickMacro> {
+    vec![
+        TradeQuickMacro::new("Hideout", "/hideout {player}", false, true),
+        TradeQuickMacro::new("Trade", "/tradewith {player}", false, true),
+        TradeQuickMacro::new("Thanks", "Thanks, GL!", false, false),
+        TradeQuickMacro::new("Leave", "/leave", true, true),
+    ]
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ItemHistoryEntry {
@@ -629,6 +679,38 @@ pub struct WidgetsConfig {
     /// Built-in Path of Exile 2 Loot Filter profiles, overrides, theme, and install state
     #[serde(default)]
     pub loot_filters: crate::loot_filter::LootFilterStore,
+
+    /// Customizable 1-click macro templates for incoming (Selling) trade cards
+    #[serde(default = "default_selling_quick_macros")]
+    pub selling_quick_macros: Vec<TradeQuickMacro>,
+
+    /// Customizable 1-click macro templates for outgoing (Buying) trade cards (includes `/leave`)
+    #[serde(default = "default_buying_quick_macros")]
+    pub buying_quick_macros: Vec<TradeQuickMacro>,
+
+    /// When true, `Ctrl+C` copies on stackable currencies/items auto-upsert into the Wealth Portfolio
+    #[serde(default)]
+    pub wealth_stack_scan_enabled: bool,
+
+    /// Preferred Wealth Portfolio table mode (`false` = All Categories, `true` = 80/20 Bulk Sell)
+    #[serde(default)]
+    pub wealth_pareto_view: bool,
+
+    /// When true, Campaign Buffs & Pinned Campaign HUD auto-follow the active Act from `Client.txt`
+    #[serde(default = "default_true")]
+    pub campaign_auto_act_filter: bool,
+
+    /// When true, Pinned Campaign HUD automatically hides buffs already ticked complete
+    #[serde(default = "default_true")]
+    pub campaign_hide_completed_hud: bool,
+
+    /// Show upcoming Act Boss elemental damage & resist deficit warnings when entering boss zones
+    #[serde(default = "default_true")]
+    pub campaign_boss_warnings_enabled: bool,
+
+    /// Enable opt-in `Client.txt` boss death dialogue voice-line verification in Dungeons telemetry
+    #[serde(default = "default_true")]
+    pub runs_dialogue_boss_kills_enabled: bool,
 }
 
 impl Default for WidgetsConfig {
@@ -694,6 +776,14 @@ impl Default for WidgetsConfig {
             info_db_history: Vec::new(),
             market_history: Vec::new(),
             loot_filters: crate::loot_filter::LootFilterStore::default(),
+            selling_quick_macros: default_selling_quick_macros(),
+            buying_quick_macros: default_buying_quick_macros(),
+            wealth_stack_scan_enabled: false,
+            wealth_pareto_view: false,
+            campaign_auto_act_filter: true,
+            campaign_hide_completed_hud: true,
+            campaign_boss_warnings_enabled: true,
+            runs_dialogue_boss_kills_enabled: true,
         }
     }
 }
@@ -1694,5 +1784,43 @@ mod tests {
             rt.hotkeys.cycle_filter_strictness,
             Some(HotkeyBinding::new(true, true, false, "F"))
         );
+    }
+
+    #[test]
+    fn widgets_config_trade_quick_macros_wealth_and_campaign_prefs_default_and_roundtrip() {
+        // Empty legacy JSON `{}` MUST populate all new defaults without breaking existing configs
+        let legacy: WidgetsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.selling_quick_macros.len(), 4);
+        assert_eq!(legacy.buying_quick_macros.len(), 4);
+        assert_eq!(legacy.selling_quick_macros[1].label, "Sold");
+        assert!(legacy.selling_quick_macros[1].auto_dismiss);
+        assert_eq!(legacy.buying_quick_macros[3].label, "Leave");
+        assert_eq!(legacy.buying_quick_macros[3].template, "/leave");
+        assert!(legacy.buying_quick_macros[3].is_command);
+        assert!(!legacy.wealth_stack_scan_enabled);
+        assert!(!legacy.wealth_pareto_view);
+        assert!(legacy.campaign_auto_act_filter);
+        assert!(legacy.campaign_hide_completed_hud);
+        assert!(legacy.campaign_boss_warnings_enabled);
+        assert!(legacy.runs_dialogue_boss_kills_enabled);
+
+        assert_eq!(
+            legacy.selling_quick_macros[2].expand_template("ExileBuyer", "Stellar Amulet", "2 div"),
+            "Still interested in Stellar Amulet (2 div)?"
+        );
+
+        let mut custom = WidgetsConfig {
+            wealth_stack_scan_enabled: true,
+            wealth_pareto_view: true,
+            campaign_auto_act_filter: false,
+            ..Default::default()
+        };
+        custom.selling_quick_macros[0].template = "2m, finishing boss!".to_string();
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: WidgetsConfig = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.wealth_stack_scan_enabled);
+        assert!(decoded.wealth_pareto_view);
+        assert!(!decoded.campaign_auto_act_filter);
+        assert_eq!(decoded.selling_quick_macros[0].template, "2m, finishing boss!");
     }
 }

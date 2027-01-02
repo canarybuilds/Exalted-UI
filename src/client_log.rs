@@ -1,4 +1,5 @@
 use regex::Regex;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -7,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use crate::build_profile::EquippedGearStore;
 use crate::config::{resolve_client_log_path, AppConfig};
+
+/// Threshold (`150 MB`) above which Exalted-UI surfaces a polite non-modal hint to archive/trim `Client.txt`.
+pub const CLIENT_LOG_OVERSIZE_HINT_BYTES: u64 = 150 * 1024 * 1024;
 
 /// Character context gathered strictly from Path of Exile 2's plain-text `Client.txt` log file.
 /// Zero process memory reading, zero injection, 100% ToS-compliant.
@@ -33,6 +37,12 @@ pub struct IncrementalLogReader {
     pub last_level: Option<u32>,
     pub last_zone: Option<String>,
     pub last_area_level: Option<u32>,
+    pub is_afk: bool,
+    pub last_boss_arena: Option<String>,
+    pub last_boss_dialogue_kill: Option<String>,
+    pub last_log_size_bytes: u64,
+    party_members_in_instance: BTreeSet<String>,
+    known_other_players: BTreeSet<String>,
 }
 
 impl IncrementalLogReader {
@@ -47,7 +57,34 @@ impl IncrementalLogReader {
             last_level: None,
             last_zone: None,
             last_area_level: None,
+            is_afk: false,
+            last_boss_arena: None,
+            last_boss_dialogue_kill: None,
+            last_log_size_bytes: 0,
+            party_members_in_instance: BTreeSet::new(),
+            known_other_players: BTreeSet::new(),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_log_oversized(&self) -> bool {
+        self.last_log_size_bytes > CLIENT_LOG_OVERSIZE_HINT_BYTES
+    }
+
+    #[allow(dead_code)]
+    pub fn log_oversize_hint(&self) -> Option<String> {
+        if !self.is_log_oversized() {
+            return None;
+        }
+        let mb = self.last_log_size_bytes / (1024 * 1024);
+        Some(format!(
+            "Client.txt is {mb} MB — consider archiving or trimming it for instant startup"
+        ))
+    }
+
+    #[allow(dead_code)]
+    pub fn party_members_in_instance(&self) -> &BTreeSet<String> {
+        &self.party_members_in_instance
     }
 
     /// Take relevant whisper/trade lines captured from the startup tail of `Client.txt`
@@ -71,6 +108,7 @@ impl IncrementalLogReader {
             return Vec::new();
         };
         let len = meta.len();
+        self.last_log_size_bytes = len;
 
         // Handle log rotation / truncation.
         if len < self.last_offset {
@@ -154,6 +192,11 @@ impl IncrementalLogReader {
         static LEVEL_RE: OnceLock<Regex> = OnceLock::new();
         static AREA_RE: OnceLock<Regex> = OnceLock::new();
         static SCENE_RE: OnceLock<Regex> = OnceLock::new();
+        static CHAR_JOIN_RE: OnceLock<Regex> = OnceLock::new();
+        static CHAR_LEAVE_RE: OnceLock<Regex> = OnceLock::new();
+        static SLAIN_RE: OnceLock<Regex> = OnceLock::new();
+        static WHISPER_PEER_RE: OnceLock<Regex> = OnceLock::new();
+
         let level_re = LEVEL_RE.get_or_init(|| {
             Regex::new(r":\s*([^\s:]+)\s*\(([^)]+)\)\s+is now level\s+(\d+)").unwrap()
         });
@@ -162,21 +205,77 @@ impl IncrementalLogReader {
         });
         let scene_re = SCENE_RE
             .get_or_init(|| Regex::new(r"\[SCENE\] Set Source \[([^\]]+)\]").unwrap());
+        let join_re = CHAR_JOIN_RE
+            .get_or_init(|| Regex::new(r"\] :\s*([^\s:]+)\s+has joined the area\.").unwrap());
+        let leave_re = CHAR_LEAVE_RE
+            .get_or_init(|| Regex::new(r"\] :\s*([^\s:]+)\s+has left the area\.").unwrap());
+        let slain_re = SLAIN_RE
+            .get_or_init(|| Regex::new(r"\] :\s*([^\s:]+)\s+has been slain\.").unwrap());
+        let whisper_re = WHISPER_PEER_RE
+            .get_or_init(|| Regex::new(r"\] @(?:From|To)\s+(?:<[^>]+>\s*)?([^\s:]+):").unwrap());
 
         for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.contains("] : AFK mode is now ON.") {
+                self.is_afk = true;
+                continue;
+            }
+            if line.contains("] : AFK mode is now OFF.") {
+                self.is_afk = false;
+                continue;
+            }
+
+            if line.contains(" has joined the area.") {
+                if let Some(caps) = join_re.captures(line) {
+                    if let Some(m) = caps.get(1) {
+                        let visitor = m.as_str().to_ascii_lowercase();
+                        self.party_members_in_instance.insert(visitor.clone());
+                        self.known_other_players.insert(visitor);
+                    }
+                }
+                continue;
+            }
+
+            if line.contains(" has left the area.") {
+                if let Some(caps) = leave_re.captures(line) {
+                    if let Some(m) = caps.get(1) {
+                        let visitor = m.as_str().to_ascii_lowercase();
+                        self.party_members_in_instance.remove(&visitor);
+                        self.known_other_players.insert(visitor);
+                    }
+                }
+                continue;
+            }
+
+            if line.contains("] @") {
+                if let Some(caps) = whisper_re.captures(line) {
+                    if let Some(m) = caps.get(1) {
+                        self.known_other_players
+                            .insert(m.as_str().to_ascii_lowercase());
+                    }
+                }
+                continue;
+            }
+
             if let Some(caps) = level_re.captures(line) {
-                if let Some(m) = caps.get(1) {
-                    self.last_name = Some(m.as_str().to_string());
-                }
-                if let Some(m) = caps.get(2) {
-                    self.last_class = Some(m.as_str().to_string());
-                }
-                if let Some(m) = caps.get(3) {
-                    if let Ok(lvl) = m.as_str().parse::<u32>() {
-                        self.last_level = Some(lvl);
+                let candidate = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let cand_low = candidate.to_ascii_lowercase();
+                let is_other = self.party_members_in_instance.contains(&cand_low)
+                    || self.known_other_players.contains(&cand_low);
+                if !candidate.is_empty() && !is_other {
+                    self.last_name = Some(candidate.to_string());
+                    if let Some(m) = caps.get(2) {
+                        self.last_class = Some(m.as_str().to_string());
+                    }
+                    if let Some(m) = caps.get(3) {
+                        if let Ok(lvl) = m.as_str().parse::<u32>() {
+                            self.last_level = Some(lvl);
+                        }
                     }
                 }
             } else if let Some(caps) = area_re.captures(line) {
+                self.party_members_in_instance.clear();
+                self.last_boss_arena = None;
                 if let Some(m) = caps.get(1) {
                     if let Ok(alvl) = m.as_str().parse::<u32>() {
                         self.last_area_level = Some(alvl);
@@ -190,8 +289,30 @@ impl IncrementalLogReader {
                     let scene = m.as_str().trim();
                     if !crate::runs::is_ignored_scene_name(scene) {
                         self.last_zone = Some(scene.to_string());
+                        if let Some(boss) = crate::runs::detect_boss_arena_scene(scene) {
+                            self.last_boss_arena = Some(boss.to_string());
+                        }
                     }
                 }
+            } else if line.contains(" has been slain.") {
+                if let Some(caps) = slain_re.captures(line) {
+                    if let Some(m) = caps.get(1) {
+                        let victim = m.as_str();
+                        let victim_low = victim.to_ascii_lowercase();
+                        // High-level mappers (Lv 92+) often haven't leveled up within the 512 KB startup
+                        // window. When solo (`party_members_in_instance` is empty) and `victim` is not a
+                        // known visitor/trader, learn `last_name` so deaths & gear slots bind accurately!
+                        if !victim.eq_ignore_ascii_case("You")
+                            && self.last_name.is_none()
+                            && self.party_members_in_instance.is_empty()
+                            && !self.known_other_players.contains(&victim_low)
+                        {
+                            self.last_name = Some(victim.to_string());
+                        }
+                    }
+                }
+            } else if let Some(boss) = crate::runs::detect_boss_death_dialogue(line) {
+                self.last_boss_dialogue_kill = Some(boss.to_string());
             }
         }
     }
@@ -266,6 +387,21 @@ impl ClientLogTracker {
 
     pub fn take_recent_history_lines(&mut self) -> Vec<String> {
         self.log_reader.take_recent_history_lines()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_afk(&self) -> bool {
+        self.log_reader.is_afk
+    }
+
+    #[allow(dead_code)]
+    pub fn last_boss_arena(&self) -> Option<&str> {
+        self.log_reader.last_boss_arena.as_deref()
+    }
+
+    #[allow(dead_code)]
+    pub fn client_log_oversize_hint(&self) -> Option<String> {
+        self.log_reader.log_oversize_hint()
     }
 }
 
@@ -392,5 +528,43 @@ mod tests {
         // No further writes -> empty!
         assert!(r.refresh_new_lines().is_empty());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn high_level_solo_death_learns_identity_while_ignoring_party_visitors_and_detects_afk_boss_oversize() {
+        let mut r = IncrementalLogReader::new(None);
+        // Visitor joins hideout & dies later or levels up -> MUST NOT hijack player's last_name!
+        let hideout_chunk = "\
+2027/01/02 09:00:00 1 1 [DEBUG Client 1] Generating level 65 area \"HideoutFelled\" with seed 1
+2027/01/02 09:00:05 2 2 [INFO Client 1] : TradeVisitor has joined the area.
+2027/01/02 09:00:06 3 3 [INFO Client 1] : TradeVisitor (Ranger) is now level 91
+2027/01/02 09:00:10 4 4 [INFO Client 1] : AFK mode is now ON.";
+        r.parse_chunk(hideout_chunk);
+        assert!(r.last_name.is_none(), "visitor level-up must not overwrite solo player name");
+        assert!(r.is_afk);
+
+        // Player returns from AFK, opens solo Crux of Nothingness, and dies at Lv 96 without prior level-up
+        let map_chunk = "\
+2027/01/02 09:05:00 5 5 [INFO Client 1] : AFK mode is now OFF.
+2027/01/02 09:05:05 6 6 [DEBUG Client 1] Generating level 82 area \"MapUberBoss\" with seed 777
+2027/01/02 09:05:06 7 7 [INFO Client 1] [SCENE] Set Source [Crux of Nothingness]
+2027/01/02 09:06:12 8 8 [INFO Client 1] : HighLevelMapper has been slain.
+2027/01/02 09:07:30 9 9 [INFO Client 1] The Arbiter of Ash: Impossible... the cinders are extinguished...";
+        r.parse_chunk(map_chunk);
+        assert!(!r.is_afk);
+        assert_eq!(r.last_name.as_deref(), Some("HighLevelMapper"));
+        assert_eq!(r.last_boss_arena.as_deref(), Some("The Arbiter of Ash"));
+        assert_eq!(
+            r.last_boss_dialogue_kill.as_deref(),
+            Some("The Arbiter of Ash")
+        );
+
+        // Oversize Client.txt (> 150 MB) check
+        r.last_log_size_bytes = 140 * 1024 * 1024;
+        assert!(!r.is_log_oversized());
+        assert!(r.log_oversize_hint().is_none());
+        r.last_log_size_bytes = 165 * 1024 * 1024;
+        assert!(r.is_log_oversized());
+        assert!(r.log_oversize_hint().unwrap().contains("165 MB"));
     }
 }

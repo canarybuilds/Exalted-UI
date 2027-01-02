@@ -1272,6 +1272,7 @@ pub fn search_augments_for_slot(query: &str, slot: SocketSlotContext) -> Vec<Aug
 }
 
 /// Filter Runes & Soul Cores by name or stat effect (e.g. "fire", "life", "spirit", "stun", "empty").
+#[cfg(test)]
 pub fn search_augments(query: &str, is_weapon: bool) -> Vec<AugmentKind> {
     let ctx = if is_weapon {
         SocketSlotContext::MartialWeapon

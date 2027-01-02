@@ -1129,11 +1129,11 @@ pub fn evaluate_single_slot_delta(
                 let deficit_before = before - cap; // negative, e.g. -17
                 if after >= cap {
                     resist_relief_notes.push(format!(
-                        "Fixes {rname} Res deficit ({deficit_before}% -> Capped {cap}%!)"
+                        "Fixes {rname} Res deficit ({deficit_before}% → Capped {cap}%)"
                     ));
                 } else {
                     resist_relief_notes.push(format!(
-                        "Relieves {rname} Res ({before}% -> {after}%/{cap}%)"
+                        "Relieves {rname} Res ({before}% → {after}%/{cap}%)"
                     ));
                 }
             } else if before >= cap && after < cap && rname != "Chaos" {
@@ -1191,7 +1191,7 @@ pub fn evaluate_single_slot_delta(
             .next()
             .unwrap_or(first_relief)
             .trim();
-        parts.push(format!("{short_rel}!"));
+        parts.push(short_rel.to_string());
     }
     for bw in break_warnings.iter().take(2) {
         parts.push(format!("⚠ {}", bw.short_pill));

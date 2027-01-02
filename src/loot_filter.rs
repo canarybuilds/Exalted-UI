@@ -7877,6 +7877,7 @@ pub fn evaluate_drop(
     evaluate_drop_against_ast(&ast, drop, eco)
 }
 
+#[cfg(test)]
 pub fn evaluate_default_preview(
     profile: &LootFilterProfile,
     eco: Option<&EconomyDatabase>,

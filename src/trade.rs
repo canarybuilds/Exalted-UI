@@ -8815,6 +8815,24 @@ impl UnidUniqueResolution {
         let div_ex = economy
             .map(|db| db.divine_to_exalted.max(1.0))
             .unwrap_or(300.0);
+        let fmt_unid_div = |d: f64| -> String {
+            if d >= 0.95 {
+                let rounded_1 = (d * 10.0).round() / 10.0;
+                if d >= 10.0 || (rounded_1 - rounded_1.round()).abs() < 0.05 {
+                    format!("{:.0} div", d.round())
+                } else {
+                    format!("{rounded_1:.1} div")
+                }
+            } else {
+                let ex = (d * div_ex).max(0.1);
+                if ex >= 5.0 || (ex - ex.round()).abs() < 0.05 {
+                    format!("{:.0} ex", ex.round().max(1.0))
+                } else {
+                    format!("{ex:.1} ex")
+                }
+            }
+        };
+
         let mut candidates: Vec<UnidUniqueCandidate> = Vec::with_capacity(merged_names.len());
 
         for uname in merged_names {
@@ -8831,14 +8849,9 @@ impl UnidUniqueResolution {
                 db.find_fixed_identity(&uname, Some(&canon_base), true)
                     .or_else(|| db.find_fixed_identity(&uname, None, true))
             });
-            let (price_div, price_ex, price_label) = if let (Some(db), Some(hit)) = (economy, eco_hit)
-            {
+            let (price_div, price_ex, price_label) = if let Some(hit) = eco_hit {
                 let d = hit.primary_value_div;
-                (
-                    Some(d),
-                    Some(d * div_ex),
-                    db.format_price(d, "exalted"),
-                )
+                (Some(d), Some(d * div_ex), fmt_unid_div(d))
             } else {
                 (None, None, "Unpriced".to_string())
             };
@@ -8898,13 +8911,6 @@ impl UnidUniqueResolution {
         let has_chase = (max_div >= 5.0 && max_div > min_div * 4.0)
             || (single_exact && max_div >= 5.0);
 
-        let fmt_div = |d: f64| -> String {
-            if let Some(db) = economy {
-                db.format_price(d, "exalted")
-            } else {
-                format_div_value(d, "exalted", div_ex, 25.0)
-            }
-        };
         let range_label = if single_exact {
             let top = candidates
                 .iter()
@@ -8917,9 +8923,9 @@ impl UnidUniqueResolution {
             }
         } else if !priced_pool.is_empty() {
             if (max_div - min_div).abs() < 1e-6 {
-                fmt_div(max_div)
+                fmt_unid_div(max_div)
             } else {
-                format!("{} – {}", fmt_div(min_div), fmt_div(max_div))
+                format!("{} – {}", fmt_unid_div(min_div), fmt_unid_div(max_div))
             }
         } else {
             format!("{} possible uniques", candidates.len())

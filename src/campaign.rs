@@ -1443,7 +1443,7 @@ pub fn compute_boss_resist_deficits(
                 deficit_pct: deficit,
                 stash_patch_hint: patch,
                 summary_line: format!(
-                    "Your {} Res: {}% -> +{}% short ({})",
+                    "Your {} Res: {}% → +{}% short ({})",
                     elem.label(),
                     cur,
                     deficit,

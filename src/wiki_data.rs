@@ -517,6 +517,11 @@ pub type GemSynergyPair = (&'static [&'static str; 5], &'static [&'static str; 2
 /// `O(1)` lookup of BiS `(top_supports, paired_spirit_gems)` for any active or support skill gem.
 pub fn lookup_gem_synergies(gem_id_or_name: &str) -> Option<GemSynergyPair> {
     lookup_static_entry(gem_id_or_name)
+        .or_else(|| {
+            gem_id_or_name
+                .split_once(" (")
+                .and_then(|(base, _)| lookup_static_entry(base.trim()))
+        })
         .and_then(|e| e.gem_meta)
         .map(|gm| (gm.top_supports, gm.paired_spirit_gems))
 }

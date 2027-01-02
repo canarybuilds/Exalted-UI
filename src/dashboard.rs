@@ -17657,31 +17657,16 @@ fn render_minimal_price_popup(
         .unwrap_or(&raw_title)
         .trim();
 
-    let inline_price = state.smart_inline_price_for_active_pc(pc);
-    let price_tag_w = inline_price
-        .as_deref()
-        .map(|p| inline_price_tag_width(&cr, p))
-        .unwrap_or(0.0);
-    let name_max_w = if price_tag_w > 0.0 {
-        (title_avail - price_tag_w - 6.0).max(80.0)
-    } else {
-        title_avail
-    };
+    // Single focal point (`AS-L08`): hero price sits right below in the body, so omit duplicate header price pill.
     draw_text_single_line(
         &cr,
         title_x,
         11.0,
-        name_max_w,
+        title_avail,
         clean_title,
         "Cantarell Bold 9.5",
         rar_title,
     );
-    if let Some(ref ptxt) = inline_price {
-        let drawn_nw =
-            measure_single_line_width(&cr, clean_title, "Cantarell Bold 9.5").min(name_max_w);
-        let tag_x = (title_x + drawn_nw + 6.0).min(close_x - 6.0 - price_tag_w);
-        let _ = draw_inline_price_tag(&cr, tag_x, 10.5, ptxt, &pal)?;
-    }
 
     let rar_part = if pc.item.rarity.trim().is_empty() || pc.item.rarity == "Unknown" {
         String::new()
@@ -18056,8 +18041,10 @@ fn render_minimal_price_popup(
             )
         } else if pc.is_searching {
             ("Searching…".to_string(), Some("PoE2 Trade2".to_string()), pal.ink_3)
+        } else if crate::map_check::is_waystone_or_tablet_item(&pc.item) {
+            ("No price yet".to_string(), Some("Map check".to_string()), pal.ink_2)
         } else {
-            ("Ready".to_string(), None, pal.ink_3)
+            ("No price yet".to_string(), None, pal.ink_2)
         };
 
         let mut right_edge = wf - pad;
@@ -20067,7 +20054,11 @@ fn render_tab_price_check(
         .strip_suffix(&dup_suffix)
         .unwrap_or(&raw_title)
         .to_string();
-    let mast_inline_price = state.smart_inline_price_for_active_pc(pc);
+    // Only show masthead price pill when inspecting a single listing (when the Estimate sheet is hidden)
+    // so we never duplicate the Estimate hero range right below (`AS-L08` + full room for long titles at 760x560).
+    let mast_inline_price = state
+        .price_selected_listing
+        .and_then(|_| state.smart_inline_price_for_active_pc(pc));
     let mast_price_w = mast_inline_price
         .as_deref()
         .map(|p| inline_price_tag_width(cr, p))
@@ -20078,8 +20069,10 @@ fn render_tab_price_check(
         0.0
     };
     let title_max_w = (title_avail - chip_est_w - 8.0 - price_reserve).max(90.0);
-    let mast_title_font = if mast_price_w > 0.0 {
-        "Cantarell Bold 10.8"
+    let mast_title_font = if mast_price_w > 0.0
+        || measure_single_line_width(cr, &title_txt, "Cantarell Bold 12.2") > title_max_w
+    {
+        "Cantarell Bold 10.5"
     } else {
         "Cantarell Bold 12.2"
     };
@@ -20815,17 +20808,13 @@ fn render_tab_price_check(
 
         if state.price_craft_drawer_open {
             let is_amulet = pc.item.slot.eq_ignore_ascii_case("Amulet");
-            let compact_vp = (bottom_y - cy) < 330.0;
+            let compact_vp = (bottom_y - cy) < 380.0;
             let max_recs = match (compact_vp, is_amulet) {
                 (true, true) => 1,
                 (true, false) | (false, true) => 2,
-                (false, false) => 3,
+                (false, false) => 2,
             };
             let rec_take = craft_report.recommendations.len().min(max_recs);
-            let dh = 30.0
-                + (rec_take.max(1) as f64) * 22.0
-                + if is_amulet { 26.0 } else { 0.0 };
-            draw_tonal_surface(cr, x, cy, w, dh, pal.surface, 8.0)?;
             let mut hdr_note = craft_report
                 .whittling_summary
                 .clone()
@@ -20837,6 +20826,35 @@ fn render_tab_price_check(
             {
                 hdr_note = format!("{hdr_note}  ·  {vw}");
             }
+            let hdr_note_w = (w - 144.0).max(120.0) as i32;
+            let (_, hdr_note_h) = measure_text(cr, &hdr_note, "Cantarell 7.8", hdr_note_w);
+            let hdr_block_h = (hdr_note_h as f64).max(15.0) + 9.0;
+            let rec_row_h = 30.0;
+            let recs_h = if craft_report.recommendations.is_empty() {
+                22.0
+            } else {
+                (rec_take as f64) * rec_row_h
+            };
+            let anoint_tiers = is_amulet.then(|| {
+                let prof = state.active_build_profile();
+                let arch = infer_anoint_archetype_for_build(prof.as_ref());
+                crate::wiki_db::recommend_anoints_by_budget_tier(
+                    arch,
+                    state.economy.as_ref(),
+                    1,
+                )
+            });
+            let anoint_rows_cnt = anoint_tiers
+                .as_ref()
+                .map(|ts| ts.iter().filter(|(_, l)| !l.is_empty()).count())
+                .unwrap_or(0);
+            let anoint_h = if anoint_rows_cnt > 0 {
+                6.0 + (anoint_rows_cnt as f64) * 15.5
+            } else {
+                0.0
+            };
+            let dh = hdr_block_h + recs_h + anoint_h + 6.0;
+            draw_tonal_surface(cr, x, cy, w, dh, pal.surface, 8.0)?;
             draw_text_single_line(
                 cr,
                 x + 12.0,
@@ -20846,20 +20864,20 @@ fn render_tab_price_check(
                 "Cantarell Bold 8.6",
                 pal.ink,
             );
-            draw_text_single_line(
+            draw_text(
                 cr,
                 x + 132.0,
                 cy + 6.5,
-                (w - 144.0).max(100.0),
                 &hdr_note,
-                "Cantarell 7.9",
+                "Cantarell 7.8",
                 if craft_report.whittling_is_trap {
                     pal.bad
                 } else {
                     pal.warn
                 },
+                hdr_note_w,
             );
-            let mut ry_c = cy + 27.0;
+            let mut ry_c = cy + hdr_block_h;
             if craft_report.recommendations.is_empty() {
                 let fallback_msg = if pc.item.is_corrupted {
                     "Item is Corrupted — standard currency and Omen slams are locked."
@@ -20879,7 +20897,7 @@ fn render_tab_price_check(
             } else {
                 for (ri, rec) in craft_report.recommendations.iter().take(rec_take).enumerate() {
                     if ri > 0 {
-                        draw_divider(cr, x + 12.0, x + w - 12.0, ry_c - 1.0, &pal)?;
+                        draw_divider(cr, x + 12.0, x + w - 12.0, ry_c - 1.5, &pal)?;
                     }
                     let odds_cost = format!(
                         "{:.1}% hit  ·  {}",
@@ -20891,64 +20909,91 @@ fn render_tab_price_check(
                     draw_text_single_line(
                         cr,
                         x + w - 12.0 - oc_w,
-                        ry_c + 2.5,
+                        ry_c + 1.5,
                         oc_w + 4.0,
                         &odds_cost,
                         "JetBrains Mono Bold 8.0",
                         pal.warn,
                     );
-                    let left_txt = match rec.safety_warning {
-                        Some(ref sw) => {
-                            format!("{} → {}  ({sw})", rec.action_label, rec.target_outcome)
-                        }
-                        None => format!("{} → {}", rec.action_label, rec.target_outcome),
-                    };
                     draw_text_single_line(
                         cr,
                         x + 12.0,
-                        ry_c + 2.5,
-                        (w - oc_w - 32.0).max(120.0),
-                        &left_txt,
-                        "Cantarell Bold 8.1",
+                        ry_c + 1.5,
+                        (w - oc_w - 30.0).max(120.0),
+                        &rec.action_label,
+                        "Cantarell Bold 8.2",
                         if rec.safety_warning.is_some() {
                             pal.bad
                         } else {
                             pal.ink
                         },
                     );
-                    ry_c += 22.0;
+                    let detail_txt = match rec.safety_warning {
+                        Some(ref sw) => format!("→ {}  ({sw})", rec.target_outcome),
+                        None => format!("→ {}", rec.target_outcome),
+                    };
+                    draw_text_single_line(
+                        cr,
+                        x + 20.0,
+                        ry_c + 15.0,
+                        w - 32.0,
+                        &detail_txt,
+                        "Cantarell 7.8",
+                        if rec.safety_warning.is_some() {
+                            pal.bad
+                        } else {
+                            pal.ink_2
+                        },
+                    );
+                    ry_c += rec_row_h;
                 }
             }
-            if is_amulet {
-                draw_divider(cr, x + 12.0, x + w - 12.0, ry_c, &pal)?;
-                let prof = state.active_build_profile();
-                let arch = infer_anoint_archetype_for_build(prof.as_ref());
-                let tiers = crate::wiki_db::recommend_anoints_by_budget_tier(
-                    arch,
-                    state.economy.as_ref(),
-                    1,
-                );
-                let mut anoint_parts: Vec<String> = Vec::new();
-                for (t_lbl, (_, list)) in [("Budget", &tiers[0]), ("Mid", &tiers[1]), ("BiS", &tiers[2])] {
-                    if let Some(a) = list.first() {
-                        anoint_parts.push(format!(
-                            "{t_lbl}: {} {} ({})",
-                            a.recipe.notable, a.decanter_sequence, a.cost_label
-                        ));
+            if let Some(ref tiers) = anoint_tiers {
+                if anoint_rows_cnt > 0 {
+                    draw_divider(cr, x + 12.0, x + w - 12.0, ry_c, &pal)?;
+                    ry_c += 4.0;
+                    for (t_lbl, (_, list)) in
+                        [("Anoint · Budget", &tiers[0]), ("Anoint · Mid", &tiers[1]), ("Anoint · BiS", &tiers[2])]
+                    {
+                        if let Some(a) = list.first() {
+                            draw_text_single_line(
+                                cr,
+                                x + 12.0,
+                                ry_c,
+                                92.0,
+                                t_lbl,
+                                "Cantarell Bold 7.6",
+                                pal.accent_strong,
+                            );
+                            let seq_str = format!("{}  ({})", a.decanter_sequence, a.cost_label);
+                            let sw =
+                                (measure_single_line_width(cr, &seq_str, "JetBrains Mono 7.5") + 6.0)
+                                    .ceil();
+                            draw_text_single_line(
+                                cr,
+                                x + w - 12.0 - sw,
+                                ry_c + 0.5,
+                                sw + 4.0,
+                                &seq_str,
+                                "JetBrains Mono 7.5",
+                                pal.ink_2,
+                            );
+                            draw_text_single_line(
+                                cr,
+                                x + 108.0,
+                                ry_c,
+                                (w - 124.0 - sw).max(90.0),
+                                a.recipe.notable,
+                                "Cantarell Bold 7.8",
+                                pal.ink,
+                            );
+                            ry_c += 15.5;
+                        }
                     }
                 }
-                draw_text_single_line(
-                    cr,
-                    x + 12.0,
-                    ry_c + 5.0,
-                    w - 24.0,
-                    &format!("Anoints  ·  {}", anoint_parts.join("   |   ")),
-                    "Cantarell Bold 7.9",
-                    pal.accent_strong,
-                );
             }
-            cy += dh + 8.0;
-            ch = (ch - dh - 8.0).max(132.0);
+            cy += dh + 6.0;
+            ch = (bottom_y - cy).max(132.0);
         }
     }
 
@@ -21133,13 +21178,16 @@ fn render_tab_price_check(
             );
         }
     }
-    let unid_hero = crate::trade::is_unidentified_non_currency_item(&pc.item)
-        && pc.trade_result.is_none()
-        && !pc.is_searching;
-    let hero_max_w = if unid_hero {
-        (status_x - (x + pad) - 16.0).max(160.0)
+    let has_numeric_est = pc
+        .trade_result
+        .as_ref()
+        .is_some_and(|r| r.estimate.is_some())
+        || pc.economy_match.is_some();
+    let prose_hero = !has_numeric_est;
+    let hero_max_w = if prose_hero {
+        (status_x - (x + pad) - 16.0).max(180.0)
     } else {
-        (status_x - (x + pad) - 16.0).clamp(110.0, 196.0)
+        (status_x - (x + pad) - 16.0).clamp(110.0, 214.0)
     };
     draw_text_single_line(
         cr,
@@ -21147,12 +21195,12 @@ fn render_tab_price_check(
         cy + 24.0,
         hero_max_w,
         &est_hero,
-        if unid_hero {
+        if prose_hero {
             "Cantarell Bold 11.2"
         } else {
             "JetBrains Mono Bold 14.5"
         },
-        if unid_hero { pal.ink_2 } else { pal.ink },
+        if prose_hero { pal.ink_2 } else { pal.ink },
     );
 
     // Direct-labeled 7-day trend curve + 6-bar distribution micro-histogram in center if space allows
@@ -21498,15 +21546,17 @@ fn render_tab_price_check(
                         pal.warn,
                     )?;
                 }
-                draw_text_single_line(
-                    cr,
-                    ilvl_x,
-                    row_y + 6.0,
-                    ilvl_w,
-                    &format!("iLvl {}", l.item_level),
-                    "JetBrains Mono 7.8",
-                    pal.ink_3,
-                );
+                if l.item_level > 0 {
+                    draw_text_single_line(
+                        cr,
+                        ilvl_x,
+                        row_y + 6.0,
+                        ilvl_w,
+                        &format!("iLvl {}", l.item_level),
+                        "JetBrains Mono 7.8",
+                        pal.ink_3,
+                    );
+                }
                 draw_text_single_line(
                     cr,
                     age_x,
@@ -22472,8 +22522,10 @@ fn render_slot_augment_dropdown(
             aug.estimated_price_ex(state.economy.as_ref())
         };
         let eff_base = aug.effect_summary_for_slot(pc.editor.slot_context);
-        let eff = if price_ex >= 0.5 {
+        let eff = if price_ex >= 1.0 {
             format!("{eff_base}  ·  ~{price_ex:.0} ex")
+        } else if aug != AugmentKind::Empty {
+            format!("{eff_base}  ·  —")
         } else {
             eff_base.to_string()
         };
@@ -25417,7 +25469,7 @@ fn render_info_db_entry_inspector(
     let cw = w - pad * 2.0;
     let mut cur_y = y + 10.0;
     let footer_y = y + h - 36.0;
-    let related_reserve = if related.is_empty() { 0.0 } else { 20.0 };
+    let related_reserve = if related.is_empty() { 0.0 } else { 28.0 };
     let max_content_y = footer_y - 8.0 - related_reserve;
 
     let draw_related_chips = |cr: &CairoCtx,
@@ -25710,16 +25762,25 @@ fn render_info_db_entry_inspector(
             let cost =
                 crate::wiki_db::compute_pinnacle_card_entry_cost(card, state.economy.as_ref());
             // 1) Live Entry Key Cost Bar + `Shop Key →` (`ShopBossEntryKey` — preserves regression_guard!)
-            draw_tonal_surface(cr, x + pad, cur_y, cw, 38.0, pal.surface_2, 7.0)?;
             let sk_lbl = "Shop Key →";
             let sk_w =
                 (measure_single_line_width(cr, sk_lbl, "Cantarell Bold 8.4") + 18.0).ceil();
+            let keys_txt: String = card
+                .entry_keys
+                .iter()
+                .map(|(kn, qty)| format!("{qty}× {kn}"))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let keys_avail_w = (cw - sk_w - 28.0).max(110.0) as i32;
+            let (_, keys_h) = measure_text(cr, &keys_txt, "Cantarell 7.8", keys_avail_w);
+            let key_bar_h = (25.0 + keys_h as f64).max(38.0);
+            draw_tonal_surface(cr, x + pad, cur_y, cw, key_bar_h, pal.surface_2, 7.0)?;
             draw_toned_button(
                 cr,
                 hitboxes,
                 state.hover_pos,
                 x + w - pad - 8.0 - sk_w,
-                cur_y + 7.0,
+                cur_y + (key_bar_h - 24.0) / 2.0,
                 sk_w,
                 24.0,
                 sk_lbl,
@@ -25730,27 +25791,21 @@ fn render_info_db_entry_inspector(
                 cr,
                 x + pad + 10.0,
                 cur_y + 4.0,
-                (cw - sk_w - 28.0).max(110.0),
+                keys_avail_w as f64,
                 &cost.summary_label,
                 "JetBrains Mono Bold 8.5",
                 pal.warn,
             );
-            let keys_txt: String = card
-                .entry_keys
-                .iter()
-                .map(|(kn, qty)| format!("{qty}× {kn}"))
-                .collect::<Vec<_>>()
-                .join(" + ");
-            draw_text_single_line(
+            draw_text(
                 cr,
                 x + pad + 10.0,
                 cur_y + 20.5,
-                (cw - sk_w - 28.0).max(110.0),
                 &keys_txt,
                 "Cantarell 7.8",
                 pal.ink_2,
+                keys_avail_w,
             );
-            cur_y += 44.0;
+            cur_y += key_bar_h + 6.0;
 
             // 2) Elemental Threat Pills + Defense Checklist
             let mut tx_e = x + pad;
@@ -25842,8 +25897,8 @@ fn render_info_db_entry_inspector(
                         })
                         .unwrap_or_else(|| drop.base_type.to_string());
                     let lbl = match drop.condition_tag {
-                        Some(cond) => format!("{} ({price_txt} · {cond})", drop.name),
-                        None => format!("{} ({}) — {price_txt}", drop.name, drop.base_type),
+                        Some(cond) => format!("{} ({cond}) — {price_txt}", drop.name),
+                        None => format!("{} — {price_txt}", drop.name),
                     };
                     let main_w = (cw - shop_w - db_btn_w - 8.0).max(110.0);
                     draw_toned_button(
@@ -25949,7 +26004,7 @@ fn render_info_db_entry_inspector(
                             })
                         })
                         .unwrap_or_else(|| "Inspect →".to_string());
-                    let lbl = format!("{} ({})  —  {}", drop.name, drop.base_type, price_txt);
+                    let lbl = format!("{}  —  {}", drop.name, price_txt);
                     draw_toned_button(
                         cr,
                         hitboxes,
@@ -26184,9 +26239,18 @@ fn render_info_db_entry_inspector(
         measured_where_h += (nh as f64).min(46.0) + 6.0;
     }
 
+    let is_anoint_or_emotion = entry.item_class.starts_with("Amulet Anoint")
+        || entry.item_class.contains("Delirium")
+        || entry.name.contains("Distilled")
+        || entry.name.contains("Liquid ");
     let avail_total = (max_content_y - cur_y).max(110.0);
-    let reserved_where_h = (measured_where_h + 6.0).clamp(44.0, (avail_total * 0.30).max(52.0));
-    let upper_max_y = (max_content_y - reserved_where_h - 6.0).max(cur_y + 84.0);
+    let where_ratio = if is_anoint_or_emotion || entry.skill_details.is_some() {
+        0.22
+    } else {
+        0.28
+    };
+    let reserved_where_h = (measured_where_h + 6.0).clamp(42.0, (avail_total * where_ratio).max(46.0));
+    let upper_max_y = (max_content_y - reserved_where_h - 8.0).max(cur_y + 84.0);
 
     // ── Portrait / Monogram + Wide Spec Grid, then Full-Width Aligned Stats Below ──
     let body_y = cur_y;
@@ -26246,11 +26310,10 @@ fn render_info_db_entry_inspector(
         if let Some(insight) =
             crate::wiki_db::evaluate_meta_demand_insight(&entry.name, state.economy.as_ref())
         {
-            draw_text_single_line(
+            let (_, mh) = draw_text(
                 cr,
                 stats_x + 2.0,
                 stats_y,
-                stats_w - 4.0,
                 &insight.single_fact_line,
                 "Cantarell Bold 7.8",
                 if insight.is_strong_mover {
@@ -26258,16 +26321,13 @@ fn render_info_db_entry_inspector(
                 } else {
                     pal.accent_strong
                 },
+                (stats_w - 4.0) as i32,
             );
-            stats_y += 17.0;
+            stats_y += mh as f64 + 4.0;
         }
     }
 
     // 1C) Live-Priced 51-Anoint Tiered Advisor (`Budget | Midgame | BiS Chase` + Decanter Order)
-    let is_anoint_or_emotion = entry.item_class.starts_with("Amulet Anoint")
-        || entry.item_class.contains("Delirium")
-        || entry.name.contains("Distilled")
-        || entry.name.contains("Liquid ");
     if is_anoint_or_emotion && stats_y + 62.0 <= upper_max_y {
         let cur_arch = state.anoint_archetype_filter;
         let arch_idx = crate::wiki_data::AnointBuildArchetype::ALL
@@ -26283,8 +26343,8 @@ fn render_info_db_entry_inspector(
             stats_x + 2.0,
             stats_y + 3.0,
             (stats_w - aw - 10.0).max(80.0),
-            "Tiered Amulet Anoints (Decanter 1st · 2nd · 3rd)",
-            "Cantarell Bold 7.8",
+            "Amulet anoints",
+            "Cantarell Bold 8.0",
             pal.warn,
         );
         draw_toned_button(
@@ -26305,29 +26365,56 @@ fn render_info_db_entry_inspector(
             state.economy.as_ref(),
             1,
         );
-        for (short_t, (_, list)) in [("Budget", &tiers[0]), ("Mid", &tiers[1]), ("BiS", &tiers[2])]
-        {
-            if stats_y + 16.0 > upper_max_y {
+        let tier_rows: Vec<_> =
+            [("Budget", &tiers[0]), ("Mid", &tiers[1]), ("BiS", &tiers[2])]
+                .into_iter()
+                .filter_map(|(short_t, (_, list))| {
+                    list.first()
+                        .map(|rec| (short_t, rec, format!("{short_t} ({})", rec.cost_label)))
+                })
+                .collect();
+        let tier_col_w = tier_rows
+            .iter()
+            .map(|(_, _, pfx)| measure_single_line_width(cr, pfx, "JetBrains Mono Bold 7.5"))
+            .fold(68.0_f64, f64::max)
+            .ceil()
+            + 8.0;
+        for (_, rec, pfx) in tier_rows {
+            if stats_y + 25.0 > upper_max_y {
                 break;
             }
-            if let Some(rec) = list.first() {
-                let line = format!(
-                    "{short_t} ({})  {}  {}",
-                    rec.cost_label, rec.recipe.notable, rec.decanter_sequence
-                );
-                draw_text_single_line(
-                    cr,
-                    stats_x + 2.0,
-                    stats_y,
-                    stats_w - 4.0,
-                    &line,
-                    "Cantarell Bold 7.7",
-                    pal.ink,
-                );
-                stats_y += 16.0;
-            }
+            draw_text_single_line(
+                cr,
+                stats_x + 2.0,
+                stats_y,
+                tier_col_w,
+                &pfx,
+                "JetBrains Mono Bold 7.5",
+                pal.warn,
+            );
+            let col2_x = stats_x + 2.0 + tier_col_w;
+            let col2_w = (stats_w - tier_col_w - 6.0).max(80.0);
+            draw_text_single_line(
+                cr,
+                col2_x,
+                stats_y,
+                col2_w,
+                rec.recipe.notable,
+                "Cantarell Bold 7.8",
+                pal.ink,
+            );
+            draw_text_single_line(
+                cr,
+                col2_x,
+                stats_y + 12.0,
+                col2_w,
+                &rec.decanter_sequence,
+                "Cantarell 7.3",
+                pal.ink_2,
+            );
+            stats_y += 25.5;
         }
-        stats_y += 3.0;
+        stats_y += 2.0;
     }
 
     // 2) Structured Gem / Skill Summary Box
@@ -26519,8 +26606,66 @@ fn render_info_db_entry_inspector(
         stats_y += gs_box_h + 6.0;
     }
 
-    // 4) Skill Description + `Stats & effects` + Usage / Help Text (all with inline wiki hyperlinks!)
+    // 4) Clickable BiS 5-Support + Paired Spirit Gem Synergy Chips FIRST (below art_bottom so 2 full rows render at 760 & 960!),
+    // followed by Skill Description + `Stats & effects` + Usage / Help Text
     let art_bottom = body_y + art_h;
+    if let Some((supports, spirits)) = crate::wiki_data::lookup_gem_synergies(&entry.name) {
+        if (!supports.is_empty() || !spirits.is_empty()) && stats_y + 22.0 <= upper_max_y {
+            stats_y = stats_y.max(art_bottom + 4.0);
+            let sx_base = x + pad + 2.0;
+            let sw_avail = cw - 4.0;
+            let mut gx = sx_base;
+            draw_text_single_line(
+                cr,
+                gx,
+                stats_y + 3.0,
+                58.0,
+                "BiS links:",
+                "Cantarell Bold 7.6",
+                pal.good,
+            );
+            gx += 54.0;
+            let mut rows_used = 1u8;
+            for (&gem_name, is_spirit) in supports
+                .iter()
+                .map(|g| (g, false))
+                .chain(spirits.iter().map(|g| (g, true)))
+            {
+                let gw =
+                    (measure_single_line_width(cr, gem_name, "Cantarell Bold 8.4") + 13.0).ceil();
+                if gx + gw > sx_base + sw_avail {
+                    if rows_used < 2 && stats_y + 42.0 <= upper_max_y {
+                        gx = sx_base + 54.0;
+                        stats_y += 22.0;
+                        rows_used += 1;
+                    } else {
+                        break;
+                    }
+                }
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    gx,
+                    stats_y,
+                    gw,
+                    20.0,
+                    gem_name,
+                    if is_spirit {
+                        ButtonTone::AccentSoft
+                    } else {
+                        ButtonTone::GoodSoft
+                    },
+                    UiAction::OpenWikiLink {
+                        target_id: gem_name.to_string(),
+                        origin: WikiLinkOrigin::Database,
+                    },
+                );
+                gx += gw + 4.0;
+            }
+            stats_y += 24.0;
+        }
+    }
     let skill_desc_opt = entry
         .skill_details
         .as_ref()
@@ -26637,67 +26782,13 @@ fn render_info_db_entry_inspector(
         }
     }
 
-    // Clickable BiS 5-Support + Paired Spirit Gem Synergy Chips on Gems!
-    if let Some((supports, spirits)) = crate::wiki_data::lookup_gem_synergies(&entry.name) {
-        if (!supports.is_empty() || !spirits.is_empty()) && stats_y + 22.0 <= upper_max_y {
-            let use_full = stats_y >= art_bottom + 4.0;
-            let (sx_base, sw_avail) = if use_full {
-                (x + pad + 2.0, cw - 4.0)
-            } else {
-                (stats_x + 2.0, stats_w - 4.0)
-            };
-            let mut gx = sx_base;
-            draw_text_single_line(
-                cr,
-                gx,
-                stats_y + 3.0,
-                68.0,
-                "BiS links:",
-                "Cantarell Bold 7.6",
-                pal.good,
-            );
-            gx += 58.0;
-            for (&gem_name, is_spirit) in supports
-                .iter()
-                .map(|g| (g, false))
-                .chain(spirits.iter().map(|g| (g, true)))
-            {
-                let gw =
-                    (measure_single_line_width(cr, gem_name, "Cantarell Bold 8.4") + 14.0).ceil();
-                if gx + gw > sx_base + sw_avail {
-                    break;
-                }
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    gx,
-                    stats_y,
-                    gw,
-                    20.0,
-                    gem_name,
-                    if is_spirit {
-                        ButtonTone::AccentSoft
-                    } else {
-                        ButtonTone::GoodSoft
-                    },
-                    UiAction::OpenWikiLink {
-                        target_id: gem_name.to_string(),
-                        origin: WikiLinkOrigin::Database,
-                    },
-                );
-                gx += gw + 4.0;
-            }
-            stats_y += 24.0;
-        }
-    }
-
     // Advance below BOTH the big left-side artwork AND the right-side stats before `Where to find`!
     cur_y = stats_y.max(art_bottom + 6.0);
 
     // ── Bottom Section: Borderless Tonal `Where to find` Band with Clickable Inline Source Links ──
-    let where_card_h = (measured_where_h + 8.0).min((max_content_y - cur_y).max(48.0));
-    if cur_y + 40.0 <= max_content_y {
+    let avail_where = (max_content_y - cur_y).max(0.0);
+    let where_card_h = (measured_where_h + 8.0).min(avail_where);
+    if where_card_h >= 34.0 {
         draw_tonal_surface(cr, x + pad, cur_y, cw, where_card_h, badge_bg, 8.0)?;
         draw_text_exact(
             cr,
@@ -26709,7 +26800,7 @@ fn render_info_db_entry_inspector(
             inner_w,
         );
         let mut wy = cur_y + 23.0;
-        let where_limit = cur_y + where_card_h - 5.0;
+        let where_limit = cur_y + where_card_h - 4.0;
         for line in &entry.where_to_find {
             if wy + 12.5 > where_limit {
                 break;
@@ -26753,9 +26844,10 @@ fn render_info_db_entry_inspector(
                 }
             }
         }
+        cur_y += where_card_h + 8.0;
     }
 
-    draw_related_chips(cr, hitboxes, footer_y - 26.0)?;
+    draw_related_chips(cr, hitboxes, cur_y.max(footer_y - 26.0))?;
 
     // ── Bottom Action Bar (`Shop Market →` + `Copy Regex (N/248)` + `Stash` + `Wiki` + `PoE2DB`) ──
     draw_divider(cr, x + pad, x + w - pad, footer_y - 4.0, &pal)?;
@@ -28128,11 +28220,15 @@ fn render_listing_inspector(
         "Cantarell Bold 9.0",
         pal.ink,
     );
-    let sub_seller = format!(
-        "● {}  ·  Listed {} ago",
-        listing.seller_status_label(),
-        listing.indexed_ago
-    );
+    let sub_seller = if seller_max_w < 175.0 {
+        format!("● {} · {}", listing.seller_status_label(), listing.indexed_ago)
+    } else {
+        format!(
+            "● {}  ·  Listed {} ago",
+            listing.seller_status_label(),
+            listing.indexed_ago
+        )
+    };
     draw_text_single_line(
         cr,
         x + pad + 10.0,
@@ -32411,13 +32507,13 @@ fn render_market_history_view(
                 );
                 let mut r_lim = x + left_w - pad - pw - 8.0;
                 if rec.price_tamper_flagged {
-                    let tw = (measure_single_line_width(cr, "Tamper!", "Cantarell Bold 7.4") + 14.0)
+                    let tw = (measure_single_line_width(cr, "Tamper", "Cantarell Bold 7.4") + 14.0)
                         .ceil();
                     let _ = draw_soft_chip(
                         cr,
                         r_lim - tw,
                         ry + 3.0,
-                        "Tamper!",
+                        "Tamper",
                         pal.bad_soft,
                         pal.bad,
                     )?;
@@ -33331,15 +33427,18 @@ fn render_catalog_alva_ratio_mode(
         let mut ty = focal_y + 92.0;
         let unit_margin_ex = (want_ex * 0.02).max(0.25);
         let ex_per_10k = p.ex_per_10k_gold(unit_margin_ex);
-        let ratio_row_val = if w <= 690.0 {
-            p.ratio_label.clone()
-        } else {
-            format!("{} (Want : Have whole integers)", p.ratio_label)
-        };
-        let rows = [
-            ("Single Alva Order Ratio", ratio_row_val, pal.ink),
+        let ratio_row_val = p.ratio_label.clone();
+        let (fill_val, fill_col) = if p.error_pct.abs() > 10.0 {
+            let approx_need = (1.0 / p.target_rate.max(0.0001)).round().max(1.0);
             (
-                "Full Budget Fill",
+                format!(
+                    "Max Have {} too small (1 {} ≈ {:.0} {})",
+                    state.alva_max_have, state.alva_want_item, approx_need, state.alva_have_item
+                ),
+                pal.warn,
+            )
+        } else {
+            (
                 format!(
                     "{} lot(s)  →  Receive {} {} for {} {}",
                     p.max_lots,
@@ -33349,7 +33448,11 @@ fn render_catalog_alva_ratio_mode(
                     state.alva_have_item
                 ),
                 pal.good,
-            ),
+            )
+        };
+        let rows = [
+            ("Single Alva Order Ratio", ratio_row_val, pal.ink),
+            ("Full Budget Fill", fill_val, fill_col),
             (
                 "Upfront Gold Tax (Deducted on List)",
                 format!(
@@ -33414,21 +33517,24 @@ fn render_catalog_flips_mode(
 
     let mut fx = x + pad;
     let fy = y + 10.0;
+    let min_vol_hdr = "Min 24h Vol:";
+    let min_vol_w =
+        (measure_single_line_width(cr, min_vol_hdr, "Cantarell Bold 8.1") + 2.0).ceil();
     draw_text_single_line(
         cr,
         fx,
         fy + 4.0,
-        82.0,
-        "Min 24h Vol:",
+        min_vol_w + 4.0,
+        min_vol_hdr,
         "Cantarell Bold 8.1",
         pal.ink_3,
     );
-    fx += 78.0;
+    fx += min_vol_w + 8.0;
     for vol in [10.0_f64, 25.0, 50.0, 100.0] {
-        let vlbl = format!("{vol:.0}d");
-        let vw = (measure_single_line_width(cr, &vlbl, "Cantarell Bold 8.4") + 18.0)
+        let vlbl = format!("{vol:.0} div");
+        let vw = (measure_single_line_width(cr, &vlbl, "Cantarell Bold 8.4") + 16.0)
             .ceil()
-            .max(42.0);
+            .max(46.0);
         let active = (state.flips_min_volume_div - vol).abs() < 0.5;
         draw_toned_button(
             cr,
@@ -33498,10 +33604,12 @@ fn render_catalog_flips_mode(
             inner_w as i32,
         );
         if state.flips_min_volume_div > 10.5 {
-            let bw =
-                (measure_single_line_width(cr, "Lower Min Volume to 10d", "Cantarell Bold 8.4")
-                    + 20.0)
-                    .ceil();
+            let bw = (measure_single_line_width(
+                cr,
+                "Lower Min Volume to 10 div",
+                "Cantarell Bold 8.4",
+            ) + 20.0)
+                .ceil();
             draw_toned_button(
                 cr,
                 hitboxes,
@@ -33510,7 +33618,7 @@ fn render_catalog_flips_mode(
                 y + 96.0,
                 bw,
                 25.0,
-                "Lower Min Volume to 10d",
+                "Lower Min Volume to 10 div",
                 ButtonTone::AccentSoft,
                 UiAction::SetFlipsMinVolume(10.0),
             );
@@ -33521,14 +33629,14 @@ fn render_catalog_flips_mode(
     // Horizontal-only column header (`AS-B06`)
     let hdr_y = y + 46.0;
     let stash_w = 54.0;
-    let net_w = 108.0;
-    let eff_w = 94.0;
-    let gold_w = 68.0;
+    let net_w = 114.0;
+    let eff_w = 84.0;
+    let gold_w = 54.0;
     let stash_x = x + w - pad - stash_w;
     let net_x = stash_x - 8.0 - net_w;
     let eff_x = net_x - 8.0 - eff_w;
     let gold_x = eff_x - 8.0 - gold_w;
-    let item_max_w = (gold_x - (x + pad) - 8.0).max(120.0);
+    let item_max_w = (gold_x - (x + pad) - 10.0).max(140.0);
 
     draw_text_single_line(cr, x + pad, hdr_y, item_max_w, "Commodity & Alva Route", "Cantarell Bold 7.8", pal.ink_3);
     draw_text_single_line(cr, gold_x, hdr_y, gold_w, "Gold Tax", "Cantarell Bold 7.8", pal.ink_3);
@@ -33537,10 +33645,17 @@ fn render_catalog_flips_mode(
     draw_divider(cr, x + pad, x + w - pad, hdr_y + 16.0, &pal)?;
 
     let mut ry = hdr_y + 21.0;
-    let row_step = 38.0;
     let skip_f = state.flips_scroll.min(loops.len().saturating_sub(1));
     for (ri, lp) in loops.iter().skip(skip_f).enumerate() {
-        if ry + 34.0 > y + h - 6.0 {
+        let route_str = format!(
+            "{}× batch · {:.0} div vol · {}",
+            lp.batch_qty,
+            lp.volume_div,
+            lp.legs.join(" → ")
+        );
+        let (_, route_h) = measure_text(cr, &route_str, "Cantarell 7.5", item_max_w as i32);
+        let row_h = (21.0 + route_h as f64 + 6.0).max(38.0);
+        if ry + row_h > y + h - 6.0 {
             break;
         }
         if ri > 0 {
@@ -33563,34 +33678,30 @@ fn render_catalog_flips_mode(
                 pal.ink_2
             },
         )?;
-        let title_str = format!("{}  ({}× batch · {:.0}d vol)", lp.item_name, lp.batch_qty, lp.volume_div);
         draw_text_single_line(
             cr,
             x + pad + lw + 6.0,
             ry + 1.5,
             (item_max_w - lw - 6.0).max(80.0),
-            &title_str,
+            &lp.item_name,
             "Cantarell Bold 8.5",
             pal.ink,
         );
-        let route_str = match lp.ratio_plan {
-            Some(ref rp) => format!("{}  ·  Order {}", lp.legs.join(" → "), rp.ratio_label),
-            None => lp.legs.join(" → "),
-        };
-        draw_text_single_line(
+        draw_text(
             cr,
             x + pad,
-            ry + 18.5,
-            item_max_w,
+            ry + 19.0,
             &route_str,
-            "Cantarell 7.6",
+            "Cantarell 7.5",
             pal.ink_3,
+            item_max_w as i32,
         );
 
+        let mid_off = (row_h - 18.0) / 2.0;
         draw_text_single_line(
             cr,
             gold_x,
-            ry + 8.0,
+            ry + mid_off,
             gold_w,
             &format!("{}g", lp.total_gold_fee),
             "JetBrains Mono 8.0",
@@ -33599,7 +33710,7 @@ fn render_catalog_flips_mode(
         draw_text_single_line(
             cr,
             eff_x,
-            ry + 8.0,
+            ry + mid_off,
             eff_w,
             &format!("{:.1} ex/10k", lp.ex_per_10k_gold),
             "JetBrains Mono Bold 8.1",
@@ -33608,7 +33719,7 @@ fn render_catalog_flips_mode(
         draw_text_single_line(
             cr,
             net_x,
-            ry + 8.0,
+            ry + mid_off,
             net_w,
             &format!("+{:.1} ex ({:+.0}%)", lp.net_profit_ex, lp.roi_pct),
             "JetBrains Mono Bold 8.2",
@@ -33619,14 +33730,14 @@ fn render_catalog_flips_mode(
             hitboxes,
             state.hover_pos,
             stash_x,
-            ry + 4.5,
+            ry + (row_h - 23.0) / 2.0,
             stash_w,
             23.0,
             "Stash",
             ButtonTone::Neutral,
             UiAction::StashSearch(format!("\"{}\"", lp.item_name)),
         );
-        ry += row_step;
+        ry += row_h + 4.0;
     }
 
     Ok(())
@@ -34002,17 +34113,22 @@ fn render_catalog_net_worth_mode(
             ButtonTone::Neutral,
             UiAction::PurgeWealthLiquidated,
         );
-        kpi_max_w = (inner_w - clr_w - 8.0).max(160.0);
+        kpi_max_w = (inner_w - clr_w - 12.0).max(160.0);
     }
+    let pareto_line = if plan.dust_excluded_count > 0 {
+        format!(
+            "{}  ·  {} dust hidden",
+            plan.headline_summary, plan.dust_excluded_count
+        )
+    } else {
+        plan.headline_summary.clone()
+    };
     draw_text_single_line(
         cr,
         x + pad,
         kpi_y,
         kpi_max_w,
-        &format!(
-            "{}  ·  {:.0} ex gross ({} dust hidden)",
-            plan.headline_summary, plan.gross_total_ex, plan.dust_excluded_count
-        ),
+        &pareto_line,
         "Cantarell Bold 7.9",
         pal.ink_2,
     );
@@ -34826,31 +34942,31 @@ fn render_runs_live_view(
     } else {
         format!("{}/hr", format_ex_value(net_hr_ex, div_ex))
     };
-    let raw_eff = state.runs.format_session_efficiency_readout();
-    let eff_readout = if kpi_col_w <= 168.0 {
-        raw_eff.replace(" hideout", " town")
+    let eff_readout = state
+        .runs
+        .format_session_efficiency_readout()
+        .replace(" hideout", " town");
+    let item_word = if drop_cnt == 1 { "item" } else { "items" };
+    let sess_combat = format!(
+        "{} boss · {} dth · {} {}",
+        state.runs.telemetry.session_boss_kills,
+        state.runs.telemetry.session_deaths,
+        drop_cnt,
+        item_word
+    );
+    let eff_font = if measure_single_line_width(cr, &eff_readout, "JetBrains Mono Bold 8.6")
+        <= kpi_col_w - 8.0
+    {
+        "JetBrains Mono Bold 8.6"
     } else {
-        raw_eff
+        "JetBrains Mono Bold 7.6"
     };
-    let sess_combat = if kpi_col_w <= 168.0 {
-        format!(
-            "{} boss · {} dth · {} loot",
-            state.runs.telemetry.session_boss_kills,
-            state.runs.telemetry.session_deaths,
-            drop_cnt
-        )
+    let combat_font = if measure_single_line_width(cr, &sess_combat, "JetBrains Mono Bold 8.6")
+        <= kpi_col_w - 8.0
+    {
+        "JetBrains Mono Bold 8.6"
     } else {
-        format!(
-            "{} boss · {} dth · {} items",
-            state.runs.telemetry.session_boss_kills,
-            state.runs.telemetry.session_deaths,
-            drop_cnt
-        )
-    };
-    let sub_kpi_font = if kpi_col_w <= 168.0 {
-        "JetBrains Mono Bold 7.7"
-    } else {
-        "JetBrains Mono Bold 9.4"
+        "JetBrains Mono Bold 7.6"
     };
     let kpis = [
         (
@@ -34868,13 +34984,13 @@ fn render_runs_live_view(
         (
             "MapWatch efficiency".to_string(),
             eff_readout,
-            sub_kpi_font,
+            eff_font,
             pal.accent_strong,
         ),
         (
             "Session combat & loot".to_string(),
             sess_combat,
-            sub_kpi_font,
+            combat_font,
             pal.ink,
         ),
     ];
@@ -35880,18 +35996,29 @@ fn render_completed_run_detail(
         draw_text_single_line(cr, sx, my + 18.0, mw - 6.0, val, "JetBrains Mono Bold 8.8", *col);
     }
 
-    draw_text_single_line(
-        cr,
-        x + pad,
-        my + mh + 8.0,
-        cw,
-        &format!(
+    let run_meta_line = if cw < 365.0 {
+        format!(
+            "Town: {} · Portals: {} · Lv-Ups: {} · Deaths: {}",
+            format_duration_mmss(run.town_secs),
+            run.portals_used,
+            run.level_ups,
+            run.deaths
+        )
+    } else {
+        format!(
             "Town Time: {}  ·  Portals: {}  ·  Level-Ups: {}  ·  Deaths: {}",
             format_duration_mmss(run.town_secs),
             run.portals_used,
             run.level_ups,
             run.deaths
-        ),
+        )
+    };
+    draw_text_single_line(
+        cr,
+        x + pad,
+        my + mh + 8.0,
+        cw,
+        &run_meta_line,
         "Cantarell 8.0",
         pal.ink_2,
     );
@@ -36520,26 +36647,17 @@ fn render_campaign_rewards_body(
             } else {
                 (pal.warn_soft, pal.warn)
             };
-            draw_tonal_surface(cr, x + pad, cur_y, w - pad * 2.0, 40.0, bbg, 7.0)?;
-            let mut right_lim = x + w - pad - 8.0;
-            if let Some(first_def) = deficits.first() {
-                let patch_lbl = format!("Stash: {}", first_def.stash_patch_hint);
+            let patch_info = deficits.first().map(|fd| {
+                let lbl = format!("Stash: {}", fd.stash_patch_hint);
                 let pw =
-                    (measure_single_line_width(cr, &patch_lbl, "Cantarell Bold 8.4") + 16.0).ceil();
-                draw_toned_button(
-                    cr,
-                    hitboxes,
-                    state.hover_pos,
-                    right_lim - pw,
-                    cur_y + 9.0,
-                    pw,
-                    22.0,
-                    &patch_lbl,
-                    ButtonTone::WarnSoft,
-                    UiAction::StashSearch(format!("\"{}\"", first_def.stash_patch_hint)),
-                );
-                right_lim -= pw + 8.0;
-            }
+                    (measure_single_line_width(cr, &lbl, "Cantarell Bold 8.4") + 16.0).ceil();
+                (lbl, pw, fd.stash_patch_hint)
+            });
+            let right_lim = match patch_info {
+                Some((_, pw, _)) => x + w - pad - 16.0 - pw,
+                None => x + w - pad - 8.0,
+            };
+            let text_w = (right_lim - (x + pad + 10.0)).max(160.0) as i32;
             let elems_txt: String = bw
                 .primary_elements
                 .iter()
@@ -36559,25 +36677,43 @@ fn render_campaign_rewards_body(
                     zmeta.effective_target_res_pct.unwrap_or(bw.target_res_pct)
                 )
             };
-            draw_text_single_line(
+            let (_, top_h) = measure_text(cr, &top_line, "Cantarell Bold 8.0", text_w);
+            let (_, cue_h) = measure_text(cr, bw.survival_cue, "Cantarell 7.8", text_w);
+            let banner_h = (top_h as f64 + cue_h as f64 + 13.0).max(40.0);
+            draw_tonal_surface(cr, x + pad, cur_y, w - pad * 2.0, banner_h, bbg, 7.0)?;
+            if let Some((patch_lbl, pw, hint_raw)) = patch_info {
+                draw_toned_button(
+                    cr,
+                    hitboxes,
+                    state.hover_pos,
+                    x + w - pad - 8.0 - pw,
+                    cur_y + (banner_h - 22.0) / 2.0,
+                    pw,
+                    22.0,
+                    &patch_lbl,
+                    ButtonTone::WarnSoft,
+                    UiAction::StashSearch(format!("\"{hint_raw}\"")),
+                );
+            }
+            draw_text(
                 cr,
                 x + pad + 10.0,
-                cur_y + 4.0,
-                (right_lim - (x + pad + 10.0)).max(120.0),
+                cur_y + 4.5,
                 &top_line,
-                "Cantarell Bold 8.1",
+                "Cantarell Bold 8.0",
                 bfg,
+                text_w,
             );
-            draw_text_single_line(
+            draw_text(
                 cr,
                 x + pad + 10.0,
-                cur_y + 21.5,
-                (right_lim - (x + pad + 10.0)).max(120.0),
+                cur_y + 7.5 + top_h as f64,
                 bw.survival_cue,
                 "Cantarell 7.8",
                 pal.ink,
+                text_w,
             );
-            cur_y += 45.0;
+            cur_y += banner_h + 5.0;
         } else {
             draw_tonal_surface(cr, x + pad, cur_y, w - pad * 2.0, 24.0, pal.accent_soft, 6.0)?;
             draw_text_single_line(
@@ -50012,7 +50148,7 @@ Item Level: 79
             estimate: Some(crate::trade::PriceEstimate {
                 median_div: 0.85,
                 median_label: "255 ex".into(),
-                range_label: "240–285 ex".into(),
+                range_label: "240 – 285 ex".into(),
                 confidence: "High",
                 price_fixer_suspected: false,
                 sample_count: 18,
@@ -50125,7 +50261,7 @@ Item Level: 79
             crate::trade_alerts::CompletedTradeRecord {
                 epoch_s: 1_767_310_800,
                 timestamp_awst: "2027-01-02 07:40 AWST".into(),
-                direction: "Incoming".into(),
+                direction: "Selling".into(),
                 player: "KauriSpark".into(),
                 item_name: "Tempest Torc Solar Amulet".into(),
                 price: Some("240 exalted".into()),
@@ -50136,7 +50272,7 @@ Item Level: 79
             crate::trade_alerts::CompletedTradeRecord {
                 epoch_s: 1_767_310_200,
                 timestamp_awst: "2027-01-02 07:30 AWST".into(),
-                direction: "Incoming".into(),
+                direction: "Buying".into(),
                 player: "SlyTrader".into(),
                 item_name: "Ingenuity Utility Belt".into(),
                 price: Some("3 divine".into()),
@@ -50429,9 +50565,8 @@ Item Level: 80
         state.tab = DashboardTab::ItemInfo;
         state.info_subtab = InfoSubTab::Regex;
         state.regex_builder.active_tab = crate::wiki_db::RegexToolTab::Waystones;
-        state.regex_builder.toggle_mod("ws-avoid-max-res");
-        state.regex_builder.toggle_mod("ws-avoid-max-res"); // Exclude
-        state.regex_builder.toggle_mod("ws-pack-20"); // Include
+        state.regex_builder.toggle_mod("ws-avoid-max-res"); // Exclude (`!max.*res`)
+        state.regex_builder.toggle_mod("ws-pack-20"); // Include (`pack.*\+[2-9]\d`)
         let out = state.regex_builder.build();
         assert!(!out.chunks.is_empty());
         for c in &out.chunks {
@@ -50735,12 +50870,16 @@ Item Level: 80
         state
             .campaign_progress
             .state_for_mut(Some("SparkAcolyte"))
-            .toggle_buff("a1_king_in_the_mists");
+            .toggle_buff("a1_clearfell_beira");
+        state
+            .campaign_progress
+            .state_for_mut(Some("SparkAcolyte"))
+            .toggle_buff("a1_freythorn_spirit");
         state
             .campaign_progress
             .state_for_mut(Some("SparkAcolyte"))
             .unconsumed_item_reminder =
-            Some("Check inventory: consume Gembloom Skull (+30 Spirit) right now!".into());
+            Some("Check inventory: consume Book of Specialisation (+2 Weapon Set Passives).".into());
         state.widgets.sheet_act_filter = 0;
 
         for &(w, h) in &[(960, 620), (760, 560)] {

@@ -1,8 +1,40 @@
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use crate::llm::{ComparisonStatDiff, ItemComparison};
+
+/// Source classification of each parsed modifier line on a PoE2 item so socketed Runes,
+/// Enchants, Fractured mods, Desecrated mods, and Implicits are cleanly separated from
+/// natural un-runed `base_stats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub enum ModSourceKind {
+    Explicit,
+    Implicit,
+    Fractured,
+    Desecrated,
+    Rune,
+    Enchant,
+}
+
+/// Rich per-modifier metadata captured from PoE2 `Ctrl+Alt+C` blocks
+/// (`{ Prefix Modifier "Stalwart" (Tier: 2) — Life }`), standard `Ctrl+C`, or Trade2 listings.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct ParsedModLineMeta {
+    pub raw_line: String,
+    pub clean_line: String,
+    pub source: ModSourceKind,
+    /// `Some(true)` = Prefix, `Some(false)` = Suffix, `None` = Implicit/Enchant/Rune or unlabelled `Ctrl+C`.
+    pub is_prefix: Option<bool>,
+    pub mod_name: Option<String>,
+    pub tier: Option<u8>,
+    pub raw_tags: Vec<String>,
+    pub roll_bounds: Option<(f64, f64)>,
+    pub roll_pct: Option<u8>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StatId {
@@ -286,18 +318,30 @@ pub struct ParsedPoe2Item {
     pub from_clipboard: bool,
     pub item_level: Option<u32>,
     pub req_level: Option<u32>,
+    pub req_str: Option<u16>,
+    pub req_dex: Option<u16>,
+    pub req_int: Option<u16>,
     pub gem_level: Option<u32>,
     pub sockets: Option<u32>,
     pub quality: Option<u32>,
     pub explicit_mod_count: usize,
     pub stats: BTreeMap<StatId, f64>,
+    /// Natural un-runed, un-enchanted item stats (`Explicit | Implicit | Fractured | Desecrated` + properties).
+    pub base_stats: BTreeMap<StatId, f64>,
+    /// Stat deltas contributed exclusively by socketed `(rune)` and `(enchant)` lines.
+    pub rune_stats: BTreeMap<StatId, f64>,
     pub display_lines: Vec<String>,
+    pub mod_sources: Vec<ModSourceKind>,
     pub extra_mod_lines: Vec<String>,
     /// Optional parsed `(min, max)` roll bounds keyed by `display_lines` index when captured from
     /// `Ctrl+Alt+C` or Alt-Inspect OCR notation like `38(30-40)%`.
     pub mod_roll_bounds: HashMap<usize, (f64, f64)>,
     /// Cleaned socketed rune modifier lines `(rune)` / `(added rune)` preserved for base normalization.
     pub rune_mod_lines: Vec<String>,
+    /// Cleaned enchantment modifier lines `(enchant)` / `{ Enchant Modifier }` separated from natural rolls.
+    pub enchant_mod_lines: Vec<String>,
+    /// Structured modifier list preserving `Ctrl+Alt+C` Prefix/Suffix, Tier, Name, Tags, and source kind.
+    pub parsed_mods: Vec<ParsedModLineMeta>,
     /// Parsed Waystone tier (`1..=16`) when the item is a PoE2 Waystone.
     pub waystone_tier: Option<u32>,
     /// Parsed current stack size (`14` from `Stack Size: 14/20`) for stackable currencies/items.
@@ -332,6 +376,73 @@ impl ParsedPoe2Item {
         let c = self.stats.get(&StatId::ColdRes).copied().unwrap_or(0.0);
         let l = self.stats.get(&StatId::LightningRes).copied().unwrap_or(0.0);
         f + c + l
+    }
+
+    /// Natural un-runed / un-enchanted Elemental Resistance (never inflated by socketed runes or enchants).
+    #[allow(dead_code)]
+    pub fn base_total_ele_res(&self) -> f64 {
+        let f = self.base_stats.get(&StatId::FireRes).copied().unwrap_or(0.0);
+        let c = self.base_stats.get(&StatId::ColdRes).copied().unwrap_or(0.0);
+        let l = self
+            .base_stats
+            .get(&StatId::LightningRes)
+            .copied()
+            .unwrap_or(0.0);
+        f + c + l
+    }
+
+    /// Natural un-runed / un-enchanted Total Resistance (Elemental + Chaos).
+    #[allow(dead_code)]
+    pub fn base_total_res(&self) -> f64 {
+        self.base_total_ele_res()
+            + self
+                .base_stats
+                .get(&StatId::ChaosRes)
+                .copied()
+                .unwrap_or(0.0)
+    }
+
+    /// Natural un-runed / un-enchanted Effective Life (`MaxLife + 2 * (Strength + AllAttributes)`).
+    #[allow(dead_code)]
+    pub fn base_effective_life(&self) -> f64 {
+        let life = self.base_stats.get(&StatId::MaxLife).copied().unwrap_or(0.0);
+        let str_v = self
+            .base_stats
+            .get(&StatId::Strength)
+            .copied()
+            .unwrap_or(0.0);
+        let all_attr = self
+            .base_stats
+            .get(&StatId::AllAttributes)
+            .copied()
+            .unwrap_or(0.0);
+        life + 2.0 * (str_v + all_attr)
+    }
+
+    /// Natural un-runed / un-enchanted total Attributes (`Str + Dex + Int + 3 * AllAttributes`).
+    #[allow(dead_code)]
+    pub fn base_total_attributes(&self) -> f64 {
+        let s = self
+            .base_stats
+            .get(&StatId::Strength)
+            .copied()
+            .unwrap_or(0.0);
+        let d = self
+            .base_stats
+            .get(&StatId::Dexterity)
+            .copied()
+            .unwrap_or(0.0);
+        let i = self
+            .base_stats
+            .get(&StatId::Intelligence)
+            .copied()
+            .unwrap_or(0.0);
+        let a = self
+            .base_stats
+            .get(&StatId::AllAttributes)
+            .copied()
+            .unwrap_or(0.0);
+        s + d + i + 3.0 * a
     }
 
     /// Compute the clamped `0..=100` roll percentile for a `display_lines` entry when `(min-max)`
@@ -416,8 +527,11 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
     // EE2 `itemTextToSections`: strip UTF-8 BOM and PoE2's Zero-Width Space (`\u{200b}` used for gem icons).
     let stripped_raw = raw_text.replace(['\u{200b}', '\u{feff}'], "");
     let trimmed_head = stripped_raw.trim_start();
-    let is_structured_clipboard =
-        trimmed_head.starts_with("Item Class: ") || trimmed_head.starts_with("Rarity: ");
+    let first_non_empty = trimmed_head.lines().map(clean_line).find(|l| !l.is_empty());
+    let is_structured_clipboard = first_non_empty.as_deref().is_some_and(|first| {
+        strip_localized_header(first, ITEM_CLASS_HEADERS).is_some()
+            || strip_localized_header(first, RARITY_HEADERS).is_some()
+    });
 
     let mut sections: Vec<Vec<String>> = Vec::new();
     if is_structured_clipboard {
@@ -445,7 +559,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
         if sections.len() >= 2 {
             let has_cannot_use = sections[0]
                 .last()
-                .map(|l| l.eq_ignore_ascii_case("You cannot use this item. Its stats will be ignored"))
+                .map(|l| is_localized_cannot_use_line(l))
                 .unwrap_or(false);
             if has_cannot_use {
                 sections[0].pop();
@@ -470,24 +584,22 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
 
     let identified = if is_structured_clipboard {
         !sections.iter().skip(1).any(|sec| {
-            sec.len() == 1
-                && (sec[0].eq_ignore_ascii_case("unidentified")
-                    || strip_prefix_ci(&sec[0], "unidentified (tier").is_some())
+            sec.len() == 1 && is_localized_unidentified_line(&sec[0])
         })
     } else {
-        !(lower_all.contains("unidentified")
+        !(lines.iter().any(|l| is_localized_unidentified_line(l))
+            || lower_all.contains("unidentified")
             || lower_all.contains("unidentifled")
             || lower_all.contains("unidentif"))
     };
 
     let is_corrupted = if is_structured_clipboard {
-        sections.iter().skip(1).any(|sec| {
-            sec.iter().any(|l| {
-                l.eq_ignore_ascii_case("corrupted") || l.eq_ignore_ascii_case("twice corrupted")
-            })
-        })
+        sections
+            .iter()
+            .skip(1)
+            .any(|sec| sec.iter().any(|l| is_localized_corrupted_line(l)))
     } else {
-        lines.iter().any(|l| l.eq_ignore_ascii_case("corrupted"))
+        lines.iter().any(|l| is_localized_corrupted_line(l))
     };
 
     let is_equipped = lines.iter().any(|l| {
@@ -495,36 +607,37 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
         t == "equipped" || t.starts_with("equipped ") || t.ends_with(" equipped")
     });
 
-    // Extract Section 0 metadata (exact Item Class, Rarity, Name, BaseType from clipboard!).
+    // Extract Section 0 metadata (exact Item Class, Rarity, Name, BaseType across 10+ client languages!).
     let mut item_class: Option<String> = None;
     let mut rarity = String::new();
     let mut clip_name_lines: Vec<String> = Vec::new();
+    let mut single_section_mod_start: Option<usize> = None;
     if is_structured_clipboard && !sections.is_empty() {
-        for l in &sections[0] {
-            if let Some(rest) = strip_prefix_ci(l, "item class:") {
+        let is_single_sec = sections.len() == 1;
+        for (idx, l) in sections[0].iter().enumerate() {
+            if let Some(rest) = strip_localized_header(l, ITEM_CLASS_HEADERS) {
                 item_class = Some(rest.trim().to_string());
-            } else if let Some(rest) = strip_prefix_ci(l, "rarity:") {
-                rarity = rest.trim().to_string();
+            } else if let Some(rest) = strip_localized_header(l, RARITY_HEADERS) {
+                rarity = normalize_localized_rarity(rest.trim());
+            } else if is_single_sec && is_dividerless_prop_or_mod_line(l) {
+                single_section_mod_start = Some(idx);
+                break;
             } else {
                 clip_name_lines.push(l.clone());
             }
         }
     } else {
         for l in &lines {
-            if let Some(rest) = strip_prefix_ci(l, "item class:") {
+            if let Some(rest) = strip_localized_header(l, ITEM_CLASS_HEADERS) {
                 item_class = Some(rest.trim().to_string());
-            } else if let Some(rest) = strip_prefix_ci(l, "rarity:") {
-                rarity = rest.trim().to_string();
+            } else if let Some(rest) = strip_localized_header(l, RARITY_HEADERS) {
+                rarity = normalize_localized_rarity(rest.trim());
             }
         }
     }
     if rarity.is_empty() {
         if let Some(h) = rarity_hint {
-            rarity = h
-                .split_whitespace()
-                .next()
-                .unwrap_or("Unknown")
-                .to_string();
+            rarity = normalize_localized_rarity(h.split_whitespace().next().unwrap_or("Unknown"));
         }
     }
 
@@ -558,14 +671,20 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
         (extract_item_name(&lines, &slot), None)
     };
 
-    let mut stats: BTreeMap<StatId, f64> = BTreeMap::new();
+    let mut stats = DualStatAccumulator::default();
     let mut display_lines: Vec<String> = Vec::new();
+    let mut raw_mod_sources: Vec<ModSourceKind> = Vec::new();
     let mut extra_mod_lines: Vec<String> = Vec::new();
     let mut raw_mod_roll_bounds: HashMap<usize, (f64, f64)> = HashMap::new();
     let mut rune_mod_lines: Vec<String> = Vec::new();
+    let mut enchant_mod_lines: Vec<String> = Vec::new();
+    let mut parsed_mods: Vec<ParsedModLineMeta> = Vec::new();
 
     let mut item_level = None;
     let mut req_level = None;
+    let mut req_str: Option<u16> = None;
+    let mut req_dex: Option<u16> = None;
+    let mut req_int: Option<u16> = None;
     let mut gem_level = None;
     let mut sockets = None;
     let mut quality = None;
@@ -583,21 +702,18 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
     let mut has_base_es_prop = false;
     let mut has_base_charm_slots_prop = false;
     let mut in_requirements_block = false;
-    // Track `Ctrl+Alt+C` advanced header blocks (`{ Implicit Modifier }`, `{ Enchant }`, etc.)
-    // so implicits/enchants/runes/fractured mods aren't miscounted as open/filled explicit affixes.
+    // Track `Ctrl+Alt+C` advanced header blocks (`{ Prefix Modifier "Stalwart" (Tier: 2) — Life }`, etc.)
+    let mut active_header: Option<CtrlAltHeaderInfo> = None;
     let mut header_non_explicit = false;
     let mut header_is_rune = false;
 
     static ILVL_RE: OnceLock<Regex> = OnceLock::new();
-    static REQLVL_RE: OnceLock<Regex> = OnceLock::new();
     static QUAL_RE: OnceLock<Regex> = OnceLock::new();
     static RANGE_RE: OnceLock<Regex> = OnceLock::new();
     static FIRST_NUM_RE: OnceLock<Regex> = OnceLock::new();
     static ROLL_RANGE_RE: OnceLock<Regex> = OnceLock::new();
 
     let ilvl_re = ILVL_RE.get_or_init(|| Regex::new(r"(?i)item\s+level\s*[:\s]\s*(\d+)").unwrap());
-    let reqlvl_re = REQLVL_RE
-        .get_or_init(|| Regex::new(r"(?i)(?:requires(?:\s*:)?\s*)?level\s*[:\s]\s*(\d+)").unwrap());
     let qual_re = QUAL_RE.get_or_init(|| Regex::new(r"(?i)quality\s*[:\s]\s*\+?(\d+)%").unwrap());
     let range_re =
         RANGE_RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)").unwrap());
@@ -608,41 +724,51 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             .unwrap()
     });
 
-    let add_stat = |map: &mut BTreeMap<StatId, f64>, id: StatId, val: f64| {
-        *map.entry(id).or_insert(0.0) += val;
+    let add_stat = |map: &mut DualStatAccumulator, id: StatId, val: f64| {
+        map.add_mod_stat(id, val);
     };
 
     // For structured clipboard text, skip Section 0 (nameplate) when parsing properties & mods!
+    // If a divider-less PoB2 item (`Rarity: Rare\nName\nBase\n+35% to Fire Resistance`) had only 1 section,
+    // parse everything from `single_section_mod_start` onward instead of dropping its stats!
     let parse_lines: Vec<&String> = if is_structured_clipboard && sections.len() > 1 {
         sections[1..].iter().flatten().collect()
     } else if is_structured_clipboard {
-        Vec::new()
+        match (sections.first(), single_section_mod_start) {
+            (Some(sec), Some(start_idx)) => sec[start_idx..].iter().collect(),
+            _ => Vec::new(),
+        }
     } else {
         lines.iter().collect()
     };
 
     for raw_line in parse_lines {
         let ll = raw_line.to_lowercase();
+        stats.route_to_rune = false;
 
-        // Track & skip Ctrl+Alt+C advanced modifier header lines like `{ Prefix Modifier "Hale" (Tier: 10) }`
+        // Parse & track Ctrl+Alt+C advanced modifier header lines like
+        // `{ Prefix Modifier "Stalwart" (Tier: 2) — Life }`
         if raw_line.starts_with('{') && raw_line.ends_with('}') {
-            header_is_rune = ll.contains("rune");
-            header_non_explicit = ll.contains("implicit")
-                || ll.contains("enchant")
-                || header_is_rune
-                || ll.contains("fractured");
+            let hdr = parse_ctrl_alt_c_header(raw_line);
+            header_is_rune = hdr.source == ModSourceKind::Rune;
+            header_non_explicit = matches!(
+                hdr.source,
+                ModSourceKind::Implicit
+                    | ModSourceKind::Enchant
+                    | ModSourceKind::Rune
+                    | ModSourceKind::Fractured
+            );
+            active_header = Some(hdr);
             continue;
         }
         if ll == "equipped"
-            || ll == "unidentified"
-            || ll.starts_with("unidentified (tier")
-            || ll == "corrupted"
-            || ll == "twice corrupted"
+            || is_localized_unidentified_line(raw_line)
+            || is_localized_corrupted_line(raw_line)
             || ll == "mirrored"
             || ll == "sanctified"
             || ll == "fractured item"
-            || ll.starts_with("item class:")
-            || ll.starts_with("rarity:")
+            || strip_localized_header(raw_line, ITEM_CLASS_HEADERS).is_some()
+            || strip_localized_header(raw_line, RARITY_HEADERS).is_some()
             || ll.starts_with("unequip")
             || ll.starts_with("x unequip")
             || ll.contains("alt inspect")
@@ -653,47 +779,57 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             || ll == "--------"
         {
             in_requirements_block = false;
+            active_header = None;
             header_non_explicit = false;
             header_is_rune = false;
             continue;
         }
 
+        if let Some(rest) = strip_localized_header(raw_line, ITEM_LEVEL_HEADERS) {
+            if let Some(v) = extract_first_f64(rest, first_num_re) {
+                item_level = Some(v as u32);
+                in_requirements_block = false;
+                continue;
+            }
+        }
         if let Some(c) = ilvl_re.captures(raw_line) {
             item_level = c[1].parse().ok();
             in_requirements_block = false;
             continue;
         }
-        // Multi-line `Requirements:` section (classic PoE format)
-        if ll == "requirements:" || ll == "requirements" {
+        // Multi-line `Requirements:` section (classic PoE & localized formats)
+        if is_requirements_section_header(raw_line) {
             in_requirements_block = true;
             continue;
         }
         if in_requirements_block {
-            if ll.starts_with("level:") {
-                if let Some(v) = extract_first_f64(raw_line, first_num_re) {
-                    req_level = Some(v as u32);
-                }
-                continue;
-            }
-            if ll.starts_with("str:")
-                || ll.starts_with("dex:")
-                || ll.starts_with("int:")
-                || ll.starts_with("strength:")
-                || ll.starts_with("dexterity:")
-                || ll.starts_with("intelligence:")
-            {
+            if parse_requirements_fragment(
+                raw_line,
+                &mut req_level,
+                &mut req_str,
+                &mut req_dex,
+                &mut req_int,
+            ) {
                 continue;
             }
             in_requirements_block = false;
         }
-        // PoE2 single-line `Requires: Level 5, 16 Str`
-        if ll.starts_with("requires") {
-            if ll.contains("level") {
-                if let Some(c) = reqlvl_re.captures(raw_line) {
-                    req_level = c[1].parse().ok();
-                }
-            }
+        // PoE2 single-line `Requires: Level 78, 155 Str, 42 Dex` (and localized equivalents)
+        if let Some(req_body) = strip_localized_requires_line(raw_line) {
+            let _ = parse_requirements_fragment(
+                req_body,
+                &mut req_level,
+                &mut req_str,
+                &mut req_dex,
+                &mut req_int,
+            );
             continue;
+        }
+        if let Some(rest) = strip_localized_header(raw_line, QUALITY_HEADERS) {
+            if let Some(v) = extract_first_f64(rest, first_num_re) {
+                quality = Some(v.abs().round() as u32);
+                continue;
+            }
         }
         if let Some(c) = qual_re.captures(raw_line) {
             quality = c[1].parse().ok();
@@ -703,11 +839,11 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             if let Some(v) = extract_first_f64(raw_line, first_num_re) {
                 gem_level = Some(v as u32);
                 display_lines.push(format!("Gem Level: {:.0}", v));
+                raw_mod_sources.push(ModSourceKind::Implicit);
             }
             continue;
         }
-        if ll.starts_with("sockets:") {
-            let after_colon = raw_line.split_once(':').map(|(_, r)| r).unwrap_or("");
+        if let Some(after_colon) = strip_localized_header(raw_line, SOCKETS_HEADERS) {
             let sc = after_colon
                 .chars()
                 .filter(|&ch| ch == 'S' || ch == 'R' || ch == 'G' || ch == 'B' || ch == 'W' || ch == 'O')
@@ -725,6 +861,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 }
             }
             display_lines.push(strip_clipboard_mod_tags(raw_line));
+            raw_mod_sources.push(ModSourceKind::Implicit);
             continue;
         }
         if ll.starts_with("stack size:") {
@@ -737,28 +874,65 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 }
             }
             display_lines.push(strip_clipboard_mod_tags(raw_line));
+            raw_mod_sources.push(ModSourceKind::Implicit);
             continue;
         }
         if ll.starts_with("grants skill:") {
             display_lines.push(strip_clipboard_mod_tags(raw_line));
+            raw_mod_sources.push(ModSourceKind::Implicit);
             continue;
         }
 
-        // Strip PoE2 Alt-Inspect column labels (`PREFIX `, `SUFFIX `, `IMPLICIT `),
-        // clipboard tags like `(implicit)`, `(rune)`, `(augmented)`, AND heal any
-        // OCR Alt-Inspect roll notation like `+11(10-19)` or `8(30-40)%`.
+        // Determine exact modifier source kind (Explicit, Implicit, Fractured, Desecrated, Rune, Enchant)
+        // and any OCR column prefix (`PREFIX `, `SUFFIX `) before stripping tags.
+        let ocr_is_prefix = if strip_prefix_ci(raw_line, "prefix ").is_some() {
+            Some(true)
+        } else if strip_prefix_ci(raw_line, "suffix ").is_some() {
+            Some(false)
+        } else {
+            None
+        };
         let is_rune_line =
             header_is_rune || ll.contains("(rune)") || ll.contains("(added rune)");
+        let is_enchant_line = active_header
+            .as_ref()
+            .is_some_and(|h| h.source == ModSourceKind::Enchant)
+            || ll.contains("(enchant)")
+            || strip_prefix_ci(raw_line, "enchant ").is_some();
+        let line_source = if is_rune_line {
+            ModSourceKind::Rune
+        } else if is_enchant_line {
+            ModSourceKind::Enchant
+        } else if ll.contains("(fractured)") {
+            ModSourceKind::Fractured
+        } else if ll.contains("(desecrated)")
+            || strip_prefix_ci(raw_line, "desecrated ").is_some()
+        {
+            ModSourceKind::Desecrated
+        } else if ll.contains("(implicit)")
+            || strip_prefix_ci(raw_line, "implicit ").is_some()
+        {
+            ModSourceKind::Implicit
+        } else if let Some(ref hdr) = active_header {
+            hdr.source
+        } else {
+            ModSourceKind::Explicit
+        };
+
         let decol = strip_inspect_column_prefix(raw_line);
         let detagged = strip_clipboard_mod_tags(&decol);
         let line_roll_bounds = extract_alt_inspect_roll_bounds_with_re(&detagged, roll_range_re);
         let norm_line = heal_alt_inspect_rolls(&detagged, roll_range_re);
-        if is_rune_line {
-            let cleaned_rune = strip_trailing_tier(&norm_line);
-            if !cleaned_rune.is_empty() {
-                rune_mod_lines.push(cleaned_rune);
-            }
+        let cleaned_mod_line = strip_trailing_tier(&norm_line);
+        let ocr_trailing_tier = extract_trailing_ocr_tier(&norm_line);
+
+        if is_rune_line && !cleaned_mod_line.is_empty() {
+            rune_mod_lines.push(cleaned_mod_line.clone());
         }
+        if is_enchant_line && !cleaned_mod_line.is_empty() {
+            enchant_mod_lines.push(cleaned_mod_line.clone());
+        }
+
         let pre_display_len = display_lines.len();
         let nl = norm_line.to_lowercase();
 
@@ -778,6 +952,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 if let (Ok(lo), Ok(hi)) = (c[1].parse::<f64>(), c[2].parse::<f64>()) {
                     phys_range = Some((lo, hi));
                     display_lines.push(format!("Physical Damage: {lo:.0}-{hi:.0}"));
+                    raw_mod_sources.push(ModSourceKind::Implicit);
                 }
             }
             continue;
@@ -793,6 +968,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 }
             }
             display_lines.push(strip_trailing_tier(&norm_line));
+            raw_mod_sources.push(ModSourceKind::Implicit);
             continue;
         }
         if nl.starts_with("chaos damage:") {
@@ -802,6 +978,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 }
             }
             display_lines.push(strip_trailing_tier(&norm_line));
+            raw_mod_sources.push(ModSourceKind::Implicit);
             continue;
         }
         if nl.starts_with("attacks per second") {
@@ -809,6 +986,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 if (0.5..=5.0).contains(&v) {
                     stats.insert(StatId::AttacksPerSecond, v);
                     display_lines.push(format!("Attacks/s: {v:.2}"));
+                    raw_mod_sources.push(ModSourceKind::Implicit);
                 }
             }
             continue;
@@ -820,6 +998,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 stats.insert(StatId::Armour, v);
                 has_base_armour_prop = true;
                 display_lines.push(format!("Armour: {v:.0}"));
+                raw_mod_sources.push(ModSourceKind::Implicit);
             }
             continue;
         }
@@ -828,6 +1007,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 stats.insert(StatId::Evasion, v);
                 has_base_evasion_prop = true;
                 display_lines.push(format!("Evasion: {v:.0}"));
+                raw_mod_sources.push(ModSourceKind::Implicit);
             }
             continue;
         }
@@ -836,6 +1016,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 stats.insert(StatId::EnergyShield, v);
                 has_base_es_prop = true;
                 display_lines.push(format!("Energy Shield: {v:.0}"));
+                raw_mod_sources.push(ModSourceKind::Implicit);
             }
             continue;
         }
@@ -843,6 +1024,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             if let Some(v) = extract_first_f64(&norm_line, first_num_re) {
                 stats.insert(StatId::BlockChance, v);
                 display_lines.push(format!("Block Chance: {v:.0}%"));
+                raw_mod_sources.push(ModSourceKind::Implicit);
             }
             continue;
         }
@@ -850,6 +1032,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             if let Some(v) = extract_first_f64(&norm_line, first_num_re) {
                 add_stat(&mut stats, StatId::Spirit, v);
                 display_lines.push(format!("Spirit: {v:.0}"));
+                raw_mod_sources.push(ModSourceKind::Implicit);
             }
             continue;
         }
@@ -868,8 +1051,10 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 v,
                 if v > 1.0 { "s" } else { "" }
             ));
+            raw_mod_sources.push(ModSourceKind::Implicit);
             continue;
         }
+        stats.route_to_rune = matches!(line_source, ModSourceKind::Rune | ModSourceKind::Enchant);
         if nl.contains("charm slot") {
             let v = extract_first_f64(&norm_line, first_num_re)
                 .filter(|&x| (1.0..=4.0).contains(&x))
@@ -879,13 +1064,26 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                     add_stat(&mut stats, StatId::CharmSlots, v);
                 } else {
                     let cur = stats.get(&StatId::CharmSlots).copied().unwrap_or(0.0);
-                    stats.insert(StatId::CharmSlots, cur.max(v));
+                    stats.insert_routed(StatId::CharmSlots, cur.max(v));
                 }
                 display_lines.push(format!(
                     "Has {:.0} Charm Slot{}",
                     v,
                     if v > 1.0 { "s" } else { "" }
                 ));
+                raw_mod_sources.push(line_source);
+            }
+            if !cleaned_mod_line.is_empty() {
+                push_parsed_mod_meta(
+                    &mut parsed_mods,
+                    raw_line,
+                    &cleaned_mod_line,
+                    line_source,
+                    ocr_is_prefix,
+                    active_header.as_ref(),
+                    ocr_trailing_tier,
+                    line_roll_bounds,
+                );
             }
             continue;
         }
@@ -1243,6 +1441,10 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             matched = false;
         }
 
+        while raw_mod_sources.len() < display_lines.len() {
+            raw_mod_sources.push(line_source);
+        }
+
         let is_non_explicit_tag = header_non_explicit
             || ll.contains("(implicit)")
             || ll.contains("(rune)")
@@ -1252,7 +1454,7 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             explicit_mod_count += 1;
         }
 
-        if !matched
+        let is_extra_real_mod = !matched
             && (nl.starts_with('+')
                 || nl.contains('%')
                 || nl.contains("adds ")
@@ -1260,15 +1462,34 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
                 || nl.contains("reduced ")
                 || nl.contains("gain ")
                 || nl.contains("causes "))
-            && looks_like_real_mod_line(&nl)
-        {
+            && looks_like_real_mod_line(&nl);
+
+        if is_extra_real_mod {
             if !is_non_explicit_tag {
                 explicit_mod_count += 1;
             }
-            let cleaned = strip_trailing_tier(&norm_line);
-            if cleaned.len() >= 8 {
-                extra_mod_lines.push(cleaned);
+            if cleaned_mod_line.len() >= 8 {
+                extra_mod_lines.push(cleaned_mod_line.clone());
             }
+        }
+
+        if (matched
+            || is_extra_real_mod
+            || active_header.is_some()
+            || is_rune_line
+            || is_enchant_line)
+            && !cleaned_mod_line.is_empty()
+        {
+            push_parsed_mod_meta(
+                &mut parsed_mods,
+                raw_line,
+                &cleaned_mod_line,
+                line_source,
+                ocr_is_prefix,
+                active_header.as_ref(),
+                ocr_trailing_tier,
+                line_roll_bounds,
+            );
         }
 
         if let Some((_, lo, hi)) = line_roll_bounds {
@@ -1300,24 +1521,56 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
         }
     }
     let eff_life = {
-        let l = stats.get(&StatId::MaxLife).copied().unwrap_or(0.0);
-        let s = stats.get(&StatId::Strength).copied().unwrap_or(0.0);
-        let a = stats.get(&StatId::AllAttributes).copied().unwrap_or(0.0);
+        let l = stats.total.get(&StatId::MaxLife).copied().unwrap_or(0.0);
+        let s = stats.total.get(&StatId::Strength).copied().unwrap_or(0.0);
+        let a = stats
+            .total
+            .get(&StatId::AllAttributes)
+            .copied()
+            .unwrap_or(0.0);
         l + 2.0 * (s + a)
     };
     if eff_life > 0.0 {
-        stats.insert(StatId::EffectiveLife, eff_life);
+        stats.total.insert(StatId::EffectiveLife, eff_life);
+    }
+    let base_eff_life = {
+        let l = stats.base.get(&StatId::MaxLife).copied().unwrap_or(0.0);
+        let s = stats.base.get(&StatId::Strength).copied().unwrap_or(0.0);
+        let a = stats
+            .base
+            .get(&StatId::AllAttributes)
+            .copied()
+            .unwrap_or(0.0);
+        l + 2.0 * (s + a)
+    };
+    if base_eff_life > 0.0 {
+        stats.base.insert(StatId::EffectiveLife, base_eff_life);
+    }
+    let rune_eff_life = {
+        let l = stats.rune.get(&StatId::MaxLife).copied().unwrap_or(0.0);
+        let s = stats.rune.get(&StatId::Strength).copied().unwrap_or(0.0);
+        let a = stats
+            .rune
+            .get(&StatId::AllAttributes)
+            .copied()
+            .unwrap_or(0.0);
+        l + 2.0 * (s + a)
+    };
+    if rune_eff_life > 0.0 {
+        stats.rune.insert(StatId::EffectiveLife, rune_eff_life);
     }
 
     // In PoE2, EVERY Belt inherently has at least 1 Charm Slot!
     if slot == "Belt" && !stats.contains_key(&StatId::CharmSlots) {
         stats.insert(StatId::CharmSlots, 1.0);
         display_lines.push("Has 1 Charm Slot (Belt base)".to_string());
+        raw_mod_sources.push(ModSourceKind::Implicit);
     }
 
-    // Deduplicate display lines while keeping order and remapping `mod_roll_bounds` indices.
+    // Deduplicate display lines while keeping order and remapping `mod_roll_bounds` & `mod_sources`.
     let mut seen = std::collections::HashSet::new();
     let mut dedup_display: Vec<String> = Vec::with_capacity(display_lines.len());
+    let mut mod_sources: Vec<ModSourceKind> = Vec::with_capacity(display_lines.len());
     let mut mod_roll_bounds: HashMap<usize, (f64, f64)> = HashMap::new();
     for (old_idx, line) in display_lines.into_iter().enumerate() {
         if seen.insert(line.clone()) {
@@ -1325,12 +1578,20 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
             if let Some(&bounds) = raw_mod_roll_bounds.get(&old_idx) {
                 mod_roll_bounds.insert(new_idx, bounds);
             }
+            let src = raw_mod_sources
+                .get(old_idx)
+                .copied()
+                .unwrap_or(ModSourceKind::Explicit);
+            mod_sources.push(src);
             dedup_display.push(line);
         }
     }
     let mut display_lines = dedup_display;
     if display_lines.is_empty() {
-        display_lines.extend(extra_mod_lines.iter().take(4).cloned());
+        for extra in extra_mod_lines.iter().take(4) {
+            display_lines.push(extra.clone());
+            mod_sources.push(ModSourceKind::Explicit);
+        }
     }
 
     ParsedPoe2Item {
@@ -1347,15 +1608,23 @@ pub fn parse_poe2_item(raw_text: &str, rarity_hint: Option<&str>) -> ParsedPoe2I
         from_clipboard: is_structured_clipboard,
         item_level,
         req_level,
+        req_str,
+        req_dex,
+        req_int,
         gem_level,
         sockets,
         quality,
         explicit_mod_count,
-        stats,
+        stats: stats.total,
+        base_stats: stats.base,
+        rune_stats: stats.rune,
         display_lines,
+        mod_sources,
         extra_mod_lines,
         mod_roll_bounds,
         rune_mod_lines,
+        enchant_mod_lines,
+        parsed_mods,
         waystone_tier,
         stack_size,
     }
@@ -1752,6 +2021,577 @@ pub fn format_parsed_facts_for_llm(
     s
 }
 
+#[derive(Default)]
+struct DualStatAccumulator {
+    total: BTreeMap<StatId, f64>,
+    base: BTreeMap<StatId, f64>,
+    rune: BTreeMap<StatId, f64>,
+    route_to_rune: bool,
+}
+
+impl DualStatAccumulator {
+    fn insert(&mut self, id: StatId, val: f64) {
+        self.total.insert(id, val);
+        self.base.insert(id, val);
+    }
+
+    fn insert_routed(&mut self, id: StatId, val: f64) {
+        self.total.insert(id, val);
+        if self.route_to_rune {
+            self.rune.insert(id, val);
+        } else {
+            self.base.insert(id, val);
+        }
+    }
+
+    fn add_mod_stat(&mut self, id: StatId, val: f64) {
+        *self.total.entry(id).or_insert(0.0) += val;
+        if self.route_to_rune {
+            *self.rune.entry(id).or_insert(0.0) += val;
+        } else {
+            *self.base.entry(id).or_insert(0.0) += val;
+        }
+    }
+
+    fn get(&self, id: &StatId) -> Option<&f64> {
+        self.total.get(id)
+    }
+
+    fn contains_key(&self, id: &StatId) -> bool {
+        self.total.contains_key(id)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CtrlAltHeaderInfo {
+    source: ModSourceKind,
+    is_prefix: Option<bool>,
+    mod_name: Option<String>,
+    tier: Option<u8>,
+    raw_tags: Vec<String>,
+}
+
+/// Fast single-pass parser (`<1 µs`) for PoE2 `Ctrl+Alt+C` modifier headers:
+/// `{ Prefix Modifier "Stalwart" (Tier: 2) — Life }`
+/// `{ Fractured Suffix Modifier "of Tzteosh" (Tier: 1) — Elemental, Fire, Resistance }`
+/// `{ Desecrated Suffix Modifier "of the Abyss" (Tier: 1) — Chaos, Resistance }`
+fn parse_ctrl_alt_c_header(header_line: &str) -> CtrlAltHeaderInfo {
+    let inner = header_line
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim();
+    let low = inner.to_lowercase();
+
+    let (head_part, tags_part) = if let Some((h, t)) = inner.split_once(" — ") {
+        (h.trim(), Some(t.trim()))
+    } else if let Some((h, t)) = inner.split_once(" - ") {
+        (h.trim(), Some(t.trim()))
+    } else {
+        (inner, None)
+    };
+    let head_low = head_part.to_lowercase();
+
+    let source = if head_low.contains("rune") {
+        ModSourceKind::Rune
+    } else if head_low.contains("enchant") {
+        ModSourceKind::Enchant
+    } else if head_low.contains("implicit") {
+        ModSourceKind::Implicit
+    } else if head_low.contains("fractured") {
+        ModSourceKind::Fractured
+    } else if head_low.contains("desecrated") {
+        ModSourceKind::Desecrated
+    } else {
+        ModSourceKind::Explicit
+    };
+
+    let is_prefix = if head_low.contains("prefix") || head_low.contains("präfix") || head_low.contains("préfixe") {
+        Some(true)
+    } else if head_low.contains("suffix") || head_low.contains("sufijo") || head_low.contains("sufixo") {
+        Some(false)
+    } else {
+        None
+    };
+
+    let mod_name = extract_quoted_mod_name(head_part);
+    let tier = extract_header_tier(&low);
+    let raw_tags = tags_part
+        .map(|t| {
+            t.split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    CtrlAltHeaderInfo {
+        source,
+        is_prefix,
+        mod_name,
+        tier,
+        raw_tags,
+    }
+}
+
+fn extract_quoted_mod_name(s: &str) -> Option<String> {
+    for (open_q, close_q) in [('"', '"'), ('«', '»'), ('「', '」')] {
+        if let Some(start) = s.find(open_q) {
+            let after = &s[start + open_q.len_utf8()..];
+            if let Some(end) = after.find(close_q) {
+                let name = after[..end].trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_header_tier(low_header: &str) -> Option<u8> {
+    for marker in [
+        "tier:",
+        "stufe:",
+        "palier :",
+        "palier:",
+        "nivel:",
+        "nível:",
+        "уровень:",
+        "poziom:",
+        "ระดับ:",
+        "ティア:",
+        "등급:",
+        "階級:",
+        "阶级:",
+    ] {
+        if let Some(pos) = low_header.find(marker) {
+            let after = low_header[pos + marker.len()..].trim_start();
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(t) = digits.parse::<u8>() {
+                if t > 0 {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_trailing_ocr_tier(s: &str) -> Option<u8> {
+    let last_tok = s.trim().split_whitespace().next_back()?;
+    let digits = last_tok
+        .strip_prefix('T')
+        .or_else(|| last_tok.strip_prefix('P'))
+        .or_else(|| last_tok.strip_prefix('S'))?;
+    digits.parse::<u8>().ok().filter(|&t| (1..=15).contains(&t))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_parsed_mod_meta(
+    out: &mut Vec<ParsedModLineMeta>,
+    raw_line: &str,
+    clean_line: &str,
+    source: ModSourceKind,
+    ocr_is_prefix: Option<bool>,
+    header: Option<&CtrlAltHeaderInfo>,
+    ocr_tier: Option<u8>,
+    roll_bounds_val: Option<(f64, f64, f64)>,
+) {
+    let is_prefix = header.and_then(|h| h.is_prefix).or(ocr_is_prefix);
+    let mod_name = header.and_then(|h| h.mod_name.clone());
+    let tier = header.and_then(|h| h.tier).or(ocr_tier);
+    let raw_tags = header.map(|h| h.raw_tags.clone()).unwrap_or_default();
+    let (roll_bounds, roll_pct) = match roll_bounds_val {
+        Some((val, lo, hi)) => (
+            Some((lo, hi)),
+            Some(compute_roll_percentile(val, lo, hi)),
+        ),
+        None => (None, None),
+    };
+    out.push(ParsedModLineMeta {
+        raw_line: raw_line.to_string(),
+        clean_line: clean_line.to_string(),
+        source,
+        is_prefix,
+        mod_name,
+        tier,
+        raw_tags,
+        roll_bounds,
+        roll_pct,
+    });
+}
+
+// 10+ Language PoE2 Client Header Alias Tables (`EN`, `DE`, `FR`, `ES`, `PT`, `RU`, `PL`, `TH`, `JA`, `KO`, `ZH`)
+const ITEM_CLASS_HEADERS: &[&str] = &[
+    "item class",
+    "gegenstandsklasse",
+    "classe d'objet",
+    "classe d’objet",
+    "clase de objeto",
+    "classe do item",
+    "класс предмета",
+    "klasa przedmiotu",
+    "ประเภทไอเทม",
+    "アイテムクラス",
+    "아이템 종류",
+    "物品類別",
+    "物品类别",
+];
+
+const RARITY_HEADERS: &[&str] = &[
+    "rarity",
+    "seltenheit",
+    "rareté",
+    "rareza",
+    "raridade",
+    "редкость",
+    "rzadkość",
+    "ความหายาก",
+    "レアリティ",
+    "아이템 희귀도",
+    "희귀도",
+    "稀有度",
+];
+
+const ITEM_LEVEL_HEADERS: &[&str] = &[
+    "item level",
+    "gegenstandsstufe",
+    "niveau de l'objet",
+    "niveau de l’objet",
+    "nivel de objeto",
+    "nível do item",
+    "уровень предмета",
+    "poziom przedmiotu",
+    "เลเวลไอเทม",
+    "アイテムレベル",
+    "아이템 레벨",
+    "物品等級",
+    "物品等级",
+];
+
+const QUALITY_HEADERS: &[&str] = &[
+    "quality",
+    "qualität",
+    "qualité",
+    "calidad",
+    "qualidade",
+    "качество",
+    "jakość",
+    "คุณภาพ",
+    "品質",
+    "퀄리티",
+    "品质",
+];
+
+const SOCKETS_HEADERS: &[&str] = &[
+    "sockets",
+    "fassungen",
+    "châsses",
+    "engarces",
+    "encaixes",
+    "гнёзда",
+    "гнезда",
+    "gniazda",
+    "รู",
+    "ソケット",
+    "홈",
+    "插槽",
+];
+
+const REQUIREMENTS_SECTION_HEADERS: &[&str] = &[
+    "requirements",
+    "anforderungen",
+    "prérequis",
+    "requisitos",
+    "требования",
+    "wymagania",
+    "ความต้องการ",
+    "必要条件",
+    "요구사항",
+    "요구 사항",
+    "需求",
+];
+
+const REQUIRES_LINE_PREFIXES: &[&str] = &[
+    "requires",
+    "erfordert",
+    "requiert",
+    "requiere",
+    "requer",
+    "требуется",
+    "wymaga",
+    "ต้องการ",
+    "必要条件",
+    "요구사항",
+    "요구 사항",
+    "需求",
+];
+
+const UNIDENTIFIED_ALIASES: &[&str] = &[
+    "unidentified",
+    "nicht identifiziert",
+    "non identifié",
+    "sin identificar",
+    "não identificado",
+    "неопознано",
+    "niezidentyfikowany",
+    "ยังไม่ได้ตรวจสอบ",
+    "未鑑定",
+    "미확인",
+    "未鉴定",
+];
+
+const CORRUPTED_ALIASES: &[&str] = &[
+    "corrupted",
+    "twice corrupted",
+    "verderbt",
+    "corrompu",
+    "corrupto",
+    "corrompido",
+    "осквернено",
+    "splugawiony",
+    "คอร์รัปต์",
+    "コラプト状態",
+    "타락",
+    "已污染",
+    "已腐化",
+];
+
+fn strip_localized_header<'a>(line: &'a str, aliases: &[&str]) -> Option<&'a str> {
+    let trimmed = line.trim();
+    let (head, rest) = trimmed
+        .split_once(':')
+        .or_else(|| trimmed.split_once('：'))?;
+    let head_low = head.trim().to_lowercase();
+    if aliases.iter().any(|&a| head_low == a) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+fn is_localized_unidentified_line(line: &str) -> bool {
+    let low = line.trim().to_lowercase();
+    UNIDENTIFIED_ALIASES
+        .iter()
+        .any(|&a| low == a || low.starts_with(&format!("{a} (")))
+}
+
+fn is_localized_corrupted_line(line: &str) -> bool {
+    let low = line.trim().to_lowercase();
+    CORRUPTED_ALIASES.contains(&low.as_str())
+}
+
+fn is_localized_cannot_use_line(line: &str) -> bool {
+    let low = line.trim().to_lowercase();
+    low == "you cannot use this item. its stats will be ignored"
+        || low.starts_with("ihr könnt diesen gegenstand nicht benutzen")
+        || low.starts_with("vous ne pouvez pas utiliser cet objet")
+        || low.starts_with("no puedes usar este objeto")
+        || low.starts_with("você não pode usar este item")
+        || low.starts_with("вы не можете использовать этот предмет")
+        || low.starts_with("nie możesz użyć tego przedmiotu")
+        || low.contains("このアイテムを使用できません")
+        || low.contains("아이템을 사용할 수 없습니다")
+}
+
+fn normalize_localized_rarity(raw: &str) -> String {
+    let low = raw.trim().to_lowercase();
+    match low.as_str() {
+        "normal" | "normale" | "обычный" | "zwykły" | "ปกติ" | "ノーマル" | "일반" | "普通" => {
+            "Normal".to_string()
+        }
+        "magic" | "magisch" | "magique" | "mágico" | "волшебный" | "magiczny" | "เมจิก"
+        | "マジック" | "마법" | "魔法" => "Magic".to_string(),
+        "rare" | "selten" | "raro" | "редкий" | "rzadki" | "แรร์" | "レア" | "희귀"
+        | "稀有" => "Rare".to_string(),
+        "unique" | "einzigartig" | "único" | "уникальный" | "unikatowy" | "ยูนิค"
+        | "ユニーク" | "고유" | "傳奇" | "传奇" => "Unique".to_string(),
+        "currency" | "währung" | "monnaie" | "moneda" | "moeda" | "валюта" | "waluta"
+        | "เงินตรา" | "カレンシー" | "화폐" | "通貨" | "通货" => {
+            "Currency".to_string()
+        }
+        "gem" | "gemme" | "gema" | "камень" | "klejnot" | "เจ็ม" | "ジェム" | "젬" | "寶石"
+        | "宝石" => "Gem".to_string(),
+        "quest" | "questgegenstand" | "quête" | "misión" | "missão" | "задание" | "퀘스트" => {
+            "Quest".to_string()
+        }
+        _ => raw.trim().to_string(),
+    }
+}
+
+fn is_requirements_section_header(line: &str) -> bool {
+    let low = line
+        .trim()
+        .trim_end_matches(':')
+        .trim_end_matches('：')
+        .trim()
+        .to_lowercase();
+    REQUIREMENTS_SECTION_HEADERS.contains(&low.as_str())
+}
+
+fn strip_localized_requires_line(line: &str) -> Option<&str> {
+    if let Some(rest) = strip_localized_header(line, REQUIRES_LINE_PREFIXES) {
+        if !rest.is_empty() {
+            return Some(rest);
+        }
+    }
+    let trimmed = line.trim();
+    let low = trimmed.to_lowercase();
+    for &prefix in REQUIRES_LINE_PREFIXES {
+        if low.starts_with(prefix) {
+            let rest = trimmed.get(prefix.len()..)?.trim();
+            let rest = rest
+                .strip_prefix(':')
+                .or_else(|| rest.strip_prefix('：'))
+                .unwrap_or(rest)
+                .trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+/// Parse single-line (`Level 78, 155 Str, 42 Dex`) or multi-line (`Str: 155`) requirement tokens
+/// across English and localized PoE2 clients. Returns `true` if at least one requirement matched.
+fn parse_requirements_fragment(
+    raw_fragment: &str,
+    req_level: &mut Option<u32>,
+    req_str: &mut Option<u16>,
+    req_dex: &mut Option<u16>,
+    req_int: &mut Option<u16>,
+) -> bool {
+    let cleaned = strip_clipboard_mod_tags(raw_fragment);
+    let mut matched_any = false;
+
+    for part in cleaned.split([',', '、', '，']) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let low = p.to_lowercase();
+        let Some(num) = extract_first_u32_in_str(&low) else {
+            continue;
+        };
+
+        if contains_req_keyword(
+            &low,
+            &[
+                "level", "lvl", "stufe", "niveau", "nivel", "nível", "уровень", "poziom",
+                "เลเวล", "レベル", "레벨", "等級", "等级",
+            ],
+        ) {
+            *req_level = Some(num);
+            matched_any = true;
+        } else if contains_req_keyword(
+            &low,
+            &[
+                "strength", "str", "stärke", "for", "fuerza", "força", "сил", "siła", "筋力",
+                "힘", "力量",
+            ],
+        ) {
+            *req_str = Some(num.min(u16::MAX as u32) as u16);
+            matched_any = true;
+        } else if contains_req_keyword(
+            &low,
+            &[
+                "dexterity",
+                "dex",
+                "geschick",
+                "dext",
+                "destreza",
+                "ловк",
+                "zręcz",
+                "器用さ",
+                "민첩",
+                "敏捷",
+            ],
+        ) {
+            *req_dex = Some(num.min(u16::MAX as u32) as u16);
+            matched_any = true;
+        } else if contains_req_keyword(
+            &low,
+            &[
+                "intelligence",
+                "int",
+                "intelligenz",
+                "inteligencia",
+                "inteligência",
+                "интел",
+                "知성",
+                "知性",
+                "지능",
+                "智慧",
+            ],
+        ) {
+            *req_int = Some(num.min(u16::MAX as u32) as u16);
+            matched_any = true;
+        }
+    }
+    matched_any
+}
+
+fn extract_first_u32_in_str(s: &str) -> Option<u32> {
+    let digits: String = s
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+fn contains_req_keyword(hay_low: &str, keywords: &[&str]) -> bool {
+    keywords.iter().any(|&kw| hay_low.contains(kw))
+}
+
+fn is_dividerless_prop_or_mod_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.starts_with('+')
+        || t.starts_with('-')
+        || t.starts_with('{')
+        || t.contains('%')
+        || t.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    let low = t.to_lowercase();
+    strip_localized_header(t, ITEM_LEVEL_HEADERS).is_some()
+        || strip_localized_header(t, QUALITY_HEADERS).is_some()
+        || strip_localized_header(t, SOCKETS_HEADERS).is_some()
+        || is_requirements_section_header(t)
+        || strip_localized_requires_line(t).is_some()
+        || is_localized_unidentified_line(t)
+        || is_localized_corrupted_line(t)
+        || low.starts_with("armour:")
+        || low.starts_with("armor:")
+        || low.starts_with("evasion")
+        || low.starts_with("energy shield:")
+        || low.starts_with("physical damage:")
+        || low.starts_with("elemental damage:")
+        || low.starts_with("fire damage:")
+        || low.starts_with("cold damage:")
+        || low.starts_with("lightning damage:")
+        || low.starts_with("chaos damage:")
+        || low.starts_with("critical hit chance:")
+        || low.starts_with("attacks per second")
+        || low.starts_with("block chance:")
+        || low.starts_with("spirit:")
+        || low.starts_with("charm slots:")
+        || low.starts_with("level:")
+        || low.starts_with("waystone tier:")
+        || low.starts_with("stack size:")
+        || low.starts_with("adds ")
+        || low.starts_with("gain ")
+}
+
 fn clean_line(s: &str) -> String {
     s.trim()
         .trim_matches('|')
@@ -1804,43 +2644,91 @@ fn strip_clipboard_mod_tags(line: &str) -> String {
     re.replace_all(line, "").trim().to_string()
 }
 
-/// Exact 100%-authoritative PoE2 `Item Class:` mapping (mirrors Exiled Exchange 2 `meta.ts`).
+/// Exact 100%-authoritative PoE2 `Item Class:` mapping across English + localized PoE2 clients.
 fn map_poe2_item_class(raw_class: &str) -> Option<(ItemCategory, String, Option<String>)> {
     let c = raw_class.trim().to_lowercase();
     let res = match c.as_str() {
-        "two hand swords" => (ItemCategory::Equipment, "Weapon", Some("Two Hand Sword")),
-        "one hand swords" => (ItemCategory::Equipment, "Weapon", Some("One Hand Sword")),
-        "two hand maces" => (ItemCategory::Equipment, "Weapon", Some("Two Hand Mace")),
-        "one hand maces" => (ItemCategory::Equipment, "Weapon", Some("One Hand Mace")),
-        "two hand axes" => (ItemCategory::Equipment, "Weapon", Some("Two Hand Axe")),
-        "one hand axes" => (ItemCategory::Equipment, "Weapon", Some("One Hand Axe")),
-        "bows" => (ItemCategory::Equipment, "Weapon", Some("Bow")),
-        "crossbows" => (ItemCategory::Equipment, "Weapon", Some("Crossbow")),
-        "quarterstaves" | "warstaves" => (ItemCategory::Equipment, "Weapon", Some("Quarterstaff")),
-        "staves" => (ItemCategory::Equipment, "Weapon", Some("Staff")),
-        "wands" => (ItemCategory::Equipment, "Weapon", Some("Wand")),
-        "sceptres" => (ItemCategory::Equipment, "Weapon", Some("Sceptre")),
-        "daggers" | "rune daggers" => (ItemCategory::Equipment, "Weapon", Some("Dagger")),
-        "claws" => (ItemCategory::Equipment, "Weapon", Some("Claw")),
-        "spears" => (ItemCategory::Equipment, "Weapon", Some("Spear")),
-        "flails" => (ItemCategory::Equipment, "Weapon", Some("Flail")),
-        "talismans" => (ItemCategory::Equipment, "Weapon", Some("Talisman")),
-        "body armours" => (ItemCategory::Equipment, "Body Armour", None),
-        "helmets" => (ItemCategory::Equipment, "Helm", None),
-        "gloves" => (ItemCategory::Equipment, "Gloves", None),
-        "boots" => (ItemCategory::Equipment, "Boots", None),
-        "belts" => (ItemCategory::Equipment, "Belt", None),
-        "amulets" => (ItemCategory::Equipment, "Amulet", None),
-        "rings" => (ItemCategory::Equipment, "Ring", None),
-        "shields" | "bucklers" | "foci" | "quivers" => {
-            (ItemCategory::Equipment, "Shield / Offhand", None)
+        "two hand swords" | "zweihandschwerter" | "épées à deux mains" | "espadas a dos manos"
+        | "espadas de duas mãos" | "двуручные мечи" | "miecze dwuręczne" | "両手剣"
+        | "양손 검" => (ItemCategory::Equipment, "Weapon", Some("Two Hand Sword")),
+        "one hand swords" | "einhandschwerter" | "épées à une main" | "espadas a una mano"
+        | "espadas de uma mão" | "одноручные мечи" | "miecze jednoręczne" | "片手剣"
+        | "한손 검" => (ItemCategory::Equipment, "Weapon", Some("One Hand Sword")),
+        "two hand maces" | "zweihandstreitkolben" | "masses à deux mains" | "mazas a dos manos"
+        | "maças de duas mãos" | "двуручные булавы" | "buzdygany dwuręczne" | "両手メイス"
+        | "양손 철퇴" => (ItemCategory::Equipment, "Weapon", Some("Two Hand Mace")),
+        "one hand maces" | "einhandstreitkolben" | "masses à une main" | "mazas a una mano"
+        | "maças de uma mão" | "одноручные булавы" | "buzdygany jednoręczne" | "片手メイス"
+        | "한손 철퇴" => (ItemCategory::Equipment, "Weapon", Some("One Hand Mace")),
+        "two hand axes" | "zweihandäxte" | "haches à deux mains" | "hachas a dos manos"
+        | "machados de duas mãos" | "двуручные топоры" | "topory dwuręczne" | "両手斧"
+        | "양손 도끼" => (ItemCategory::Equipment, "Weapon", Some("Two Hand Axe")),
+        "one hand axes" | "einhandäxte" | "haches à une main" | "hachas a una mano"
+        | "machados de uma mão" | "одноручные топоры" | "topory jednoręczne" | "片手斧"
+        | "한손 도끼" => (ItemCategory::Equipment, "Weapon", Some("One Hand Axe")),
+        "bows" | "bögen" | "arcs" | "arcos" | "луки" | "łuki" | "ธนู" | "弓" | "활" => {
+            (ItemCategory::Equipment, "Weapon", Some("Bow"))
         }
-        "life flasks" | "mana flasks" | "utility flasks" | "flasks" => {
+        "crossbows" | "armbrüste" | "arbalètes" | "ballestas" | "bestas" | "арбалеты"
+        | "kusze" | "หน้าไม้" | "クロスボウ" | "석궁" => {
+            (ItemCategory::Equipment, "Weapon", Some("Crossbow"))
+        }
+        "quarterstaves" | "warstaves" | "kampfstäbe" | "bâtons de combat" | "bastones de guerra"
+        | "bordões" | "боевые посохи" | "kije bojowe" | "クォータースタッフ" | "육척봉" => {
+            (ItemCategory::Equipment, "Weapon", Some("Quarterstaff"))
+        }
+        "staves" | "stäbe" | "bâtons" | "bastones" | "cajados" | "посохи" | "kostury"
+        | "スタッフ" | "지팡이" => (ItemCategory::Equipment, "Weapon", Some("Staff")),
+        "wands" | "zauberstäbe" | "baguettes" | "varitas" | "varinhas" | "жезлы" | "różdżki"
+        | "ワンド" | "마법봉" => (ItemCategory::Equipment, "Weapon", Some("Wand")),
+        "sceptres" | "zepter" | "cetros" | "скипетры" | "berła" | "セプター" | "셉터" => {
+            (ItemCategory::Equipment, "Weapon", Some("Sceptre"))
+        }
+        "daggers" | "rune daggers" | "dolche" | "dagues" | "dagas" | "adagas" | "кинжалы"
+        | "sztylety" | "ダガー" | "단검" => (ItemCategory::Equipment, "Weapon", Some("Dagger")),
+        "claws" | "klauen" | "griffes" | "garras" | "когти" | "szpony" | "クロー" | "클로" => {
+            (ItemCategory::Equipment, "Weapon", Some("Claw"))
+        }
+        "spears" | "speere" | "lances" | "lanzas" | "lanças" | "копья" | "włócznie"
+        | "スピア" | "창" => (ItemCategory::Equipment, "Weapon", Some("Spear")),
+        "flails" | "flegel" | "fléaux" | "mayales" | "manguais" | "цепы" | "korbacze"
+        | "フレイル" | "도리깨" => (ItemCategory::Equipment, "Weapon", Some("Flail")),
+        "talismans" => (ItemCategory::Equipment, "Weapon", Some("Talisman")),
+        "body armours" | "körperrüstungen" | "armures" | "armaduras corporales" | "peitorais"
+        | "нательные доспехи" | "napierśniki" | "เสื้อเกราะ" | "鎧" | "갑옷" | "胸甲" => {
+            (ItemCategory::Equipment, "Body Armour", None)
+        }
+        "helmets" | "helme" | "casques" | "cascos" | "elmos" | "шлемы" | "hełmy" | "หมวก"
+        | "兜" | "투구" | "頭盔" => (ItemCategory::Equipment, "Helm", None),
+        "gloves" | "handschuhe" | "gants" | "guantes" | "luvas" | "перчатки" | "rękawice"
+        | "ถุงมือ" | "手袋" | "장갑" | "手套" => (ItemCategory::Equipment, "Gloves", None),
+        "boots" | "stiefel" | "bottes" | "botas" | "сапоги" | "buty" | "รองเท้า" | "靴"
+        | "장화" | "鞋子" => (ItemCategory::Equipment, "Boots", None),
+        "belts" | "gürtel" | "ceintures" | "cinturones" | "cintos" | "cinturões" | "пояса"
+        | "pasy" | "เข็มขัด" | "ベルト" | "허리띠" | "腰帶" => {
+            (ItemCategory::Equipment, "Belt", None)
+        }
+        "amulets" | "amulette" | "amulettes" | "amuletos" | "амулеты" | "amulety" | "สร้อย"
+        | "アミュレット" | "목걸이" | "項鍊" => (ItemCategory::Equipment, "Amulet", None),
+        "rings" | "ringe" | "bagues" | "anillos" | "anéis" | "кольца" | "pierścienie"
+        | "แหวน" | "指輪" | "반지" | "戒指" => (ItemCategory::Equipment, "Ring", None),
+        "shields" | "bucklers" | "foci" | "quivers" | "schilde" | "fokuse" | "köcher"
+        | "boucliers" | "carquois" | "escudos" | "carcajes" | "aljavas" | "щиты" | "фокусы"
+        | "колчаны" | "tarcze" | "kołczany" | "盾" | "フォーカス" | "矢筒" | "방패" | "집중구"
+        | "화살통" => (ItemCategory::Equipment, "Shield / Offhand", None),
+        "life flasks" | "mana flasks" | "utility flasks" | "flasks" | "fläschchen" | "flacons"
+        | "frascos" | "флаконы" | "flaszki" | "フラスコ" | "플라스크" => {
             (ItemCategory::Equipment, "Flask", None)
         }
-        "charms" => (ItemCategory::Equipment, "Charm", None),
-        "jewels" => (ItemCategory::Equipment, "Jewel", None),
-        "quest items" => (ItemCategory::QuestItem, "Quest Item", None),
+        "charms" | "талисманы" | "チャーム" | "호신부" => {
+            (ItemCategory::Equipment, "Charm", None)
+        }
+        "jewels" | "juwelen" | "joyaux" | "joyas" | "joias" | "самоцветы" | "klejnoty"
+        | "ジュエル" | "주얼" => (ItemCategory::Equipment, "Jewel", None),
+        "quest items" | "questgegenstände" | "objets de quête" | "objetos de misión"
+        | "itens de missão" | "предметы заданий" | "クエストアイテム" | "퀘스트 아이템" => {
+            (ItemCategory::QuestItem, "Quest Item", None)
+        }
         "stackable currency"
         | "currency"
         | "socketable"
@@ -1848,7 +2736,14 @@ fn map_poe2_item_class(raw_class: &str) -> Option<(ItemCategory, String, Option<
         | "runes"
         | "soul cores"
         | "omens"
-        | "omen" => (ItemCategory::Currency, "Currency", None),
+        | "omen"
+        | "stapelbare währung"
+        | "objets monétaires empilables"
+        | "moneda apilable"
+        | "moeda empilhável"
+        | "валюта"
+        | "スタック可能カレンシー"
+        | "중첩 가능 화폐" => (ItemCategory::Currency, "Currency", None),
         "skill gems"
         | "support gems"
         | "meta gems"
@@ -1856,14 +2751,29 @@ fn map_poe2_item_class(raw_class: &str) -> Option<(ItemCategory, String, Option<
         | "uncut skill gems"
         | "uncut support gems"
         | "uncut spirit gems"
-        | "active skill gems" => (ItemCategory::SkillGem, "Skill Gem", None),
+        | "active skill gems"
+        | "fertigkeitengemmen"
+        | "gemmes d'aptitude"
+        | "gemas de habilidad"
+        | "камни умений"
+        | "スキルジェム"
+        | "스킬 젬" => (ItemCategory::SkillGem, "Skill Gem", None),
         "waystones"
         | "tablets"
         | "map fragments"
         | "maps"
         | "inscribed ultimatum"
         | "trial coins"
-        | "relics" => (ItemCategory::Waystone, "Waystone", None),
+        | "relics"
+        | "wegsteine"
+        | "tafeln"
+        | "pierres de passage"
+        | "piedras de camino"
+        | "pedras de caminho"
+        | "путевые камни"
+        | "kamienie drogi"
+        | "ウェイストーン"
+        | "경로석" => (ItemCategory::Waystone, "Waystone", None),
         _ => return None,
     };
     Some((res.0, res.1.to_string(), res.2.map(|w| w.to_string())))
@@ -2817,5 +3727,148 @@ Item Level: 78
             None,
         );
         assert_eq!(cur.stack_size, Some(14));
+    }
+
+    #[test]
+    fn parses_ctrl_alt_c_headers_attribute_reqs_rune_separation_and_10_languages() {
+        let ctrl_alt_clip = "\
+Item Class: Body Armours
+Rarity: Rare
+Aegis Shroud
+Expert Vaal Cuirass
+--------
+Quality: +20% (augmented)
+Armour: 980 (augmented)
+--------
+Requires: Level 78, 155 Str, 42 (unmet) Dex, 64 Int
+--------
+Sockets: S S
+--------
+Item Level: 82
+--------
+{ Enchant Modifier }
++15% to Fire Resistance (enchant)
+--------
+{ Rune Modifier }
++12% to Cold Resistance (rune)
+{ Rune Modifier }
++25 to Maximum Life (rune)
+--------
+{ Fractured Prefix Modifier \"Stalwart\" (Tier: 1) — Life }
++165(150-179) to maximum Life (fractured)
+{ Prefix Modifier \"Impervious\" (Tier: 2) — Defences }
+104(92-109)% increased Armour
+{ Suffix Modifier \"of Tzteosh\" (Tier: 1) — Elemental, Fire, Resistance }
++44(41-45)% to Fire Resistance
+{ Desecrated Suffix Modifier \"of the Abyss\" (Tier: 2) — Chaos, Resistance }
++27(25-30)% to Chaos Resistance";
+
+        // Warmup OnceLock<Regex> DFAs, then assert `<1ms` averaged per-item parse latency
+        let item = parse_poe2_item(ctrl_alt_clip, None);
+        let iters = 100u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(parse_poe2_item(ctrl_alt_clip, None));
+        }
+        let avg_us = t0.elapsed().as_micros() as f64 / f64::from(iters);
+        assert!(
+            avg_us < 1000.0,
+            "parse_poe2_item exceeded <1ms budget: {avg_us:.1} µs/call"
+        );
+
+        // Single-line attribute requirements
+        assert_eq!(item.req_level, Some(78));
+        assert_eq!(item.req_str, Some(155));
+        assert_eq!(item.req_dex, Some(42));
+        assert_eq!(item.req_int, Some(64));
+
+        // Rune & Enchant stat separation:
+        // Total stats include runes/enchants (+44 + +15 Fire = 59, +12 Cold, +165 + +25 Life = 190)
+        assert_eq!(item.stats.get(&StatId::FireRes), Some(&59.0));
+        assert_eq!(item.stats.get(&StatId::ColdRes), Some(&12.0));
+        assert_eq!(item.stats.get(&StatId::MaxLife), Some(&190.0));
+        assert_eq!(item.total_ele_res(), 71.0);
+
+        // `base_stats` strips both `(rune)` and `(enchant)` inflation!
+        assert_eq!(item.base_stats.get(&StatId::FireRes), Some(&44.0));
+        assert_eq!(item.base_stats.get(&StatId::ColdRes), None);
+        assert_eq!(item.base_stats.get(&StatId::MaxLife), Some(&165.0));
+        assert_eq!(item.base_total_ele_res(), 44.0);
+        assert_eq!(item.base_total_res(), 71.0); // 44 Fire + 27 Chaos
+        assert_eq!(item.base_effective_life(), 165.0);
+
+        // `rune_stats` & `enchant_mod_lines` capture removed augment values
+        assert_eq!(item.rune_stats.get(&StatId::FireRes), Some(&15.0));
+        assert_eq!(item.rune_stats.get(&StatId::ColdRes), Some(&12.0));
+        assert_eq!(item.rune_stats.get(&StatId::MaxLife), Some(&25.0));
+        assert_eq!(item.enchant_mod_lines.len(), 1);
+        assert_eq!(item.rune_mod_lines.len(), 2);
+        assert_eq!(item.mod_sources.len(), item.display_lines.len());
+
+        // Verify Ctrl+Alt+C parsed_mods headers
+        let frac = item
+            .parsed_mods
+            .iter()
+            .find(|m| m.source == ModSourceKind::Fractured)
+            .expect("fractured prefix");
+        assert_eq!(frac.is_prefix, Some(true));
+        assert_eq!(frac.mod_name.as_deref(), Some("Stalwart"));
+        assert_eq!(frac.tier, Some(1));
+        assert_eq!(frac.raw_tags, vec!["Life".to_string()]);
+
+        let desec = item
+            .parsed_mods
+            .iter()
+            .find(|m| m.source == ModSourceKind::Desecrated)
+            .expect("desecrated suffix");
+        assert_eq!(desec.is_prefix, Some(false));
+        assert_eq!(desec.tier, Some(2));
+        assert!(desec.raw_tags.contains(&"Chaos".to_string()));
+
+        // Multi-line PoB2/PoE1 Requirements block
+        let multi_req = "\
+Item Class: Wands
+Rarity: Rare
+Mind Weaver
+Attuned Wand
+--------
+Requirements:
+Level: 72
+Str: 25
+Dex: 38
+Int: 178
+--------
+Item Level: 80";
+        let mw = parse_poe2_item(multi_req, None);
+        assert_eq!(mw.req_level, Some(72));
+        assert_eq!(mw.req_str, Some(25));
+        assert_eq!(mw.req_dex, Some(38));
+        assert_eq!(mw.req_int, Some(178));
+
+        // 10-Language localized clipboard headers (DE, FR, ES, PT, RU, PL, TH, JA, KO, ZH)
+        let samples = [
+            ("Gegenstandsklasse: Stiefel\nSeltenheit: Einzigartig\nWanderlust\nWollstiefel\n--------\nQualität: +18%\nFassungen: S\n--------\nGegenstandsstufe: 65\n--------\nNicht identifiziert\n--------\nVerderbt", "Boots", "Unique", Some(65), Some(18), Some(1), false, true),
+            ("Classe d'objet: Amulettes\nRareté: Rare\nCoeur Solaire\nAmulette d'or\n--------\nNiveau de l'objet: 81", "Amulet", "Rare", Some(81), None, None, true, false),
+            ("Clase de objeto: Anillos\nRareza: Mágico\nAnillo Rubí\n--------\nNivel de objeto: 54\n--------\nCorrupto", "Ring", "Magic", Some(54), None, None, true, true),
+            ("Classe do Item: Cinturões\nRaridade: Raro\nCinto Pesado\n--------\nNível do Item: 75", "Belt", "Rare", Some(75), None, None, true, false),
+            ("Класс предмета: Нательные доспехи\nРедкость: Уникальный\nКаом\nЛаты\n--------\nУровень предмета: 80\n--------\nНеопознано", "Body Armour", "Unique", Some(80), None, None, false, false),
+            ("Klasa przedmiotu: Hełmy\nRzadkość: Rzadki\nŻelazna Korona\nWielki Hełm\n--------\nPoziom przedmiotu: 70", "Helm", "Rare", Some(70), None, None, true, false),
+            ("ประเภทไอเทม: แหวน\nความหายาก: แรร์\nแหวนเหล็ก\n--------\nเลเวลไอเทม: 62", "Ring", "Rare", Some(62), None, None, true, false),
+            ("アイテムクラス: 靴\nレアリティ: ユニーク\nワンダーラスト\nウールの靴\n--------\n品質: +20%\nソケット: S\n--------\nアイテムレベル: 79\n--------\n未鑑定\n--------\nコラプト状態", "Boots", "Unique", Some(79), Some(20), Some(1), false, true),
+            ("아이템 종류: 장갑\n아이템 희귀도: 희귀\n폭풍 손아귀\n강철 건틀릿\n--------\n퀄리티: +15%\n홈: S\n--------\n아이템 레벨: 82\n--------\n미확인\n--------\n타락", "Gloves", "Rare", Some(82), Some(15), Some(1), false, true),
+            ("物品類別: 胸甲\n稀有度: 傳奇\n烈炎之心\n重裝板甲\n--------\n物品等級: 84\n--------\n未鑑定", "Body Armour", "Unique", Some(84), None, None, false, false),
+        ];
+
+        for (raw, exp_slot, exp_rarity, exp_ilvl, exp_q, exp_s, exp_id, exp_corr) in samples {
+            let p = parse_poe2_item(raw, None);
+            assert!(p.from_clipboard, "failed clipboard detection for: {raw}");
+            assert_eq!(p.slot, exp_slot, "slot mismatch for: {raw}");
+            assert_eq!(p.rarity, exp_rarity, "rarity mismatch for: {raw}");
+            assert_eq!(p.item_level, exp_ilvl, "ilvl mismatch for: {raw}");
+            assert_eq!(p.quality, exp_q, "quality mismatch for: {raw}");
+            assert_eq!(p.sockets, exp_s, "sockets mismatch for: {raw}");
+            assert_eq!(p.identified, exp_id, "identified mismatch for: {raw}");
+            assert_eq!(p.is_corrupted, exp_corr, "corrupted mismatch for: {raw}");
+        }
     }
 }

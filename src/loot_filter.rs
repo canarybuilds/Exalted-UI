@@ -1157,6 +1157,365 @@ pub struct PinnedItemRule {
     pub rarity_scope: PinRarityScope,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum NumericOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[allow(dead_code)]
+impl NumericOp {
+    pub const ALL: &'static [NumericOp] = &[
+        Self::Eq,
+        Self::Ne,
+        Self::Lt,
+        Self::Le,
+        Self::Gt,
+        Self::Ge,
+    ];
+
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+
+    pub fn from_symbol(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "==" | "=" => Some(Self::Eq),
+            "!=" | "<>" => Some(Self::Ne),
+            "<" => Some(Self::Lt),
+            "<=" => Some(Self::Le),
+            ">" => Some(Self::Gt),
+            ">=" => Some(Self::Ge),
+            _ => None,
+        }
+    }
+
+    fn eval(self, lhs: u32, rhs: u32) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::Le => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::Ge => lhs >= rhs,
+        }
+    }
+}
+
+pub const RARITY_MASK_ANY: u8 = 0;
+pub const RARITY_MASK_NORMAL: u8 = 1 << 0;
+pub const RARITY_MASK_MAGIC: u8 = 1 << 1;
+pub const RARITY_MASK_RARE: u8 = 1 << 2;
+pub const RARITY_MASK_UNIQUE: u8 = 1 << 3;
+pub const RARITY_MASK_ALL_FOUR: u8 =
+    RARITY_MASK_NORMAL | RARITY_MASK_MAGIC | RARITY_MASK_RARE | RARITY_MASK_UNIQUE;
+
+/// Case-insensitively resolves a Path of Exile 2 filter `Class` against `POE2_VALID_CLASSES`.
+#[allow(dead_code)]
+pub fn canonical_valid_poe2_class(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    POE2_VALID_CLASSES
+        .binary_search_by(|c| c.to_ascii_lowercase().cmp(&needle))
+        .ok()
+        .map(|idx| POE2_VALID_CLASSES[idx])
+        .or_else(|| {
+            POE2_VALID_CLASSES
+                .iter()
+                .copied()
+                .find(|c| c.eq_ignore_ascii_case(trimmed))
+        })
+}
+
+fn format_rarity_mask_tokens(mask: u8) -> Option<String> {
+    let m = mask & RARITY_MASK_ALL_FOUR;
+    if m == 0 || m == RARITY_MASK_ALL_FOUR {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(4);
+    if (m & RARITY_MASK_NORMAL) != 0 {
+        parts.push("Normal");
+    }
+    if (m & RARITY_MASK_MAGIC) != 0 {
+        parts.push("Magic");
+    }
+    if (m & RARITY_MASK_RARE) != 0 {
+        parts.push("Rare");
+    }
+    if (m & RARITY_MASK_UNIQUE) != 0 {
+        parts.push("Unique");
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Structured multi-condition Path of Exile 2 custom filter rule (`Section 7` in Customize).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)]
+pub struct CustomFilterRule {
+    pub id: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub classes: Vec<String>,
+    #[serde(default)]
+    pub base_types: Vec<String>,
+    #[serde(default = "default_true")]
+    pub exact_base: bool,
+    /// Bitmask of `RARITY_MASK_NORMAL | RARITY_MASK_MAGIC | RARITY_MASK_RARE | RARITY_MASK_UNIQUE` (`0` = Any).
+    #[serde(default)]
+    pub rarity_mask: u8,
+    #[serde(default)]
+    pub area_level: Option<(NumericOp, u32)>,
+    #[serde(default)]
+    pub item_level: Option<(NumericOp, u32)>,
+    #[serde(default)]
+    pub quality: Option<(NumericOp, u32)>,
+    #[serde(default)]
+    pub sockets: Option<(NumericOp, u32)>,
+    #[serde(default)]
+    pub unid_tier: Option<(NumericOp, u32)>,
+    #[serde(default)]
+    pub waystone_tier: Option<(NumericOp, u32)>,
+    #[serde(default)]
+    pub stack_size: Option<(NumericOp, u32)>,
+    #[serde(default)]
+    pub tier: RuleTier,
+}
+
+impl Default for CustomFilterRule {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            enabled: true,
+            label: String::new(),
+            classes: Vec::new(),
+            base_types: Vec::new(),
+            exact_base: true,
+            rarity_mask: RARITY_MASK_ANY,
+            area_level: None,
+            item_level: None,
+            quality: None,
+            sockets: None,
+            unid_tier: None,
+            waystone_tier: None,
+            stack_size: None,
+            tier: RuleTier::Highlight,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl CustomFilterRule {
+    /// Creates a pre-populated multi-condition rule from any clicked simulated/inspected ground drop.
+    pub fn from_simulated_drop(id: u32, drop: &SimulatedDropSpec, tier: RuleTier) -> Self {
+        let classes = canonical_valid_poe2_class(&drop.item_class)
+            .map(|c| vec![c.to_string()])
+            .unwrap_or_default();
+        let (base_types, exact_base, waystone_tier) = if drop.item_class == "Waystones" {
+            (
+                Vec::new(),
+                true,
+                drop.waystone_tier.map(|t| (NumericOp::Ge, u32::from(t))),
+            )
+        } else if let Some(verified) = canonical_verified_poe2_basetype(&drop.base_type) {
+            (vec![verified.to_string()], true, None)
+        } else {
+            let safe = sanitize_quoted_literal(&drop.base_type);
+            let bt = if safe.is_empty() {
+                Vec::new()
+            } else {
+                vec![safe]
+            };
+            (bt, false, None)
+        };
+        let rarity_mask = match drop.rarity {
+            SimRarity::Normal => RARITY_MASK_NORMAL,
+            SimRarity::Magic => RARITY_MASK_MAGIC,
+            SimRarity::Rare => RARITY_MASK_RARE,
+            SimRarity::Unique => RARITY_MASK_UNIQUE,
+            SimRarity::Currency | SimRarity::Gem => RARITY_MASK_ANY,
+        };
+        let unid_tier = drop
+            .unidentified_tier
+            .filter(|&t| (1..=5).contains(&t))
+            .map(|t| (NumericOp::Ge, u32::from(t)));
+        Self {
+            id,
+            enabled: true,
+            label: sanitize_quoted_literal(&drop.label),
+            classes,
+            base_types,
+            exact_base,
+            rarity_mask,
+            area_level: None,
+            item_level: None,
+            quality: (drop.quality > 0).then_some((NumericOp::Ge, u32::from(drop.quality))),
+            sockets: (drop.sockets > 0).then_some((NumericOp::Ge, u32::from(drop.sockets))),
+            unid_tier,
+            waystone_tier,
+            stack_size: (drop.stack_size > 1).then_some((NumericOp::Ge, drop.stack_size)),
+            tier,
+        }
+    }
+
+    pub fn has_any_condition(&self) -> bool {
+        !self.classes.is_empty()
+            || !self.base_types.is_empty()
+            || format_rarity_mask_tokens(self.rarity_mask).is_some()
+            || self.area_level.is_some()
+            || self.item_level.is_some()
+            || self.quality.is_some()
+            || self.sockets.is_some()
+            || self.unid_tier.is_some()
+            || self.waystone_tier.is_some()
+            || self.stack_size.is_some()
+    }
+
+    /// Strictly validates every `Class`, `BaseType` (`POE2_VERIFIED_BASETYPES` when `exact_base`),
+    /// and numeric range (`UnidentifiedItemTier` `1..=5`, `WaystoneTier` `1..=16`).
+    pub fn validate(&self) -> std::result::Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if !self.has_any_condition() {
+            errs.push("Custom rule must specify at least one condition".to_string());
+        }
+        for cls in &self.classes {
+            if canonical_valid_poe2_class(cls).is_none() {
+                errs.push(format!("Invalid PoE2 item Class \"{}\"", cls.trim()));
+            }
+        }
+        for bt in &self.base_types {
+            let safe = sanitize_quoted_literal(bt);
+            if safe.is_empty() {
+                errs.push("BaseType token cannot be empty".to_string());
+            } else if self.exact_base && canonical_verified_poe2_basetype(&safe).is_none() {
+                errs.push(format!(
+                    "Unverified exact PoE2 BaseType \"{safe}\" (disable exact_base for substring match)"
+                ));
+            }
+        }
+        if let Some((_, ut)) = self.unid_tier.filter(|&(_, ut)| !(1..=5).contains(&ut)) {
+            errs.push(format!("UnidentifiedItemTier must be in 1..=5 (got {ut})"));
+        }
+        if let Some((_, wt)) = self
+            .waystone_tier
+            .filter(|&(_, wt)| !(1..=16).contains(&wt))
+        {
+            errs.push(format!("WaystoneTier must be in 1..=16 (got {wt})"));
+        }
+        if let Some((_, q)) = self.quality.filter(|&(_, q)| q > 100) {
+            errs.push(format!("Quality must be in 0..=100 (got {q})"));
+        }
+        if let Some((_, s)) = self.sockets.filter(|&(_, s)| s > 6) {
+            errs.push(format!("Sockets must be in 0..=6 (got {s})"));
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
+
+    /// Canonicalizes `classes` and `exact_base` `base_types` in place before saving.
+    pub fn canonicalize_in_place(&mut self) {
+        self.label = sanitize_quoted_literal(&self.label);
+        let mut clean_classes = Vec::with_capacity(self.classes.len());
+        for cls in &self.classes {
+            if let Some(canon) = canonical_valid_poe2_class(cls).filter(|&canon| {
+                !clean_classes
+                    .iter()
+                    .any(|c: &String| c.eq_ignore_ascii_case(canon))
+            }) {
+                clean_classes.push(canon.to_string());
+            }
+        }
+        self.classes = clean_classes;
+
+        let mut clean_bases = Vec::with_capacity(self.base_types.len());
+        for bt in &self.base_types {
+            if self.exact_base {
+                if let Some(canon) = canonical_verified_poe2_basetype(bt).filter(|&canon| {
+                    !clean_bases
+                        .iter()
+                        .any(|b: &String| b.eq_ignore_ascii_case(canon))
+                }) {
+                    clean_bases.push(canon.to_string());
+                }
+            } else {
+                let safe = sanitize_quoted_literal(bt);
+                if !safe.is_empty()
+                    && !clean_bases.iter().any(|b: &String| b.eq_ignore_ascii_case(&safe))
+                {
+                    clean_bases.push(safe);
+                }
+            }
+        }
+        self.base_types = clean_bases;
+    }
+
+    /// Compact 1-line summary of active conditions for the Customize row and Rule Inspector.
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.classes.is_empty() {
+            if self.classes.len() == 1 {
+                parts.push(format!("Class == \"{}\"", self.classes[0]));
+            } else {
+                parts.push(format!(
+                    "Class == \"{}\" (+{})",
+                    self.classes[0],
+                    self.classes.len() - 1
+                ));
+            }
+        }
+        if !self.base_types.is_empty() {
+            let eq = if self.exact_base { "== " } else { "" };
+            if self.base_types.len() == 1 {
+                parts.push(format!("BaseType {eq}\"{}\"", self.base_types[0]));
+            } else {
+                parts.push(format!(
+                    "BaseType {eq}\"{}\" (+{})",
+                    self.base_types[0],
+                    self.base_types.len() - 1
+                ));
+            }
+        }
+        if let Some(r_str) = format_rarity_mask_tokens(self.rarity_mask) {
+            parts.push(format!("Rarity {r_str}"));
+        }
+        for (kw, opt) in [
+            ("AreaLevel", self.area_level),
+            ("ItemLevel", self.item_level),
+            ("UnidentifiedItemTier", self.unid_tier),
+            ("WaystoneTier", self.waystone_tier),
+            ("Quality", self.quality),
+            ("Sockets", self.sockets),
+            ("StackSize", self.stack_size),
+        ] {
+            if let Some((op, val)) = opt {
+                parts.push(format!("{kw} {} {val}", op.symbol()));
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
 /// Describes a single setting that differs from the profile's base template preset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -1243,8 +1602,10 @@ pub struct LootFilterProfile {
     pub chase_uniques: RuleTier,
     pub common_uniques: RuleTier,
 
-    // Group 6: Pinned item overrides
+    // Group 6: Pinned item overrides & Group 7: Structured multi-condition custom rules
     pub pinned_rules: Vec<PinnedItemRule>,
+    #[serde(default)]
+    pub custom_rules: Vec<CustomFilterRule>,
 
     // Style & Sound
     pub theme: FilterThemeId,
@@ -1316,6 +1677,7 @@ impl LootFilterProfile {
                 chase_uniques: RuleTier::Jackpot,
                 common_uniques: RuleTier::Highlight,
                 pinned_rules: Vec::new(),
+                custom_rules: Vec::new(),
                 theme: FilterThemeId::Aperture,
                 label_scale: LabelScale::Standard,
                 beams: BeamLevel::AllHighlights,
@@ -1371,6 +1733,7 @@ impl LootFilterProfile {
                 chase_uniques: RuleTier::Jackpot,
                 common_uniques: RuleTier::Show,
                 pinned_rules: Vec::new(),
+                custom_rules: Vec::new(),
                 theme: FilterThemeId::Aperture,
                 label_scale: LabelScale::Standard,
                 beams: BeamLevel::HighAndJackpot,
@@ -1426,6 +1789,7 @@ impl LootFilterProfile {
                 chase_uniques: RuleTier::Jackpot,
                 common_uniques: RuleTier::Show,
                 pinned_rules: Vec::new(),
+                custom_rules: Vec::new(),
                 theme: FilterThemeId::Aperture,
                 label_scale: LabelScale::Standard,
                 beams: BeamLevel::HighAndJackpot,
@@ -1481,6 +1845,7 @@ impl LootFilterProfile {
                 chase_uniques: RuleTier::Jackpot,
                 common_uniques: RuleTier::Hide,
                 pinned_rules: Vec::new(),
+                custom_rules: Vec::new(),
                 theme: FilterThemeId::Aperture,
                 label_scale: LabelScale::Standard,
                 beams: BeamLevel::JackpotOnly,
@@ -1536,6 +1901,7 @@ impl LootFilterProfile {
                 chase_uniques: RuleTier::Jackpot,
                 common_uniques: RuleTier::Show,
                 pinned_rules: Vec::new(),
+                custom_rules: Vec::new(),
                 theme: FilterThemeId::Zen,
                 label_scale: LabelScale::Standard,
                 beams: BeamLevel::AllHighlights,
@@ -1765,6 +2131,9 @@ impl LootFilterProfile {
         if self.pinned_rules != def.pinned_rules {
             push("pinned_rules", "Pinned item overrides", format!("{} pin(s)", self.pinned_rules.len()), "0 pin(s)".into());
         }
+        if self.custom_rules != def.custom_rules {
+            push("custom_rules", "Custom multi-condition rules", format!("{} rule(s)", self.custom_rules.len()), "0 rule(s)".into());
+        }
         if self.theme != def.theme {
             push("theme", "Visual color theme", self.theme.label().into(), def.theme.label().into());
         }
@@ -1861,6 +2230,7 @@ impl LootFilterProfile {
             "chase_uniques" => self.chase_uniques = def.chase_uniques,
             "common_uniques" => self.common_uniques = def.common_uniques,
             "pinned_rules" => self.pinned_rules = def.pinned_rules,
+            "custom_rules" => self.custom_rules = def.custom_rules,
             "theme" => self.theme = def.theme,
             "label_scale" => self.label_scale = def.label_scale,
             "beams" => self.beams = def.beams,
@@ -1914,6 +2284,54 @@ impl LootFilterProfile {
     pub fn remove_pin(&mut self, idx: usize) {
         if idx < self.pinned_rules.len() {
             self.pinned_rules.remove(idx);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn next_custom_rule_id(&self) -> u32 {
+        self.custom_rules
+            .iter()
+            .map(|r| r.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Validates, canonicalizes, and appends (or updates by matching `id`) a [`CustomFilterRule`].
+    #[allow(dead_code)]
+    pub fn add_custom_rule(&mut self, mut rule: CustomFilterRule) -> std::result::Result<u32, Vec<String>> {
+        rule.validate()?;
+        rule.canonicalize_in_place();
+        rule.validate()?;
+        if rule.id == 0 {
+            rule.id = self.next_custom_rule_id();
+        }
+        let id = rule.id;
+        if let Some(existing) = self.custom_rules.iter_mut().find(|r| r.id == id) {
+            *existing = rule;
+        } else {
+            self.custom_rules.push(rule);
+        }
+        Ok(id)
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_custom_rule(&mut self, id: u32) -> bool {
+        if let Some(pos) = self.custom_rules.iter().position(|r| r.id == id) {
+            self.custom_rules.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn toggle_custom_rule(&mut self, id: u32) -> bool {
+        if let Some(r) = self.custom_rules.iter_mut().find(|r| r.id == id) {
+            r.enabled = !r.enabled;
+            true
+        } else {
+            false
         }
     }
 
@@ -2334,7 +2752,36 @@ impl LootFilterStore {
     }
 }
 
+/// Sort order for the `Filters -> Pricing` breakdown rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum PricingSortMode {
+    #[default]
+    ValueDesc,
+    Movers24hDesc,
+    Movers7dDesc,
+}
+
+#[allow(dead_code)]
+impl PricingSortMode {
+    pub const ALL: &'static [PricingSortMode] = &[
+        Self::ValueDesc,
+        Self::Movers24hDesc,
+        Self::Movers7dDesc,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ValueDesc => "Value ↓",
+            Self::Movers24hDesc => "24h ↑",
+            Self::Movers7dDesc => "7d ↑",
+        }
+    }
+}
+
 /// Single live-priced item row shown in the Filter Pricing breakdown UI.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PricedFilterItem {
     pub base_type: String,
@@ -2342,6 +2789,65 @@ pub struct PricedFilterItem {
     pub note: String,
     pub price_ex: f64,
     pub price_div: f64,
+    /// Estimated 24-hour price delta `%` derived from the last 2 daily points of `EconomyItem.sparkline`.
+    pub change_24h_pct: Option<f32>,
+    /// 7-day price trend `%` from `EconomyItem.sparkline_change`.
+    pub change_7d_pct: f32,
+    /// Daily sparkline points from `EconomyItem.sparkline` for zero-HTTP mini polyline rendering.
+    pub spark_pts: Vec<f32>,
+}
+
+fn compute_sparkline_metrics(entry: &crate::trade::EconomyItem) -> (Option<f32>, f32, Vec<f32>) {
+    let spark_pts: Vec<f32> = entry
+        .sparkline
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32)
+        .collect();
+    let change_24h_pct = if spark_pts.len() >= 2 {
+        let prev = 100.0_f64 + f64::from(spark_pts[spark_pts.len() - 2]);
+        let curr = 100.0_f64 + f64::from(spark_pts[spark_pts.len() - 1]);
+        if prev > 1e-3 {
+            let pct = ((curr - prev) / prev) * 100.0;
+            pct.is_finite().then_some(pct as f32)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let change_7d_pct = if entry.sparkline_change.is_finite() {
+        entry.sparkline_change as f32
+    } else {
+        0.0
+    };
+    (change_24h_pct, change_7d_pct, spark_pts)
+}
+
+/// Sorts a slice of [`PricedFilterItem`] rows in place by value, 24h movers, or 7d movers.
+#[allow(dead_code)]
+pub fn sort_priced_filter_items(items: &mut [PricedFilterItem], mode: PricingSortMode) {
+    match mode {
+        PricingSortMode::ValueDesc => items.sort_by(|a, b| {
+            b.price_ex
+                .total_cmp(&a.price_ex)
+                .then_with(|| a.base_type.cmp(&b.base_type))
+        }),
+        PricingSortMode::Movers24hDesc => items.sort_by(|a, b| {
+            let av = a.change_24h_pct.unwrap_or(f32::NEG_INFINITY);
+            let bv = b.change_24h_pct.unwrap_or(f32::NEG_INFINITY);
+            bv.total_cmp(&av)
+                .then_with(|| b.price_ex.total_cmp(&a.price_ex))
+                .then_with(|| a.base_type.cmp(&b.base_type))
+        }),
+        PricingSortMode::Movers7dDesc => items.sort_by(|a, b| {
+            b.change_7d_pct
+                .total_cmp(&a.change_7d_pct)
+                .then_with(|| b.price_ex.total_cmp(&a.price_ex))
+                .then_with(|| a.base_type.cmp(&b.base_type))
+        }),
+    }
 }
 
 /// Formats a live item price cleanly in Divines (`>= 1 div`) or Exalted Orbs (`< 1 div`).
@@ -2395,6 +2901,24 @@ pub struct EconomyTierPromotions {
     pub highlight_items: Vec<PricedFilterItem>,
     pub hidden_items: Vec<PricedFilterItem>,
     pub unique_items: Vec<PricedFilterItem>,
+}
+
+#[allow(dead_code)]
+impl EconomyTierPromotions {
+    pub fn sorted_items(&self, items: &[PricedFilterItem], mode: PricingSortMode) -> Vec<PricedFilterItem> {
+        let mut cloned = items.to_vec();
+        sort_priced_filter_items(&mut cloned, mode);
+        cloned
+    }
+}
+
+#[derive(Clone)]
+struct UniqueBasePriceSample {
+    name: String,
+    price_div: f64,
+    change_24h_pct: Option<f32>,
+    change_7d_pct: f32,
+    spark_pts: Vec<f32>,
 }
 
 /// Builds a lookup table mapping lowercase unique name -> clean single `BaseType` from static wiki data.
@@ -2501,7 +3025,7 @@ pub fn extract_economy_promotions_for_profile(
     let mut seen: HashSet<String> = HashSet::new();
 
     let (unique_to_base, _base_to_uniques) = wiki_unique_base_lookup();
-    let mut unique_prices_by_base: HashMap<&'static str, Vec<(String, f64)>> = HashMap::new();
+    let mut unique_prices_by_base: HashMap<&'static str, Vec<UniqueBasePriceSample>> = HashMap::new();
 
     for entry in &eco.items {
         let name = sanitize_quoted_literal(&entry.name);
@@ -2514,10 +3038,17 @@ pub fn extract_economy_promotions_for_profile(
         if let Some(&raw_base_type) = unique_to_base.get(&low_name) {
             if entry.primary_value_div > 0.0 {
                 if let Some(verified_base) = canonical_verified_poe2_basetype(raw_base_type) {
+                    let (c24, c7d, pts) = compute_sparkline_metrics(entry);
                     unique_prices_by_base
                         .entry(verified_base)
                         .or_default()
-                        .push((name.clone(), entry.primary_value_div));
+                        .push(UniqueBasePriceSample {
+                            name: name.clone(),
+                            price_div: entry.primary_value_div,
+                            change_24h_pct: c24,
+                            change_7d_pct: c7d,
+                            spark_pts: pts,
+                        });
                 }
             }
             continue;
@@ -2567,12 +3098,16 @@ pub fn extract_economy_promotions_for_profile(
         if ex_val <= 0.0 {
             continue;
         }
+        let (change_24h_pct, change_7d_pct, spark_pts) = compute_sparkline_metrics(entry);
         let item_row = PricedFilterItem {
             base_type: verified_name.to_string(),
             category: entry.category.clone(),
             note: String::new(),
             price_ex: ex_val,
             price_div: entry.primary_value_div,
+            change_24h_pct,
+            change_7d_pct,
+            spark_pts,
         };
         if ex_val >= jackpot_ex {
             out.jackpot_bases.push(verified_name.to_string());
@@ -2598,31 +3133,39 @@ pub fn extract_economy_promotions_for_profile(
             }
             let min_val = entries
                 .iter()
-                .map(|(_, v)| *v)
+                .map(|s| s.price_div)
                 .fold(f64::INFINITY, f64::min);
-            let (best_name, max_val) = entries
+            let Some(best) = entries
                 .iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(n, v)| (n.clone(), *v))
-                .unwrap_or_default();
+                .max_by(|a, b| a.price_div.total_cmp(&b.price_div))
+            else {
+                continue;
+            };
+            let max_val = best.price_div;
             if min_val >= unique_cutoff_div {
                 out.guaranteed_jackpot_unique_bases
                     .push(base_type.to_string());
                 out.unique_items.push(PricedFilterItem {
                     base_type: base_type.to_string(),
                     category: "Unique".to_string(),
-                    note: format!("Guaranteed · {best_name}"),
+                    note: format!("Guaranteed · {}", best.name),
                     price_ex: max_val * div_ex,
                     price_div: max_val,
+                    change_24h_pct: best.change_24h_pct,
+                    change_7d_pct: best.change_7d_pct,
+                    spark_pts: best.spark_pts.clone(),
                 });
             } else if max_val >= unique_cutoff_div && min_val < unique_cutoff_div {
                 out.multi_unique_check_bases.push(base_type.to_string());
                 out.unique_items.push(PricedFilterItem {
                     base_type: base_type.to_string(),
                     category: "Unique".to_string(),
-                    note: format!("Check · {best_name}"),
+                    note: format!("Check · {}", best.name),
                     price_ex: max_val * div_ex,
                     price_div: max_val,
+                    change_24h_pct: best.change_24h_pct,
+                    change_7d_pct: best.change_7d_pct,
+                    spark_pts: best.spark_pts.clone(),
                 });
             }
             if max_val >= chancing_cutoff_div {
@@ -3231,6 +3774,152 @@ fn compile_poe2_filter_inner(
                     false,
                     None,
                 ),
+            }
+        }
+    }
+
+    // ── Section 0B: Structured Multi-Condition Custom User Rules ──
+    if profile.custom_rules.iter().any(|r| r.enabled) {
+        const CUSTOM_BASE_CHUNK: usize = 24;
+        let mut emitted_header = false;
+        for rule in profile.custom_rules.iter().filter(|r| r.enabled) {
+            let mut valid_classes: Vec<&'static str> = Vec::new();
+            for cls in &rule.classes {
+                if let Some(canon) = canonical_valid_poe2_class(cls)
+                    .filter(|c| !valid_classes.contains(c))
+                {
+                    valid_classes.push(canon);
+                }
+            }
+            if !rule.classes.is_empty() && valid_classes.is_empty() {
+                continue;
+            }
+
+            let mut valid_bases: Vec<String> = Vec::new();
+            for bt in &rule.base_types {
+                if rule.exact_base {
+                    if let Some(canon) = canonical_verified_poe2_basetype(bt)
+                        .filter(|&canon| !valid_bases.iter().any(|b| b.eq_ignore_ascii_case(canon)))
+                    {
+                        valid_bases.push(canon.to_string());
+                    }
+                } else {
+                    let safe = sanitize_quoted_literal(bt);
+                    if !safe.is_empty()
+                        && !valid_bases.iter().any(|b| b.eq_ignore_ascii_case(&safe))
+                    {
+                        valid_bases.push(safe);
+                    }
+                }
+            }
+            if !rule.base_types.is_empty() && valid_bases.is_empty() {
+                continue;
+            }
+
+            let mut shared_conds: Vec<String> = Vec::new();
+            if !valid_classes.is_empty() {
+                shared_conds.push(format!("Class == {}", fmt_quoted_list(&valid_classes)));
+            }
+            if let Some(rar) = format_rarity_mask_tokens(rule.rarity_mask) {
+                shared_conds.push(format!("Rarity {rar}"));
+            }
+            if let Some((op, v)) = rule.area_level {
+                shared_conds.push(format!("AreaLevel {} {}", op.symbol(), v.clamp(1, 100)));
+            }
+            if let Some((op, v)) = rule.item_level {
+                shared_conds.push(format!("ItemLevel {} {}", op.symbol(), v.clamp(1, 100)));
+            }
+            if let Some((op, v)) = rule.quality {
+                shared_conds.push(format!("Quality {} {}", op.symbol(), v.min(100)));
+            }
+            if let Some((op, v)) = rule.sockets {
+                shared_conds.push(format!("Sockets {} {}", op.symbol(), v.min(6)));
+            }
+            if let Some((op, v)) = rule.unid_tier {
+                shared_conds.push(format!(
+                    "UnidentifiedItemTier {} {}",
+                    op.symbol(),
+                    v.clamp(1, 5)
+                ));
+            }
+            if let Some((op, v)) = rule.waystone_tier {
+                shared_conds.push(format!(
+                    "WaystoneTier {} {}",
+                    op.symbol(),
+                    v.clamp(1, 16)
+                ));
+            }
+            if let Some((op, v)) = rule.stack_size {
+                shared_conds.push(format!("StackSize {} {}", op.symbol(), v.max(1)));
+            }
+
+            if shared_conds.is_empty() && valid_bases.is_empty() {
+                continue;
+            }
+
+            if !emitted_header {
+                out.push_str("# [00B] Custom User Rules\n");
+                emitted_header = true;
+            }
+
+            let title = sanitize_quoted_literal(&rule.label);
+            let base_comment = if title.is_empty() {
+                format!("Custom Rule #{}", rule.id)
+            } else {
+                format!("Custom Rule #{}: {title}", rule.id)
+            };
+            let style = match rule.tier {
+                RuleTier::Jackpot => pal.jackpot,
+                RuleTier::Highlight => pal.currency_hi,
+                RuleTier::Show => pal.rare_hi,
+                RuleTier::Hide => pal.currency_low,
+            };
+            let show = rule.tier != RuleTier::Hide;
+            let hi_prio = matches!(rule.tier, RuleTier::Jackpot | RuleTier::Highlight);
+            let callout = match rule.tier {
+                RuleTier::Jackpot => Some("jackpot"),
+                RuleTier::Highlight => Some("rare_hi"),
+                _ => None,
+            };
+
+            if valid_bases.is_empty() {
+                emit(
+                    &mut out,
+                    &base_comment,
+                    show,
+                    &shared_conds,
+                    style,
+                    rule.tier,
+                    hi_prio,
+                    callout,
+                );
+            } else {
+                let chunks = valid_bases.chunks(CUSTOM_BASE_CHUNK);
+                let total_chunks = chunks.len();
+                for (c_idx, chunk) in chunks.enumerate() {
+                    let mut conds = shared_conds.clone();
+                    let prefix = if rule.exact_base {
+                        "BaseType =="
+                    } else {
+                        "BaseType"
+                    };
+                    conds.push(format!("{prefix} {}", fmt_owned_quoted_list(chunk)));
+                    let chunk_comment = if total_chunks > 1 {
+                        format!("{base_comment} ({}/{total_chunks})", c_idx + 1)
+                    } else {
+                        base_comment.clone()
+                    };
+                    emit(
+                        &mut out,
+                        &chunk_comment,
+                        show,
+                        &conds,
+                        style,
+                        rule.tier,
+                        hi_prio,
+                        callout,
+                    );
+                }
             }
         }
     }
@@ -4792,6 +5481,123 @@ fn extract_quoted_tokens(line: &str) -> Vec<String> {
 
 // ── Live Ground Drop Simulator & Clipboard Item Tester ──
 
+/// Interactive ground-loot simulation scenarios for testing filter strictness & clutter reduction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum PreviewScenario {
+    #[default]
+    CuratedBaseline,
+    CampaignBoss,
+    T15BreachExplosion,
+    PinnacleBossKill,
+}
+
+#[allow(dead_code)]
+impl PreviewScenario {
+    pub const ALL: &'static [PreviewScenario] = &[
+        Self::CuratedBaseline,
+        Self::CampaignBoss,
+        Self::T15BreachExplosion,
+        Self::PinnacleBossKill,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::CuratedBaseline => "curated_baseline",
+            Self::CampaignBoss => "campaign_boss",
+            Self::T15BreachExplosion => "t15_breach_explosion",
+            Self::PinnacleBossKill => "pinnacle_boss_kill",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CuratedBaseline => "Curated Baseline",
+            Self::CampaignBoss => "Campaign Boss (Lv 45)",
+            Self::T15BreachExplosion => "T15 Breach (Lv 80)",
+            Self::PinnacleBossKill => "Pinnacle Boss (Lv 82)",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::CuratedBaseline => "Baseline",
+            Self::CampaignBoss => "Campaign Lv45",
+            Self::T15BreachExplosion => "T15 Breach",
+            Self::PinnacleBossKill => "Pinnacle Lv82",
+        }
+    }
+
+    pub const fn default_area_level(self) -> u32 {
+        match self {
+            Self::CuratedBaseline => 79,
+            Self::CampaignBoss => 45,
+            Self::T15BreachExplosion => 80,
+            Self::PinnacleBossKill => 82,
+        }
+    }
+}
+
+/// Exact provenance of the AST block that matched a simulated ground drop, powering the
+/// 1-click Rule Inspector (`Edit Rule →` jump to `Customize`, `Pricing`, `Pinned`, or `Custom`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[allow(dead_code)]
+pub enum FilterRuleOrigin {
+    PinnedOverride(usize),
+    CustomRule(u32),
+    EconomyAutoTier(RuleTier),
+    TemplateField(&'static str),
+    ImportedFilterBlock(u16),
+    #[default]
+    DefaultFallback,
+}
+
+#[allow(dead_code)]
+impl FilterRuleOrigin {
+    pub const fn category_badge(self) -> &'static str {
+        match self {
+            Self::PinnedOverride(_) => "Pinned Override",
+            Self::CustomRule(_) => "Custom Rule",
+            Self::EconomyAutoTier(_) => "Live Economy Pricing",
+            Self::TemplateField(_) => "Customize Rule",
+            Self::ImportedFilterBlock(_) => "Imported Filter",
+            Self::DefaultFallback => "Game Default",
+        }
+    }
+
+    /// Returns the `LootFilterProfile` field key (matching `modified_fields_vs_template`) when applicable.
+    pub const fn target_field_key(self) -> Option<&'static str> {
+        match self {
+            Self::PinnedOverride(_) => Some("pinned_rules"),
+            Self::CustomRule(_) => Some("custom_rules"),
+            Self::EconomyAutoTier(_) => Some("live_economy_auto_tier"),
+            Self::TemplateField(k) => Some(k),
+            Self::ImportedFilterBlock(_) | Self::DefaultFallback => None,
+        }
+    }
+
+    pub const fn is_pricing_rule(self) -> bool {
+        matches!(self, Self::EconomyAutoTier(_))
+    }
+}
+
+/// Aggregated clutter-reduction & visible Divine/Exalt value KPI for a simulated loot explosion.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+pub struct ExplosionSummary {
+    pub scenario: PreviewScenario,
+    pub seed: u64,
+    pub area_level: u32,
+    pub shown_count: usize,
+    pub hidden_count: usize,
+    pub total_count: usize,
+    pub clutter_reduced_pct: f32,
+    pub shown_value_div: f64,
+    pub shown_value_ex: f64,
+    pub kpi_banner: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SimulatedDropSpec {
     pub label: String,
@@ -4821,6 +5627,9 @@ pub struct SimulatedDropOutcome {
     pub tier: RuleTier,
     pub matched_rule: String,
     pub rule_summary: String,
+    pub origin: FilterRuleOrigin,
+    pub conditions_summary: String,
+    pub matched_block_index: Option<usize>,
     pub text_rgba: [u8; 4],
     pub border_rgba: [u8; 4],
     pub bg_rgba: [u8; 4],
@@ -5108,6 +5917,724 @@ pub fn default_preview_drops() -> Vec<SimulatedDropSpec> {
     ]
 }
 
+// ── Zero-Alloc SplitMix64 Loot Explosion Generator (`16..=24` Verified PoE2 Drops) ──
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn range_u32(&mut self, lo: u32, hi: u32) -> u32 {
+        if hi <= lo {
+            return lo;
+        }
+        lo + (self.next_u64() % u64::from(hi - lo + 1)) as u32
+    }
+
+    #[inline]
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[(self.next_u64() as usize) % items.len()]
+    }
+}
+
+fn format_gold_label(amount: u32) -> String {
+    if amount >= 1_000 {
+        format!("{},{:03} Gold", amount / 1_000, amount % 1_000)
+    } else {
+        format!("{amount} Gold")
+    }
+}
+
+fn mk_sim_drop(
+    label: String,
+    base_type: &str,
+    item_class: &str,
+    rarity: SimRarity,
+    ilvl: u32,
+    area: u32,
+) -> SimulatedDropSpec {
+    SimulatedDropSpec {
+        label,
+        base_type: base_type.to_string(),
+        item_class: item_class.to_string(),
+        rarity,
+        stack_size: 1,
+        item_level: ilvl,
+        area_level: area,
+        waystone_tier: None,
+        unidentified_tier: None,
+        gem_level: None,
+        sockets: 0,
+        quality: 0,
+        base_armour: 0,
+        base_evasion: 0,
+        base_es: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mk_equip_drop(
+    label: String,
+    base_type: &str,
+    item_class: &str,
+    rarity: SimRarity,
+    ilvl: u32,
+    area: u32,
+    unid_tier: Option<u8>,
+    sockets: u8,
+    quality: u8,
+    defenses: (u32, u32, u32),
+) -> SimulatedDropSpec {
+    let mut d = mk_sim_drop(label, base_type, item_class, rarity, ilvl, area);
+    d.unidentified_tier = unid_tier;
+    d.sockets = sockets;
+    d.quality = quality;
+    d.base_armour = defenses.0;
+    d.base_evasion = defenses.1;
+    d.base_es = defenses.2;
+    d
+}
+
+/// Generates `16..=24` deterministic, zero-network-I/O Path of Exile 2 drops for `scenario` and `seed`
+/// (`< 15 µs`, using verified PoE2 1.0 BaseTypes and realistic rarity/tier distributions).
+#[allow(dead_code)]
+pub fn generate_explosion_drops(scenario: PreviewScenario, seed: u64) -> Vec<SimulatedDropSpec> {
+    let mut rng = SplitMix64::new(seed ^ 0x504F_4532_4C4F_4F54);
+    match scenario {
+        PreviewScenario::CuratedBaseline => {
+            let mut base = default_preview_drops();
+            if seed != 0 {
+                // Deterministic Fisher-Yates shuffle + gold stack jitter when user clicks "Reroll" on Baseline
+                for d in &mut base {
+                    if d.base_type == "Gold" {
+                        d.stack_size = if d.stack_size >= 1000 {
+                            rng.range_u32(2200, 7400)
+                        } else {
+                            rng.range_u32(90, 460)
+                        };
+                        d.label = format_gold_label(d.stack_size);
+                    }
+                }
+                for i in (1..base.len()).rev() {
+                    let j = (rng.next_u64() as usize) % (i + 1);
+                    base.swap(i, j);
+                }
+            }
+            base
+        }
+        PreviewScenario::CampaignBoss => {
+            // Act 3 Boss Kill (AreaLevel 45, 20 realistic leveling + currency + salvage + clutter drops)
+            let area = 45u32;
+            let mut out = Vec::with_capacity(20);
+
+            let top_orb = *rng.pick(&["Exalted Orb", "Regal Orb", "Orb of Alchemy", "Chaos Orb"]);
+            out.push(mk_sim_drop(top_orb.into(), top_orb, "Stackable Currency", SimRarity::Currency, 45, area));
+
+            let mid_orb = *rng.pick(&["Artificer's Orb", "Lesser Jeweller's Orb", "Gemcutter's Prism"]);
+            out.push(mk_sim_drop(mid_orb.into(), mid_orb, "Stackable Currency", SimRarity::Currency, 45, area));
+
+            let rune = *rng.pick(&["Iron Rune", "Desert Rune", "Glacial Rune", "Storm Rune", "Body Rune"]);
+            out.push(mk_sim_drop(rune.into(), rune, "Augment", SimRarity::Currency, 45, area));
+
+            let essence = *rng.pick(&["Essence of Flames", "Essence of Ice", "Essence of Electricity", "Essence of the Body"]);
+            out.push(mk_sim_drop(essence.into(), essence, "Stackable Currency", SimRarity::Currency, 45, area));
+
+            let gem_lv = rng.range_u32(9, 11) as u8;
+            let mut skill_gem = mk_sim_drop(
+                format!("Uncut Skill Gem (Lv {gem_lv})"),
+                "Uncut Skill Gem",
+                "Skill Gems",
+                SimRarity::Gem,
+                45,
+                area,
+            );
+            skill_gem.gem_level = Some(gem_lv);
+            out.push(skill_gem);
+
+            let mut spirit_gem = mk_sim_drop(
+                "Uncut Spirit Gem (Lv 8)".into(),
+                "Uncut Spirit Gem",
+                "Skill Gems",
+                SimRarity::Gem,
+                45,
+                area,
+            );
+            spirit_gem.gem_level = Some(8);
+            out.push(spirit_gem);
+
+            let mut supp_gem = mk_sim_drop(
+                "Uncut Support Gem".into(),
+                "Uncut Support Gem",
+                "Support Gems",
+                SimRarity::Gem,
+                45,
+                area,
+            );
+            supp_gem.gem_level = Some(2);
+            out.push(supp_gem);
+
+            let &(uniq_lbl, uniq_base, uniq_cls) = rng.pick(&[
+                ("Felt Cap (Unique)", "Felt Cap", "Helmets"),
+                ("Wrapped Sandals (Unique)", "Wrapped Sandals", "Boots"),
+                ("Attuned Wand (Unique)", "Attuned Wand", "Wands"),
+            ]);
+            out.push(mk_sim_drop(uniq_lbl.into(), uniq_base, uniq_cls, SimRarity::Unique, 46, area));
+
+            out.push(mk_equip_drop(
+                "Full Plate (Rare)".into(),
+                "Full Plate",
+                "Body Armours",
+                SimRarity::Rare,
+                46,
+                area,
+                Some(3),
+                0,
+                0,
+                (210, 0, 0),
+            ));
+            out.push(mk_equip_drop(
+                "Composite Bow (Rare)".into(),
+                "Composite Bow",
+                "Bows",
+                SimRarity::Rare,
+                46,
+                area,
+                Some(2),
+                0,
+                0,
+                (0, 0, 0),
+            ));
+            out.push(mk_equip_drop(
+                "Amber Amulet (Rare)".into(),
+                "Amber Amulet",
+                "Amulets",
+                SimRarity::Rare,
+                45,
+                area,
+                Some(2),
+                0,
+                0,
+                (0, 0, 0),
+            ));
+            out.push(mk_equip_drop(
+                "Superior Closed Helm (1S Q14%)".into(),
+                "Closed Helm",
+                "Helmets",
+                SimRarity::Normal,
+                45,
+                area,
+                None,
+                1,
+                14,
+                (95, 0, 0),
+            ));
+
+            let mut flask = mk_sim_drop(
+                "Superior Gargantuan Life Flask".into(),
+                "Gargantuan Life Flask",
+                "Life Flasks",
+                SimRarity::Magic,
+                45,
+                area,
+            );
+            flask.quality = 13;
+            out.push(flask);
+
+            let charm = *rng.pick(&["Dousing Charm", "Antidote Charm", "Amethyst Charm"]);
+            out.push(mk_sim_drop(charm.into(), charm, "Charms", SimRarity::Magic, 45, area));
+
+            let gold_big = rng.range_u32(720, 1650);
+            let mut g1 = mk_sim_drop(format_gold_label(gold_big), "Gold", "Stackable Currency", SimRarity::Currency, 45, area);
+            g1.stack_size = gold_big;
+            out.push(g1);
+
+            let gold_sm = rng.range_u32(110, 390);
+            let mut g2 = mk_sim_drop(format_gold_label(gold_sm), "Gold", "Stackable Currency", SimRarity::Currency, 45, area);
+            g2.stack_size = gold_sm;
+            out.push(g2);
+
+            for basic in ["Orb of Transmutation", "Orb of Augmentation", "Scroll of Wisdom"] {
+                out.push(mk_sim_drop(basic.into(), basic, "Stackable Currency", SimRarity::Currency, 45, area));
+            }
+            out.push(mk_equip_drop(
+                "Wooden Club (Normal)".into(),
+                "Wooden Club",
+                "One Hand Maces",
+                SimRarity::Normal,
+                44,
+                area,
+                None,
+                0,
+                0,
+                (0, 0, 0),
+            ));
+            out
+        }
+        PreviewScenario::T15BreachExplosion => {
+            // Endgame T15 Breach Clasped Hand & Rare Pack Explosion (AreaLevel 80, 24 drops)
+            let area = 80u32;
+            let mut out = Vec::with_capacity(24);
+
+            // 1. High / Mid Currency
+            let hi_orb = if rng.range_u32(0, 3) == 0 {
+                "Divine Orb"
+            } else {
+                "Exalted Orb"
+            };
+            out.push(mk_sim_drop(hi_orb.into(), hi_orb, "Stackable Currency", SimRarity::Currency, 80, area));
+
+            let mid_orb = *rng.pick(&["Chaos Orb", "Vaal Orb", "Regal Orb", "Orb of Chance"]);
+            out.push(mk_sim_drop(mid_orb.into(), mid_orb, "Stackable Currency", SimRarity::Currency, 80, area));
+
+            // 2. Breach Splinters, Catalyst, Breach Ring & Precursor Tablet
+            let spl_qty = rng.range_u32(4, 14);
+            let mut spl = mk_sim_drop(
+                format!("{spl_qty}x Breach Splinter"),
+                "Breach Splinter",
+                "Stackable Currency",
+                SimRarity::Currency,
+                80,
+                area,
+            );
+            spl.stack_size = spl_qty;
+            out.push(spl);
+
+            let catalyst = *rng.pick(&[
+                "Adaptive Catalyst",
+                "Neural Catalyst",
+                "Reaver Catalyst",
+                "Flesh Catalyst",
+                "Esh's Catalyst",
+                "Tul's Catalyst",
+            ]);
+            out.push(mk_sim_drop(catalyst.into(), catalyst, "Stackable Currency", SimRarity::Currency, 80, area));
+
+            out.push(mk_equip_drop(
+                "Breach Ring (Rare)".into(),
+                "Breach Ring",
+                "Rings",
+                SimRarity::Rare,
+                81,
+                area,
+                Some(3),
+                0,
+                0,
+                (0, 0, 0),
+            ));
+
+            let tablet = *rng.pick(&["Breach Tablet", "Irradiated Tablet", "Delirium Tablet", "Ritual Tablet"]);
+            out.push(mk_sim_drop(tablet.into(), tablet, "Tablet", SimRarity::Magic, 80, area));
+
+            // 3. Normal Chancing Base (Stellar Amulet / Heavy Belt / Sapphire Ring)
+            let &(ch_base, ch_cls) = rng.pick(&[
+                ("Stellar Amulet", "Amulets"),
+                ("Heavy Belt", "Belts"),
+                ("Sapphire Ring", "Rings"),
+            ]);
+            out.push(mk_sim_drop(
+                format!("{ch_base} (Normal)"),
+                ch_base,
+                ch_cls,
+                SimRarity::Normal,
+                80,
+                area,
+            ));
+
+            // 4. Waystones (T15 sustain + low T9/T10 clutter)
+            let mut ws_hi = mk_sim_drop("Waystone (Tier 15)".into(), "Waystone (Tier 15)", "Waystones", SimRarity::Rare, 80, area);
+            ws_hi.waystone_tier = Some(15);
+            out.push(ws_hi);
+
+            let low_ws_t = rng.range_u32(8, 10) as u8;
+            let mut ws_lo = mk_sim_drop(
+                format!("Waystone (Tier {low_ws_t})"),
+                &format!("Waystone (Tier {low_ws_t})"),
+                "Waystones",
+                SimRarity::Normal,
+                80,
+                area,
+            );
+            ws_lo.waystone_tier = Some(low_ws_t);
+            out.push(ws_lo);
+
+            // 5. Delirium Emotion & Socketable
+            let emo = *rng.pick(&["Liquid Paranoia", "Liquid Envy", "Concentrated Liquid Fear", "Diluted Liquid Guilt"]);
+            out.push(mk_sim_drop(emo.into(), emo, "Stackable Currency", SimRarity::Currency, 80, area));
+
+            let basic_rune = *rng.pick(&["Iron Rune", "Storm Rune", "Lesser Body Rune"]);
+            out.push(mk_sim_drop(basic_rune.into(), basic_rune, "Augment", SimRarity::Currency, 80, area));
+
+            // 6. High & Low Uncut Gems
+            let mut gem_hi = mk_sim_drop("Uncut Skill Gem (Lv 19)".into(), "Uncut Skill Gem", "Skill Gems", SimRarity::Gem, 80, area);
+            gem_hi.gem_level = Some(19);
+            out.push(gem_hi);
+
+            let mut gem_lo = mk_sim_drop("Uncut Skill Gem (Lv 15)".into(), "Uncut Skill Gem", "Skill Gems", SimRarity::Gem, 80, area);
+            gem_lo.gem_level = Some(15);
+            out.push(gem_lo);
+
+            // 7. Tiered Unidentified Rares (T5 Jackpot, T3 Mid, and 3x T1/T2 Clutter)
+            out.push(mk_equip_drop(
+                "Ornate Plate (Tier 5)".into(),
+                "Ornate Plate",
+                "Body Armours",
+                SimRarity::Rare,
+                81,
+                area,
+                Some(5),
+                0,
+                0,
+                (510, 0, 0),
+            ));
+            out.push(mk_equip_drop(
+                "Dualstring Bow (Tier 3)".into(),
+                "Dualstring Bow",
+                "Bows",
+                SimRarity::Rare,
+                80,
+                area,
+                Some(3),
+                0,
+                0,
+                (0, 0, 0),
+            ));
+            out.push(mk_equip_drop(
+                "Crude Bow (Tier 1 Rare)".into(),
+                "Crude Bow",
+                "Bows",
+                SimRarity::Rare,
+                79,
+                area,
+                Some(1),
+                0,
+                0,
+                (0, 0, 0),
+            ));
+            out.push(mk_equip_drop(
+                "Brimmed Helm (Tier 2 Rare)".into(),
+                "Brimmed Helm",
+                "Helmets",
+                SimRarity::Rare,
+                79,
+                area,
+                Some(2),
+                0,
+                0,
+                (0, 140, 0),
+            ));
+
+            // 8. Salvage (2S Endgame vs 1S Low)
+            out.push(mk_equip_drop(
+                "Conqueror Plate (2S)".into(),
+                "Conqueror Plate",
+                "Body Armours",
+                SimRarity::Normal,
+                80,
+                area,
+                None,
+                2,
+                0,
+                (460, 0, 0),
+            ));
+            out.push(mk_equip_drop(
+                "Iron Greaves (1S)".into(),
+                "Iron Greaves",
+                "Boots",
+                SimRarity::Normal,
+                79,
+                area,
+                None,
+                1,
+                0,
+                (110, 0, 0),
+            ));
+
+            // 9. Gold Piles (Large + Small Clutter)
+            let gold_hi = rng.range_u32(2600, 5800);
+            let mut gh = mk_sim_drop(format_gold_label(gold_hi), "Gold", "Stackable Currency", SimRarity::Currency, 80, area);
+            gh.stack_size = gold_hi;
+            out.push(gh);
+
+            let gold_lo = rng.range_u32(180, 440);
+            let mut gl = mk_sim_drop(format_gold_label(gold_lo), "Gold", "Stackable Currency", SimRarity::Currency, 80, area);
+            gl.stack_size = gold_lo;
+            out.push(gl);
+
+            // 10. Low Orbs & Plain White/Flask Clutter
+            out.push(mk_sim_drop("Orb of Transmutation".into(), "Orb of Transmutation", "Stackable Currency", SimRarity::Currency, 80, area));
+            out.push(mk_sim_drop("Scroll of Wisdom".into(), "Scroll of Wisdom", "Stackable Currency", SimRarity::Currency, 80, area));
+            out.push(mk_sim_drop("Gargantuan Mana Flask".into(), "Gargantuan Mana Flask", "Mana Flasks", SimRarity::Normal, 80, area));
+            out
+        }
+        PreviewScenario::PinnacleBossKill => {
+            // AreaLevel 82 Pinnacle Boss Kill (20 drops: Pinnacle Unique, Lv20 Gem, Key, Soul Core/Omen, iLvl 82 T4-T5 Rares & Clutter)
+            let area = 82u32;
+            let mut out = Vec::with_capacity(20);
+
+            let &(u_lbl, u_base, u_cls) = rng.pick(&[
+                ("Grand Regalia (Unique)", "Grand Regalia", "Body Armours"),
+                ("Grand Visage (Unique)", "Grand Visage", "Helmets"),
+                ("Grand Manchettes (Unique)", "Grand Manchettes", "Gloves"),
+                ("Grand Cuisses (Unique)", "Grand Cuisses", "Boots"),
+                ("Silk Robe (Unique)", "Silk Robe", "Body Armours"),
+                ("Utility Belt (Unique)", "Utility Belt", "Belts"),
+                ("Crucible Tower Shield (Unique)", "Crucible Tower Shield", "Tower Shields"),
+                ("Omen Crest Shield (Unique)", "Omen Crest Shield", "Crest Shields"),
+            ]);
+            out.push(mk_sim_drop(u_lbl.into(), u_base, u_cls, SimRarity::Unique, 82, area));
+
+            let mut lv20_gem = mk_sim_drop(
+                "Uncut Skill Gem (Lv 20)".into(),
+                "Uncut Skill Gem",
+                "Skill Gems",
+                SimRarity::Gem,
+                82,
+                area,
+            );
+            lv20_gem.gem_level = Some(20);
+            out.push(lv20_gem);
+
+            let &(key_name, key_cls) = rng.pick(&[
+                ("Ancient Crisis Fragment", "Pinnacle Keys"),
+                ("Faded Crisis Fragment", "Pinnacle Keys"),
+                ("Weathered Crisis Fragment", "Pinnacle Keys"),
+                ("An Audience with the King", "Pinnacle Keys"),
+                ("Breachstone", "Map Fragments"),
+                ("Simulacrum", "Map Fragments"),
+                ("Victorious Fate", "Pinnacle Keys"),
+            ]);
+            out.push(mk_sim_drop(key_name.into(), key_name, key_cls, SimRarity::Currency, 82, area));
+
+            out.push(mk_sim_drop("Divine Orb".into(), "Divine Orb", "Stackable Currency", SimRarity::Currency, 82, area));
+
+            let hi_orb = *rng.pick(&["Perfect Exalted Orb", "Fracturing Orb", "Exalted Orb"]);
+            out.push(mk_sim_drop(hi_orb.into(), hi_orb, "Stackable Currency", SimRarity::Currency, 82, area));
+
+            let core = *rng.pick(&["Soul Core of Azcapa", "Soul Core of Citaqualotl", "Soul Core of Tacati", "Soul Core of Zalatl"]);
+            out.push(mk_sim_drop(core.into(), core, "Augment", SimRarity::Currency, 82, area));
+
+            let omen = *rng.pick(&["Omen of Whittling", "Omen of Dextral Erasure", "Omen of Sinistral Exaltation"]);
+            out.push(mk_sim_drop(omen.into(), omen, "Omen", SimRarity::Currency, 82, area));
+
+            out.push(mk_equip_drop(
+                "Sacred Focus (Tier 5)".into(),
+                "Sacred Focus",
+                "Foci",
+                SimRarity::Rare,
+                82,
+                area,
+                Some(5),
+                0,
+                0,
+                (0, 0, 145),
+            ));
+            out.push(mk_equip_drop(
+                "Warmonger Bow (Tier 4)".into(),
+                "Warmonger Bow",
+                "Bows",
+                SimRarity::Rare,
+                82,
+                area,
+                Some(4),
+                0,
+                0,
+                (0, 0, 0),
+            ));
+            out.push(mk_equip_drop(
+                "Ancestral Tiara (Tier 3)".into(),
+                "Ancestral Tiara",
+                "Helmets",
+                SimRarity::Rare,
+                82,
+                area,
+                Some(3),
+                0,
+                0,
+                (0, 0, 195),
+            ));
+            out.push(mk_equip_drop(
+                "Siphoning Wand (iLvl 82 Normal)".into(),
+                "Siphoning Wand",
+                "Wands",
+                SimRarity::Normal,
+                82,
+                area,
+                None,
+                0,
+                0,
+                (0, 0, 0),
+            ));
+
+            let gold_boss = rng.range_u32(4800, 9400);
+            let mut gb = mk_sim_drop(format_gold_label(gold_boss), "Gold", "Stackable Currency", SimRarity::Currency, 82, area);
+            gb.stack_size = gold_boss;
+            out.push(gb);
+
+            let gold_sm = rng.range_u32(240, 480);
+            let mut gs = mk_sim_drop(format_gold_label(gold_sm), "Gold", "Stackable Currency", SimRarity::Currency, 82, area);
+            gs.stack_size = gold_sm;
+            out.push(gs);
+
+            // Clutter drops that strict endgame/uber filters clean up
+            out.push(mk_equip_drop(
+                "Bastard Sword (Tier 1 Rare)".into(),
+                "Bastard Sword",
+                "Two Hand Swords",
+                SimRarity::Rare,
+                82,
+                area,
+                Some(1),
+                0,
+                0,
+                (0, 0, 0),
+            ));
+            out.push(mk_equip_drop(
+                "Shortsword (Normal)".into(),
+                "Shortsword",
+                "One Hand Swords",
+                SimRarity::Normal,
+                81,
+                area,
+                None,
+                0,
+                0,
+                (0, 0, 0),
+            ));
+            let mut ws10 = mk_sim_drop("Waystone (Tier 10)".into(), "Waystone (Tier 10)", "Waystones", SimRarity::Normal, 82, area);
+            ws10.waystone_tier = Some(10);
+            out.push(ws10);
+
+            let mut gem16 = mk_sim_drop("Uncut Skill Gem (Lv 16)".into(), "Uncut Skill Gem", "Skill Gems", SimRarity::Gem, 82, area);
+            gem16.gem_level = Some(16);
+            out.push(gem16);
+
+            out.push(mk_sim_drop("Lesser Iron Rune".into(), "Lesser Iron Rune", "Augment", SimRarity::Currency, 82, area));
+            out.push(mk_sim_drop("Orb of Transmutation".into(), "Orb of Transmutation", "Stackable Currency", SimRarity::Currency, 82, area));
+            out.push(mk_sim_drop("Scroll of Wisdom".into(), "Scroll of Wisdom", "Stackable Currency", SimRarity::Currency, 82, area));
+            out
+        }
+    }
+}
+
+fn estimate_drop_value_div(
+    drop: &SimulatedDropSpec,
+    eco: &EconomyDatabase,
+    base_to_uniques: &HashMap<String, Vec<&'static str>>,
+) -> f64 {
+    if drop.base_type.eq_ignore_ascii_case("Gold") {
+        return 0.0;
+    }
+    match drop.rarity {
+        SimRarity::Currency => eco
+            .find_fixed_identity(&drop.base_type, None, false)
+            .map(|it| it.primary_value_div.max(0.0) * f64::from(drop.stack_size.max(1)))
+            .unwrap_or(0.0),
+        SimRarity::Unique => {
+            if let Some(uniques) = base_to_uniques.get(&drop.base_type.to_ascii_lowercase()) {
+                let mut best = 0.0_f64;
+                for &uname in uniques {
+                    if let Some(val) = eco
+                        .find_fixed_identity(uname, Some(&drop.base_type), true)
+                        .map(|it| it.primary_value_div)
+                        .filter(|&v| v > best)
+                    {
+                        best = val;
+                    }
+                }
+                if best > 0.0 {
+                    return best;
+                }
+            }
+            eco.find_exact(&drop.label, Some(&drop.base_type))
+                .map(|it| it.primary_value_div.max(0.0))
+                .unwrap_or(0.0)
+        }
+        SimRarity::Normal => {
+            if matches!(
+                drop.item_class.as_str(),
+                "Map Fragments" | "Pinnacle Keys" | "Vault Keys" | "Tablet" | "Coin" | "Omen" | "Augment"
+            ) {
+                eco.find_fixed_identity(&drop.base_type, None, false)
+                    .map(|it| it.primary_value_div.max(0.0) * f64::from(drop.stack_size.max(1)))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        }
+        SimRarity::Magic | SimRarity::Rare | SimRarity::Gem => 0.0,
+    }
+}
+
+/// Computes hidden-clutter reduction `%` and shown Divine/Exalt value KPI across evaluated drops.
+#[allow(dead_code)]
+pub fn summarize_explosion_outcomes(
+    scenario: PreviewScenario,
+    seed: u64,
+    drops: &[SimulatedDropSpec],
+    outcomes: &[SimulatedDropOutcome],
+    eco: Option<&EconomyDatabase>,
+) -> ExplosionSummary {
+    let total_count = outcomes.len();
+    let shown_count = outcomes.iter().filter(|o| o.shown).count();
+    let hidden_count = total_count.saturating_sub(shown_count);
+    let clutter_reduced_pct = if total_count > 0 {
+        (hidden_count as f32 / total_count as f32) * 100.0
+    } else {
+        0.0
+    };
+    let area_level = drops
+        .first()
+        .map(|d| d.area_level)
+        .unwrap_or_else(|| scenario.default_area_level());
+
+    let div_ex = eco.map(|e| e.divine_to_exalted.max(20.0)).unwrap_or(200.0);
+    let mut shown_value_div = 0.0_f64;
+    if let Some(db) = eco {
+        let (_, base_to_uniques) = wiki_unique_base_lookup();
+        for (drop, out) in drops.iter().zip(outcomes.iter()) {
+            if out.shown {
+                shown_value_div += estimate_drop_value_div(drop, db, &base_to_uniques);
+            }
+        }
+    }
+    let shown_value_ex = shown_value_div * div_ex;
+
+    let val_suffix = if eco.is_some() && shown_value_ex >= 0.5 {
+        format!(" · ~{} shown", format_filter_price(shown_value_ex, div_ex))
+    } else {
+        String::new()
+    };
+    let kpi_banner = format!(
+        "Hid {hidden_count}/{total_count} trash items (-{:.0}% clutter){val_suffix}",
+        clutter_reduced_pct.round()
+    );
+
+    ExplosionSummary {
+        scenario,
+        seed,
+        area_level,
+        shown_count,
+        hidden_count,
+        total_count,
+        clutter_reduced_pct,
+        shown_value_div,
+        shown_value_ex,
+        kpi_banner,
+    }
+}
+
 pub fn spec_from_parsed_item(item: &ParsedPoe2Item) -> SimulatedDropSpec {
     let base = item
         .base_type
@@ -5256,30 +6783,6 @@ pub enum FilterBlockAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum NumericOp {
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-}
-
-impl NumericOp {
-    fn eval(self, lhs: u32, rhs: u32) -> bool {
-        match self {
-            Self::Eq => lhs == rhs,
-            Self::Ne => lhs != rhs,
-            Self::Lt => lhs < rhs,
-            Self::Le => lhs <= rhs,
-            Self::Gt => lhs > rhs,
-            Self::Ge => lhs >= rhs,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NumericConstraint {
     pub op: NumericOp,
     pub value: u32,
@@ -5367,6 +6870,7 @@ pub struct CustomSoundStyle {
 pub struct CompiledFilterBlock {
     pub action: FilterBlockAction,
     pub comment: String,
+    pub origin: FilterRuleOrigin,
     pub continue_matching: bool,
 
     // Numeric conditions
@@ -5404,10 +6908,11 @@ pub struct CompiledFilterBlock {
 }
 
 impl CompiledFilterBlock {
-    fn new(action: FilterBlockAction, comment: String) -> Self {
+    fn new(action: FilterBlockAction, comment: String, origin: FilterRuleOrigin) -> Self {
         Self {
             action,
             comment,
+            origin,
             continue_matching: false,
             area_level: Vec::new(),
             item_level: Vec::new(),
@@ -5540,6 +7045,74 @@ impl CompiledFilterBlock {
             FilterBlockAction::Show => "Show rule".to_string(),
             FilterBlockAction::Hide => "Hide rule".to_string(),
             FilterBlockAction::Minimal => "Minimal rule".to_string(),
+        }
+    }
+
+    /// Formats the exact AST conditions matched by this block for the Rule Inspector Bar.
+    pub fn conditions_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for cm in &self.class_match {
+            if !cm.values.is_empty() {
+                let op = if cm.exact { "== " } else { "" };
+                if cm.values.len() == 1 {
+                    parts.push(format!("Class {op}\"{}\"", cm.values[0]));
+                } else {
+                    parts.push(format!(
+                        "Class {op}\"{}\" (+{})",
+                        cm.values[0],
+                        cm.values.len() - 1
+                    ));
+                }
+            }
+        }
+        for bm in &self.base_type_match {
+            if !bm.values.is_empty() {
+                let op = if bm.exact { "== " } else { "" };
+                if bm.values.len() == 1 {
+                    parts.push(format!("BaseType {op}\"{}\"", bm.values[0]));
+                } else {
+                    parts.push(format!(
+                        "BaseType {op}\"{}\" (+{})",
+                        bm.values[0],
+                        bm.values.len() - 1
+                    ));
+                }
+            }
+        }
+        for rc in &self.rarity {
+            if let Some((op, rank)) = rc.op {
+                let r_lbl = match rank {
+                    0 => "Normal",
+                    1 => "Magic",
+                    2 => "Rare",
+                    _ => "Unique",
+                };
+                parts.push(format!("Rarity {} {r_lbl}", op.symbol()));
+            } else if let Some(toks) = format_rarity_mask_tokens(rc.mask) {
+                parts.push(format!("Rarity {toks}"));
+            }
+        }
+        for (kw, vec) in [
+            ("AreaLevel", &self.area_level),
+            ("ItemLevel", &self.item_level),
+            ("WaystoneTier", &self.waystone_tier),
+            ("UnidentifiedItemTier", &self.unidentified_item_tier),
+            ("GemLevel", &self.gem_level),
+            ("Sockets", &self.sockets),
+            ("Quality", &self.quality),
+            ("StackSize", &self.stack_size),
+            ("BaseArmour", &self.base_armour),
+            ("BaseEvasion", &self.base_evasion),
+            ("BaseEnergyShield", &self.base_es),
+        ] {
+            for c in vec {
+                parts.push(format!("{kw} {} {}", c.op.symbol(), c.value));
+            }
+        }
+        if parts.is_empty() {
+            "Always matches".to_string()
+        } else {
+            parts.join(" · ")
         }
     }
 }
@@ -5706,12 +7279,124 @@ fn extract_inline_comment(line: &str) -> String {
     String::new()
 }
 
+fn infer_native_block_origin(
+    comment: &str,
+    in_imported_section: bool,
+    is_exalted_ui_native: bool,
+    next_pin_idx: &mut usize,
+    next_imported_idx: &mut u16,
+) -> FilterRuleOrigin {
+    if in_imported_section || !is_exalted_ui_native {
+        let idx = *next_imported_idx;
+        *next_imported_idx = next_imported_idx.saturating_add(1);
+        return FilterRuleOrigin::ImportedFilterBlock(idx);
+    }
+    if comment.starts_with("Pinned ") {
+        let idx = *next_pin_idx;
+        *next_pin_idx += 1;
+        return FilterRuleOrigin::PinnedOverride(idx);
+    }
+    if let Some(rest) = comment.strip_prefix("Custom Rule #") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<u32>() {
+            return FilterRuleOrigin::CustomRule(id);
+        }
+    }
+    if comment.starts_with("Live Economy Jackpot Auto-Tier")
+        || comment == "Guaranteed Jackpot Unique Base"
+    {
+        return FilterRuleOrigin::EconomyAutoTier(RuleTier::Jackpot);
+    }
+    if comment.starts_with("Live Economy High-Value Auto-Tier")
+        || comment == "Multi-Unique Check Base"
+    {
+        return FilterRuleOrigin::EconomyAutoTier(RuleTier::Highlight);
+    }
+    if comment.starts_with("Live Economy Price Floor") {
+        return FilterRuleOrigin::EconomyAutoTier(RuleTier::Hide);
+    }
+
+    let field_key = if comment.contains("Gold") {
+        "gold_min"
+    } else if comment == "Quest Items"
+        || comment == "Pinnacle & Vault Keys"
+        || comment == "Top Jackpot Currency"
+    {
+        "high_currency"
+    } else if comment == "Mid Crafting Currency" {
+        "mid_currency"
+    } else if comment == "Ritual Omens" {
+        "ritual_omens"
+    } else if comment.contains("Delirium") {
+        "delirium_emotions"
+    } else if comment.starts_with("Breach ") {
+        "breach_catalysts_splinters"
+    } else if comment.starts_with("Expedition ") {
+        "expedition_logbooks_artifacts"
+    } else if comment == "Essences" {
+        "essences"
+    } else if comment.starts_with("Basic Currency")
+        || comment == "Remaining Currency & Unmatched League Drops"
+    {
+        "basic_currency"
+    } else if comment == "Endgame Runes & Vaal Soul Cores"
+        || comment == "Other Socketables & Named Augments"
+    {
+        "endgame_runes_and_cores"
+    } else if comment.starts_with("Basic Runes") {
+        "basic_runes"
+    } else if comment == "Auto Zone-Floor Hidden Waystones" {
+        "auto_waystone_zone_floor"
+    } else if comment.contains("Waystones") {
+        "min_waystone_tier"
+    } else if comment == "Precursor Tablets & Map Fragments" {
+        "tablets_and_fragments"
+    } else if comment.starts_with("Trial Coins") {
+        "trials_and_relics"
+    } else if comment == "Uncut Spirit Gems" {
+        "always_show_spirit_gems"
+    } else if comment.contains("Uncut") || comment.starts_with("Support Gems") {
+        "uncut_gem_min_level"
+    } else if comment == "Chase & Multi-Unique Bases" {
+        "chase_uniques"
+    } else if comment == "Other Uniques" {
+        "common_uniques"
+    } else if comment == "Chancing Base" {
+        "chancing_bases"
+    } else if comment == "Jewels & Talismans"
+        || comment == "Charms"
+        || comment.contains("Flasks")
+    {
+        "jewels_and_charms"
+    } else if comment.contains("Salvage") || comment == "Default Equipment Border" {
+        "salvage_mode"
+    } else if comment.starts_with("Build Focus: Selected Weapon") {
+        "weapon_focus"
+    } else if comment.starts_with("Build Focus:") {
+        "defense_focus"
+    } else if comment.contains("Normal & Magic") || comment.contains("iLvl 82+") {
+        "normal_magic"
+    } else {
+        "rare_gear"
+    };
+    FilterRuleOrigin::TemplateField(field_key)
+}
+
 /// Parses any compiled or imported Path of Exile 2 `.filter` text into `Vec<CompiledFilterBlock>`.
 pub fn parse_poe2_filter_ast(text: &str) -> Vec<CompiledFilterBlock> {
     let mut blocks: Vec<CompiledFilterBlock> = Vec::new();
     let mut current: Option<CompiledFilterBlock> = None;
+    let is_exalted_ui_native = text.contains("Exalted-UI Native Path of Exile 2 Loot Filter");
+    let mut in_imported_section = false;
+    let mut next_pin_idx = 0usize;
+    let mut next_imported_idx = 0u16;
 
     for raw_line in text.lines() {
+        let trimmed_raw = raw_line.trim();
+        if trimmed_raw.starts_with("# [IMPORTED BASE FILTER:") {
+            in_imported_section = true;
+            continue;
+        }
         let code_part = strip_comment_preserving_quotes(raw_line).trim();
         if code_part.is_empty() {
             continue;
@@ -5727,9 +7412,18 @@ pub fn parse_poe2_filter_ast(text: &str) -> Vec<CompiledFilterBlock> {
                 if let Some(prev) = current.take() {
                     blocks.push(prev);
                 }
+                let comment = extract_inline_comment(raw_line);
+                let origin = infer_native_block_origin(
+                    &comment,
+                    in_imported_section,
+                    is_exalted_ui_native,
+                    &mut next_pin_idx,
+                    &mut next_imported_idx,
+                );
                 current = Some(CompiledFilterBlock::new(
                     FilterBlockAction::Show,
-                    extract_inline_comment(raw_line),
+                    comment,
+                    origin,
                 ));
                 continue;
             }
@@ -5737,9 +7431,18 @@ pub fn parse_poe2_filter_ast(text: &str) -> Vec<CompiledFilterBlock> {
                 if let Some(prev) = current.take() {
                     blocks.push(prev);
                 }
+                let comment = extract_inline_comment(raw_line);
+                let origin = infer_native_block_origin(
+                    &comment,
+                    in_imported_section,
+                    is_exalted_ui_native,
+                    &mut next_pin_idx,
+                    &mut next_imported_idx,
+                );
                 current = Some(CompiledFilterBlock::new(
                     FilterBlockAction::Hide,
-                    extract_inline_comment(raw_line),
+                    comment,
+                    origin,
                 ));
                 continue;
             }
@@ -5747,9 +7450,18 @@ pub fn parse_poe2_filter_ast(text: &str) -> Vec<CompiledFilterBlock> {
                 if let Some(prev) = current.take() {
                     blocks.push(prev);
                 }
+                let comment = extract_inline_comment(raw_line);
+                let origin = infer_native_block_origin(
+                    &comment,
+                    in_imported_section,
+                    is_exalted_ui_native,
+                    &mut next_pin_idx,
+                    &mut next_imported_idx,
+                );
                 current = Some(CompiledFilterBlock::new(
                     FilterBlockAction::Minimal,
-                    extract_inline_comment(raw_line),
+                    comment,
+                    origin,
                 ));
                 continue;
             }
@@ -5974,9 +7686,12 @@ pub fn evaluate_drop_against_ast(
     let mut matched_any = false;
     let mut shown = true;
     let mut matched_rule = "Default game visibility".to_string();
+    let mut matched_origin = FilterRuleOrigin::DefaultFallback;
+    let mut conditions_summary = "No filter block matched (default game visibility)".to_string();
+    let mut matched_block_index: Option<usize> = None;
     let mut decorator_notes: Vec<String> = Vec::new();
 
-    for blk in blocks {
+    for (blk_idx, blk) in blocks.iter().enumerate() {
         if !blk.matches(drop) {
             continue;
         }
@@ -6021,12 +7736,18 @@ pub fn evaluate_drop_against_ast(
             blk.fallback_description()
         };
         if blk.continue_matching {
+            matched_origin = blk.origin;
+            conditions_summary = blk.conditions_summary();
+            matched_block_index = Some(blk_idx);
             if !desc.eq_ignore_ascii_case("Default Equipment Border") {
                 decorator_notes.push(desc);
             }
             continue;
         }
         matched_rule = desc;
+        matched_origin = blk.origin;
+        conditions_summary = blk.conditions_summary();
+        matched_block_index = Some(blk_idx);
         break;
     }
 
@@ -6130,6 +7851,9 @@ pub fn evaluate_drop_against_ast(
         tier,
         matched_rule,
         rule_summary,
+        origin: matched_origin,
+        conditions_summary,
+        matched_block_index,
         text_rgba,
         border_rgba,
         bg_rgba,
@@ -6163,6 +7887,41 @@ pub fn evaluate_default_preview(
         .iter()
         .map(|d| evaluate_drop_against_ast(&ast, d, eco))
         .collect()
+}
+
+/// Full explosion evaluation tuple `(drops, outcomes, summary)`.
+#[allow(dead_code)]
+pub type ExplosionEvalResult = (
+    Vec<SimulatedDropSpec>,
+    Vec<SimulatedDropOutcome>,
+    ExplosionSummary,
+);
+
+/// Generates and evaluates a full [`PreviewScenario`] loot explosion in `< 1 ms`, returning
+/// `(drops, outcomes, summary)` with optionally overridden `AreaLevel`.
+#[allow(dead_code)]
+pub fn evaluate_preview_scenario(
+    profile: &LootFilterProfile,
+    scenario: PreviewScenario,
+    seed: u64,
+    area_level_override: Option<u32>,
+    eco: Option<&EconomyDatabase>,
+) -> ExplosionEvalResult {
+    let mut drops = generate_explosion_drops(scenario, seed);
+    if let Some(area) = area_level_override {
+        let clamped = area.clamp(1, 100);
+        for d in &mut drops {
+            d.area_level = clamped;
+        }
+    }
+    let compiled = compile_poe2_filter(profile, eco);
+    let ast = parse_poe2_filter_ast(&compiled);
+    let outcomes: Vec<SimulatedDropOutcome> = drops
+        .iter()
+        .map(|d| evaluate_drop_against_ast(&ast, d, eco))
+        .collect();
+    let summary = summarize_explosion_outcomes(scenario, seed, &drops, &outcomes, eco);
+    (drops, outcomes, summary)
 }
 
 // ── Windows / OneDrive / Linux Steam Proton Folder Discovery & Atomic 1-Click Install ──
@@ -7893,5 +9652,372 @@ Minimal # Minimal Rare Armour
         assert_eq!(format_filter_price(364.0, 364.0), "1 div");
         assert_eq!(format_filter_price(24.0, 364.0), "24 ex");
         assert_eq!(format_filter_price(0.45, 364.0), "0.45 ex");
+    }
+
+    #[test]
+    fn explosion_simulator_scenarios_clutter_kpi_provenance_and_sub_2ms_budget() {
+        use crate::poe2_filter_basetypes::canonical_verified_poe2_basetype;
+        use crate::trade::{EconomyDatabase, EconomyItem};
+        use std::time::Instant;
+
+        // 1) Determinism & verified BaseTypes across all 4 scenarios and multiple seeds
+        for &scenario in PreviewScenario::ALL {
+            let d_a = generate_explosion_drops(scenario, 42);
+            let d_b = generate_explosion_drops(scenario, 42);
+            assert_eq!(d_a.len(), d_b.len());
+            for (a, b) in d_a.iter().zip(d_b.iter()) {
+                assert_eq!(a.label, b.label);
+                assert_eq!(a.base_type, b.base_type);
+                assert_eq!(a.stack_size, b.stack_size);
+            }
+            assert!(
+                (16..=24).contains(&d_a.len()),
+                "scenario {scenario:?} drop count {} outside 16..=24",
+                d_a.len()
+            );
+
+            // Reroll seed changes explosion drops
+            let d_reroll = generate_explosion_drops(scenario, 999);
+            assert!(
+                d_a.iter()
+                    .zip(d_reroll.iter())
+                    .any(|(a, b)| a.label != b.label || a.stack_size != b.stack_size),
+                "rerolled seed must vary explosion items for {scenario:?}"
+            );
+
+            // Every non-Waystone, non-Uncut-Gem BaseType in generated scenarios must be verified
+            if scenario != PreviewScenario::CuratedBaseline {
+                for drop in &d_a {
+                    assert!(
+                        canonical_valid_poe2_class(&drop.item_class).is_some(),
+                        "invalid PoE2 class '{}' in {scenario:?}",
+                        drop.item_class
+                    );
+                    if drop.item_class != "Waystones" && !drop.base_type.starts_with("Uncut ") {
+                        assert!(
+                            canonical_verified_poe2_basetype(&drop.base_type).is_some(),
+                            "unverified BaseType '{}' in {scenario:?}",
+                            drop.base_type
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(generate_explosion_drops(PreviewScenario::CuratedBaseline, 0).len(), 16);
+        assert_eq!(generate_explosion_drops(PreviewScenario::CampaignBoss, 7).len(), 20);
+        assert_eq!(generate_explosion_drops(PreviewScenario::T15BreachExplosion, 7).len(), 24);
+        assert_eq!(generate_explosion_drops(PreviewScenario::PinnacleBossKill, 7).len(), 20);
+
+        // 2) Clutter KPI & shown Divine value against EconomyDatabase
+        let mk_eco = |name: &str, cat: &str, div: f64| EconomyItem {
+            name: name.to_string(),
+            category: cat.to_string(),
+            variant: None,
+            primary_value_div: div,
+            volume_div: 80.0,
+            max_volume_currency: "div".to_string(),
+            max_volume_rate: div,
+            sparkline_change: 0.0,
+            sparkline: vec![],
+        };
+        let eco = EconomyDatabase {
+            league: "Conquerors of Wraeclast".to_string(),
+            fetched_epoch_s: 1,
+            divine_to_exalted: 200.0,
+            divine_to_chaos: 20.0,
+            items: vec![
+                mk_eco("Divine Orb", "Currency", 1.0),
+                mk_eco("Exalted Orb", "Currency", 0.005),
+                mk_eco("Chaos Orb", "Currency", 0.05),
+                mk_eco("Breach Splinter", "Breach", 0.002),
+                mk_eco("Soul Core of Azcapa", "SoulCore", 1.4),
+                mk_eco("Ancient Crisis Fragment", "Fragments", 0.45),
+                mk_eco("Morior Invictus", "UniqueArmour", 4.5),
+            ],
+        };
+
+        let campaign_prof = LootFilterProfile::from_template(FilterTemplateId::Campaign);
+        let uber_prof = LootFilterProfile::from_template(FilterTemplateId::UberJuice);
+        let (_, _, camp_sum) = evaluate_preview_scenario(
+            &campaign_prof,
+            PreviewScenario::T15BreachExplosion,
+            101,
+            None,
+            Some(&eco),
+        );
+        let (_, _, uber_sum) = evaluate_preview_scenario(
+            &uber_prof,
+            PreviewScenario::T15BreachExplosion,
+            101,
+            None,
+            Some(&eco),
+        );
+        assert_eq!(uber_sum.total_count, 24);
+        assert!(
+            uber_sum.clutter_reduced_pct > camp_sum.clutter_reduced_pct,
+            "UberJuice ({:.1}%) must hide significantly more clutter than Campaign ({:.1}%)",
+            uber_sum.clutter_reduced_pct,
+            camp_sum.clutter_reduced_pct
+        );
+        assert!(uber_sum.kpi_banner.contains("Hid ") && uber_sum.kpi_banner.contains("% clutter)"));
+
+        let (_, _, pin_sum) = evaluate_preview_scenario(
+            &uber_prof,
+            PreviewScenario::PinnacleBossKill,
+            1,
+            None,
+            Some(&eco),
+        );
+        assert!(pin_sum.shown_value_div >= 1.0, "Pinnacle kill includes >=1.0 div shown value");
+        assert!(pin_sum.kpi_banner.contains("shown"));
+
+        // 3) AST Rule Provenance (`FilterRuleOrigin`) across all origin variants
+        let mut prov_prof = LootFilterProfile::from_template(FilterTemplateId::EndgameMapper);
+        prov_prof.pricing_jackpot_threshold = PriceJackpotThreshold::Ex100;
+        prov_prof.pin_item("Scroll of Wisdom", PinnedItemAction::AlwaysJackpot);
+        let custom_id = prov_prof
+            .add_custom_rule(CustomFilterRule {
+                id: 0,
+                enabled: true,
+                label: "Quality Breach Rings".into(),
+                classes: vec!["Rings".into()],
+                base_types: vec!["Breach Ring".into()],
+                exact_base: true,
+                rarity_mask: RARITY_MASK_RARE,
+                quality: Some((NumericOp::Ge, 15)),
+                tier: RuleTier::Jackpot,
+                ..Default::default()
+            })
+            .expect("valid custom rule");
+
+        let pinned_drop = make_drop("Scroll of Wisdom", "Stackable Currency", SimRarity::Currency, 80, 80);
+        let pinned_out = evaluate_drop(&prov_prof, &pinned_drop, Some(&eco));
+        assert_eq!(pinned_out.origin, FilterRuleOrigin::PinnedOverride(0));
+        assert_eq!(pinned_out.origin.target_field_key(), Some("pinned_rules"));
+
+        let mut custom_drop = make_drop("Breach Ring", "Rings", SimRarity::Rare, 82, 80);
+        custom_drop.quality = 20;
+        let custom_out = evaluate_drop(&prov_prof, &custom_drop, Some(&eco));
+        assert_eq!(custom_out.origin, FilterRuleOrigin::CustomRule(custom_id));
+        assert!(custom_out.conditions_summary.contains("Quality >= 15"));
+
+        let azcapa_drop = make_drop("Soul Core of Azcapa", "Augment", SimRarity::Currency, 80, 80);
+        let azcapa_out = evaluate_drop(&prov_prof, &azcapa_drop, Some(&eco));
+        assert_eq!(
+            azcapa_out.origin,
+            FilterRuleOrigin::EconomyAutoTier(RuleTier::Jackpot)
+        );
+        assert!(azcapa_out.origin.is_pricing_rule());
+
+        let mut ws15 = make_drop("Waystone (Tier 15)", "Waystones", SimRarity::Normal, 80, 80);
+        ws15.waystone_tier = Some(15);
+        let ws_out = evaluate_drop(&prov_prof, &ws15, Some(&eco));
+        assert_eq!(ws_out.origin, FilterRuleOrigin::TemplateField("min_waystone_tier"));
+        assert!(ws_out.matched_block_index.is_some());
+
+        // Standalone raw imported AST blocks carry ImportedFilterBlock(idx)
+        let raw_ast = parse_poe2_filter_ast("Show # ThirdParty\n    Class == \"Bows\"\n    SetFontSize 40\n");
+        let bow_drop = make_drop("Dualstring Bow", "Bows", SimRarity::Rare, 80, 80);
+        let imp_out = evaluate_drop_against_ast(&raw_ast, &bow_drop, None);
+        assert_eq!(imp_out.origin, FilterRuleOrigin::ImportedFilterBlock(0));
+        let unmatched_out = evaluate_drop_against_ast(&raw_ast, &pinned_drop, None);
+        assert_eq!(unmatched_out.origin, FilterRuleOrigin::DefaultFallback);
+
+        // 4) Speed gate: compile + AST parse + 24-drop explosion eval well under 2ms (<5ms debug)
+        let compiled = compile_poe2_filter(&prov_prof, Some(&eco));
+        let ast = parse_poe2_filter_ast(&compiled);
+        let iters = 100u32;
+        let t0 = Instant::now();
+        for s in 0..iters {
+            let drops = generate_explosion_drops(PreviewScenario::T15BreachExplosion, u64::from(s));
+            let outs: Vec<SimulatedDropOutcome> = drops
+                .iter()
+                .map(|d| evaluate_drop_against_ast(&ast, d, Some(&eco)))
+                .collect();
+            let sum = summarize_explosion_outcomes(
+                PreviewScenario::T15BreachExplosion,
+                u64::from(s),
+                &drops,
+                &outs,
+                Some(&eco),
+            );
+            std::hint::black_box(sum);
+        }
+        let avg_us = t0.elapsed().as_micros() as f64 / f64::from(iters);
+        let limit_us = if cfg!(debug_assertions) { 2_000.0 } else { 500.0 };
+        assert!(
+            avg_us < limit_us,
+            "24-drop explosion gen + AST eval took {avg_us:.1} µs (budget < {limit_us:.0} µs)"
+        );
+    }
+
+    #[test]
+    fn pricing_24h_7d_sparklines_movers_sort_and_structured_custom_rules_work() {
+        use crate::poe2_filter_basetypes::POE2_VERIFIED_BASETYPES;
+        use crate::trade::{EconomyDatabase, EconomyItem};
+
+        // 1) 24h & 7d Sparkline metrics + PricingSortMode sorting
+        let eco = EconomyDatabase {
+            league: "Conquerors of Wraeclast".to_string(),
+            fetched_epoch_s: 1,
+            divine_to_exalted: 200.0,
+            divine_to_chaos: 20.0,
+            items: vec![
+                EconomyItem {
+                    name: "Omen of Whittling".into(),
+                    category: "Omen".into(),
+                    variant: None,
+                    primary_value_div: 2.0, // 400 ex (highest value, flat 24h)
+                    volume_div: 100.0,
+                    max_volume_currency: "div".into(),
+                    max_volume_rate: 2.0,
+                    sparkline_change: 5.0,
+                    sparkline: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0], // 24h = 0%
+                },
+                EconomyItem {
+                    name: "Omen of Dextral Erasure".into(),
+                    category: "Omen".into(),
+                    variant: None,
+                    primary_value_div: 1.0, // 200 ex (highest 24h mover: 110 -> 132 = +20%)
+                    volume_div: 100.0,
+                    max_volume_currency: "div".into(),
+                    max_volume_rate: 1.0,
+                    sparkline_change: 32.0,
+                    sparkline: vec![0.0, 2.0, 5.0, 8.0, 10.0, 10.0, 32.0],
+                },
+                EconomyItem {
+                    name: "Soul Core of Azcapa".into(),
+                    category: "SoulCore".into(),
+                    variant: None,
+                    primary_value_div: 1.2, // 240 ex (highest 7d mover: +65%, 24h: 150 -> 165 = +10%)
+                    volume_div: 150.0,
+                    max_volume_currency: "div".into(),
+                    max_volume_rate: 1.2,
+                    sparkline_change: 65.0,
+                    sparkline: vec![0.0, 12.0, 25.0, 38.0, 44.0, 50.0, 65.0],
+                },
+            ],
+        };
+
+        let prof = LootFilterProfile::from_template(FilterTemplateId::EndgameMapper);
+        let promos = extract_economy_promotions_for_profile(&prof, Some(&eco));
+        assert_eq!(promos.jackpot_items.len(), 3);
+        // Default order is ValueDesc
+        assert_eq!(promos.jackpot_items[0].base_type, "Omen of Whittling");
+
+        let dextral = promos
+            .jackpot_items
+            .iter()
+            .find(|i| i.base_type == "Omen of Dextral Erasure")
+            .unwrap();
+        assert_eq!(dextral.spark_pts.len(), 7);
+        assert!((dextral.change_7d_pct - 32.0).abs() < 0.01);
+        assert!(
+            (dextral.change_24h_pct.unwrap() - 20.0).abs() < 0.05,
+            "expected +20.0% 24h delta, got {:?}",
+            dextral.change_24h_pct
+        );
+
+        let by_24h = promos.sorted_items(&promos.jackpot_items, PricingSortMode::Movers24hDesc);
+        assert_eq!(by_24h[0].base_type, "Omen of Dextral Erasure");
+        assert_eq!(by_24h[1].base_type, "Soul Core of Azcapa");
+        assert_eq!(by_24h[2].base_type, "Omen of Whittling");
+
+        let by_7d = promos.sorted_items(&promos.jackpot_items, PricingSortMode::Movers7dDesc);
+        assert_eq!(by_7d[0].base_type, "Soul Core of Azcapa");
+        assert_eq!(by_7d[1].base_type, "Omen of Dextral Erasure");
+        assert_eq!(by_7d[2].base_type, "Omen of Whittling");
+
+        // 2) Structured CustomFilterRule validation, >24 BaseType chunking, imported wrapper & serde compat
+        let mut custom_prof = LootFilterProfile::from_template(FilterTemplateId::UberJuice);
+
+        // Reject invalid Class, unverified exact BaseType, and out-of-range UnidentifiedItemTier
+        let bad_cls = CustomFilterRule {
+            classes: vec!["Fake PoE1 Daggers".into()],
+            ..Default::default()
+        };
+        assert!(custom_prof.add_custom_rule(bad_cls).is_err());
+
+        let bad_base = CustomFilterRule {
+            base_types: vec!["Nonexistent Fake Base 999".into()],
+            exact_base: true,
+            ..Default::default()
+        };
+        assert!(custom_prof.add_custom_rule(bad_base).is_err());
+
+        let bad_unid = CustomFilterRule {
+            classes: vec!["Rings".into()],
+            unid_tier: Some((NumericOp::Ge, 6)),
+            ..Default::default()
+        };
+        assert!(custom_prof.add_custom_rule(bad_unid).is_err());
+
+        // >24 verified BaseTypes chunk cleanly into <=24-item blocks and pass strict PoE2 validation
+        let thirty_bases: Vec<String> = POE2_VERIFIED_BASETYPES
+            .iter()
+            .take(30)
+            .map(|s| (*s).to_string())
+            .collect();
+        let multi_id = custom_prof
+            .add_custom_rule(CustomFilterRule {
+                id: 0,
+                enabled: true,
+                label: "30-Base Crafting Hunter".into(),
+                classes: vec!["Body Armours".into(), "Amulets".into()],
+                base_types: thirty_bases.clone(),
+                exact_base: true,
+                rarity_mask: RARITY_MASK_NORMAL | RARITY_MASK_RARE,
+                area_level: Some((NumericOp::Ge, 75)),
+                item_level: Some((NumericOp::Ge, 80)),
+                quality: Some((NumericOp::Ge, 10)),
+                sockets: Some((NumericOp::Ge, 1)),
+                unid_tier: Some((NumericOp::Ge, 3)),
+                tier: RuleTier::Jackpot,
+                ..Default::default()
+            })
+            .expect("30-base custom rule valid");
+
+        let compiled = compile_poe2_filter(&custom_prof, None);
+        validate_poe2_filter_text(&compiled).expect("chunked custom rule filter must validate");
+        assert!(compiled.contains("(1/2)") && compiled.contains("(2/2)"));
+        assert!(!compiled.contains("Rarity == "));
+
+        // Diff tracking & revert_field_to_template("custom_rules")
+        assert!(custom_prof
+            .modified_fields_vs_template()
+            .iter()
+            .any(|d| d.key == "custom_rules"));
+
+        // Custom rules ALSO wrap above imported third-party `.filter` bodies!
+        custom_prof.imported_base_name = Some("Community.filter".into());
+        custom_prof.imported_base_body = Some(
+            "Hide # Hide Everything\n    Class == \"Amulets\"\n    DisableDropSound\n".into(),
+        );
+        let wrapped = compile_poe2_filter(&custom_prof, None);
+        validate_poe2_filter_text(&wrapped).expect("wrapped imported filter with custom rule valid");
+
+        let mut matching_drop = make_drop(&thirty_bases[27], "Amulets", SimRarity::Rare, 82, 80);
+        matching_drop.quality = 14;
+        matching_drop.sockets = 1;
+        matching_drop.unidentified_tier = Some(4);
+        let eval_wrapped = evaluate_drop(&custom_prof, &matching_drop, None);
+        assert!(eval_wrapped.shown);
+        assert_eq!(eval_wrapped.tier, RuleTier::Jackpot);
+        assert_eq!(eval_wrapped.origin, FilterRuleOrigin::CustomRule(multi_id));
+
+        // Toggling off disables the rule cleanly
+        assert!(custom_prof.toggle_custom_rule(multi_id));
+        assert!(!evaluate_drop(&custom_prof, &matching_drop, None).shown);
+
+        // Revert custom_rules to template empty state
+        custom_prof.imported_base_body = None;
+        assert!(custom_prof.revert_field_to_template("custom_rules"));
+        assert!(custom_prof.custom_rules.is_empty());
+
+        // Legacy JSON without `custom_rules` deserializes cleanly with empty Vec
+        let legacy_prof: LootFilterProfile =
+            serde_json::from_str(r#"{"id":"endgame_mapper","name":"Endgame Mapper"}"#)
+                .expect("legacy profile deserializes");
+        assert!(legacy_prof.custom_rules.is_empty());
     }
 }

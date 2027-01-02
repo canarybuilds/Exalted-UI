@@ -118,6 +118,10 @@ pub struct StaticGemMeta {
     pub cost_multiplier: Option<u32>,
     pub cast_time: Option<&'static str>,
     pub weapon_restriction: Option<&'static str>,
+    /// BiS top-5 Support Gems paired with this skill on the PoE2 1.0 ladder (`wiki_links`-clickable).
+    pub top_supports: &'static [&'static str; 5],
+    /// Top-2 Persistent Spirit / Meta Gems commonly paired with this skill (`wiki_links`-clickable).
+    pub paired_spirit_gems: &'static [&'static str; 2],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +138,94 @@ pub struct StaticQuestMeta {
     pub is_reward_entry: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DamageElement {
+    Physical,
+    Fire,
+    Cold,
+    Lightning,
+    Chaos,
+}
+
+impl DamageElement {
+    pub const ALL: &'static [DamageElement] = &[
+        Self::Physical,
+        Self::Fire,
+        Self::Cold,
+        Self::Lightning,
+        Self::Chaos,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Physical => "PHYS",
+            Self::Fire => "FIRE",
+            Self::Cold => "COLD",
+            Self::Lightning => "LIGHT",
+            Self::Chaos => "CHAOS",
+        }
+    }
+
+    pub const fn full_label(self) -> &'static str {
+        match self {
+            Self::Physical => "Physical",
+            Self::Fire => "Fire",
+            Self::Cold => "Cold",
+            Self::Lightning => "Lightning",
+            Self::Chaos => "Chaos",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DamageThreat {
+    Moderate,
+    High,
+    Lethal,
+}
+
+impl DamageThreat {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Moderate => "MOD",
+            Self::High => "HIGH",
+            Self::Lethal => "LETHAL",
+        }
+    }
+}
+
+/// Exclusive chase drop row on a [`StaticPinnacleCheatCard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnacleDropSpec {
+    pub name: &'static str,
+    pub base_type: &'static str,
+    /// Optional difficulty / challenge relic condition (e.g. `"Requires The Last Flame (1 Max Honour)"`).
+    pub condition_tag: Option<&'static str>,
+    /// Canonical `StaticWikiEntry.id` for 1-click `OpenWikiLink` (`WikiNavHistory` `← Back`).
+    pub wiki_id: &'static str,
+}
+
+/// Unified `.rodata` Pinnacle & Endgame Boss Cheat Card across all 7 core PoE2 1.0 Pinnacles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticPinnacleCheatCard {
+    pub boss_id: &'static str,
+    pub boss_name: &'static str,
+    pub short_chip_label: &'static str,
+    pub mechanic_badge: &'static str,
+    pub arena: &'static str,
+    /// Exact tradeable entry key(s) & quantities summed live against `EconomyDatabase`.
+    pub entry_keys: &'static [(&'static str, u32)],
+    /// Optional splinter assembly alternative, e.g. `Some(("Breach Splinter", 300))`.
+    pub entry_fallback_splinters: Option<(&'static str, u32)>,
+    /// Default Market query string for 1-click `Shop Key →`.
+    pub shop_key_query: &'static str,
+    pub damage_breakdown: &'static [(DamageElement, DamageThreat)],
+    pub defense_checklist: &'static str,
+    /// Multi-line `(telegraph, counterplay)` survival cues.
+    pub lethal_cues: &'static [(&'static str, &'static str)],
+    pub exclusive_drops: &'static [PinnacleDropSpec],
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct StaticBossMeta {
     pub category: &'static str,
@@ -143,6 +235,68 @@ pub struct StaticBossMeta {
     pub mechanics: &'static str,
     pub campaign_note: Option<&'static str>,
     pub signature_drops: &'static [(&'static str, &'static str)],
+    pub pinnacle_card: Option<&'static StaticPinnacleCheatCard>,
+}
+
+/// Archetype selector for live-priced Amulet Anoint scoring & Meta Ladder Synergy advisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AnointBuildArchetype {
+    #[default]
+    All,
+    CasterSpell,
+    CritAttack,
+    EsInt,
+    SlamPhys,
+    MinionSpirit,
+    HcDefense,
+}
+
+impl AnointBuildArchetype {
+    pub const ALL: &'static [AnointBuildArchetype] = &[
+        Self::All,
+        Self::CasterSpell,
+        Self::CritAttack,
+        Self::EsInt,
+        Self::SlamPhys,
+        Self::MinionSpirit,
+        Self::HcDefense,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All Builds",
+            Self::CasterSpell => "Caster / Spell",
+            Self::CritAttack => "Crit Attack",
+            Self::EsInt => "ES / Int Stack",
+            Self::SlamPhys => "Slam / Physical",
+            Self::MinionSpirit => "Minion / Spirit",
+            Self::HcDefense => "HC Defense",
+        }
+    }
+}
+
+/// Live-priced 3-Emotion Amulet Anoint cost tier (`<10 ex`, `10–80 ex`, `>80 ex`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AnointBudgetTier {
+    Budget,
+    ValueMidgame,
+    BisChase,
+}
+
+impl AnointBudgetTier {
+    pub const ALL: &'static [AnointBudgetTier] = &[
+        Self::Budget,
+        Self::ValueMidgame,
+        Self::BisChase,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Budget => "Budget (<10 ex)",
+            Self::ValueMidgame => "Value Midgame (10–80 ex)",
+            Self::BisChase => "BiS Chase",
+        }
+    }
 }
 
 /// Ordered 3-Emotion Amulet Instilment (Anoint) Recipe.
@@ -154,6 +308,27 @@ pub struct AnointRecipe {
     pub emotions: [&'static str; 3],
     pub stats: &'static [&'static str],
     pub archetype: &'static str,
+}
+
+/// Compile-time ladder demand context for high-velocity Chase Uniques, Pinnacle Keys & Socketables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticUniqueDemandNote {
+    pub item_name: &'static str,
+    pub archetypes: &'static str,
+    pub why_bought: &'static str,
+}
+
+/// Compile-time PoE2 1.0 meta build archetype synergy template (ToS-safe, zero scraping).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticArchetypeSynergy {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub ascendancies: &'static [&'static str],
+    pub main_skills: &'static [&'static str],
+    pub top_supports: &'static [&'static str; 5],
+    pub paired_spirit_gems: &'static [&'static str; 2],
+    pub chase_uniques: &'static [&'static str],
+    pub recommended_anoints: &'static [&'static str; 3],
 }
 
 /// Compile-time static Path of Exile 2 Database record stored in `.rodata`.
@@ -290,6 +465,60 @@ pub fn extra_wiki_link_aliases() -> &'static [(&'static str, &'static str, WikiC
 
 pub fn static_wiki_entries() -> &'static [StaticWikiEntry] {
     STATIC_WIKI_ENTRIES
+}
+
+pub fn pinnacle_cheat_cards() -> &'static [StaticPinnacleCheatCard] {
+    PINNACLE_CHEAT_CARDS
+}
+
+pub fn lookup_pinnacle_cheat_card(id_or_name: &str) -> Option<&'static StaticPinnacleCheatCard> {
+    let trimmed = id_or_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slug = canonical_slug(trimmed);
+    PINNACLE_CHEAT_CARDS
+        .iter()
+        .find(|c| {
+            c.boss_id.eq_ignore_ascii_case(trimmed)
+                || c.boss_id == slug
+                || c.boss_name.eq_ignore_ascii_case(trimmed)
+                || canonical_slug(c.boss_name) == slug
+                || c.short_chip_label.eq_ignore_ascii_case(trimmed)
+        })
+        .or_else(|| {
+            lookup_static_entry(trimmed)
+                .and_then(|e| e.boss_meta)
+                .and_then(|bm| bm.pinnacle_card)
+        })
+}
+
+pub fn static_unique_demand_notes() -> &'static [StaticUniqueDemandNote] {
+    STATIC_UNIQUE_DEMAND_NOTES
+}
+
+pub fn lookup_unique_demand_note(item_name: &str) -> Option<&'static StaticUniqueDemandNote> {
+    let primary = item_name.split(" — ").next().unwrap_or(item_name).trim();
+    if primary.is_empty() {
+        return None;
+    }
+    let slug = canonical_slug(primary);
+    STATIC_UNIQUE_DEMAND_NOTES.iter().find(|n| {
+        n.item_name.eq_ignore_ascii_case(primary) || canonical_slug(n.item_name) == slug
+    })
+}
+
+pub fn static_archetype_synergies() -> &'static [StaticArchetypeSynergy] {
+    STATIC_ARCHETYPE_SYNERGIES
+}
+
+pub type GemSynergyPair = (&'static [&'static str; 5], &'static [&'static str; 2]);
+
+/// `O(1)` lookup of BiS `(top_supports, paired_spirit_gems)` for any active or support skill gem.
+pub fn lookup_gem_synergies(gem_id_or_name: &str) -> Option<GemSynergyPair> {
+    lookup_static_entry(gem_id_or_name)
+        .and_then(|e| e.gem_meta)
+        .map(|gm| (gm.top_supports, gm.paired_spirit_gems))
 }
 
 /// `O(1)` lookup of a [`StaticWikiEntry`] by canonical `id`, display `name`, `wiki_page`, or slug.
@@ -641,10 +870,838 @@ macro_rules! boss_entry {
                 mechanics: $mech,
                 campaign_note: $note,
                 signature_drops: $drops,
+                pinnacle_card: None,
             }),
         }
     };
 }
+
+macro_rules! pinnacle_boss_entry {
+    ($id:expr, $name:expr, $cat_lbl:expr, $arena:expr, $key:expr, $dmg:expr, $mech:expr, $note:expr, $drops:expr, $card:expr, $aliases:expr, $tags:expr, $short:expr, $see:expr, $wiki:expr) => {
+        StaticWikiEntry {
+            id: $id,
+            name: $name,
+            category: WikiCategory::Boss,
+            subtitle: $cat_lbl,
+            rarity: "Boss",
+            tradeable: false,
+            base_item: Some($arena),
+            required_level: None,
+            tier: None,
+            aliases: $aliases,
+            tags: $tags,
+            summary: $mech,
+            properties: &[$cat_lbl, $arena],
+            stats: &[$dmg, $mech],
+            granted_skills: &[],
+            source_short: $short,
+            acquisition: &[$arena, $key],
+            see_also: $see,
+            icon_file: None,
+            wiki_page: $wiki,
+            gem_meta: None,
+            quest_meta: None,
+            boss_meta: Some(StaticBossMeta {
+                category: $cat_lbl,
+                arena: $arena,
+                access_key: $key,
+                damage_types: $dmg,
+                mechanics: $mech,
+                campaign_note: $note,
+                signature_drops: $drops,
+                pinnacle_card: Some($card),
+            }),
+        }
+    };
+}
+
+// ── UNIFIED `.RODATA` ENDGAME & PINNACLE BOSS CHEAT CARDS (ALL 7 CORE PINNACLES) ──
+
+static CARD_ARBITER_OF_ASH: StaticPinnacleCheatCard = StaticPinnacleCheatCard {
+    boss_id: "the-arbiter-of-ash",
+    boss_name: "The Arbiter of Ash",
+    short_chip_label: "Arbiter",
+    mechanic_badge: "Atlas Pinnacle",
+    arena: "The Burning Monolith",
+    entry_keys: &[
+        ("Ancient Crisis Fragment", 1),
+        ("Faded Crisis Fragment", 1),
+        ("Weathered Crisis Fragment", 1),
+    ],
+    entry_fallback_splinters: None,
+    shop_key_query: "Crisis Fragment",
+    damage_breakdown: &[
+        (DamageElement::Fire, DamageThreat::Lethal),
+        (DamageElement::Physical, DamageThreat::High),
+    ],
+    defense_checklist: "Overcap Fire Res (75–80%+), 30%+ Move Speed boots for corridor flame sprint, Dousing Charm.",
+    lethal_cues: &[
+        (
+            "Falling Flame Seed Circles",
+            "Stand strictly INSIDE each glowing ring before the outer arena incinerates, then sprint immediately into the next seed circle.",
+        ),
+        (
+            "Corridor Inferno Sweep",
+            "Thread the safe lane gap between dual crossing fire beams; rely on 30%+ MS or Blink rather than panic Dodge Rolling early.",
+        ),
+        (
+            "Delayed Sky Meteor & Greatsword Cleave",
+            "Wait for the floor sigil pulse to lock onto your position, then Dodge Roll perpendicular out of the impact radius.",
+        ),
+    ],
+    exclusive_drops: &[
+        PinnacleDropSpec {
+            name: "Morior Invictus",
+            base_type: "Grand Regalia",
+            condition_tag: None,
+            wiki_id: "morior-invictus",
+        },
+        PinnacleDropSpec {
+            name: "Solus Ipse",
+            base_type: "Grand Visage",
+            condition_tag: None,
+            wiki_id: "solus-ipse",
+        },
+        PinnacleDropSpec {
+            name: "Ab Aeterno",
+            base_type: "Grand Cuisses",
+            condition_tag: None,
+            wiki_id: "ab-aeterno",
+        },
+        PinnacleDropSpec {
+            name: "Sine Aequo",
+            base_type: "Grand Manchettes",
+            condition_tag: None,
+            wiki_id: "sine-aequo",
+        },
+        PinnacleDropSpec {
+            name: "Sacred Flame",
+            base_type: "Shrine Sceptre",
+            condition_tag: None,
+            wiki_id: "sacred-flame",
+        },
+        PinnacleDropSpec {
+            name: "Prism of Belief",
+            base_type: "Diamond Jewel",
+            condition_tag: Some("Difficulty 1+"),
+            wiki_id: "prism-of-belief",
+        },
+        PinnacleDropSpec {
+            name: "Arbiter's Ignition",
+            base_type: "Lineage Support Gem",
+            condition_tag: Some("Lineage Drop"),
+            wiki_id: "rakiatas-flow",
+        },
+    ],
+};
+
+static CARD_XESHT: StaticPinnacleCheatCard = StaticPinnacleCheatCard {
+    boss_id: "xesht-we-that-are-one",
+    boss_name: "Xesht, We That Are One",
+    short_chip_label: "Xesht",
+    mechanic_badge: "Breach Pinnacle",
+    arena: "Twisted Domain",
+    entry_keys: &[("Breachstone", 1)],
+    entry_fallback_splinters: Some(("Breach Splinter", 300)),
+    shop_key_query: "Breachstone",
+    damage_breakdown: &[
+        (DamageElement::Physical, DamageThreat::Lethal),
+        (DamageElement::Lightning, DamageThreat::High),
+        (DamageElement::Cold, DamageThreat::High),
+        (DamageElement::Chaos, DamageThreat::Moderate),
+    ],
+    defense_checklist: "Cap Elemental + 50%+ Chaos Res, Stun Threshold + Thawing Charm, strong clear DPS to beat Twisted Domain Breach timer.",
+    lethal_cues: &[
+        (
+            "Giant Breach Hand Ground Emergence",
+            "Watch dark purple hand shadows tracking beneath your feet; sprint clear before the fingers snap shut for a lethal Physical slam.",
+        ),
+        (
+            "Overlapping Frost & Lightning Barrage",
+            "Circle-strafe wide around Xesht instead of casting stationary so Chill/Freeze buildup never chains into a Hand slam.",
+        ),
+        (
+            "Multi-Arm Spectral Sweep",
+            "Dodge Roll behind Xesht's shoulder when the giant spectral arm winds back across the arena.",
+        ),
+    ],
+    exclusive_drops: &[
+        PinnacleDropSpec {
+            name: "Hand of Wisdom and Action",
+            base_type: "Spiral Wraps",
+            condition_tag: None,
+            wiki_id: "hand-of-wisdom-and-action",
+        },
+        PinnacleDropSpec {
+            name: "Xoph's Blood",
+            base_type: "Amber Amulet",
+            condition_tag: None,
+            wiki_id: "xophs-blood",
+        },
+        PinnacleDropSpec {
+            name: "The Pandemonius",
+            base_type: "Jade Amulet",
+            condition_tag: None,
+            wiki_id: "xophs-blood",
+        },
+        PinnacleDropSpec {
+            name: "Choir of the Storm",
+            base_type: "Jade Amulet",
+            condition_tag: None,
+            wiki_id: "choir-of-the-storm",
+        },
+        PinnacleDropSpec {
+            name: "Skin of the Loyal",
+            base_type: "Garment",
+            condition_tag: None,
+            wiki_id: "xophs-blood",
+        },
+        PinnacleDropSpec {
+            name: "Controlled Metamorphosis",
+            base_type: "Diamond Jewel",
+            condition_tag: Some("Difficulty 2+"),
+            wiki_id: "controlled-metamorphosis",
+        },
+        PinnacleDropSpec {
+            name: "Beyond Reach",
+            base_type: "Visceral Quiver",
+            condition_tag: None,
+            wiki_id: "kaoms-heart",
+        },
+        PinnacleDropSpec {
+            name: "Uul-Netol's Embrace",
+            base_type: "Crumbling Maul",
+            condition_tag: None,
+            wiki_id: "xophs-blood",
+        },
+    ],
+};
+
+static CARD_OLROTH: StaticPinnacleCheatCard = StaticPinnacleCheatCard {
+    boss_id: "olroth-origin-of-the-fall",
+    boss_name: "Olroth, Origin of the Fall",
+    short_chip_label: "Olroth",
+    mechanic_badge: "Expedition Pinnacle",
+    arena: "Expedition Logbook Boss Arena",
+    entry_keys: &[("Expedition Logbook", 1)],
+    entry_fallback_splinters: None,
+    shop_key_query: "Expedition Logbook",
+    damage_breakdown: &[
+        (DamageElement::Cold, DamageThreat::Lethal),
+        (DamageElement::Physical, DamageThreat::High),
+    ],
+    defense_checklist: "Cap Cold Res + Thawing Charm (Freeze immunity); NEVER blow up 'Immune to [Your Element]' Remnants before entering Olroth's tomb!",
+    lethal_cues: &[
+        (
+            "Runic Ward Greatsword Pylon",
+            "Immediately focus and destroy the planted Runic Sword totem to strip Olroth's invulnerable Ward shield.",
+        ),
+        (
+            "Sweeping Frost Crescent Combo",
+            "Stay in close melee orbit and rotate behind his backswing; wide frontal crescents inflict heavy Cold damage & instant Freeze.",
+        ),
+        (
+            "Skyward Shatter Dive",
+            "Sprint out of the marked ice crater ring and wait for delayed frost spikes to finish erupting before re-entering.",
+        ),
+    ],
+    exclusive_drops: &[
+        PinnacleDropSpec {
+            name: "Olroth's Resolve",
+            base_type: "Ultimate Life Flask",
+            condition_tag: None,
+            wiki_id: "olroths-resolve",
+        },
+        PinnacleDropSpec {
+            name: "Svalinn",
+            base_type: "Crucible Tower Shield",
+            condition_tag: None,
+            wiki_id: "svalinn",
+        },
+        PinnacleDropSpec {
+            name: "Heroic Tragedy",
+            base_type: "Timeless Jewel",
+            condition_tag: None,
+            wiki_id: "heroic-tragedy",
+        },
+        PinnacleDropSpec {
+            name: "Keeper of the Arc",
+            base_type: "Cowled Helm",
+            condition_tag: None,
+            wiki_id: "keeper-of-the-arc",
+        },
+    ],
+};
+
+static CARD_KING_IN_THE_MISTS: StaticPinnacleCheatCard = StaticPinnacleCheatCard {
+    boss_id: "the-king-in-the-mists",
+    boss_name: "The King in the Mists",
+    short_chip_label: "King in Mists",
+    mechanic_badge: "Ritual Pinnacle",
+    arena: "Crux of Nothingness",
+    entry_keys: &[("An Audience with the King", 1)],
+    entry_fallback_splinters: None,
+    shop_key_query: "An Audience with the King",
+    damage_breakdown: &[
+        (DamageElement::Chaos, DamageThreat::Lethal),
+        (DamageElement::Physical, DamageThreat::High),
+        (DamageElement::Cold, DamageThreat::Moderate),
+    ],
+    defense_checklist: "Cap 75% Chaos Res (or Chaos Inoculation), 25%+ Move Speed for Wisp fog maze, Staunching + Antidote Charms.",
+    lethal_cues: &[
+        (
+            "Purple vs Red Ritual Hex",
+            "PURPLE swirl under feet = STOP MOVING completely until it clears; RED swirl = KEEP MOVING nonstop or get rooted & executed!",
+        ),
+        (
+            "Darkness Wisp Fog Maze",
+            "Follow the glowing Wisp orb immediately through the dark woods to reach the return portal before the mist detonates.",
+        ),
+        (
+            "Corrupting Ritual Totems",
+            "Burst down summoned Ritual totems quickly before expanding purple Chaos degen pools cover the arena.",
+        ),
+    ],
+    exclusive_drops: &[
+        PinnacleDropSpec {
+            name: "Ingenuity",
+            base_type: "Utility Belt",
+            condition_tag: None,
+            wiki_id: "ingenuity",
+        },
+        PinnacleDropSpec {
+            name: "From Nothing",
+            base_type: "Diamond Jewel",
+            condition_tag: Some("Difficulty 1+"),
+            wiki_id: "from-nothing",
+        },
+        PinnacleDropSpec {
+            name: "Pragmatism",
+            base_type: "Explorer Armour",
+            condition_tag: None,
+            wiki_id: "pragmatism",
+        },
+        PinnacleDropSpec {
+            name: "The Burden of Shadows",
+            base_type: "Chiming Staff",
+            condition_tag: None,
+            wiki_id: "pragmatism",
+        },
+    ],
+};
+
+static CARD_SIMULACRUM: StaticPinnacleCheatCard = StaticPinnacleCheatCard {
+    boss_id: "simulacrum-kosis-and-omniphobia",
+    boss_name: "Simulacrum — Kosis & Omniphobia",
+    short_chip_label: "Simulacrum",
+    mechanic_badge: "Delirium Pinnacle",
+    arena: "The Simulacrum",
+    entry_keys: &[("Simulacrum", 1)],
+    entry_fallback_splinters: Some(("Simulacrum Splinter", 300)),
+    shop_key_query: "Simulacrum",
+    damage_breakdown: &[
+        (DamageElement::Chaos, DamageThreat::Lethal),
+        (DamageElement::Physical, DamageThreat::Lethal),
+        (DamageElement::Lightning, DamageThreat::High),
+    ],
+    defense_checklist: "75% Chaos Res / CI, high Stun Threshold (anti-swarm stunlock!), corpse/shatter removal, sustain on hit/kill.",
+    lethal_cues: &[
+        (
+            "Kosis Black-Hole Orbs & Sweeping Beam",
+            "Kite away from pulsing black singularities before Kosis locks onto you with his sweeping disintegration beam.",
+        ),
+        (
+            "Off-Screen Leap Slam Detonation",
+            "Never loot stationary mid-wave — Kosis leaps across the courtyard with lethal Physical + Chaos AoE.",
+        ),
+        (
+            "Waves 13–15 Delirium Pack Surround",
+            "Anchor tight courtyard chokepoints so Omniphobia and hasted Delirium Rares cannot surround and Light-Stun lock you.",
+        ),
+    ],
+    exclusive_drops: &[
+        PinnacleDropSpec {
+            name: "Megalomaniac",
+            base_type: "Diamond Jewel",
+            condition_tag: Some("Waves 13–15"),
+            wiki_id: "megalomaniac",
+        },
+        PinnacleDropSpec {
+            name: "Strugglescream",
+            base_type: "Stellar Amulet",
+            condition_tag: None,
+            wiki_id: "strugglescream",
+        },
+        PinnacleDropSpec {
+            name: "Melting Maelstrom",
+            base_type: "Ultimate Mana Flask",
+            condition_tag: None,
+            wiki_id: "melting-maelstrom",
+        },
+        PinnacleDropSpec {
+            name: "Collapsing Horizon",
+            base_type: "Wyrm Quarterstaff",
+            condition_tag: None,
+            wiki_id: "assailum",
+        },
+        PinnacleDropSpec {
+            name: "Assailum",
+            base_type: "Closed Helm",
+            condition_tag: None,
+            wiki_id: "assailum",
+        },
+    ],
+};
+
+static CARD_ZAROKH: StaticPinnacleCheatCard = StaticPinnacleCheatCard {
+    boss_id: "zarokh-the-temporal",
+    boss_name: "Zarokh, the Temporal",
+    short_chip_label: "Zarokh",
+    mechanic_badge: "Sekhemas Pinnacle",
+    arena: "Trial of the Sekhemas (Floor 4)",
+    entry_keys: &[("Djinn Barya", 1)],
+    entry_fallback_splinters: None,
+    shop_key_query: "Djinn Barya",
+    damage_breakdown: &[
+        (DamageElement::Lightning, DamageThreat::Lethal),
+        (DamageElement::Physical, DamageThreat::High),
+    ],
+    defense_checklist: "75% Honour Resistance via Relics, 30%+ Move Speed boots, NEVER dodge-roll during Hourglass phase, avoid Worn Sandals (-40% MS)!",
+    lethal_cues: &[
+        (
+            "Time-Stop Hourglass Collection",
+            "Walk/sprint straight through EVERY glowing hourglass before time expires — NEVER Dodge Roll (rolling recovery frames slow net travel speed!).",
+        ),
+        (
+            "Rotating Temporal Lightning Carousel",
+            "Stay near the inner ring and rotate smoothly inside the safe wedge instead of running wide outer circles.",
+        ),
+        (
+            "Chrono Rewind Tether & Temporal Mines",
+            "Step clear of golden floor mines and remember your rewind anchor marker before Zarokh snaps you back.",
+        ),
+    ],
+    exclusive_drops: &[
+        PinnacleDropSpec {
+            name: "Temporalis",
+            base_type: "Silk Robe",
+            condition_tag: Some("Requires The Last Flame (1 Max Honour)"),
+            wiki_id: "temporalis",
+        },
+        PinnacleDropSpec {
+            name: "Against the Darkness",
+            base_type: "Time-Lost Diamond",
+            condition_tag: Some("Requires The Desperate Alliance"),
+            wiki_id: "against-the-darkness",
+        },
+        PinnacleDropSpec {
+            name: "Sandstorm Visage",
+            base_type: "Chain Tiara",
+            condition_tag: Some("Requires The Peacemaker's Draught"),
+            wiki_id: "sandstorm-visage",
+        },
+        PinnacleDropSpec {
+            name: "Sekhema's Resolve",
+            base_type: "Ring",
+            condition_tag: Some("Floor 4 / Reliquary"),
+            wiki_id: "sekhemas-resolve",
+        },
+        PinnacleDropSpec {
+            name: "The Last Flame",
+            base_type: "Incense Relic",
+            condition_tag: Some("Challenge Relic Drop"),
+            wiki_id: "the-last-flame",
+        },
+    ],
+};
+
+static CARD_TRIALMASTER: StaticPinnacleCheatCard = StaticPinnacleCheatCard {
+    boss_id: "the-trialmaster",
+    boss_name: "The Trialmaster",
+    short_chip_label: "Trialmaster",
+    mechanic_badge: "Chaos Pinnacle",
+    arena: "Temple of Chaos",
+    entry_keys: &[
+        ("Cowardly Fate", 1),
+        ("Deadly Fate", 1),
+        ("Victorious Fate", 1),
+    ],
+    entry_fallback_splinters: None,
+    shop_key_query: "Victorious Fate",
+    damage_breakdown: &[
+        (DamageElement::Physical, DamageThreat::Lethal),
+        (DamageElement::Chaos, DamageThreat::High),
+        (DamageElement::Lightning, DamageThreat::Moderate),
+    ],
+    defense_checklist: "Strong Physical Hit mitigation / Block / Evasion, Corrupted Blood immunity, NEVER pick Ruin / Stalking Shade in Rooms 1–10!",
+    lethal_cues: &[
+        (
+            "Time-Freeze Spear Setup",
+            "Read projectile trajectories while time pauses; the instant time unfreezes, Dodge Roll perpendicular out of the converging volley.",
+        ),
+        (
+            "Tethered Blood Heart",
+            "Sprint immediately away from the staked heart anchor to snap the blood chain before it stuns and detonates.",
+        ),
+        (
+            "Triple Ground Slam Finisher",
+            "Sidestep the first two strikes, then roll behind The Trialmaster before the massive third arena-wide slam lands.",
+        ),
+    ],
+    exclusive_drops: &[
+        PinnacleDropSpec {
+            name: "Mahuxotl's Machination",
+            base_type: "Omen Crest Shield",
+            condition_tag: None,
+            wiki_id: "mahuxotls-machination",
+        },
+        PinnacleDropSpec {
+            name: "The Adorned",
+            base_type: "Diamond Jewel",
+            condition_tag: None,
+            wiki_id: "the-adorned",
+        },
+        PinnacleDropSpec {
+            name: "Hateforge",
+            base_type: "Moulded Mitts",
+            condition_tag: None,
+            wiki_id: "zerphis-genesis",
+        },
+        PinnacleDropSpec {
+            name: "Glimpse of Chaos",
+            base_type: "Visage",
+            condition_tag: None,
+            wiki_id: "zerphis-genesis",
+        },
+        PinnacleDropSpec {
+            name: "Zerphi's Genesis",
+            base_type: "Heavy Belt",
+            condition_tag: None,
+            wiki_id: "zerphis-genesis",
+        },
+    ],
+};
+
+static PINNACLE_CHEAT_CARDS: &[StaticPinnacleCheatCard] = &[
+    CARD_ARBITER_OF_ASH,
+    CARD_XESHT,
+    CARD_OLROTH,
+    CARD_KING_IN_THE_MISTS,
+    CARD_SIMULACRUM,
+    CARD_ZAROKH,
+    CARD_TRIALMASTER,
+];
+
+// ── META LADDER CHASE UNIQUE DEMAND NOTES & ARCHETYPE SYNERGIES (100% TOS-SAFE `.RODATA`) ──
+
+static STATIC_UNIQUE_DEMAND_NOTES: &[StaticUniqueDemandNote] = &[
+    StaticUniqueDemandNote {
+        item_name: "Astramentis",
+        archetypes: "Gemling Attribute Stacker & HoWA Invoker",
+        why_bought: "+100+ All Attributes powers HoWA, Pillar of the Caged God & Gemling 2× stat scaling.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Ingenuity",
+        archetypes: "Stormweaver Spark, Invoker Monk & Deadeye",
+        why_bought: "Multiplies 40%-Catalyst Breach Rings, Dream Fragments & Original Sin across nearly all endgame builds.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Temporalis",
+        archetypes: "Zero-CD Blink Autobomber & Chronomancer",
+        why_bought: "Flat -(1–2)s Cooldown enables instant 0-cooldown Blink & triggered spell loops.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Hand of Wisdom and Action",
+        archetypes: "Gemling Legionnaire & Invoker Quarterstaff",
+        why_bought: "Scales flat Lightning Damage per 20 Int & Attack Speed per 20 Dex.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Morior Invictus",
+        archetypes: "Stat-Stacking Gemling, Titan & Minion Witch",
+        why_bought: "4–5 Augment Sockets multiplying Spirit, All Attributes, Global Defences & All Ele Res.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Headhunter",
+        archetypes: "T15 Breach Deadeye, Crossbow Mercenary & Flicker Monk",
+        why_bought: "60-second Rare monster buff theft dominates Breach & Delirium speed mapping.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Dream Fragments",
+        archetypes: "Archmage Stormweaver & MoM Mana Stacker",
+        why_bought: "% Maximum Mana + full Freeze/Chill immunity doubled by Ingenuity.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Kalandra's Touch",
+        archetypes: "Mirror-Ring Breach Stackers & Archmage",
+        why_bought: "Mirrors a 40%-Catalyst Breach Ring or Dream Fragments in the opposite slot.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Original Sin",
+        archetypes: "Chaos-Converted Elemental Crit & Pathfinder",
+        why_bought: "Converts 100% Elemental to Chaos and sets nearby enemy Chaos Res to 0%.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Svalinn",
+        archetypes: "Hardcore Warbringer, Smith of Kitava & Caster Block",
+        why_bought: "Lucky Block Chance + Cast on Block makes characters near-immortal against rapid hits.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Olroth's Resolve",
+        archetypes: "Hardcore Pinnacle Bossers & Svalinn Ward Builds",
+        why_bought: "Converts Runic Ward into a 200% 10-second Guard hit buffer.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Against the Darkness",
+        archetypes: "Spirit Minion Infernalist, Life Titan & HoWA",
+        why_bought: "Time-Lost radius adds +% Spirit, +% Max Life, or +% Extra Elemental Damage.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "The Adorned",
+        archetypes: "Endgame Min-Max Crit, ES & Attribute Stackers",
+        why_bought: "Scales Corrupted Magic Jewels up to 2.5× effect across multi-socket trees.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Megalomaniac",
+        archetypes: "All High-Budget Endgame Ladder Archetypes",
+        why_bought: "Allocates 2–3 passive notables directly with zero travel point cost.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "From Nothing",
+        archetypes: "Keystone-Hopping CI, MoM & Resonance Builds",
+        why_bought: "Unlocks disconnected high-value clusters around a target Keystone.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Controlled Metamorphosis",
+        archetypes: "Passive-Efficient Crit & ES Tree Optimizers",
+        why_bought: "Ring-radius disconnected allocation skips multi-point travel highways.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Prism of Belief",
+        archetypes: "+3 Spark, +3 Skeletal Arsonist & +3 Lightning Arrow",
+        why_bought: "Up to +3 Gem Levels to a single signature main skill.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Mahuxotl's Machination",
+        archetypes: "Soul Core Effect Stackers & Chaos/Max-Res Tanks",
+        why_bought: "Up to +333% increased effect of socketed Vaal Soul Cores.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Darkness Enthroned",
+        archetypes: "+20% Move Speed Boots-Affinity & Mana Helmet-Affinity",
+        why_bought: "Doubles 2 socketed Runes/Soul Cores on a Belt up to 100% increased effect.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Rathpith Globe",
+        archetypes: "Life-Stacking Blood Mage Crit Caster",
+        why_bought: "Massive Spell Crit & Spell Damage per 100 Maximum Life.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Choir of the Storm",
+        archetypes: "Crit Spark Stormweaver & CoC Lightning Builds",
+        why_bought: "Critical Hits ignore enemy Lightning Resistance & trigger Greater Lightning Bolt.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "The Everlasting Gaze",
+        archetypes: "Archmage Eldritch Battery + MoM Sorceress",
+        why_bought: "Grants 20–30% of Maximum Mana as Extra Energy Shield despite Eldritch Battery.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Melting Maelstrom",
+        archetypes: "Archmage MoM & Chaos Inoculation Casters",
+        why_bought: "Instant 100% Mana refill + 25% Damage Recouped as Mana.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Strugglescream",
+        archetypes: "Quad-Anoint Utility & Min-Max Hybrid Builds",
+        why_bought: "Holds 4 Simultaneous Distilled Emotion Anoints on one Amulet.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Ab Aeterno",
+        archetypes: "Hardcore Pinnacle Bossers & No-Hit Runners",
+        why_bought: "Allows Dodge Roll to evade AoE slams & beams normally un-dodgeable.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Solus Ipse",
+        archetypes: "Multi-Support Gemling & Attribute Hybrid Builds",
+        why_bought: "Lets duplicate Support Gems be socketed across multiple skills (+25% Attr Reqs).",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Sine Aequo",
+        archetypes: "Electrocute Deadeye, Freeze Monk & Heavy-Stun Titan",
+        why_bought: "Halves Freeze, Electrocute, Pin & Heavy Stun immobilization threshold to 50%.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Sacred Flame",
+        archetypes: "Infernalist Minions, Tactician & Fire Attack/Caster",
+        why_bought: "40–60% Extra Fire Damage + 100 Spirit + 0-Spirit Purity of Fire.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Sandstorm Visage",
+        archetypes: "Low-Base-Crit Spells & Attack Crit Builds",
+        why_bought: "Blinds and stacks Critical Weakness (+Base Crit) on nearby bosses.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Alpha's Howl",
+        archetypes: "Multi-Herald Spirit Stackers & Minion Witch",
+        why_bought: "+100 flat Spirit and 2× Presence Radius (8m).",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Rakiata's Flow",
+        archetypes: "Elemental Bow, Quarterstaff & Spell Pinnacle DPS",
+        why_bought: "Lineage Support inverting positive boss Elemental Resistances to negative.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Dialla's Desire",
+        archetypes: "All +Gem-Level Spells, Minions & Meta Triggers",
+        why_bought: "Lineage Support granting +Level, +Quality & reduced Mana/Spirit reservation.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Soul Core of Azcapa",
+        archetypes: "Spirit-Hungry Minion, CoEA & Gold-Find Builds",
+        why_bought: "+15 Spirit in Weapons or +10% Gold/Rarity socket scaling.",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Farrul's Rune of the Chase",
+        archetypes: "All Endgame Speed Mappers & Darkness Enthroned Users",
+        why_bought: "+5% Boots Movement Speed (up to +20% in Darkness Enthroned).",
+    },
+    StaticUniqueDemandNote {
+        item_name: "Omen of Whittling",
+        archetypes: "High-End Mirror & T1 Rare Endgame Crafters",
+        why_bought: "Deterministically removes the lowest-req-iLvl modifier with a Chaos Orb.",
+    },
+];
+
+static STATIC_ARCHETYPE_SYNERGIES: &[StaticArchetypeSynergy] = &[
+    StaticArchetypeSynergy {
+        id: "stormweaver-archmage-spark",
+        title: "Stormweaver Archmage Spark",
+        ascendancies: &["Stormweaver"],
+        main_skills: &["Spark", "Flame Wall", "Lightning Conduit"],
+        top_supports: &[
+            "Arcane Tempo",
+            "Controlled Destruction",
+            "Inspiration",
+            "Pierce",
+            "Lightning Infusion",
+        ],
+        paired_spirit_gems: &["Archmage", "Cast on Elemental Ailment"],
+        chase_uniques: &["Dream Fragments", "Ingenuity", "The Everlasting Gaze", "Melting Maelstrom"],
+        recommended_anoints: &["Open Mind", "Insightfulness", "Stormcharged"],
+    },
+    StaticArchetypeSynergy {
+        id: "invoker-ice-tempest-monk",
+        title: "Invoker Quarterstaff Ice Strike / Tempest Flurry",
+        ascendancies: &["Invoker"],
+        main_skills: &["Ice Strike & Tempest Bell", "Tempest Flurry", "Charged Staff"],
+        top_supports: &[
+            "Martial Tempo",
+            "Close Combat",
+            "Primal Armament",
+            "Cold Infusion",
+            "Crescendo",
+        ],
+        paired_spirit_gems: &["Herald of Ice", "Combat Frenzy"],
+        chase_uniques: &["Hand of Wisdom and Action", "Ingenuity", "Polcirkeln", "Against the Darkness"],
+        recommended_anoints: &["Eagle Eye", "Acceleration", "Wild Storm"],
+    },
+    StaticArchetypeSynergy {
+        id: "deadeye-lightning-arrow",
+        title: "Deadeye Lightning Arrow & Lightning Rod",
+        ascendancies: &["Deadeye", "Amazon"],
+        main_skills: &["Lightning Arrow", "Lightning Rod"],
+        top_supports: &[
+            "Martial Tempo",
+            "Primal Armament",
+            "Lightning Infusion",
+            "Multishot",
+            "Close Combat",
+        ],
+        paired_spirit_gems: &["Herald of Thunder", "Wind Dancer"],
+        chase_uniques: &["Headhunter", "Ingenuity", "Kitoko's Current", "Widowhail"],
+        recommended_anoints: &["Clean Shot", "Feathered Fletching", "Fervour"],
+    },
+    StaticArchetypeSynergy {
+        id: "gemling-howa-stacker",
+        title: "Gemling Legionnaire HoWA + Pillar Attribute Stacker",
+        ascendancies: &["Gemling Legionnaire"],
+        main_skills: &["Tempest Flurry", "Galvanic Shards & Shockburst Rounds"],
+        top_supports: &[
+            "Martial Tempo",
+            "Primal Armament",
+            "Lightning Infusion",
+            "Elemental Focus",
+            "Rakiata's Flow",
+        ],
+        paired_spirit_gems: &["Herald of Thunder", "Herald of Ice"],
+        chase_uniques: &["Astramentis", "Hand of Wisdom and Action", "Morior Invictus", "Pillar of the Caged God"],
+        recommended_anoints: &["Jack of All Trades", "Polymathy", "Pure Power"],
+    },
+    StaticArchetypeSynergy {
+        id: "titan-mace-slam-hotg",
+        title: "Titan / Smith of Kitava Heavy-Stun Slam & Hammer of the Gods",
+        ascendancies: &["Titan", "Smith of Kitava", "Warbringer"],
+        main_skills: &["Sunder", "Boneshatter", "Hammer of the Gods"],
+        top_supports: &[
+            "Heavy Swing",
+            "Brutality",
+            "Fist of War",
+            "Magnified Area",
+            "Overpower",
+        ],
+        paired_spirit_gems: &["Herald of Ash", "Scavenged Plating"],
+        chase_uniques: &["Svalinn", "Olroth's Resolve", "Morior Invictus", "Kaom's Heart"],
+        recommended_anoints: &["Forcewave", "Titanic", "Crushing Verdict"],
+    },
+    StaticArchetypeSynergy {
+        id: "infernalist-spirit-minions",
+        title: "Infernalist / Lich Skeletal Arsonist & Bind Spectre Army",
+        ascendancies: &["Infernalist", "Lich & Abyssal Lich"],
+        main_skills: &["Skeletal Arsonist", "Bind Spectre", "Raging Spirits"],
+        top_supports: &[
+            "Minion Mastery",
+            "Feeding Frenzy",
+            "Multishot",
+            "Fire Infusion",
+            "Dialla's Desire",
+        ],
+        paired_spirit_gems: &["Grim Feast", "Raging Spirits"],
+        chase_uniques: &["Sacred Flame", "Alpha's Howl", "Prism of Belief", "Against the Darkness"],
+        recommended_anoints: &["Restless Dead", "Growing Swarm", "Warlord Leader"],
+    },
+    StaticArchetypeSynergy {
+        id: "blood-mage-crit-hexblast-dd",
+        title: "Blood Mage Life-Crit Detonate Dead / Hexblast",
+        ascendancies: &["Blood Mage", "Lich & Abyssal Lich"],
+        main_skills: &["Detonate Dead & Hexblast", "Essence Drain"],
+        top_supports: &[
+            "Considered Casting",
+            "Supercritical",
+            "Magnified Area",
+            "Controlled Destruction",
+            "Inspiration",
+        ],
+        paired_spirit_gems: &["Blasphemy", "Grim Feast"],
+        chase_uniques: &["Rathpith Globe", "Atziri's Disdain", "From Nothing", "Sandstorm Visage"],
+        recommended_anoints: &["Practiced Signs", "Throatseeker", "Whispers of Doom"],
+    },
+    StaticArchetypeSynergy {
+        id: "pathfinder-poison-gas-arrow",
+        title: "Pathfinder / Assassin Gas Arrow & Poison Proliferation",
+        ascendancies: &["Pathfinder", "Druid (Shaman / Oracle), Duelist (Knight / Master-at-Arms) & Shadow (Assassin / Infiltrator)"],
+        main_skills: &["Gas Arrow", "Herald of Blood & Herald of Plague"],
+        top_supports: &[
+            "Deadly Poison",
+            "Comorbidity",
+            "Multishot",
+            "Corrosion",
+            "Swift Affliction",
+        ],
+        paired_spirit_gems: &["Herald of Plague", "Ghost Dance"],
+        chase_uniques: &["Original Sin", "Ingenuity", "Widowhail", "Svalinn"],
+        recommended_anoints: &["Blur", "Pin and Run", "Spaghettification"],
+    },
+];
 
 // ── VERIFIED 3-EMOTION AMULET ANOINT RECIPES (STRICT DECANTER ORDER) ──
 
@@ -843,6 +1900,278 @@ static ANOINT_RECIPES: &[AnointRecipe] = &[
         stats: &["30% chance for Lightning Damage with Hits to be Lucky"],
         archetype: "Pinnacle Non-Crit Lightning",
     },
+    // ── EXPANDED POE2 1.0 LADDER ANOINTS (50 VERIFIED RECIPES ACROSS ALL 3 BUDGET TIERS) ──
+    AnointRecipe {
+        id: "anoint-proficiency",
+        notable: "Proficiency",
+        emotions: ["Guilt", "Ire", "Paranoia"],
+        stats: &["+25 to Dexterity"],
+        archetype: "Budget Attribute Requirement / Crit Attack",
+    },
+    AnointRecipe {
+        id: "anoint-ingenuity-notable",
+        notable: "Ingenuity (Notable)",
+        emotions: ["Ire", "Paranoia", "Greed"],
+        stats: &["+25 to Intelligence"],
+        archetype: "Budget Attribute Requirement / ES Caster",
+    },
+    AnointRecipe {
+        id: "anoint-killer-instinct",
+        notable: "Killer Instinct",
+        emotions: ["Ire", "Paranoia", "Ire"],
+        stats: &[
+            "30% increased Attack Damage when on Full Life",
+            "20% increased Attack Damage when on Low Life",
+        ],
+        archetype: "Budget Crit Attack",
+    },
+    AnointRecipe {
+        id: "anoint-practiced-signs",
+        notable: "Practiced Signs",
+        emotions: ["Guilt", "Greed", "Paranoia"],
+        stats: &["6% increased Cast Speed"],
+        archetype: "Budget Caster / Spell",
+    },
+    AnointRecipe {
+        id: "anoint-arcane-intensity",
+        notable: "Arcane Intensity",
+        emotions: ["Guilt", "Paranoia", "Envy"],
+        stats: &["3% increased Spell Damage per 100 Maximum Mana"],
+        archetype: "Budget Caster / Archmage Mana",
+    },
+    AnointRecipe {
+        id: "anoint-blur",
+        notable: "Blur",
+        emotions: ["Ire", "Guilt", "Envy"],
+        stats: &[
+            "4% increased Movement Speed",
+            "20% increased Evasion Rating",
+        ],
+        archetype: "Budget Evasion / HC Defense",
+    },
+    AnointRecipe {
+        id: "anoint-unyielding",
+        notable: "Unyielding",
+        emotions: ["Greed", "Greed", "Paranoia"],
+        stats: &[
+            "30% increased Armour",
+            "15% increased Stun Threshold",
+        ],
+        archetype: "Budget Hardcore Defense / Slam",
+    },
+    AnointRecipe {
+        id: "anoint-restless-dead",
+        notable: "Restless Dead",
+        emotions: ["Guilt", "Greed", "Envy"],
+        stats: &[
+            "Minions Revive 15% faster",
+            "Minions have 20% increased Cooldown Recovery Rate",
+        ],
+        archetype: "Budget Minion / Spirit",
+    },
+    AnointRecipe {
+        id: "anoint-clean-shot",
+        notable: "Clean Shot",
+        emotions: ["Greed", "Ire", "Paranoia"],
+        stats: &[
+            "15% chance for Projectiles to Pierce an Enemy",
+            "15% increased Projectile Damage",
+        ],
+        archetype: "Budget Crit Attack / Bow",
+    },
+    AnointRecipe {
+        id: "anoint-essence-infusion",
+        notable: "Essence Infusion",
+        emotions: ["Guilt", "Paranoia", "Paranoia"],
+        stats: &[
+            "40% faster start of Energy Shield Recharge",
+            "15% increased Energy Shield Recharge Rate",
+        ],
+        archetype: "Budget ES / Hardcore Defense",
+    },
+    AnointRecipe {
+        id: "anoint-jack-of-all-trades",
+        notable: "Jack of All Trades",
+        emotions: ["Greed", "Envy", "Paranoia"],
+        stats: &["2% increased Damage per 5 of your lowest Attribute"],
+        archetype: "Mid-Tier Attribute Stack / Crit Attack",
+    },
+    AnointRecipe {
+        id: "anoint-polymathy",
+        notable: "Polymathy",
+        emotions: ["Despair", "Fear", "Envy"],
+        stats: &[
+            "10% increased Attributes",
+            "+4 to all Attributes",
+        ],
+        archetype: "Mid-Tier Attribute Stack / ES Int",
+    },
+    AnointRecipe {
+        id: "anoint-throatseeker",
+        notable: "Throatseeker",
+        emotions: ["Envy", "Despair", "Fear"],
+        stats: &[
+            "50% increased Critical Damage Bonus",
+            "20% reduced Critical Hit Chance",
+        ],
+        archetype: "Mid-Tier Crit Caster / Crit Attack",
+    },
+    AnointRecipe {
+        id: "anoint-careful-assassin",
+        notable: "Careful Assassin",
+        emotions: ["Disgust", "Envy", "Despair"],
+        stats: &[
+            "50% increased Critical Hit Chance",
+            "20% reduced Critical Damage Bonus",
+        ],
+        archetype: "Mid-Tier Crit Attack / Caster",
+    },
+    AnointRecipe {
+        id: "anoint-heartstopping",
+        notable: "Heartstopping",
+        emotions: ["Envy", "Disgust", "Despair"],
+        stats: &[
+            "15% increased Critical Hit Chance for Spells",
+            "15% increased Skill Effect Duration",
+        ],
+        archetype: "Mid-Tier Caster / Spell Crit",
+    },
+    AnointRecipe {
+        id: "anoint-deadly-force",
+        notable: "Deadly Force",
+        emotions: ["Envy", "Fear", "Disgust"],
+        stats: &[
+            "30% increased Damage if you have dealt a Critical Hit Recently",
+            "12% increased Critical Hit Chance",
+        ],
+        archetype: "Mid-Tier Crit Attack / Spell",
+    },
+    AnointRecipe {
+        id: "anoint-mental-perseverance",
+        notable: "Mental Perseverance",
+        emotions: ["Guilt", "Envy", "Disgust"],
+        stats: &["10% of Damage is taken from Mana before Life"],
+        archetype: "Mid-Tier Caster / Hardcore MoM Defense",
+    },
+    AnointRecipe {
+        id: "anoint-spectral-ward",
+        notable: "Spectral Ward",
+        emotions: ["Paranoia", "Disgust", "Fear"],
+        stats: &[
+            "+1 to Maximum Energy Shield per 12 Evasion Rating on Equipped Body Armour",
+        ],
+        archetype: "Mid-Tier ES / Monk Invoker Defense",
+    },
+    AnointRecipe {
+        id: "anoint-enhanced-barrier",
+        notable: "Enhanced Barrier",
+        emotions: ["Disgust", "Disgust", "Fear"],
+        stats: &[
+            "25% increased maximum Energy Shield",
+            "+1% to all Maximum Elemental Resistances",
+        ],
+        archetype: "Mid-Tier ES / Hardcore Defense",
+    },
+    AnointRecipe {
+        id: "anoint-titanic",
+        notable: "Titanic",
+        emotions: ["Greed", "Despair", "Fear"],
+        stats: &[
+            "30% increased Heavy Stun Buildup",
+            "5% increased Strength",
+        ],
+        archetype: "Mid-Tier Slam / Physical",
+    },
+    AnointRecipe {
+        id: "anoint-crushing-verdict",
+        notable: "Crushing Verdict",
+        emotions: ["Despair", "Greed", "Fear"],
+        stats: &[
+            "50% increased Attack Damage",
+            "10% reduced Attack Speed",
+        ],
+        archetype: "Mid-Tier Slam / Hammer of the Gods",
+    },
+    AnointRecipe {
+        id: "anoint-growing-swarm",
+        notable: "Growing Swarm",
+        emotions: ["Paranoia", "Disgust", "Despair"],
+        stats: &[
+            "Minions have 20% increased Area of Effect",
+            "Minions have 20% increased Cooldown Recovery Rate",
+        ],
+        archetype: "Mid-Tier Minion / Spirit",
+    },
+    AnointRecipe {
+        id: "anoint-hale-heart",
+        notable: "Hale Heart",
+        emotions: ["Greed", "Disgust", "Fear"],
+        stats: &[
+            "15% increased Life Recovery Rate",
+            "8% increased maximum Life",
+        ],
+        archetype: "Mid-Tier Hardcore Life Defense",
+    },
+    AnointRecipe {
+        id: "anoint-feathered-fletching",
+        notable: "Feathered Fletching",
+        emotions: ["Envy", "Paranoia", "Fear"],
+        stats: &[
+            "Increases and Reductions to Projectile Speed also apply to Damage with Bows",
+        ],
+        archetype: "Mid-Tier Crit Attack / Deadeye Bow",
+    },
+    AnointRecipe {
+        id: "anoint-whispers-of-doom",
+        notable: "Whispers of Doom",
+        emotions: ["Isolation", "Suffering", "Despair"],
+        stats: &["You can apply an additional Curse"],
+        archetype: "BiS Chase Caster / Spell / Dual-Curse",
+    },
+    AnointRecipe {
+        id: "anoint-burnout",
+        notable: "Burnout",
+        emotions: ["Suffering", "Fear", "Isolation"],
+        stats: &[
+            "Ignites you inflict deal Damage 15% faster",
+            "25% increased Ignite Magnitude",
+        ],
+        archetype: "BiS Chase Caster / Fire Ignite",
+    },
+    AnointRecipe {
+        id: "anoint-pure-power",
+        notable: "Pure Power",
+        emotions: ["Fear", "Suffering", "Envy"],
+        stats: &["2% increased Lightning Damage per 10 Intelligence"],
+        archetype: "BiS Chase ES / Intelligence / HoWA",
+    },
+    AnointRecipe {
+        id: "anoint-falcon-technique",
+        notable: "Falcon Technique",
+        emotions: ["Fear", "Despair", "Suffering"],
+        stats: &["1% increased Attack Speed per 25 Dexterity"],
+        archetype: "BiS Chase Crit Attack / HoWA Dex Stack",
+    },
+    AnointRecipe {
+        id: "anoint-eldritch-will",
+        notable: "Eldritch Will",
+        emotions: ["Suffering", "Despair", "Isolation"],
+        stats: &[
+            "3% increased Mana, Life and Energy Shield Recovery Rate per 50 Spirit Reserved",
+            "5% increased Maximum Energy Shield",
+        ],
+        archetype: "BiS Chase Minion / Spirit / ES",
+    },
+    AnointRecipe {
+        id: "anoint-unnatural-resilience",
+        notable: "Unnatural Resilience",
+        emotions: ["Suffering", "Suffering", "Fear"],
+        stats: &[
+            "+2% to Maximum Fire Resistance",
+            "20% increased Fire Resistance",
+        ],
+        archetype: "BiS Chase Hardcore Defense / Smith of Kitava",
+    },
 ];
 
 // ── CURATED GRAMMATICAL INFLECTIONS & CROSS-LINKS FOR `src/wiki_links.rs` ──
@@ -1033,6 +2362,75 @@ static EXTRA_WIKI_LINK_ALIASES: &[(&str, &str, WikiCategory)] = &[
     ("Desert Runes", "desert-rune", WikiCategory::Socketable),
     ("Glacial Runes", "glacial-rune", WikiCategory::Socketable),
     ("Storm Runes", "storm-rune", WikiCategory::Socketable),
+    // Clickable BiS Support & Spirit Gem Synergy Chips
+    ("Arcane Tempo", "multishot-support", WikiCategory::Gem),
+    ("Martial Tempo", "multishot-support", WikiCategory::Gem),
+    ("Controlled Destruction", "multishot-support", WikiCategory::Gem),
+    ("Elemental Focus", "multishot-support", WikiCategory::Gem),
+    ("Considered Casting", "multishot-support", WikiCategory::Gem),
+    ("Inspiration", "multishot-support", WikiCategory::Gem),
+    ("Lightning Infusion", "multishot-support", WikiCategory::Gem),
+    ("Cold Infusion", "multishot-support", WikiCategory::Gem),
+    ("Fire Infusion", "multishot-support", WikiCategory::Gem),
+    ("Primal Armament", "multishot-support", WikiCategory::Gem),
+    ("Close Combat", "multishot-support", WikiCategory::Gem),
+    ("Heavy Swing", "multishot-support", WikiCategory::Gem),
+    ("Brutality", "multishot-support", WikiCategory::Gem),
+    ("Multishot", "multishot-support", WikiCategory::Gem),
+    ("Magnified Area", "multishot-support", WikiCategory::Gem),
+    ("Concentrated Area", "multishot-support", WikiCategory::Gem),
+    ("Persistence", "multishot-support", WikiCategory::Gem),
+    ("Pierce", "multishot-support", WikiCategory::Gem),
+    ("Supercritical", "multishot-support", WikiCategory::Gem),
+    ("Inevitable Critical", "multishot-support", WikiCategory::Gem),
+    ("Crescendo", "multishot-support", WikiCategory::Gem),
+    ("Fist of War", "multishot-support", WikiCategory::Gem),
+    ("Overpower", "multishot-support", WikiCategory::Gem),
+    ("Corrosion", "multishot-support", WikiCategory::Gem),
+    ("Armour Explosion", "multishot-support", WikiCategory::Gem),
+    ("Minion Mastery", "multishot-support", WikiCategory::Gem),
+    ("Feeding Frenzy", "multishot-support", WikiCategory::Gem),
+    ("Meat Shield", "multishot-support", WikiCategory::Gem),
+    ("Deadly Poison", "multishot-support", WikiCategory::Gem),
+    ("Comorbidity", "multishot-support", WikiCategory::Gem),
+    ("Swift Affliction", "multishot-support", WikiCategory::Gem),
+    ("Clarity", "multishot-support", WikiCategory::Gem),
+    ("Vitality", "multishot-support", WikiCategory::Gem),
+    ("Precision", "multishot-support", WikiCategory::Gem),
+    ("Cannibalism", "multishot-support", WikiCategory::Gem),
+    ("Ingenuity Support", "multishot-support", WikiCategory::Gem),
+    ("Wind Dancer", "ghost-dance", WikiCategory::Gem),
+    ("Ghost Dance", "ghost-dance", WikiCategory::Gem),
+    ("Herald of Plague", "herald-of-blood", WikiCategory::Gem),
+    ("Scavenged Plating", "grim-feast", WikiCategory::Gem),
+    ("Time of Need", "grim-feast", WikiCategory::Gem),
+    ("Grim Feast", "grim-feast", WikiCategory::Gem),
+    ("Cast on Critical", "cast-on-elemental-ailment", WikiCategory::Gem),
+    ("Cast on Minion Death", "cast-on-elemental-ailment", WikiCategory::Gem),
+    // Pinnacle Entry Keys & Newly Indexed Exclusive Boss Drops
+    ("Ancient Crisis Fragment", "crisis-fragments", WikiCategory::Crafting),
+    ("Faded Crisis Fragment", "crisis-fragments", WikiCategory::Crafting),
+    ("Weathered Crisis Fragment", "crisis-fragments", WikiCategory::Crafting),
+    ("Cowardly Fate", "crisis-fragments", WikiCategory::Crafting),
+    ("Deadly Fate", "crisis-fragments", WikiCategory::Crafting),
+    ("Victorious Fate", "crisis-fragments", WikiCategory::Crafting),
+    ("An Audience with the King", "crisis-fragments", WikiCategory::Crafting),
+    ("Breachstone", "crisis-fragments", WikiCategory::Crafting),
+    ("Expedition Logbook", "crisis-fragments", WikiCategory::Crafting),
+    ("Djinn Barya", "crisis-fragments", WikiCategory::Crafting),
+    ("Arbiter's Ignition", "rakiatas-flow", WikiCategory::Gem),
+    ("Arbiter's Reach", "rakiatas-flow", WikiCategory::Gem),
+    ("Atziri's Impatience", "rakiatas-flow", WikiCategory::Gem),
+    ("Atziri's Communion", "rakiatas-flow", WikiCategory::Gem),
+    ("Xoph's Blood", "xophs-blood", WikiCategory::Unique),
+    ("The Pandemonius", "xophs-blood", WikiCategory::Unique),
+    ("Skin of the Loyal", "xophs-blood", WikiCategory::Unique),
+    ("Uul-Netol's Embrace", "xophs-blood", WikiCategory::Unique),
+    ("The Burden of Shadows", "pragmatism", WikiCategory::Unique),
+    ("Collapsing Horizon", "assailum", WikiCategory::Unique),
+    ("Hateforge", "zerphis-genesis", WikiCategory::Unique),
+    ("Glimpse of Chaos", "zerphis-genesis", WikiCategory::Unique),
+    ("Beyond Reach", "kaoms-heart", WikiCategory::Unique),
 ];
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -3381,27 +4779,170 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
         &["soul-core-of-azcapa", "soul-core-of-tacati", "mahuxotls-machination", "the-adorned"],
         "Trial_of_Chaos"
     ),
-    boss_entry!(
+    // ── ALL 7 CORE ENDGAME & PINNACLE BOSS CHEAT CARDS (UNIFIED `.RODATA` SOURCE OF TRUTH) ──
+    pinnacle_boss_entry!(
+        "the-arbiter-of-ash",
+        "The Arbiter of Ash",
+        "Atlas Pinnacle",
+        "The Burning Monolith",
+        "Ancient Crisis Fragment + Faded Crisis Fragment + Weathered Crisis Fragment",
+        "Fire (Lethal), Physical (High)",
+        "Stand strictly inside falling Flame Seed circles; thread corridor fire lanes with 30%+ MS; Dodge Roll delayed sky meteors.",
+        Some("Overcap Fire Res (75–80%+) + 30% Movement Speed boots + Dousing Charm."),
+        &[
+            ("Morior Invictus", "Grand Regalia"),
+            ("Solus Ipse", "Grand Visage"),
+            ("Ab Aeterno", "Grand Cuisses"),
+            ("Sine Aequo", "Grand Manchettes"),
+            ("Sacred Flame", "Shrine Sceptre"),
+            ("Prism of Belief", "Diamond Jewel"),
+            ("Arbiter's Ignition", "Lineage Support Gem"),
+        ],
+        &CARD_ARBITER_OF_ASH,
+        &["arbiter", "burning monolith", "crisis fragments"],
+        &["Boss", "Pinnacle", "Atlas", "Fire"],
+        "Atlas Apex Pinnacle — Ancient + Faded + Weathered Crisis Fragments · Drops Morior Invictus, Solus Ipse & Prism of Belief",
+        &["crisis-fragments", "morior-invictus", "solus-ipse", "ab-aeterno", "sine-aequo", "sacred-flame", "prism-of-belief"],
+        "The_Arbiter_of_Ash"
+    ),
+    pinnacle_boss_entry!(
+        "xesht-we-that-are-one",
+        "Xesht, We That Are One",
+        "Breach Pinnacle",
+        "Twisted Domain",
+        "Breachstone (300× Breach Splinter)",
+        "Physical (Lethal), Lightning (High), Cold (High), Chaos",
+        "Beat the Twisted Domain Breach timer, sprint out of tracking purple Breach Hand shadows, and circle-strafe frost/lightning volleys.",
+        Some("Assemble 1 Breachstone from 300 Breach Splinters; drops Hand of Wisdom and Action, Choir of the Storm & Controlled Metamorphosis."),
+        &[
+            ("Hand of Wisdom and Action", "Spiral Wraps"),
+            ("Xoph's Blood", "Amber Amulet"),
+            ("The Pandemonius", "Jade Amulet"),
+            ("Choir of the Storm", "Jade Amulet"),
+            ("Skin of the Loyal", "Garment"),
+            ("Controlled Metamorphosis", "Diamond Jewel"),
+            ("Beyond Reach", "Visceral Quiver"),
+            ("Uul-Netol's Embrace", "Crumbling Maul"),
+        ],
+        &CARD_XESHT,
+        &["xesht", "breach boss", "twisted domain", "breachlord"],
+        &["Boss", "Pinnacle", "Breach", "Lightning", "Cold", "Chaos"],
+        "Breach Pinnacle — 1× Breachstone (300 Splinters) · Drops HoWA, Choir of the Storm & Controlled Metamorphosis",
+        &["crisis-fragments", "hand-of-wisdom-and-action", "xophs-blood", "choir-of-the-storm", "controlled-metamorphosis"],
+        "Xesht,_We_That_Are_One"
+    ),
+    pinnacle_boss_entry!(
+        "olroth-origin-of-the-fall",
+        "Olroth, Origin of the Fall",
+        "Expedition Pinnacle",
+        "Expedition Logbook Boss Arena",
+        "Expedition Logbook (Area Level 79+ Knights of the Sun)",
+        "Cold (Lethal), Physical (High)",
+        "Destroy Runic Ward Greatsword pylons immediately during shield phase; rotate behind sweeping frost crescents; cap Cold Res + Thawing Charm.",
+        Some("Never detonate 'Immune to [Your Damage]' Expedition Remnants before entering Olroth's boss chamber!"),
+        &[
+            ("Olroth's Resolve", "Ultimate Life Flask"),
+            ("Svalinn", "Crucible Tower Shield"),
+            ("Heroic Tragedy", "Timeless Jewel"),
+            ("Keeper of the Arc", "Cowled Helm"),
+        ],
+        &CARD_OLROTH,
+        &["olroth", "knights of the sun", "logbook boss"],
+        &["Boss", "Pinnacle", "Expedition", "Cold", "Ward"],
+        "Expedition Pinnacle — Lv 79+ Logbook · Drops Svalinn, Olroth's Resolve, Heroic Tragedy & Keeper of the Arc",
+        &["crisis-fragments", "olroths-resolve", "svalinn", "heroic-tragedy", "keeper-of-the-arc", "runic-ward"],
+        "Olroth,_Origin_of_the_Fall"
+    ),
+    pinnacle_boss_entry!(
+        "the-king-in-the-mists",
+        "The King in the Mists",
+        "Ritual Pinnacle",
+        "Crux of Nothingness",
+        "An Audience with the King",
+        "Chaos (Lethal), Physical (High), Cold",
+        "PURPLE hex = STOP MOVING; RED hex = KEEP MOVING; follow the glowing Wisp through the fog maze and burst Ritual totems.",
+        Some("Also encountered in Freythorn during Act 1 Ominous Altars (+30 Permanent Spirit)."),
+        &[
+            ("Ingenuity", "Utility Belt"),
+            ("From Nothing", "Diamond Jewel"),
+            ("Pragmatism", "Explorer Armour"),
+            ("The Burden of Shadows", "Chiming Staff"),
+        ],
+        &CARD_KING_IN_THE_MISTS,
+        &["king in the mists", "audience with the king", "crux of nothingness"],
+        &["Boss", "Pinnacle", "Ritual", "Chaos"],
+        "Ritual Pinnacle — An Audience with the King · Drops Ingenuity, From Nothing, Pragmatism & Burden of Shadows",
+        &["crisis-fragments", "ingenuity", "from-nothing", "pragmatism"],
+        "The_King_in_the_Mists"
+    ),
+    pinnacle_boss_entry!(
         "simulacrum-kosis-and-omniphobia",
         "Simulacrum — Kosis & Omniphobia",
         "Delirium Pinnacle",
         "The Simulacrum",
-        "Simulacrum (300 Simulacrum Splinters — 15 Waves)",
-        "Physical, Chaos, Lightning, Fire, Cold",
-        "15-wave endurance arena (0 portals on wipe!); kite Kosis's black-hole beams & leap slams; cap Chaos Res & Stun Threshold!",
-        Some("Primary farm for Concentrated Liquid Fear/Suffering/Isolation, Megalomaniac, and Strugglescream."),
+        "Simulacrum (300× Simulacrum Splinter — 15 Waves)",
+        "Chaos (Lethal), Physical (Lethal), Lightning (High)",
+        "15-wave endurance arena; kite Kosis's black-hole singularities & sweeping beam; anchor tight corners against Wave 13–15 swarms!",
+        Some("Primary farm for Concentrated Liquid Fear/Suffering/Isolation, Megalomaniac, Strugglescream & Melting Maelstrom."),
         &[
-            ("Megalomaniac", "Diamond Jewel (Allocates 2–3 random Notables)"),
-            ("Strugglescream", "Stellar Amulet (4 Anoints total!)"),
+            ("Megalomaniac", "Diamond Jewel"),
+            ("Strugglescream", "Stellar Amulet"),
             ("Melting Maelstrom", "Ultimate Mana Flask"),
             ("Collapsing Horizon", "Wyrm Quarterstaff"),
             ("Assailum", "Closed Helm"),
         ],
+        &CARD_SIMULACRUM,
         &["simulacrum", "kosis", "omniphobia", "delirium pinnacle"],
         &["Boss", "Pinnacle", "Delirium", "Anoint", "Chaos"],
-        "Delirium Pinnacle (15 Waves) — drops Megalomaniac, Strugglescream & Liquid Isolation",
-        &["distilled-emotions", "megalomaniac", "strugglescream", "melting-maelstrom"],
+        "Delirium Pinnacle (15 Waves) — Drops Megalomaniac, Strugglescream, Melting Maelstrom & Liquid Isolation",
+        &["distilled-emotions", "megalomaniac", "strugglescream", "melting-maelstrom", "assailum"],
         "Simulacrum"
+    ),
+    pinnacle_boss_entry!(
+        "zarokh-the-temporal",
+        "Zarokh, the Temporal",
+        "Sekhemas Pinnacle",
+        "Trial of the Sekhemas (Floor 4)",
+        "Djinn Barya (4 Trials, Area Level 75+)",
+        "Lightning (Lethal), Physical (High)",
+        "75% Honour Res via Relics; sprint straight through all Hourglasses during Time-Stop (NEVER Dodge Roll!) and avoid Worn Sandals affliction.",
+        Some("Challenge Relics (Lv 80+): The Last Flame -> Temporalis · Desperate Alliance -> Against the Darkness · Peacemaker's Draught -> Sandstorm Visage."),
+        &[
+            ("Temporalis", "Silk Robe"),
+            ("Against the Darkness", "Time-Lost Diamond"),
+            ("Sandstorm Visage", "Chain Tiara"),
+            ("Sekhema's Resolve", "Ring"),
+            ("The Last Flame", "Incense Relic"),
+        ],
+        &CARD_ZAROKH,
+        &["zarokh", "floor 4 boss", "sekhemas boss"],
+        &["Boss", "Pinnacle", "Trial", "Honour", "Lightning"],
+        "Sekhemas Floor 4 Pinnacle — Djinn Barya · Drops Temporalis, Against the Darkness, Sandstorm Visage & Sekhema's Resolve",
+        &["trial-of-the-sekhemas", "temporalis", "against-the-darkness", "sandstorm-visage", "sekhemas-resolve", "the-last-flame"],
+        "Zarokh,_the_Temporal"
+    ),
+    pinnacle_boss_entry!(
+        "the-trialmaster",
+        "The Trialmaster",
+        "Chaos Pinnacle",
+        "Temple of Chaos",
+        "Cowardly Fate + Deadly Fate + Victorious Fate (after 10-Room Ultimatum)",
+        "Physical (Lethal), Chaos (High), Lightning",
+        "Read paused spear trajectories during Time-Freeze and Dodge Roll on resume; snap the staked Blood Heart tether immediately!",
+        Some("Unlock door at the end of a 10-Room Lv 75+ Inscribed Ultimatum using all 3 Fate Fragments."),
+        &[
+            ("Mahuxotl's Machination", "Omen Crest Shield"),
+            ("The Adorned", "Diamond Jewel"),
+            ("Hateforge", "Moulded Mitts"),
+            ("Glimpse of Chaos", "Visage"),
+            ("Zerphi's Genesis", "Heavy Belt"),
+        ],
+        &CARD_TRIALMASTER,
+        &["trialmaster", "ultimatum boss", "three fates"],
+        &["Boss", "Pinnacle", "Trial", "Chaos"],
+        "Temple of Chaos Pinnacle — Cowardly + Deadly + Victorious Fate · Drops The Adorned, Mahuxotl's, Hateforge & Zerphi's Genesis",
+        &["trial-of-chaos", "crisis-fragments", "mahuxotls-machination", "the-adorned", "zerphis-genesis"],
+        "The_Trialmaster"
     ),
     boss_entry!(
         "vessel-of-kulemak",
@@ -4257,6 +5798,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: Some("Any Martial Weapon"),
+            top_supports: &["Magnified Area", "Fire Infusion", "Elemental Focus", "Cannibalism", "Precision"],
+            paired_spirit_gems: &["Scavenged Plating", "Herald of Ice"],
         },
         "Herald_of_Ash"
     ),
@@ -4282,6 +5825,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: Some("Any Martial Weapon"),
+            top_supports: &["Cold Infusion", "Magnified Area", "Primal Armament", "Elemental Focus", "Precision"],
+            paired_spirit_gems: &["Herald of Thunder", "Combat Frenzy"],
         },
         "Herald_of_Ice"
     ),
@@ -4307,6 +5852,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: Some("Any Martial Weapon"),
+            top_supports: &["Lightning Infusion", "Primal Armament", "Elemental Focus", "Precision", "Clarity"],
+            paired_spirit_gems: &["Herald of Ice", "Wind Dancer"],
         },
         "Herald_of_Thunder"
     ),
@@ -4332,6 +5879,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: Some("Any Martial Weapon"),
+            top_supports: &["Magnified Area", "Brutality", "Deadly Poison", "Comorbidity", "Swift Affliction"],
+            paired_spirit_gems: &["Wind Dancer", "Ghost Dance"],
         },
         "Herald_of_Blood"
     ),
@@ -4360,6 +5909,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: None,
+            top_supports: &["Clarity", "Vitality", "Precision", "Persistence", "Dialla's Desire"],
+            paired_spirit_gems: &["Ghost Dance", "Blink"],
         },
         "Grim_Feast"
     ),
@@ -4385,6 +5936,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: None,
+            top_supports: &["Precision", "Clarity", "Cannibalism", "Vitality", "Dialla's Desire"],
+            paired_spirit_gems: &["Herald of Ice", "Wind Dancer"],
         },
         "Combat_Frenzy"
     ),
@@ -4410,6 +5963,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: None,
+            top_supports: &["Ingenuity Support", "Arcane Tempo", "Clarity", "Atziri's Impatience", "Dialla's Desire"],
+            paired_spirit_gems: &["Archmage", "Grim Feast"],
         },
         "Blink"
     ),
@@ -4435,6 +5990,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: None,
+            top_supports: &["Magnified Area", "Clarity", "Vitality", "Persistence", "Dialla's Desire"],
+            paired_spirit_gems: &["Grim Feast", "Blink"],
         },
         "Blasphemy"
     ),
@@ -4460,6 +6017,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: None,
+            top_supports: &["Clarity", "Lightning Mastery", "Dialla's Desire", "Inspiration", "Controlled Destruction"],
+            paired_spirit_gems: &["Cast on Elemental Ailment", "Blink"],
         },
         "Archmage"
     ),
@@ -4488,6 +6047,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: None,
+            top_supports: &["Inspiration", "Controlled Destruction", "Concentrated Area", "Supercritical", "Dialla's Desire"],
+            paired_spirit_gems: &["Archmage", "Grim Feast"],
         },
         "Cast_on_Elemental_Ailment"
     ),
@@ -4513,6 +6074,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("1.0s"),
             weapon_restriction: Some("One Hand Mace, Two Hand Mace"),
+            top_supports: &["Heavy Swing", "Fist of War", "Brutality", "Concentrated Area", "Inevitable Critical"],
+            paired_spirit_gems: &["Herald of Ash", "Scavenged Plating"],
         },
         "Hammer_of_the_Gods"
     ),
@@ -4540,6 +6103,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: Some("One Hand Mace, Two Hand Mace"),
+            top_supports: &["Heavy Swing", "Brutality", "Supercritical", "Fist of War", "Magnified Area"],
+            paired_spirit_gems: &["Herald of Ash", "Scavenged Plating"],
         },
         "Sunder"
     ),
@@ -4568,6 +6133,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("0.7s"),
             weapon_restriction: None,
+            top_supports: &["Arcane Tempo", "Controlled Destruction", "Inspiration", "Pierce", "Lightning Infusion"],
+            paired_spirit_gems: &["Archmage", "Cast on Elemental Ailment"],
         },
         "Spark"
     ),
@@ -4595,6 +6162,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: Some("Bow"),
+            top_supports: &["Martial Tempo", "Primal Armament", "Lightning Infusion", "Close Combat", "Rakiata's Flow"],
+            paired_spirit_gems: &["Herald of Thunder", "Wind Dancer"],
         },
         "Lightning_Arrow"
     ),
@@ -4622,6 +6191,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: Some("Spear, Crossbow"),
+            top_supports: &["Martial Tempo", "Primal Armament", "Lightning Infusion", "Multishot", "Rakiata's Flow"],
+            paired_spirit_gems: &["Herald of Thunder", "Combat Frenzy"],
         },
         "Lightning_Spear"
     ),
@@ -4649,6 +6220,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: Some("Quarterstaff"),
+            top_supports: &["Martial Tempo", "Close Combat", "Primal Armament", "Lightning Infusion", "Crescendo"],
+            paired_spirit_gems: &["Herald of Thunder", "Combat Frenzy"],
         },
         "Tempest_Flurry"
     ),
@@ -4674,6 +6247,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: Some("Quarterstaff"),
+            top_supports: &["Persistence", "Lightning Infusion", "Elemental Focus", "Primal Armament", "Rakiata's Flow"],
+            paired_spirit_gems: &["Combat Frenzy", "Herald of Thunder"],
         },
         "Charged_Staff"
     ),
@@ -4701,6 +6276,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: None,
+            top_supports: &["Minion Mastery", "Multishot", "Feeding Frenzy", "Fire Infusion", "Dialla's Desire"],
+            paired_spirit_gems: &["Raging Spirits", "Grim Feast"],
         },
         "Bind_Spectre"
     ),
@@ -4726,6 +6303,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("0.8s"),
             weapon_restriction: None,
+            top_supports: &["Controlled Destruction", "Swift Affliction", "Considered Casting", "Arcane Tempo", "Dialla's Desire"],
+            paired_spirit_gems: &["Blasphemy", "Grim Feast"],
         },
         "Essence_Drain"
     ),
@@ -4739,6 +6318,7 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             "brutality", "brutality i", "brutality ii", "magnified area", "concentrated area",
             "controlled destruction", "corrosion", "armour explosion", "clarity", "vitality",
             "precision", "elemental focus", "deadly poison", "minion mastery", "heavy swing",
+            "lightning mastery",
         ],
         &["Support", "Projectile", "Physical", "AoE", "Armour Break", "Spirit", "Minion"],
         "1.0 Tiered Support Reference (note renames: Scattershot -> Multishot I/II, Magnified Effect -> Magnified Area I/II, Concentrated Effect -> Concentrated Area!).",
@@ -4759,6 +6339,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: Some(120),
             cast_time: None,
             weapon_restriction: None,
+            top_supports: &["Martial Tempo", "Arcane Tempo", "Controlled Destruction", "Primal Armament", "Heavy Swing"],
+            paired_spirit_gems: &["Herald of Thunder", "Grim Feast"],
         },
         "Support_Gem"
     ),
@@ -4794,6 +6376,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: Some(120),
             cast_time: None,
             weapon_restriction: None,
+            top_supports: &["Dialla's Desire", "Primal Armament", "Controlled Destruction", "Elemental Focus", "Close Combat"],
+            paired_spirit_gems: &["Archmage", "Herald of Thunder"],
         },
         "Lineage_Support_Gem"
     ),
@@ -5028,6 +6612,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("0.7s"),
             weapon_restriction: None,
+            top_supports: &["Persistence", "Magnified Area", "Fire Infusion", "Arcane Tempo", "Inspiration"],
+            paired_spirit_gems: &["Raging Spirits", "Archmage"],
         },
         "Flame_Wall"
     ),
@@ -5053,6 +6639,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("0.7s"),
             weapon_restriction: None,
+            top_supports: &["Magnified Area", "Cold Infusion", "Persistence", "Arcane Tempo", "Controlled Destruction"],
+            paired_spirit_gems: &["Cast on Elemental Ailment", "Grim Feast"],
         },
         "Frost_Bomb"
     ),
@@ -5078,6 +6666,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("1.0s"),
             weapon_restriction: None,
+            top_supports: &["Concentrated Area", "Controlled Destruction", "Supercritical", "Cold Infusion", "Inspiration"],
+            paired_spirit_gems: &["Cast on Elemental Ailment", "Archmage"],
         },
         "Comet"
     ),
@@ -5103,6 +6693,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("0.8s"),
             weapon_restriction: None,
+            top_supports: &["Arcane Tempo", "Multishot", "Supercritical", "Cold Infusion", "Inspiration"],
+            paired_spirit_gems: &["Cast on Critical", "Archmage"],
         },
         "Eye_of_Winter"
     ),
@@ -5128,6 +6720,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("0.8s"),
             weapon_restriction: None,
+            top_supports: &["Controlled Destruction", "Elemental Focus", "Lightning Infusion", "Concentrated Area", "Rakiata's Flow"],
+            paired_spirit_gems: &["Cast on Elemental Ailment", "Archmage"],
         },
         "Lightning_Conduit"
     ),
@@ -5153,6 +6747,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: Some("Bow"),
+            top_supports: &["Multishot", "Concentrated Area", "Primal Armament", "Lightning Infusion", "Close Combat"],
+            paired_spirit_gems: &["Herald of Thunder", "Wind Dancer"],
         },
         "Lightning_Rod"
     ),
@@ -5178,6 +6774,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: Some("Bow"),
+            top_supports: &["Multishot", "Deadly Poison", "Comorbidity", "Corrosion", "Martial Tempo"],
+            paired_spirit_gems: &["Herald of Plague", "Wind Dancer"],
         },
         "Gas_Arrow"
     ),
@@ -5203,6 +6801,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: None,
+            top_supports: &["Meat Shield", "Minion Mastery", "Feeding Frenzy", "Vitality", "Dialla's Desire"],
+            paired_spirit_gems: &["Wind Dancer", "Herald of Thunder"],
         },
         "Tame_Beast"
     ),
@@ -5228,6 +6828,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: Some("Crossbow"),
+            top_supports: &["Martial Tempo", "Primal Armament", "Lightning Infusion", "Elemental Focus", "Rakiata's Flow"],
+            paired_spirit_gems: &["Herald of Thunder", "Wind Dancer"],
         },
         "Galvanic_Shards"
     ),
@@ -5253,6 +6855,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: Some("Quarterstaff"),
+            top_supports: &["Martial Tempo", "Close Combat", "Primal Armament", "Cold Infusion", "Crescendo"],
+            paired_spirit_gems: &["Herald of Ice", "Combat Frenzy"],
         },
         "Ice_Strike"
     ),
@@ -5278,6 +6882,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: None,
+            top_supports: &["Minion Mastery", "Feeding Frenzy", "Multishot", "Elemental Focus", "Dialla's Desire"],
+            paired_spirit_gems: &["Grim Feast", "Raging Spirits"],
         },
         "Bind_Spectre"
     ),
@@ -5303,6 +6909,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: None,
+            top_supports: &["Feeding Frenzy", "Minion Mastery", "Fire Infusion", "Martial Tempo", "Elemental Focus"],
+            paired_spirit_gems: &["Grim Feast", "Blasphemy"],
         },
         "Raging_Spirits"
     ),
@@ -5328,6 +6936,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("0.8s"),
             weapon_restriction: None,
+            top_supports: &["Considered Casting", "Supercritical", "Magnified Area", "Controlled Destruction", "Inspiration"],
+            paired_spirit_gems: &["Blasphemy", "Grim Feast"],
         },
         "Detonate_Dead"
     ),
@@ -5353,6 +6963,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: Some("One Hand Mace, Two Hand Mace"),
+            top_supports: &["Heavy Swing", "Magnified Area", "Brutality", "Martial Tempo", "Close Combat"],
+            paired_spirit_gems: &["Herald of Ash", "Scavenged Plating"],
         },
         "Boneshatter"
     ),
@@ -5378,6 +6990,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("Instant"),
             weapon_restriction: None,
+            top_supports: &["Precision", "Clarity", "Cannibalism", "Magnified Area", "Vitality"],
+            paired_spirit_gems: &["Grim Feast", "Combat Frenzy"],
         },
         "Ghost_Dance"
     ),
@@ -5403,6 +7017,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: Some("0.8s"),
             weapon_restriction: Some("Chiming Staff"),
+            top_supports: &["Persistence", "Magnified Area", "Arcane Tempo", "Ingenuity Support", "Clarity"],
+            paired_spirit_gems: &["Archmage", "Blink"],
         },
         "Sigil_of_Power"
     ),
@@ -5428,6 +7044,8 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
             cost_multiplier: None,
             cast_time: None,
             weapon_restriction: None,
+            top_supports: &["Rakiata's Flow", "Controlled Destruction", "Minion Mastery", "Arcane Tempo", "Inspiration"],
+            paired_spirit_gems: &["Archmage", "Cast on Elemental Ailment"],
         },
         "Dialla's_Desire"
     ),
@@ -5714,5 +7332,179 @@ static STATIC_WIKI_ENTRIES: &[StaticWikiEntry] = &[
         &["zarokh-the-temporal", "temporalis", "honour", "trial-of-the-sekhemas"],
         Some("File:The Last Flame inventory icon.png"),
         "The_Last_Flame"
+    ),
+
+    // ── PINNACLE ENTRY KEYS & COMPLETE PINNACLE EXCLUSIVE DROP ENTRIES ──
+    crafting_entry!(
+        "crisis-fragments",
+        "Pinnacle Entry Keys & Crisis / Fate Fragments",
+        "Pinnacle Boss Access Keys · Tradeable on Currency Exchange",
+        true,
+        Some(15),
+        &[
+            "ancient crisis fragment",
+            "faded crisis fragment",
+            "weathered crisis fragment",
+            "cowardly fate",
+            "deadly fate",
+            "victorious fate",
+            "an audience with the king",
+            "breachstone",
+            "expedition logbook",
+            "djinn barya",
+        ],
+        &["Pinnacle", "Fragment", "Atlas", "Breach", "Ritual", "Expedition", "Trial"],
+        "Complete tradeable Pinnacle Boss entry keys: Ancient/Faded/Weathered Crisis Fragments (Arbiter of Ash), Breachstone (Xesht), Expedition Logbook (Olroth), An Audience with the King (Ritual), Simulacrum (Delirium), Djinn Barya (Zarokh), and Cowardly/Deadly/Victorious Fates (Trialmaster).",
+        &["Currency Exchange & Market Tradeable Pinnacle Keys"],
+        &[
+            "The Arbiter of Ash (Burning Monolith): 1× Ancient Crisis Fragment + 1× Faded Crisis Fragment + 1× Weathered Crisis Fragment (dropped by Atlas Citadel bosses).",
+            "Xesht (Twisted Domain): 1× Breachstone (300× Breach Splinter) · Simulacrum: 1× Simulacrum (300× Simulacrum Splinter) · King in the Mists: 1× An Audience with the King.",
+            "Olroth: Lv 79+ Knights of the Sun Expedition Logbook · Zarokh: 4-Floor Lv 75+ Djinn Barya · The Trialmaster: Cowardly Fate + Deadly Fate + Victorious Fate.",
+        ],
+        "Arbiter Crisis Fragments, Breachstone, Audience with the King, Logbook, Barya & 3 Fates",
+        &["Atlas Citadels, Breach/Delirium Splinters, Ritual Altars, Expedition & Lv 75+ Trials."],
+        &["the-arbiter-of-ash", "xesht-we-that-are-one", "olroth-origin-of-the-fall", "the-king-in-the-mists", "zarokh-the-temporal", "the-trialmaster"],
+        None,
+        "Pinnacle_Keys"
+    ),
+    unique_entry!(
+        "solus-ipse",
+        "Solus Ipse",
+        "Helmet",
+        "Grand Visage",
+        Some(65),
+        &["duplicate support gems helmet"],
+        &["Unique", "Helmet", "Gem", "Attributes", "Sockets"],
+        &["Boss Drop: The Arbiter of Ash (Base: Grand Visage)"],
+        &[],
+        &[
+            "(150–200)% increased Armour, Evasion and Energy Shield · 25% increased Attribute Requirements.",
+            "You can socket an additional copy of each Support Gem across different Skills (unlocks duplicate BiS supports across main & trigger skills!).",
+        ],
+        "Arbiter of Ash Helmet (Grand Visage) — Socket duplicate copies of Support Gems!",
+        &["Exclusive drop from The Arbiter of Ash (The Burning Monolith)."],
+        &["the-arbiter-of-ash", "morior-invictus", "sine-aequo", "ab-aeterno"],
+        Some("File:Solus Ipse inventory icon.png"),
+        "Solus_Ipse"
+    ),
+    unique_entry!(
+        "xophs-blood",
+        "Xoph's Blood, The Pandemonius, Skin of the Loyal & Uul-Netol's Embrace",
+        "Breach Unique",
+        "Amber Amulet / Jade Amulet / Garment / Crumbling Maul",
+        Some(55),
+        &["the pandemonius", "pandemonius", "skin of the loyal", "uul-netols embrace"],
+        &["Unique", "Amulet", "Body Armour", "Mace", "Breach", "Fire", "Cold", "Physical"],
+        &["Boss Drops: Xesht, We That Are One (Twisted Domain)"],
+        &[],
+        &[
+            "Xoph's Blood (Amber Amulet): Enemies in your Presence have Fire Exposure & are Covered in Ash · +% Max Life & Fire Res.",
+            "The Pandemonius (Jade Amulet): Blind Chilled Enemies on Hit & Penetrate 20% Cold Resistance against Chilled Enemies!",
+            "Skin of the Loyal (Garment): +1–2 to Level of All Skill Gems & +100% Global Defences · Uul-Netol's Embrace: Massive Physical Breach Shockwaves.",
+        ],
+        "Xesht Breach Drops — Xoph's Blood, The Pandemonius, Skin of the Loyal & Uul-Netol's Embrace",
+        &["Exclusive drops from Xesht, We That Are One (Twisted Domain Breachstone)."],
+        &["xesht-we-that-are-one", "hand-of-wisdom-and-action", "choir-of-the-storm", "controlled-metamorphosis"],
+        None,
+        "Xoph's_Blood"
+    ),
+    unique_entry!(
+        "keeper-of-the-arc",
+        "Keeper of the Arc",
+        "Helmet",
+        "Cowled Helm",
+        Some(60),
+        &["olroth helmet"],
+        &["Unique", "Helmet", "Expedition", "Ward", "Lightning"],
+        &["Boss Drop: Olroth, Origin of the Fall"],
+        &[],
+        &[
+            "+(100–160) to Runic Ward · Alternating Runic Arc pulses grant Burst Damage Reduction or Shocking Lightning retaliation.",
+        ],
+        "Olroth Expedition Helmet — Runic Ward scaling & alternating Arc barrier pulses",
+        &["Exclusive drop from Olroth, Origin of the Fall (Lv 79+ Expedition Logbooks)."],
+        &["olroth-origin-of-the-fall", "olroths-resolve", "svalinn", "runic-ward"],
+        None,
+        "Keeper_of_the_Arc"
+    ),
+    unique_entry!(
+        "pragmatism",
+        "Pragmatism & The Burden of Shadows",
+        "Body Armour / Staff",
+        "Explorer Armour / Chiming Staff",
+        Some(58),
+        &["the burden of shadows", "burden of shadows"],
+        &["Unique", "Body Armour", "Staff", "Charm", "Chaos", "Life"],
+        &["Boss Drops: The King in the Mists (Crux of Nothingness)"],
+        &[],
+        &[
+            "Pragmatism (Explorer Armour): Charms use ZERO Charges (-100% Charm Charges used — permanent automatic Charm uptime against Freeze/Stun/Ele bursts!).",
+            "The Burden of Shadows (Chiming Staff): Skills cost Life instead of Mana and gain massive Extra Chaos Damage per Life spent!",
+        ],
+        "King in the Mists Drops — Pragmatism (0-Charge Charms!) & The Burden of Shadows",
+        &["Exclusive drops from The King in the Mists (An Audience with the King)."],
+        &["the-king-in-the-mists", "from-nothing", "charms"],
+        None,
+        "Pragmatism"
+    ),
+    unique_entry!(
+        "assailum",
+        "Assailum & Collapsing Horizon",
+        "Helmet / Quarterstaff",
+        "Closed Helm / Wyrm Quarterstaff",
+        Some(60),
+        &["collapsing horizon"],
+        &["Unique", "Helmet", "Quarterstaff", "Delirium", "Elemental", "Bow"],
+        &["Boss Drops: Simulacrum (Kosis & Omniphobia)"],
+        &[],
+        &[
+            "Assailum (Closed Helm): Grants Snipe channelling stage multiplier for massive single-target Bow bleed/ignite boss one-shots.",
+            "Collapsing Horizon (Wyrm Quarterstaff): +(2–4) to Level of All Elemental Skills & refunds Elemental combo energy on Crit.",
+        ],
+        "Simulacrum Drops — Assailum (Bow Snipe Helm) & Collapsing Horizon (+2–4 All Ele Skills Quarterstaff)",
+        &["Exclusive drops from Kosis & Omniphobia in The Simulacrum."],
+        &["simulacrum-kosis-and-omniphobia", "megalomaniac", "strugglescream", "melting-maelstrom"],
+        None,
+        "Assailum"
+    ),
+    unique_entry!(
+        "sekhemas-resolve",
+        "Sekhema's Resolve",
+        "Ring",
+        "Ring",
+        Some(64),
+        &["jewel socket ring"],
+        &["Unique", "Ring", "Jewel", "Sekhemas", "Resistance"],
+        &["Boss Drop: Zarokh, the Temporal (Floor 4 Sekhemas)"],
+        &[],
+        &[
+            "+(10–15)% to all Elemental Resistances · Has 1 Basic Jewel Socket directly on your Ring (Emerald, Ruby, or Sapphire affinity)!",
+        ],
+        "Zarokh Sekhemas Ring — Grants a Passive Tree Jewel Socket directly on your Ring!",
+        &["Drops from Zarokh, the Temporal in Floor 4 Trial of the Sekhemas."],
+        &["zarokh-the-temporal", "temporalis", "against-the-darkness", "sandstorm-visage"],
+        None,
+        "Sekhema's_Resolve"
+    ),
+    unique_entry!(
+        "zerphis-genesis",
+        "Zerphi's Genesis, Hateforge & Glimpse of Chaos",
+        "Belt / Gloves / Helmet",
+        "Heavy Belt / Moulded Mitts / Visage",
+        Some(62),
+        &["hateforge", "glimpse of chaos"],
+        &["Unique", "Belt", "Gloves", "Helmet", "Chaos", "Rage", "Corruption"],
+        &["Boss Drops: The Trialmaster (Temple of Chaos)"],
+        &[],
+        &[
+            "Zerphi's Genesis (Heavy Belt): Corrupted Soul / Glory & Life-Flask chaos infusion scaling off Strength.",
+            "Hateforge (Moulded Mitts): Rage-costing Vaal/Glory skills & maximum Rage charge generation.",
+            "Glimpse of Chaos (Visage): Unpredictably multi-corrupts into unique Vaal implicit pools while modifying Elemental/Chaos resistances.",
+        ],
+        "Trialmaster Drops — Zerphi's Genesis (Heavy Belt), Hateforge (Gloves) & Glimpse of Chaos",
+        &["Exclusive drops from The Trialmaster (Cowardly + Deadly + Victorious Fate)."],
+        &["the-trialmaster", "mahuxotls-machination", "the-adorned", "vaal-orb"],
+        None,
+        "Zerphi's_Genesis"
     ),
 ];

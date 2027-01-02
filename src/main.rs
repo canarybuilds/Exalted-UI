@@ -748,6 +748,9 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
     let clipboard = ClipboardHandle::spawn()?;
     let mut stash_scroll_enabled = wcfg_init.stash_scroll_enabled;
     let mut trade_whisper_enabled = wcfg_init.trade_whisper_enabled;
+    let mut wealth_stack_scan_enabled = wcfg_init.wealth_stack_scan_enabled;
+    let mut last_scanned_clip = String::new();
+    let mut last_stack_scan_poll = Instant::now();
     let live_hotkeys = Arc::new(RwLock::new(wcfg_init.hotkeys.clone()));
     let cycle_filter_hotkey = Arc::new(RwLock::new(
         wcfg_init.hotkeys.cycle_filter_strictness.clone(),
@@ -777,6 +780,17 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
         trade_eff_tx,
         Some(trade_extra_tx),
     )?;
+    trade_overlay.send(TradeOverlayCommand::SetQuickMacros {
+        selling: wcfg_init.selling_quick_macros.iter().map(Into::into).collect(),
+        buying: wcfg_init.buying_quick_macros.iter().map(Into::into).collect(),
+    });
+    if let Some(eco) = crate::trade::load_cached_economy_snapshot() {
+        if eco.divine_to_exalted > 1.0 {
+            trade_overlay.send(TradeOverlayCommand::SetDivineToExalted(
+                eco.divine_to_exalted,
+            ));
+        }
+    }
 
     let ev_tx_in = ev_tx.clone();
     thread::Builder::new()
@@ -843,7 +857,7 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
     )?;
 
     let mut tracker = ClientLogTracker::new(&cfg);
-    let llm = MercuryClient::new(&cfg, &profile);
+    let _initial_llm = MercuryClient::new(&cfg, &profile);
     let xconn = DisplayConn::connect()?;
     let mut last_trigger = Instant::now() - Duration::from_secs(5);
     let mut last_ui_toggle = Instant::now() - Duration::from_secs(5);
@@ -871,6 +885,11 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
             zone,
             league: None,
             anchor: gw,
+        });
+        dashboard.send(DashboardCommand::SyncClientLogTelemetry {
+            is_afk: tracker.is_afk(),
+            boss_arena: tracker.last_boss_arena().map(str::to_string),
+            log_oversize_hint: tracker.client_log_oversize_hint(),
         });
     }
 
@@ -1054,6 +1073,28 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                                 ttl: Some(Duration::from_millis(2500)),
                             });
                         }
+                        DashboardEffect::QuickMacrosChanged { selling, buying } => {
+                            trade_overlay.send(TradeOverlayCommand::SetQuickMacros {
+                                selling: selling.iter().map(Into::into).collect(),
+                                buying: buying.iter().map(Into::into).collect(),
+                            });
+                        }
+                        DashboardEffect::DivineRateSynced(div_to_ex) => {
+                            if div_to_ex.is_finite() && div_to_ex > 1.0 {
+                                trade_overlay
+                                    .send(TradeOverlayCommand::SetDivineToExalted(div_to_ex));
+                            }
+                        }
+                        DashboardEffect::SeedListedStashPrices { entries } => {
+                            trade_overlay
+                                .send(TradeOverlayCommand::SeedListedStashPrices { entries });
+                        }
+                        DashboardEffect::WealthStackScanToggle(enabled) => {
+                            wealth_stack_scan_enabled = enabled;
+                            if enabled {
+                                last_scanned_clip = clipboard.read_text().unwrap_or_default();
+                            }
+                        }
                         DashboardEffect::ExitApp => {
                             break;
                         }
@@ -1217,6 +1258,11 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                                 })
                         };
                         if let Some((raw_text, rarity_hint)) = item_pair {
+                            if wealth_stack_scan_enabled {
+                                last_scanned_clip = raw_text.clone();
+                                dashboard
+                                    .send(DashboardCommand::ScanCopiedStack(raw_text.clone()));
+                            }
                             let parsed = parse_poe2_item(&raw_text, rarity_hint.as_deref());
                             if is_price_hotkey {
                                 dashboard.send(DashboardCommand::ShowPriceCheck {
@@ -1381,15 +1427,47 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                     }
 
                     let equipped_store = load_equipped_store();
-                    let (parsed_eq, parsed_cand, rust_cmp) = parse_and_compare_deterministically(
+                    let active_lib = crate::build_profile::load_build_library();
+                    let live_profile = active_lib
+                        .active_build_profile()
+                        .unwrap_or_else(|| profile.clone());
+                    let live_llm = MercuryClient::new(&cfg, &live_profile);
+                    let (mut parsed_eq, parsed_cand, mut rust_cmp) = parse_and_compare_deterministically(
                         &captured,
                         &snap,
                         &equipped_store,
-                        &profile,
+                        &live_profile,
                     );
+                    if parsed_eq.is_none()
+                        && parsed_cand.category == ItemCategory::Equipment
+                        && parsed_cand.identified
+                    {
+                        if let Some((_, lib_eq)) = active_lib
+                            .resolve_equipped_for_slot(
+                                &parsed_cand.slot,
+                                snap.name.as_deref(),
+                                &equipped_store,
+                            )
+                            .into_iter()
+                            .next()
+                        {
+                            if parsed_cand
+                                .build_incompatibility_reason_for(&live_profile)
+                                .is_none()
+                                && !parsed_cand.is_equipped
+                            {
+                                rust_cmp = Some(build_deterministic_comparison(
+                                    Some(&lib_eq),
+                                    None,
+                                    &parsed_cand,
+                                ));
+                            }
+                            parsed_eq = Some(lib_eq);
+                        }
+                    }
 
                     let verdict_res = if let Some(api_key) = load_api_key() {
-                        llm.evaluate_item(
+                        live_llm.evaluate_item(
                             &api_key,
                             &captured,
                             &snap,
@@ -1399,14 +1477,15 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                             rust_cmp,
                         )
                     } else {
-                        Ok(build_offline_verdict(&parsed_cand, rust_cmp, &profile))
+                        Ok(build_offline_verdict(&parsed_cand, rust_cmp, &live_profile))
                     };
 
                     match verdict_res {
                         Ok(mut verdict) => {
                             attach_smart_inline_price_to_verdict(&mut verdict, &parsed_cand);
                             let total_ms = t_total.elapsed().as_millis() as u64;
-                            let footer = format_footer(&snap, &profile, total_ms, captured.source);
+                            let footer =
+                                format_footer(&snap, &live_profile, total_ms, captured.source);
                             eprintln!(
                                 "[check] {} [{}] ({}/10) [{}] cmp={} — {} (cap={}ms, llm={}ms, total={}ms, src={}, tip={:?})",
                                 verdict.verdict,
@@ -1512,6 +1591,26 @@ fn run_daemon(cfg: AppConfig, profile: build_profile::BuildProfile) -> Result<()
                         league: None,
                         anchor: gw,
                     });
+                }
+                dashboard.send(DashboardCommand::SyncClientLogTelemetry {
+                    is_afk: tracker.is_afk(),
+                    boss_arena: tracker.last_boss_arena().map(str::to_string),
+                    log_oversize_hint: tracker.client_log_oversize_hint(),
+                });
+            }
+        }
+
+        // Optional Wealth Stack Scanner (`Ctrl+C` over stash stacks while enabled):
+        if wealth_stack_scan_enabled
+            && last_stack_scan_poll.elapsed() >= Duration::from_millis(680)
+        {
+            last_stack_scan_poll = Instant::now();
+            if let Some(clip_txt) = clipboard.read_text() {
+                if clip_txt != last_scanned_clip {
+                    last_scanned_clip = clip_txt.clone();
+                    if is_poe_clipboard_item(&clip_txt) {
+                        dashboard.send(DashboardCommand::ScanCopiedStack(clip_txt));
+                    }
                 }
             }
         }

@@ -10614,6 +10614,27 @@ impl TradeClient {
         )
     }
 
+    /// Query live PoE2 Trade2 **Unidentified Unique** listings on `base_type` (`identified = false`, `rarity = unique`).
+    pub fn search_unidentified_unique(
+        &mut self,
+        state: &PriceCheckState,
+        base_type: &str,
+    ) -> Result<TradeSearchResult> {
+        let league = map_ssf_to_trade_league(&state.league);
+        let query_body = build_unidentified_unique_query(base_type, state.status);
+        let empty_note = format!(
+            "No unidentified Unique {base_type} listings currently online in {league}."
+        );
+        self.execute_trade2_search(
+            league,
+            &state.core_currency,
+            state.divine_to_exalted,
+            state.divine_to_chaos,
+            query_body,
+            &empty_note,
+        )
+    }
+
     /// Execute a browser-free Live Market buyer search directly against PoE2 Trade2!
     pub fn search_market(&mut self, q: &MarketSearchQuery) -> Result<TradeSearchResult> {
         let league = map_ssf_to_trade_league(&q.league);

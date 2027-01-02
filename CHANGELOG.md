@@ -4,6 +4,28 @@ All notable changes to **Exalted-UI** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.23] - 2027-01-02
+
+### Added
+- **Unidentified Unique Resolver, True-Base Evaluation, Smart Pseudo Rollups & Popup Upgrades (`src/parser.rs`, `src/trade.rs`, `src/map_check.rs`, `src/dashboard.rs`):**
+  - Added instant `<8 µs` Unidentified Unique base multi-candidate pricing (`UnidUniqueResolution`), chase-drop alert badges, and 1-click `Price Unid` Trade2 market search in both the minimal beside-item popup (`396×244`) and full Price Check bench.
+  - Separated socketed `(rune)` and `(enchant)` stats from natural `base_stats` (`BaseEvalMode::{TrueBase, IncludeAugments, IncludeCorruptImplicit}`), added auto-combined Total Resistance, Total Attributes, and opt-in Effective Life rollups, auto-enabled high-value Vaal corruption implicits, and added 10+ language clipboard header aliases.
+  - Surfaced price confidence (`HIGH/MED/LOW · ±X%`), 7-day trend sparklines, 6-bar price micro-histograms, 1-click `Travel` / `PM` buttons directly inside the beside-item popup, and instant build-aware Waystone/Precursor Tablet/Relic safety & Juice Score (`0..=100`) banners on `Ctrl+D`.
+- **Native Craft Advisor, Slot-Aware Greater Runes/Soul Cores & Multi-Build Req/Spirit Solver (`src/craft_advisor.rs`, `src/item_editor.rs`, `src/build_profile.rs`, `src/dashboard.rs`):**
+  - Added `Ctrl+Alt+C` Prefix/Suffix/Tier/Mod-Tag parsing + 120+ canonical PoE2 affix family tables, Prefix/Suffix occupancy pills (`2/3 Prefixes · 3/3 Suffixes`), `ilvl` tier-ceiling notes, `Omen of Whittling` lowest-`req_ilvl` trap warnings, and an inline `Craft & Compare` drawer with closed-form hit `%` and live Exalt/Divine expected costs for Omens, Greater/Perfect Exalts, Greater Essences, Fracturing Orbs, and Vaal corruptions.
+  - Expanded socketable simulation to 35 PoE2 1.0 Greater Runes and slot-aware Vaal Soul Cores with expensive socket-overwrite warnings.
+  - Added persistent `SavedBuildLibrary` (up to 16 named PoB2 builds + `<ItemSet>` progression loadouts), dual `Ring 1 | Ring 2` live vs-Equipped stat deltas in Price Check & Listing Inspector, a Str/Dex/Int & Spirit requirement break solver, and overcap-safe resist/attribute floor constraints in `"Shop Slot Upgrade"`.
+- **Alva Ratio Optimizer, Flip Scanner, Net Worth 80/20 Portfolio & Enhanced Trade Whisper Manager (`src/trade.rs`, `src/trade_alerts.rs`, `src/wealth.rs`, `src/widgets.rs`, `src/dashboard.rs`):**
+  - Upgraded `Market → Catalog` into a 4-mode workbench (`Catalog | Alva Ratio | Flips | Net Worth`): continued-fraction whole-number Alva ratio optimizer with Gold fees, 2/3-leg live arbitrage flip scanner, paginated 100-item rate-safe Merchant Tab valuation, zero-API rapid `Ctrl+C` stack scanning, 9-category wealth breakdown with Perth AWST daily delta & sparkline, dust slider, and Pareto 80/20 bulk liquidation checklist with `Stash` paste & `Sold`/`Undo`.
+  - Upgraded Trade Whisper cards with editable quick-reply macros in `Settings → Customisations` (including buyer `/leave` & `Sold` auto-dismiss), ToS-safe 1-click-per-action progressive `Thanks → Kick/Leave` morph, fractional Divine→Exalt 20-stack splits, whisper price-tamper alerts, and persistent `trade_history.json` ledger in `Market → History`.
+- **Interactive Campaign Buffs Navigator & MapWatch Session Efficiency (`src/campaign.rs`, `src/client_log.rs`, `src/runs.rs`, `src/dashboard.rs`):**
+  - Exposed `Notebook → Campaign Buffs` with interactive per-character completion checkboxes and irreversible quest choices across all 27 permanent buffs, live `Client.txt` zone compass hints, unconsumed Skull/Book reminders, and upcoming Act Boss elemental damage + resist deficit warnings with 1-click stash rune search.
+  - Fixed high-level solo death attribution, added AFK-paused MapWatch `Efficiency %` (`Active Map / (Map + Town + Hideout)`), multi-signal + manual `Boss ✓` kill tracking, `New Session` with Undo, borderless `Rankings`/`History` styling, and CSV / Markdown session export.
+- **Loot Explosion Simulator, Custom Multi-Condition Rules, 5-Mode `poe2.re` Regex Builder, 7 Pinnacle Cheat Cards & 51 Live-Priced Anoints (`src/loot_filter.rs`, `src/wiki_data.rs`, `src/wiki_db.rs`, `src/dashboard.rs`):**
+  - Added 20–24 item Campaign/T15 Breach/Pinnacle Loot Explosion simulations with clutter-reduction KPI and a docked Rule Inspector bar on ground-drop click in `Filters → Preview`, 24h/7d price-mover sorting & mini sparklines in `Filters → Pricing`, and structured multi-condition `CustomFilterRule` composer in `Filters → Customize`.
+  - Added permanent `Database → Regex` (`Waystones | Vendor/Gear | Tablets | Relics | Expedition`) with balanced `<= 248`-char multi-chunk splitting, 1-click `Paste to PoE2`, and preset sync to Dungeons.
+  - Consolidated all 7 Pinnacle Boss Cheat Cards (with live summed entry-key costs, threat pills, counterplay cues, and verified chase drops) into a quick-access strip on `Database → Search`, expanded Amulet Anoints from 21 to 51 live-priced tiered notables, and added clickable BiS Support/Spirit Gem pairings and Unique meta-demand callouts.
+
 ## [0.0.22] - 2027-01-02
 
 ### Added

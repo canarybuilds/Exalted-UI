@@ -15,9 +15,13 @@ use std::time::{Duration, Instant};
 use crate::actions::url_encode;
 #[allow(unused_imports)]
 pub use crate::wiki_data::{
-    anoint_recipes, canonical_slug, lookup_static_entry, search_anoint_recipes,
-    static_wiki_entries, AnointRecipe, StaticBossMeta, StaticGemMeta, StaticQuestMeta,
-    StaticWikiEntry, WikiCategory,
+    anoint_recipes, canonical_slug, lookup_gem_synergies, lookup_pinnacle_cheat_card,
+    lookup_static_entry, lookup_unique_demand_note, pinnacle_cheat_cards, search_anoint_recipes,
+    static_archetype_synergies, static_unique_demand_notes, static_wiki_entries, AnointBudgetTier,
+    AnointBuildArchetype, AnointRecipe, DamageElement, DamageThreat, GemSynergyPair,
+    PinnacleDropSpec, StaticArchetypeSynergy, StaticBossMeta, StaticGemMeta,
+    StaticPinnacleCheatCard, StaticQuestMeta, StaticUniqueDemandNote, StaticWikiEntry,
+    WikiCategory,
 };
 #[allow(unused_imports)]
 pub use crate::wiki_links::{
@@ -140,6 +144,7 @@ pub struct BossDropEntry {
     pub base_type: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct BossDetails {
     pub category: String,
@@ -149,6 +154,7 @@ pub struct BossDetails {
     pub mechanics: String,
     pub campaign_encounter_note: Option<String>,
     pub signature_drops: Vec<BossDropEntry>,
+    pub pinnacle_card: Option<&'static StaticPinnacleCheatCard>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4655,6 +4661,7 @@ fn make_boss_entry(
                     base_type: (*b).to_string(),
                 })
                 .collect(),
+            pinnacle_card: None,
         }),
         match_reason: None,
     }
@@ -4939,97 +4946,7 @@ pub fn local_world_catalog() -> Vec<WikiDbEntry> {
             ],
             "Molten One's Gift",
         ),
-        // ── FIRST-CLASS POE2 BOSSES (PINNACLE & CAMPAIGN) ──
-        make_boss_entry(
-            "The King in the Mists",
-            "Ritual Pinnacle",
-            "Crux of Nothingness",
-            "An Audience with the King",
-            "Physical, Cold, Chaos",
-            "Follow Wisp maze; stop moving on purple debuff, keep moving on red debuff",
-            Some("Also encountered in Freythorn during Act 1 Ominous Altars (+30 Permanent Spirit)."),
-            &[
-                ("Ingenuity", "Utility Belt"),
-                ("From Nothing", "Diamond Jewel"),
-                ("The Burden of Shadows", "Chiming Staff"),
-            ],
-            "The King in the Mists",
-        ),
-        make_boss_entry(
-            "Xesht, We That Are One",
-            "Breach Pinnacle",
-            "Twisted Domain",
-            "Breachstone (300 Breach Splinters)",
-            "Physical, Cold, Lightning, Chaos",
-            "Dodge expanding hand slams and clear Breach lane timer before reaching arena",
-            None,
-            &[
-                ("Hand of Wisdom and Action", "Furtive Wraps"),
-                ("Controlled Metamorphosis", "Diamond Jewel"),
-                ("Beyond Reach", "Visceral Quiver"),
-            ],
-            "Xesht, We That Are One",
-        ),
-        make_boss_entry(
-            "Olroth, Origin of the Fall",
-            "Expedition Pinnacle",
-            "Expedition Logbook Boss Arena",
-            "Expedition Logbook (Area Level 79+)",
-            "Physical, Cold",
-            "Destroy Ward sword totems during immune shield phase and dodge sweeping frost crescents",
-            None,
-            &[
-                ("Olroth's Resolve", "Ultimate Life Flask"),
-                ("Svalinn", "Crucible Tower Shield"),
-                ("Heroic Tragedy", "Timeless Jewel"),
-            ],
-            "Olroth, Origin of the Fall",
-        ),
-        make_boss_entry(
-            "The Arbiter of Ash",
-            "Atlas Pinnacle",
-            "The Burning Monolith",
-            "3 Crisis Fragments (Iron, Copper, Faded)",
-            "Fire, Physical",
-            "Stand inside falling flame circles to survive corridor blasts; dodge-roll delayed meteor slams",
-            None,
-            &[
-                ("Morior Invictus", "Grand Regalia"),
-                ("Ab Aeterno", "Grand Cuisses"),
-                ("Sine Aequo", "Grand Visage"),
-            ],
-            "The Arbiter of Ash",
-        ),
-        make_boss_entry(
-            "Zarokh, the Temporal",
-            "Sekhemas Pinnacle",
-            "Trial of the Sekhemas (Floor 4)",
-            "Djinn Barya (4 Trials, Area Lv 75+)",
-            "Lightning, Physical",
-            "Collect all hourglass orbs during the time-stop phase before the arena detonates",
-            None,
-            &[
-                ("Temporalis", "Silk Robe"),
-                ("Sandstorm Visage", "Lace Hood"),
-                ("The Last Flame", "Incense Relic"),
-            ],
-            "Zarokh, the Temporal",
-        ),
-        make_boss_entry(
-            "The Trialmaster",
-            "Chaos Pinnacle",
-            "Temple of Chaos",
-            "3 Fate Fragments (Cowardly, Deadly, Victorious)",
-            "Physical, Chaos",
-            "Avoid red time-freeze rings and break tether distance before blood slam detonation",
-            None,
-            &[
-                ("Mahuxotl's Machination", "Omen Crest Shield"),
-                ("The Adorned", "Diamond Jewel"),
-                ("Hateforge", "Moulded Mitts"),
-            ],
-            "The Trialmaster",
-        ),
+        // ── FIRST-CLASS CAMPAIGN ACT BOSSES (PINNACLES LOADED UNIFORMLY FROM `.RODATA`) ──
         make_boss_entry(
             "Count Geonor",
             "Act 1 Boss",
@@ -5064,6 +4981,13 @@ pub fn local_world_catalog() -> Vec<WikiDbEntry> {
             "Doryani, Royal Thaumaturge",
         ),
     ];
+
+    // ── ALL 7 CORE ENDGAME & PINNACLE BOSS CHEAT CARDS FROM `.RODATA` `STATIC_WIKI_ENTRIES` ──
+    for st in crate::wiki_data::static_wiki_entries() {
+        if st.boss_meta.is_some_and(|bm| bm.pinnacle_card.is_some()) {
+            out.push(static_entry_to_wiki_db_entry(st));
+        }
+    }
 
     // ── ALL 27 PERMANENT CAMPAIGN REWARDS FROM `crate::widgets::POE2_ACT_REWARDS` ──
     for sec in crate::widgets::POE2_ACT_REWARDS {
@@ -5410,6 +5334,7 @@ pub fn static_entry_to_wiki_db_entry(st: &'static StaticWikiEntry) -> WikiDbEntr
                 base_type: (*b).to_string(),
             })
             .collect(),
+        pinnacle_card: bm.pinnacle_card,
     });
 
     let help_text = if skill_details.is_none()
@@ -5684,7 +5609,12 @@ fn global_static_index() -> &'static StaticWikiIndex {
                 .entry(world_entry.name.to_ascii_lowercase())
                 .or_insert(idx);
             if let Some(st) = st_match {
-                by_id.entry(st.id.to_ascii_lowercase()).or_insert(idx);
+                let st_id_low = st.id.to_ascii_lowercase();
+                seen_kind_keys.insert((st_id_low.clone(), world_entry.entry_kind));
+                by_id.entry(st_id_low).or_insert(idx);
+                for &al in st.aliases {
+                    by_id.entry(al.to_ascii_lowercase()).or_insert(idx);
+                }
             }
             docs.push(index_doc_from_entry(
                 world_entry,
@@ -6705,11 +6635,981 @@ pub fn merge_wiki_results(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// <=248-CHAR POE2 STASH / VENDOR / WAYSTONE / TABLET / RELIC REGEX BUILDER
+// `poe2.re`-GRADE 5-MODE INTERACTIVE REGEX BUILDER (`<= 248` CHARS + MULTI-CHUNK)
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// Path of Exile 2's in-game search bar silently truncates at 250 chars; cap strictly at 248.
 pub const POE2_STASH_REGEX_MAX_CHARS: usize = 248;
+
+/// Interactive `poe2.re`-class regex tool categories under `Database -> Regex`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegexToolTab {
+    #[default]
+    Waystones,
+    VendorAndGear,
+    PrecursorTablets,
+    SekhemasRelics,
+    Expedition,
+}
+
+#[allow(dead_code)]
+impl RegexToolTab {
+    pub const ALL: &'static [RegexToolTab] = &[
+        Self::Waystones,
+        Self::VendorAndGear,
+        Self::PrecursorTablets,
+        Self::SekhemasRelics,
+        Self::Expedition,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Waystones => "waystones",
+            Self::VendorAndGear => "vendor_and_gear",
+            Self::PrecursorTablets => "precursor_tablets",
+            Self::SekhemasRelics => "sekhemas_relics",
+            Self::Expedition => "expedition",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Waystones => "Waystones",
+            Self::VendorAndGear => "Vendor & Gear",
+            Self::PrecursorTablets => "Precursor Tablets",
+            Self::SekhemasRelics => "Sekhemas Relics",
+            Self::Expedition => "Expedition",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Waystones => "Waystones",
+            Self::VendorAndGear => "Vendor/Gear",
+            Self::PrecursorTablets => "Tablets",
+            Self::SekhemasRelics => "Relics",
+            Self::Expedition => "Expedition",
+        }
+    }
+}
+
+/// 4-way modifier selection state for interactive regex builder toggles.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriModState {
+    #[default]
+    Off,
+    IncludeAny,
+    IncludeAll,
+    Exclude,
+}
+
+#[allow(dead_code)]
+impl TriModState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::IncludeAny => "Match Any (OR)",
+            Self::IncludeAll => "Require (AND)",
+            Self::Exclude => "Exclude (!)",
+        }
+    }
+
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Off => "",
+            Self::IncludeAny => "OR",
+            Self::IncludeAll => "AND",
+            Self::Exclude => "NOT",
+        }
+    }
+
+    /// Ergonomic 1-click cycling respecting whether the row defaults to `Exclude` (danger/immunity)
+    /// or `IncludeAny` / `IncludeAll` (loot/juice).
+    pub const fn cycle_for_default(self, default_on: Self) -> Self {
+        match (default_on, self) {
+            (Self::Exclude, Self::Off) => Self::Exclude,
+            (Self::Exclude, Self::Exclude) => Self::IncludeAny,
+            (Self::Exclude, _) => Self::Off,
+            (Self::IncludeAll, Self::Off) => Self::IncludeAll,
+            (Self::IncludeAll, Self::IncludeAll) => Self::IncludeAny,
+            (Self::IncludeAll, Self::IncludeAny) => Self::Exclude,
+            (Self::IncludeAll, Self::Exclude) => Self::Off,
+            (_, Self::Off) => Self::IncludeAny,
+            (_, Self::IncludeAny) => Self::IncludeAll,
+            (_, Self::IncludeAll) => Self::Exclude,
+            (_, Self::Exclude) => Self::Off,
+        }
+    }
+}
+
+/// Compile-time curated shortest-token regex entry for one of the 5 [`RegexToolTab`] categories.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticRegexModOption {
+    pub id: &'static str,
+    pub tab: RegexToolTab,
+    pub group: &'static str,
+    pub label: &'static str,
+    /// Shortest verified PoE2 stash/vendor search regex token (unquoted).
+    pub token: &'static str,
+    pub default_state: TriModState,
+    pub detail: &'static str,
+}
+
+static STATIC_REGEX_MOD_OPTIONS: &[StaticRegexModOption] = &[
+    // ── 1. WAYSTONES (Juice + Deadly Rip Exclusions) ──
+    StaticRegexModOption {
+        id: "ws-tier-15-16",
+        tab: RegexToolTab::Waystones,
+        group: "Tier & Quantified Juice",
+        label: "Tier 15–16",
+        token: "tier: 1[56]",
+        default_state: TriModState::IncludeAll,
+        detail: "Matches Pinnacle Waystone Tiers 15 and 16.",
+    },
+    StaticRegexModOption {
+        id: "ws-tier-14-plus",
+        tab: RegexToolTab::Waystones,
+        group: "Tier & Quantified Juice",
+        label: "Tier 14+",
+        token: "tier: 1[4-6]",
+        default_state: TriModState::IncludeAll,
+        detail: "Matches high Red Waystone Tiers 14, 15, and 16.",
+    },
+    StaticRegexModOption {
+        id: "ws-pack-20",
+        tab: RegexToolTab::Waystones,
+        group: "Tier & Quantified Juice",
+        label: "Pack Size +20%+",
+        token: "pack.*\\+[2-9]\\d",
+        default_state: TriModState::IncludeAny,
+        detail: "+20% to +99% Monster Pack Size.",
+    },
+    StaticRegexModOption {
+        id: "ws-drop-100",
+        tab: RegexToolTab::Waystones,
+        group: "Tier & Quantified Juice",
+        label: "Waystone Drop +100%+",
+        token: "op ch.*\\+[1-9]\\d\\d",
+        default_state: TriModState::IncludeAny,
+        detail: "+100%+ increased Waystone Drop Chance.",
+    },
+    StaticRegexModOption {
+        id: "ws-rare-30",
+        tab: RegexToolTab::Waystones,
+        group: "Tier & Quantified Juice",
+        label: "Rare Mobs +30%+",
+        token: "re mo.*\\+[3-9]\\d",
+        default_state: TriModState::IncludeAny,
+        detail: "+30%+ increased number of Rare Monsters.",
+    },
+    StaticRegexModOption {
+        id: "ws-magic-40",
+        tab: RegexToolTab::Waystones,
+        group: "Tier & Quantified Juice",
+        label: "Magic Mobs +40%+",
+        token: "ic mo.*\\+[4-9]\\d",
+        default_state: TriModState::IncludeAny,
+        detail: "+40%+ increased Magic Monsters.",
+    },
+    StaticRegexModOption {
+        id: "ws-rarity-50",
+        tab: RegexToolTab::Waystones,
+        group: "Tier & Quantified Juice",
+        label: "Item Rarity +50%+",
+        token: "rar.*it.*\\+[5-9]\\d",
+        default_state: TriModState::IncludeAny,
+        detail: "+50%+ increased Rarity of Items found.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-max-res",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "-Max Player Res",
+        token: "max.*res",
+        default_state: TriModState::Exclude,
+        detail: "Players have -% to all Maximum Player Resistances.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-ele-weak",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Elemental Weakness",
+        token: "ele.*weak",
+        default_state: TriModState::Exclude,
+        detail: "Players are Cursed with Elemental Weakness.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-penetr",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Monster Penetration",
+        token: "penetr",
+        default_state: TriModState::Exclude,
+        detail: "Monster Damage Penetrates Elemental Resistances.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-recov",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Less Recovery Rate",
+        token: "recov",
+        default_state: TriModState::Exclude,
+        detail: "Players have less Recovery Rate of Life and Energy Shield.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-no-regen",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Cannot Regenerate",
+        token: "t reg",
+        default_state: TriModState::Exclude,
+        detail: "Players cannot Regenerate Life, Mana or Energy Shield.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-no-leech",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Cannot Leech",
+        token: "t lee",
+        default_state: TriModState::Exclude,
+        detail: "Players cannot Leech Life or Mana.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-extra-chaos",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Extra Chaos Dmg",
+        token: "tra ch",
+        default_state: TriModState::Exclude,
+        detail: "Monsters deal % of Damage as Extra Chaos (FREE on CI!).",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-crit",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Monster Crit / Multi",
+        token: "tical",
+        default_state: TriModState::Exclude,
+        detail: "Monsters have increased Critical Hit Chance & Bonus.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-temp",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Temporal Chains",
+        token: "temp",
+        default_state: TriModState::Exclude,
+        detail: "Players are Cursed with Temporal Chains action slow.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-corr-blood",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Corrupted Blood / Bleed",
+        token: "corr.*bl|bleed",
+        default_state: TriModState::Exclude,
+        detail: "Corrupted Blood or Monsters Bleed on Hit.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-proj",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "+2 Monster Projectiles",
+        token: "al pr",
+        default_state: TriModState::Exclude,
+        detail: "Monsters fire additional Projectiles.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-stun",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Monster Stun Buildup",
+        token: "stun b",
+        default_state: TriModState::Exclude,
+        detail: "Monsters cause increased Stun Buildup.",
+    },
+    StaticRegexModOption {
+        id: "ws-avoid-armour-break",
+        tab: RegexToolTab::Waystones,
+        group: "Deadly Mods to Exclude",
+        label: "Break Player Armour",
+        token: "ak arm",
+        default_state: TriModState::Exclude,
+        detail: "Monsters Break Armour equal to % of Physical Damage.",
+    },
+
+    // ── 2. VENDOR & STASH GEAR (Move Speed, Spirit, +Skill Levels, Salvage, Chancing) ──
+    StaticRegexModOption {
+        id: "vg-ms-10",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Boots Movement Speed",
+        label: "10–35% Move Speed",
+        token: "[1-3]\\d% i.*mov",
+        default_state: TriModState::IncludeAny,
+        detail: "Any Campaign or Endgame Movement Speed boots (10%+).",
+    },
+    StaticRegexModOption {
+        id: "vg-ms-20",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Boots Movement Speed",
+        label: "20%+ Move Speed",
+        token: "(2\\d|3\\d)% i.*mov",
+        default_state: TriModState::IncludeAny,
+        detail: "20% to 35% Movement Speed boots.",
+    },
+    StaticRegexModOption {
+        id: "vg-ms-25",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Boots Movement Speed",
+        label: "25%+ Move Speed",
+        token: "(2[5-9]|3\\d)% i.*mov",
+        default_state: TriModState::IncludeAny,
+        detail: "25%, 30%, or 35% Movement Speed boots.",
+    },
+    StaticRegexModOption {
+        id: "vg-ms-30",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Boots Movement Speed",
+        label: "30–35% Move Speed",
+        token: "3[05]% i.*mov",
+        default_state: TriModState::IncludeAny,
+        detail: "Endgame T2 (30%) and T1 (35%) Movement Speed boots.",
+    },
+    StaticRegexModOption {
+        id: "vg-ms-35",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Boots Movement Speed",
+        label: "35% Move Speed (T1)",
+        token: "35% i.*mov",
+        default_state: TriModState::IncludeAny,
+        detail: "iLvl 82 T1 35% Movement Speed boots.",
+    },
+    StaticRegexModOption {
+        id: "vg-spirit-any",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Spirit & +Skill Levels",
+        label: "+Spirit (Any)",
+        token: "\\+\\d+ to spirit",
+        default_state: TriModState::IncludeAny,
+        detail: "Any explicit or implicit +Spirit roll on Body/Amulet/Sceptre.",
+    },
+    StaticRegexModOption {
+        id: "vg-spirit-40",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Spirit & +Skill Levels",
+        label: "+40+ Spirit",
+        token: "\\+[4-9]\\d to spirit",
+        default_state: TriModState::IncludeAny,
+        detail: "High +40 to +99 Spirit rolls.",
+    },
+    StaticRegexModOption {
+        id: "vg-lvl-all",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Spirit & +Skill Levels",
+        label: "+Level of All Skills",
+        token: "vel of all",
+        default_state: TriModState::IncludeAny,
+        detail: "Matches +1 to +7 Level of All Spell/Projectile/Melee/Minion Skills.",
+    },
+    StaticRegexModOption {
+        id: "vg-lvl-spell",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Spirit & +Skill Levels",
+        label: "+Spell Skill Levels",
+        token: "all spell",
+        default_state: TriModState::IncludeAny,
+        detail: "+Level of all Spell Skills (Wand/Staff/Focus/Amulet).",
+    },
+    StaticRegexModOption {
+        id: "vg-lvl-proj",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Spirit & +Skill Levels",
+        label: "+Projectile Skill Levels",
+        token: "all proj",
+        default_state: TriModState::IncludeAny,
+        detail: "+Level of all Projectile Skills (Bow/Quiver/Amulet).",
+    },
+    StaticRegexModOption {
+        id: "vg-lvl-melee",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Spirit & +Skill Levels",
+        label: "+Melee Skill Levels",
+        token: "all mel",
+        default_state: TriModState::IncludeAny,
+        detail: "+Level of all Melee Skills (Quarterstaff/Mace/Gloves/Amulet).",
+    },
+    StaticRegexModOption {
+        id: "vg-lvl-minion",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Spirit & +Skill Levels",
+        label: "+Minion Skill Levels",
+        token: "all min",
+        default_state: TriModState::IncludeAny,
+        detail: "+Level of all Minion Skills (Sceptre/Helmet/Amulet).",
+    },
+    StaticRegexModOption {
+        id: "vg-salvage-2s",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Salvage & Chancing Bases",
+        label: "2+ Augment Sockets",
+        token: "sockets: s s",
+        default_state: TriModState::IncludeAny,
+        detail: "2-socket vendor/stash items for high Artificer's Shard salvage.",
+    },
+    StaticRegexModOption {
+        id: "vg-salvage-q10",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Salvage & Chancing Bases",
+        label: "Quality +10%+",
+        token: "quality: \\+[12]\\d",
+        default_state: TriModState::IncludeAny,
+        detail: "Superior +10% to +20% Quality salvage fuel.",
+    },
+    StaticRegexModOption {
+        id: "vg-chance-bases",
+        tab: RegexToolTab::VendorAndGear,
+        group: "Salvage & Chancing Bases",
+        label: "Chase Chancing Bases",
+        token: "stellar am|heavy be|utility be",
+        default_state: TriModState::IncludeAny,
+        detail: "Stellar Amulet (Astramentis), Heavy Belt (Headhunter) & Utility Belt.",
+    },
+
+    // ── 3. PRECURSOR TABLETS (Bases + High-Roll Atlas Juice) ──
+    StaticRegexModOption {
+        id: "pt-base-breach",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "Tablet Bases",
+        label: "Breach Tablet",
+        token: "breach tab",
+        default_state: TriModState::IncludeAny,
+        detail: "Breach Precursor Tablet base.",
+    },
+    StaticRegexModOption {
+        id: "pt-base-ritual",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "Tablet Bases",
+        label: "Ritual Tablet",
+        token: "ritual tab",
+        default_state: TriModState::IncludeAny,
+        detail: "Ritual Precursor Tablet base.",
+    },
+    StaticRegexModOption {
+        id: "pt-base-delirium",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "Tablet Bases",
+        label: "Delirium Tablet",
+        token: "delirium tab",
+        default_state: TriModState::IncludeAny,
+        detail: "Delirium Precursor Tablet base.",
+    },
+    StaticRegexModOption {
+        id: "pt-base-expedition",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "Tablet Bases",
+        label: "Expedition Tablet",
+        token: "expedition tab",
+        default_state: TriModState::IncludeAny,
+        detail: "Expedition Precursor Tablet base.",
+    },
+    StaticRegexModOption {
+        id: "pt-base-overseer",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "Tablet Bases",
+        label: "Overseer Tablet",
+        token: "overseer tab",
+        default_state: TriModState::IncludeAny,
+        detail: "Map Boss Overseer Precursor Tablet base.",
+    },
+    StaticRegexModOption {
+        id: "pt-base-irradiated",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "Tablet Bases",
+        label: "Irradiated Tablet",
+        token: "irradiated tab",
+        default_state: TriModState::IncludeAny,
+        detail: "+1 Monster Level Irradiated Precursor Tablet base.",
+    },
+    StaticRegexModOption {
+        id: "pt-mod-pack",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "High-Roll Tablet Mods",
+        label: "Pack Size 5–7%",
+        token: "[5-7]% i.*pack",
+        default_state: TriModState::IncludeAny,
+        detail: "Top-roll 5% to 7% increased Pack Size in Radiated Maps.",
+    },
+    StaticRegexModOption {
+        id: "pt-mod-rare",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "High-Roll Tablet Mods",
+        label: "Rare Mobs 25%+",
+        token: "(2[5-9]|[3-9]\\d)% i.*rare mo",
+        default_state: TriModState::IncludeAny,
+        detail: "25%+ increased Rare Monsters in Radiated Maps.",
+    },
+    StaticRegexModOption {
+        id: "pt-mod-quant",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "High-Roll Tablet Mods",
+        label: "Waystone / Item Quant",
+        token: "quant.*it|wayst.*f",
+        default_state: TriModState::IncludeAny,
+        detail: "Increased Quantity of Items or Waystones found.",
+    },
+    StaticRegexModOption {
+        id: "pt-mod-breach-extra",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "High-Roll Tablet Mods",
+        label: "Add. Breach / Splinters",
+        token: "additional br|breach sp",
+        default_state: TriModState::IncludeAny,
+        detail: "Chance for Additional Breaches or increased Breach Splinters.",
+    },
+    StaticRegexModOption {
+        id: "pt-mod-ritual-reroll",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "High-Roll Tablet Mods",
+        label: "Reroll Favours / Tribute",
+        token: "reroll|tribute|defer",
+        default_state: TriModState::IncludeAny,
+        detail: "Reduced Ritual Reroll/Deferral cost or increased Tribute.",
+    },
+    StaticRegexModOption {
+        id: "pt-mod-delirium-fog",
+        tab: RegexToolTab::PrecursorTablets,
+        group: "High-Roll Tablet Mods",
+        label: "Delirium Fog / Rewards",
+        token: "fog|delirium rew",
+        default_state: TriModState::IncludeAny,
+        detail: "Slower Delirium Fog dissipation or faster Reward progress.",
+    },
+
+    // ── 4. SEKHEMAS RELICS (Honour Res, Merchant +Choices, Move Speed, Water) ──
+    StaticRegexModOption {
+        id: "sr-honour-res",
+        tab: RegexToolTab::SekhemasRelics,
+        group: "Honour & Survival",
+        label: "Honour Resistance",
+        token: "to honour res",
+        default_state: TriModState::IncludeAny,
+        detail: "+% to Honour Resistance (cap 75% first!).",
+    },
+    StaticRegexModOption {
+        id: "sr-max-honour-res",
+        tab: RegexToolTab::SekhemasRelics,
+        group: "Honour & Survival",
+        label: "+Max Honour Res",
+        token: "max.*honour res",
+        default_state: TriModState::IncludeAny,
+        detail: "+% to Maximum Honour Resistance.",
+    },
+    StaticRegexModOption {
+        id: "sr-max-honour",
+        tab: RegexToolTab::SekhemasRelics,
+        group: "Honour & Survival",
+        label: "Maximum Honour",
+        token: "maximum hon",
+        default_state: TriModState::IncludeAny,
+        detail: "% increased Maximum Honour.",
+    },
+    StaticRegexModOption {
+        id: "sr-merch-choices",
+        tab: RegexToolTab::SekhemasRelics,
+        group: "Merchant, Speed & Rooms",
+        label: "Merchant +Choices",
+        token: "additional ch",
+        default_state: TriModState::IncludeAny,
+        detail: "Balbala Merchant offers +2/+3 additional Boon Choices (#1 BiS!).",
+    },
+    StaticRegexModOption {
+        id: "sr-merch-prices",
+        tab: RegexToolTab::SekhemasRelics,
+        group: "Merchant, Speed & Rooms",
+        label: "Reduced Merchant Prices",
+        token: "reduced pr",
+        default_state: TriModState::IncludeAny,
+        detail: "Merchant Sacred Water prices reduced.",
+    },
+    StaticRegexModOption {
+        id: "sr-move-speed",
+        tab: RegexToolTab::SekhemasRelics,
+        group: "Merchant, Speed & Rooms",
+        label: "7–10% Move Speed",
+        token: "([7-9]|10)% i.*mov",
+        default_state: TriModState::IncludeAny,
+        detail: "7% to 10% increased Movement Speed (crucial for Zarokh Hourglasses!).",
+    },
+    StaticRegexModOption {
+        id: "sr-sacred-water",
+        tab: RegexToolTab::SekhemasRelics,
+        group: "Merchant, Speed & Rooms",
+        label: "Sacred Water",
+        token: "sacred wa",
+        default_state: TriModState::IncludeAny,
+        detail: "Gain Sacred Water at Trial start or per Room.",
+    },
+    StaticRegexModOption {
+        id: "sr-rooms-revealed",
+        tab: RegexToolTab::SekhemasRelics,
+        group: "Merchant, Speed & Rooms",
+        label: "Rooms Revealed",
+        token: "room.*rev",
+        default_state: TriModState::IncludeAny,
+        detail: "Additional Trial Map Rooms are Revealed.",
+    },
+    StaticRegexModOption {
+        id: "sr-relic-quant",
+        tab: RegexToolTab::SekhemasRelics,
+        group: "Merchant, Speed & Rooms",
+        label: "Relic Drop Quantity",
+        token: "relics dr",
+        default_state: TriModState::IncludeAny,
+        detail: "Increased quantity of Relics dropped by Zarokh (+Unique Relic chance!).",
+    },
+
+    // ── 5. EXPEDITION (Immunity Excluder + Logbook/Remnant Juice + Vendor Sniper) ──
+    StaticRegexModOption {
+        id: "ex-imm-fire",
+        tab: RegexToolTab::Expedition,
+        group: "Elemental Immunity Excluder",
+        label: "Immune to Fire",
+        token: "immune to fire",
+        default_state: TriModState::Exclude,
+        detail: "Exclude Remnants making monsters Immune to Fire Damage.",
+    },
+    StaticRegexModOption {
+        id: "ex-imm-cold",
+        tab: RegexToolTab::Expedition,
+        group: "Elemental Immunity Excluder",
+        label: "Immune to Cold",
+        token: "immune to cold",
+        default_state: TriModState::Exclude,
+        detail: "Exclude Remnants making monsters Immune to Cold Damage.",
+    },
+    StaticRegexModOption {
+        id: "ex-imm-light",
+        tab: RegexToolTab::Expedition,
+        group: "Elemental Immunity Excluder",
+        label: "Immune to Lightning",
+        token: "immune to light",
+        default_state: TriModState::Exclude,
+        detail: "Exclude Remnants making monsters Immune to Lightning Damage.",
+    },
+    StaticRegexModOption {
+        id: "ex-imm-phys",
+        tab: RegexToolTab::Expedition,
+        group: "Elemental Immunity Excluder",
+        label: "Immune to Physical",
+        token: "immune to phys",
+        default_state: TriModState::Exclude,
+        detail: "Exclude Remnants making monsters Immune to Physical Damage.",
+    },
+    StaticRegexModOption {
+        id: "ex-imm-chaos",
+        tab: RegexToolTab::Expedition,
+        group: "Elemental Immunity Excluder",
+        label: "Immune to Chaos",
+        token: "immune to chaos",
+        default_state: TriModState::Exclude,
+        detail: "Exclude Remnants making monsters Immune to Chaos Damage.",
+    },
+    StaticRegexModOption {
+        id: "ex-imm-crit",
+        tab: RegexToolTab::Expedition,
+        group: "Elemental Immunity Excluder",
+        label: "Cannot Be Crit",
+        token: "critical hits",
+        default_state: TriModState::Exclude,
+        detail: "Exclude Remnants preventing monsters from taking Critical Hits.",
+    },
+    StaticRegexModOption {
+        id: "ex-runic-mobs",
+        tab: RegexToolTab::Expedition,
+        group: "Logbook & Vendor Juice",
+        label: "Runic Monsters",
+        token: "runic m",
+        default_state: TriModState::IncludeAny,
+        detail: "Increased Runic Monster Markers or Duplicated Runic Monsters.",
+    },
+    StaticRegexModOption {
+        id: "ex-logbooks",
+        tab: RegexToolTab::Expedition,
+        group: "Logbook & Vendor Juice",
+        label: "Logbook Quantity",
+        token: "logb",
+        default_state: TriModState::IncludeAny,
+        detail: "Increased Expedition Logbooks dropped by Runic Monsters.",
+    },
+    StaticRegexModOption {
+        id: "ex-artifacts",
+        tab: RegexToolTab::Expedition,
+        group: "Logbook & Vendor Juice",
+        label: "Artifact Quantity",
+        token: "artif",
+        default_state: TriModState::IncludeAny,
+        detail: "Increased Quantity of Expedition Artifacts.",
+    },
+    StaticRegexModOption {
+        id: "ex-knights-sun",
+        tab: RegexToolTab::Expedition,
+        group: "Logbook & Vendor Juice",
+        label: "Knights of the Sun (Olroth)",
+        token: "knights of the sun|olroth",
+        default_state: TriModState::IncludeAny,
+        detail: "Logbook site containing Knights of the Sun & Olroth boss tomb!",
+    },
+    StaticRegexModOption {
+        id: "ex-vendor-sniper",
+        tab: RegexToolTab::Expedition,
+        group: "Logbook & Vendor Juice",
+        label: "Gwennen/Rog Top Bases",
+        token: "stellar am|heavy be|grand reg|dualstring",
+        default_state: TriModState::IncludeAny,
+        detail: "Snipes S-tier Chancing & Crafting bases in Expedition vendor windows.",
+    },
+];
+
+#[allow(dead_code)]
+pub fn all_regex_mod_options() -> &'static [StaticRegexModOption] {
+    STATIC_REGEX_MOD_OPTIONS
+}
+
+#[allow(dead_code)]
+pub fn regex_mod_options_for_tab(tab: RegexToolTab) -> Vec<&'static StaticRegexModOption> {
+    STATIC_REGEX_MOD_OPTIONS
+        .iter()
+        .filter(|m| m.tab == tab)
+        .collect()
+}
+
+#[allow(dead_code)]
+pub fn lookup_regex_mod_option(id: &str) -> Option<&'static StaticRegexModOption> {
+    STATIC_REGEX_MOD_OPTIONS
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(id.trim()))
+}
+
+/// Returns the curated Waystone deadly-mod exclusion IDs for a [`WaystoneBuildArchetype`]
+/// (e.g. `ChaosInoculation` never wastes regex budget excluding `Extra Chaos Damage`!).
+#[allow(dead_code)]
+pub fn archetype_waystone_danger_mod_ids(
+    archetype: WaystoneBuildArchetype,
+) -> &'static [&'static str] {
+    match archetype {
+        WaystoneBuildArchetype::GeneralHardcore => &[
+            "ws-avoid-max-res",
+            "ws-avoid-penetr",
+            "ws-avoid-ele-weak",
+            "ws-avoid-extra-chaos",
+            "ws-avoid-crit",
+            "ws-avoid-recov",
+        ],
+        WaystoneBuildArchetype::ChaosInoculation => &[
+            "ws-avoid-max-res",
+            "ws-avoid-penetr",
+            "ws-avoid-no-regen",
+            "ws-avoid-recov",
+            "ws-avoid-stun",
+        ],
+        WaystoneBuildArchetype::BloodMageLifeCost => &[
+            "ws-avoid-no-leech",
+            "ws-avoid-no-regen",
+            "ws-avoid-recov",
+            "ws-avoid-max-res",
+            "ws-avoid-corr-blood",
+        ],
+        WaystoneBuildArchetype::ArmourMelee => &[
+            "ws-avoid-armour-break",
+            "ws-avoid-max-res",
+            "ws-avoid-penetr",
+            "ws-avoid-crit",
+            "ws-avoid-temp",
+        ],
+        WaystoneBuildArchetype::EvasionEsCaster => &[
+            "ws-avoid-stun",
+            "ws-avoid-proj",
+            "ws-avoid-max-res",
+            "ws-avoid-penetr",
+            "ws-avoid-no-regen",
+        ],
+        WaystoneBuildArchetype::ArchmageMindOverMatter => &[
+            "ws-avoid-no-regen",
+            "ws-avoid-recov",
+            "ws-avoid-no-leech",
+            "ws-avoid-max-res",
+            "ws-avoid-penetr",
+        ],
+    }
+}
+
+/// User-saved custom regex preset (syncable between `Database -> Regex` and `Dungeons -> Live Run`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedRegexPreset {
+    pub name: String,
+    pub tab: RegexToolTab,
+    pub chunks: Vec<String>,
+}
+
+/// Stateful pure-Rust 5-mode Regex Builder (`< 20 µs` compilation, zero allocations when idle).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RegexBuilderState {
+    pub active_tab: RegexToolTab,
+    pub mod_states: std::collections::BTreeMap<String, TriModState>,
+    pub min_waystone_tier: Option<u32>,
+    pub custom_include: String,
+    pub custom_exclude: String,
+    pub saved_presets: Vec<SavedRegexPreset>,
+}
+
+#[allow(dead_code)]
+impl RegexBuilderState {
+    pub fn state_for(&self, mod_id: &str) -> TriModState {
+        self.mod_states
+            .get(mod_id)
+            .copied()
+            .unwrap_or(TriModState::Off)
+    }
+
+    pub fn set_mod_state(&mut self, mod_id: &str, state: TriModState) {
+        if state == TriModState::Off {
+            self.mod_states.remove(mod_id);
+        } else {
+            self.mod_states.insert(mod_id.to_string(), state);
+        }
+    }
+
+    pub fn toggle_mod(&mut self, mod_id: &str) -> TriModState {
+        let default_on = lookup_regex_mod_option(mod_id)
+            .map(|m| m.default_state)
+            .unwrap_or(TriModState::IncludeAny);
+        let next = self.state_for(mod_id).cycle_for_default(default_on);
+        self.set_mod_state(mod_id, next);
+        next
+    }
+
+    pub fn clear_active_tab(&mut self) {
+        let tab = self.active_tab;
+        for opt in STATIC_REGEX_MOD_OPTIONS.iter().filter(|m| m.tab == tab) {
+            self.mod_states.remove(opt.id);
+        }
+        if tab == RegexToolTab::Waystones {
+            self.min_waystone_tier = None;
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.mod_states.clear();
+        self.min_waystone_tier = None;
+        self.custom_include.clear();
+        self.custom_exclude.clear();
+    }
+
+    /// 1-click prefill of `Waystones` exclusions tailored to `archetype`.
+    pub fn apply_archetype_prefill(&mut self, archetype: WaystoneBuildArchetype) {
+        self.active_tab = RegexToolTab::Waystones;
+        for opt in STATIC_REGEX_MOD_OPTIONS
+            .iter()
+            .filter(|m| m.tab == RegexToolTab::Waystones && m.default_state == TriModState::Exclude)
+        {
+            self.mod_states.remove(opt.id);
+        }
+        for &id in archetype_waystone_danger_mod_ids(archetype) {
+            self.mod_states.insert(id.to_string(), TriModState::Exclude);
+        }
+    }
+
+    /// Compiles the active tab's selections + custom tokens into a [`StashRegexSpec`].
+    pub fn to_spec_for_tab(&self, tab: RegexToolTab) -> StashRegexSpec {
+        let mut include_any = Vec::new();
+        let mut include_all = Vec::new();
+        let mut exclude_any = Vec::new();
+
+        for opt in STATIC_REGEX_MOD_OPTIONS.iter().filter(|m| m.tab == tab) {
+            match self.state_for(opt.id) {
+                TriModState::Off => {}
+                TriModState::IncludeAny => include_any.push(opt.token.to_string()),
+                TriModState::IncludeAll => include_all.push(opt.token.to_string()),
+                TriModState::Exclude => exclude_any.push(opt.token.to_string()),
+            }
+        }
+        for tok in self
+            .custom_include
+            .split(['|', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            include_any.push(tok.to_string());
+        }
+        for tok in self
+            .custom_exclude
+            .split(['|', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            exclude_any.push(tok.to_string());
+        }
+
+        StashRegexSpec {
+            include_any,
+            include_all,
+            exclude_any,
+            min_waystone_tier: if tab == RegexToolTab::Waystones {
+                self.min_waystone_tier
+            } else {
+                None
+            },
+            max_chars: POE2_STASH_REGEX_MAX_CHARS,
+        }
+    }
+
+    pub fn build(&self) -> StashRegexResult {
+        build_poe2_stash_regex(&self.to_spec_for_tab(self.active_tab))
+    }
+
+    pub fn save_current_preset(&mut self, name: &str) -> Option<SavedRegexPreset> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let built = self.build();
+        if built.chunks.is_empty() {
+            return None;
+        }
+        let preset = SavedRegexPreset {
+            name: clean.to_string(),
+            tab: self.active_tab,
+            chunks: built.chunks,
+        };
+        if let Some(existing) = self
+            .saved_presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(clean))
+        {
+            *existing = preset.clone();
+        } else {
+            self.saved_presets.push(preset.clone());
+        }
+        Some(preset)
+    }
+
+    pub fn remove_preset(&mut self, idx: usize) -> bool {
+        if idx < self.saved_presets.len() {
+            self.saved_presets.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -6882,19 +7782,97 @@ fn format_waystone_tier_regex(min_tier: u32) -> Option<String> {
     Some(format!("\"{pat}\""))
 }
 
+fn clamp_single_regex_token(tok: &str, max_inner_len: usize) -> (String, bool) {
+    if max_inner_len == 0 {
+        return (String::new(), !tok.is_empty());
+    }
+    let count = tok.chars().count();
+    if count <= max_inner_len {
+        return (tok.to_string(), false);
+    }
+    // Avoid ending on a dangling escape backslash `\` when clamping an extreme custom token
+    let mut out: String = tok.chars().take(max_inner_len).collect();
+    if out.ends_with('\\') {
+        out.pop();
+    }
+    (out, true)
+}
+
+fn partition_or_tokens_into_clauses(
+    tokens: &[String],
+    negated: bool,
+    max_clause_len: usize,
+) -> (Vec<String>, bool) {
+    let wrap_overhead = if negated { 3usize } else { 2usize }; // `!"..."` vs `"..."`
+    let max_inner = max_clause_len.saturating_sub(wrap_overhead);
+    let mut clauses = Vec::new();
+    let mut cur = String::new();
+    let mut cur_chars = 0usize;
+    let mut any_clamped = false;
+
+    for raw_tok in tokens {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        let (tok, clamped) = clamp_single_regex_token(raw_tok, max_inner);
+        if clamped {
+            any_clamped = true;
+        }
+        if tok.is_empty() {
+            continue;
+        }
+        let t_len = tok.chars().count();
+        let needed = if cur.is_empty() { t_len } else { t_len + 1 };
+        if !cur.is_empty() && cur_chars + needed > max_inner {
+            clauses.push(if negated {
+                format!("!\"{cur}\"")
+            } else {
+                format!("\"{cur}\"")
+            });
+            cur.clear();
+            cur_chars = 0;
+        }
+        if !cur.is_empty() {
+            cur.push('|');
+            cur_chars += 1;
+        }
+        cur.push_str(&tok);
+        cur_chars += t_len;
+    }
+
+    if !cur.is_empty() {
+        clauses.push(if negated {
+            format!("!\"{cur}\"")
+        } else {
+            format!("\"{cur}\"")
+        });
+    }
+    (clauses, any_clamped)
+}
+
 /// Build a guaranteed `<= 248`-char PoE2 Stash / Vendor / Waystone / Tablet / Relic regex with
-/// balanced quotes (never emitting a broken 251-char unclosed quote!).
+/// balanced quotes (never emitting a broken 251-char unclosed quote!), while cleanly partitioning
+/// any overflow past `248` chars into balanced-quote `chunks: Vec<String>` so zero selected
+/// modifiers are ever silently lost.
 pub fn build_poe2_stash_regex(spec: &StashRegexSpec) -> StashRegexResult {
     let cap = spec.max_chars.clamp(24, POE2_STASH_REGEX_MAX_CHARS);
-    let mut mandatory_clauses: Vec<String> = Vec::new();
+    let tier_clause = spec.min_waystone_tier.and_then(format_waystone_tier_regex);
 
-    if let Some(tier_clause) = spec.min_waystone_tier.and_then(format_waystone_tier_regex) {
-        mandatory_clauses.push(tier_clause);
+    let mut mandatory_clauses: Vec<String> = Vec::new();
+    if let Some(ref tc) = tier_clause {
+        mandatory_clauses.push(tc.clone());
     }
+    let mut token_clamped = false;
     for req in &spec.include_all {
         let tok = compact_poe2_regex_token(req);
         if !tok.is_empty() {
-            mandatory_clauses.push(format!("\"{tok}\""));
+            let (clean, clamped) = clamp_single_regex_token(&tok, cap.saturating_sub(2));
+            if clamped {
+                token_clamped = true;
+            }
+            if !clean.is_empty() {
+                mandatory_clauses.push(format!("\"{clean}\""));
+            }
         }
     }
 
@@ -6922,9 +7900,10 @@ pub fn build_poe2_stash_regex(spec: &StashRegexSpec) -> StashRegexResult {
             acc
         });
 
-    let mut truncated = false;
-    let mut clauses: Vec<String> = Vec::new();
+    // Build Chunk 1 (`regex`) greedily up to `cap`, tracking exact remaining tokens for Chunks 2..N!
+    let mut chunk1_clauses: Vec<String> = Vec::new();
     let mut used_chars = 0usize;
+    let mut overflow_mandatory: Vec<String> = Vec::new();
 
     let try_push_clause = |clause: String, clauses: &mut Vec<String>, used: &mut usize| -> bool {
         let sep = usize::from(!clauses.is_empty());
@@ -6939,20 +7918,21 @@ pub fn build_poe2_stash_regex(spec: &StashRegexSpec) -> StashRegexResult {
     };
 
     for mc in mandatory_clauses {
-        if !try_push_clause(mc, &mut clauses, &mut used_chars) {
-            truncated = true;
+        if !try_push_clause(mc.clone(), &mut chunk1_clauses, &mut used_chars) {
+            overflow_mandatory.push(mc);
         }
     }
 
-    // Reserve budget for exclusion block if both include_any and exclude_any are requested
+    // Reserve budget for first exclusion block if both include_any and exclude_any are requested
     let exc_reserve = if !exc_tokens.is_empty() && !inc_tokens.is_empty() {
         (cap / 2).min(116)
     } else {
         0
     };
 
+    let mut remaining_inc: Vec<String> = Vec::new();
     if !inc_tokens.is_empty() {
-        let sep = usize::from(!clauses.is_empty());
+        let sep = usize::from(!chunk1_clauses.is_empty());
         let inc_cap = cap.saturating_sub(used_chars + sep + exc_reserve);
         let mut inner = String::new();
         for tok in &inc_tokens {
@@ -6961,22 +7941,23 @@ pub fn build_poe2_stash_regex(spec: &StashRegexSpec) -> StashRegexResult {
             } else {
                 tok.chars().count() + 1
             };
-            if inner.chars().count() + add + 2 <= inc_cap {
+            if inc_cap >= 3 && inner.chars().count() + add + 2 <= inc_cap {
                 if !inner.is_empty() {
                     inner.push('|');
                 }
                 inner.push_str(tok);
             } else {
-                truncated = true;
+                remaining_inc.push(tok.clone());
             }
         }
         if !inner.is_empty() {
-            let _ = try_push_clause(format!("\"{inner}\""), &mut clauses, &mut used_chars);
+            let _ = try_push_clause(format!("\"{inner}\""), &mut chunk1_clauses, &mut used_chars);
         }
     }
 
+    let mut remaining_exc: Vec<String> = Vec::new();
     if !exc_tokens.is_empty() {
-        let sep = usize::from(!clauses.is_empty());
+        let sep = usize::from(!chunk1_clauses.is_empty());
         let exc_cap = cap.saturating_sub(used_chars + sep);
         let mut inner = String::new();
         for tok in &exc_tokens {
@@ -6985,28 +7966,82 @@ pub fn build_poe2_stash_regex(spec: &StashRegexSpec) -> StashRegexResult {
             } else {
                 tok.chars().count() + 1
             };
-            // `!"..."` adds 3 wrapper chars
-            if inner.chars().count() + add + 3 <= exc_cap {
+            if exc_cap >= 4 && inner.chars().count() + add + 3 <= exc_cap {
                 if !inner.is_empty() {
                     inner.push('|');
                 }
                 inner.push_str(tok);
             } else {
-                truncated = true;
+                remaining_exc.push(tok.clone());
             }
         }
         if !inner.is_empty() {
-            let _ = try_push_clause(format!("!\"{inner}\""), &mut clauses, &mut used_chars);
+            let _ = try_push_clause(format!("!\"{inner}\""), &mut chunk1_clauses, &mut used_chars);
         }
     }
 
-    let regex = clauses.join(" ");
+    let mut chunks: Vec<String> = Vec::new();
+    if !chunk1_clauses.is_empty() {
+        chunks.push(chunk1_clauses.join(" "));
+    }
+
+    // Partition ALL overflow mandatory, include_any, and exclude_any clauses across Chunks 2..N (`<= cap` each!)
+    let mut overflow_clauses: Vec<String> = overflow_mandatory;
+    // Keep Waystone tier prefix available for overflow include chunks when space permits
+    let tier_prefix = tier_clause.filter(|tc| tc.chars().count() + 12 <= cap);
+    let max_with_tier = tier_prefix
+        .as_ref()
+        .map(|tc| cap.saturating_sub(tc.chars().count() + 1))
+        .unwrap_or(cap);
+
+    if !remaining_inc.is_empty() {
+        let (inc_clauses, cl) =
+            partition_or_tokens_into_clauses(&remaining_inc, false, max_with_tier);
+        if cl {
+            token_clamped = true;
+        }
+        for ic in inc_clauses {
+            if let Some(tc) = tier_prefix
+                .as_ref()
+                .filter(|tc| tc.chars().count() + 1 + ic.chars().count() <= cap)
+            {
+                overflow_clauses.push(format!("{tc} {ic}"));
+                continue;
+            }
+            overflow_clauses.push(ic);
+        }
+    }
+    if !remaining_exc.is_empty() {
+        let (exc_clauses, cl) = partition_or_tokens_into_clauses(&remaining_exc, true, cap);
+        if cl {
+            token_clamped = true;
+        }
+        overflow_clauses.extend(exc_clauses);
+    }
+
+    let mut cur_chunk_clauses: Vec<String> = Vec::new();
+    let mut cur_len = 0usize;
+    for oc in overflow_clauses {
+        let sep = usize::from(!cur_chunk_clauses.is_empty());
+        let oc_len = oc.chars().count();
+        if !cur_chunk_clauses.is_empty() && cur_len + sep + oc_len > cap {
+            chunks.push(cur_chunk_clauses.join(" "));
+            cur_chunk_clauses.clear();
+            cur_len = 0;
+        }
+        let sep2 = usize::from(!cur_chunk_clauses.is_empty());
+        if cur_len + sep2 + oc_len <= cap {
+            cur_len += sep2 + oc_len;
+            cur_chunk_clauses.push(oc);
+        }
+    }
+    if !cur_chunk_clauses.is_empty() {
+        chunks.push(cur_chunk_clauses.join(" "));
+    }
+
+    let regex = chunks.first().cloned().unwrap_or_default();
     let char_len = regex.chars().count();
-    let chunks = if regex.is_empty() {
-        Vec::new()
-    } else {
-        vec![regex.clone()]
-    };
+    let truncated = chunks.len() > 1 || token_clamped;
 
     StashRegexResult {
         regex,
@@ -7032,6 +8067,514 @@ pub fn build_stash_regex_for_entry(entry: &WikiDbEntry) -> String {
     let joined = parts.join("|");
     let capped: String = joined.chars().take(POE2_STASH_REGEX_MAX_CHARS - 2).collect();
     format!("\"{capped}\"")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// LIVE-PRICED PINNACLE BOSS ENTRY COST, ANOINT ADVISOR & META DEMAND ENGINE
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Key cost line `(key_name, quantity, live_total_ex)`.
+#[allow(dead_code)]
+pub type PinnacleKeyBreakdownRow = (&'static str, u32, Option<f64>);
+
+/// Live-summed Pinnacle Boss entry cost across 1–3 entry keys (plus optional 300-splinter fallback).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinnacleEntryCost {
+    pub boss_id: &'static str,
+    pub boss_name: &'static str,
+    pub short_chip_label: &'static str,
+    pub total_ex: f64,
+    pub total_div: f64,
+    pub key_breakdown: Vec<PinnacleKeyBreakdownRow>,
+    pub splinter_alt_ex: Option<f64>,
+    pub priced: bool,
+    /// Compact badge for Search Home quick-strip chips, e.g. `"Arbiter · 185 ex"` or `"Arbiter"`.
+    pub chip_label: String,
+    /// Compact price-only tag, e.g. `"185 ex"` or `"1.2 div"`.
+    pub short_price_label: String,
+    /// Full Boss Inspector banner, e.g. `"Entry: 185 ex (~0.9 div)"`.
+    pub summary_label: String,
+}
+
+fn format_compact_ex_or_div(ex: f64, div_ex: f64) -> String {
+    let div = ex / div_ex.max(20.0);
+    if div >= 10.0 {
+        format!("{div:.0} div")
+    } else if div >= 0.95 {
+        let r = (div * 10.0).round() / 10.0;
+        if (r - r.round()).abs() < 0.05 {
+            format!("{:.0} div", r.round())
+        } else {
+            format!("{r:.1} div")
+        }
+    } else if ex >= 10.0 {
+        format!("{:.0} ex", ex.round())
+    } else if ex >= 1.0 {
+        format!("{ex:.1} ex")
+    } else {
+        format!("{ex:.2} ex")
+    }
+}
+
+/// Computes the live entry cost of a single [`StaticPinnacleCheatCard`] against `Option<&EconomyDatabase>`.
+#[allow(dead_code)]
+pub fn compute_pinnacle_card_entry_cost(
+    card: &StaticPinnacleCheatCard,
+    eco: Option<&crate::trade::EconomyDatabase>,
+) -> PinnacleEntryCost {
+    let div_ex = eco.map(|e| e.divine_to_exalted.max(20.0)).unwrap_or(200.0);
+    let mut key_breakdown = Vec::with_capacity(card.entry_keys.len());
+    let mut sum_ex = 0.0_f64;
+    let mut matched_keys = 0usize;
+
+    if let Some(db) = eco {
+        for &(key_name, qty) in card.entry_keys {
+            let unit_div = db
+                .find_fixed_identity(key_name, None, false)
+                .or_else(|| db.find_exact(key_name, None))
+                .map(|it| it.primary_value_div)
+                .filter(|&v| v > 0.0);
+            if let Some(d) = unit_div {
+                let line_ex = d * div_ex * f64::from(qty.max(1));
+                sum_ex += line_ex;
+                matched_keys += 1;
+                key_breakdown.push((key_name, qty, Some(line_ex)));
+            } else {
+                key_breakdown.push((key_name, qty, None));
+            }
+        }
+    } else {
+        for &(key_name, qty) in card.entry_keys {
+            key_breakdown.push((key_name, qty, None));
+        }
+    }
+
+    let splinter_alt_ex = eco.and_then(|db| {
+        let (spl_name, spl_qty) = card.entry_fallback_splinters?;
+        let spl_div = db
+            .find_fixed_identity(spl_name, None, false)
+            .or_else(|| db.find_exact(spl_name, None))?
+            .primary_value_div;
+        (spl_div > 0.0).then_some(spl_div * div_ex * f64::from(spl_qty))
+    });
+
+    let all_primary_priced = !card.entry_keys.is_empty() && matched_keys == card.entry_keys.len();
+    let (total_ex, priced) = if all_primary_priced {
+        (sum_ex, true)
+    } else if let Some(spl_ex) = splinter_alt_ex {
+        (spl_ex, true)
+    } else if matched_keys > 0 {
+        (sum_ex, true)
+    } else {
+        (0.0, false)
+    };
+    let total_div = if priced { total_ex / div_ex } else { 0.0 };
+
+    let (short_price_label, chip_label, summary_label) = if priced {
+        let short_p = format_compact_ex_or_div(total_ex, div_ex);
+        let chip = format!("{} · {short_p}", card.short_chip_label);
+        let summary = if total_div >= 0.95 {
+            format!("Entry: {:.0} ex (~{:.1} div)", total_ex.round(), total_div)
+        } else if total_div >= 0.1 {
+            format!("Entry: {short_p} (~{total_div:.2} div)")
+        } else {
+            format!("Entry: {short_p}")
+        };
+        (short_p, chip, summary)
+    } else {
+        (
+            "—".to_string(),
+            card.short_chip_label.to_string(),
+            "Entry: Sync Market for live key cost".to_string(),
+        )
+    };
+
+    PinnacleEntryCost {
+        boss_id: card.boss_id,
+        boss_name: card.boss_name,
+        short_chip_label: card.short_chip_label,
+        total_ex,
+        total_div,
+        key_breakdown,
+        splinter_alt_ex,
+        priced,
+        chip_label,
+        short_price_label,
+        summary_label,
+    }
+}
+
+/// Computes live entry key totals across all 7 [`StaticPinnacleCheatCard`] bosses (`< 20 µs`).
+#[allow(dead_code)]
+pub fn compute_pinnacle_entry_cost(
+    eco: &crate::trade::EconomyDatabase,
+) -> Vec<PinnacleEntryCost> {
+    pinnacle_cheat_cards()
+        .iter()
+        .map(|card| compute_pinnacle_card_entry_cost(card, Some(eco)))
+        .collect()
+}
+
+/// Looks up and prices a single Pinnacle Boss entry cost by `boss_id` or display `name`.
+#[allow(dead_code)]
+pub fn compute_pinnacle_entry_cost_for_boss(
+    boss_id_or_name: &str,
+    eco: Option<&crate::trade::EconomyDatabase>,
+) -> Option<PinnacleEntryCost> {
+    let card = lookup_pinnacle_cheat_card(boss_id_or_name)?;
+    Some(compute_pinnacle_card_entry_cost(card, eco))
+}
+
+fn emotion_candidate_names(emotion_short: &str) -> [&'static str; 2] {
+    match emotion_short.trim().to_ascii_lowercase().as_str() {
+        "ire" => ["Diluted Liquid Ire", "Distilled Ire"],
+        "guilt" => ["Diluted Liquid Guilt", "Distilled Guilt"],
+        "greed" => ["Diluted Liquid Greed", "Distilled Greed"],
+        "paranoia" => ["Liquid Paranoia", "Distilled Paranoia"],
+        "envy" => ["Liquid Envy", "Distilled Envy"],
+        "disgust" => ["Liquid Disgust", "Distilled Disgust"],
+        "despair" => ["Liquid Despair", "Distilled Despair"],
+        "fear" => ["Concentrated Liquid Fear", "Distilled Fear"],
+        "suffering" => ["Concentrated Liquid Suffering", "Distilled Suffering"],
+        "isolation" => ["Concentrated Liquid Isolation", "Distilled Isolation"],
+        _ => ["", ""],
+    }
+}
+
+fn offline_emotion_baseline_ex(emotion_short: &str) -> f64 {
+    match emotion_short.trim().to_ascii_lowercase().as_str() {
+        "ire" => 0.5,
+        "guilt" => 0.8,
+        "greed" => 1.2,
+        "paranoia" => 2.0,
+        "envy" => 4.0,
+        "disgust" => 6.0,
+        "despair" => 12.0,
+        "fear" => 24.0,
+        "suffering" => 65.0,
+        "isolation" => 140.0,
+        _ => 5.0,
+    }
+}
+
+/// Resolves the Exalted Orb cost of a single Emotion (`"Fear"`, `"Isolation"`, etc.), supporting
+/// both `"Distilled <Emotion>"` and PoE2 1.0 `"Diluted/Concentrated Liquid <Emotion>"` economy names.
+/// Returns `(price_ex, is_live_from_economy)`.
+#[allow(dead_code)]
+pub fn emotion_price_ex(
+    emotion_short: &str,
+    eco: Option<&crate::trade::EconomyDatabase>,
+) -> (f64, bool) {
+    if let Some(db) = eco {
+        let div_ex = db.divine_to_exalted.max(20.0);
+        for cand in emotion_candidate_names(emotion_short) {
+            if cand.is_empty() {
+                continue;
+            }
+            if let Some(hit) = db
+                .find_fixed_identity(cand, None, false)
+                .or_else(|| db.find_exact(cand, None))
+                .filter(|hit| hit.primary_value_div > 0.0)
+            {
+                return (hit.primary_value_div * div_ex, true);
+            }
+        }
+    }
+    (offline_emotion_baseline_ex(emotion_short), false)
+}
+
+/// Live-priced & archetype-scored Amulet Anoint recommendation row.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PricedAnointRecommendation {
+    pub recipe: &'static AnointRecipe,
+    pub tier: AnointBudgetTier,
+    pub cost_ex: f64,
+    pub cost_div: f64,
+    pub is_live_priced: bool,
+    pub cost_label: String,
+    /// Ordered Decanter sequence `[1st · 2nd · 3rd]`, e.g. `"[1st Fear · 2nd Fear · 3rd Envy]"`.
+    pub decanter_sequence: String,
+    pub archetype_score: i32,
+}
+
+/// Scores an [`AnointRecipe`] against the player's [`AnointBuildArchetype`].
+#[allow(dead_code)]
+pub fn score_anoint_for_archetype(
+    recipe: &AnointRecipe,
+    archetype: AnointBuildArchetype,
+) -> i32 {
+    if archetype == AnointBuildArchetype::All {
+        return 50;
+    }
+    let blob = format!(
+        "{} {} {}",
+        recipe.notable,
+        recipe.archetype,
+        recipe.stats.join(" ")
+    )
+    .to_ascii_lowercase();
+
+    let keywords: &[(&str, i32)] = match archetype {
+        AnointBuildArchetype::All => &[],
+        AnointBuildArchetype::CasterSpell => &[
+            ("caster", 40),
+            ("spell", 35),
+            ("cast speed", 32),
+            ("mana", 24),
+            ("curse", 30),
+            ("ignite", 26),
+            ("elemental", 22),
+            ("lightning", 18),
+            ("archmage", 28),
+        ],
+        AnointBuildArchetype::CritAttack => &[
+            ("crit attack", 45),
+            ("critical", 32),
+            ("attack", 28),
+            ("bow", 24),
+            ("projectile", 24),
+            ("frenzy", 28),
+            ("dexterity", 20),
+            ("accuracy", 20),
+            ("movement speed", 18),
+        ],
+        AnointBuildArchetype::EsInt => &[
+            ("energy shield", 42),
+            ("es ", 35),
+            ("es/", 35),
+            ("intelligence", 36),
+            ("chaos inoculation", 30),
+            ("mana", 18),
+            ("attribute", 20),
+        ],
+        AnointBuildArchetype::SlamPhys => &[
+            ("slam", 45),
+            ("physical", 36),
+            ("heavy stun", 34),
+            ("stun buildup", 32),
+            ("rage", 28),
+            ("melee", 28),
+            ("strength", 22),
+            ("hammer", 30),
+        ],
+        AnointBuildArchetype::MinionSpirit => &[
+            ("minion", 48),
+            ("allies", 40),
+            ("presence", 34),
+            ("spirit", 38),
+            ("companion", 32),
+            ("revive", 26),
+        ],
+        AnointBuildArchetype::HcDefense => &[
+            ("hardcore", 45),
+            ("defense", 40),
+            ("maximum fire resistance", 36),
+            ("maximum elemental resistances", 38),
+            ("maximum life", 32),
+            ("energy shield", 28),
+            ("armour", 26),
+            ("evasion", 24),
+            ("stun threshold", 28),
+            ("mana before life", 30),
+        ],
+    };
+
+    let mut score = 0i32;
+    for &(kw, weight) in keywords {
+        if blob.contains(kw) {
+            score += weight;
+        }
+    }
+    if blob.contains("universal") {
+        score += 16;
+    }
+    score
+}
+
+/// Prices a single [`AnointRecipe`] against `Option<&EconomyDatabase>` (`< 2 µs`).
+#[allow(dead_code)]
+pub fn price_anoint_recipe(
+    recipe: &'static AnointRecipe,
+    archetype: AnointBuildArchetype,
+    eco: Option<&crate::trade::EconomyDatabase>,
+) -> PricedAnointRecommendation {
+    let div_ex = eco.map(|e| e.divine_to_exalted.max(20.0)).unwrap_or(200.0);
+    let mut cost_ex = 0.0_f64;
+    let mut live_hits = 0usize;
+    for emo in recipe.emotions {
+        let (p_ex, is_live) = emotion_price_ex(emo, eco);
+        cost_ex += p_ex;
+        if is_live {
+            live_hits += 1;
+        }
+    }
+    let is_live_priced = live_hits == 3;
+    let cost_div = cost_ex / div_ex;
+    let tier = if cost_ex < 10.0 {
+        AnointBudgetTier::Budget
+    } else if cost_ex <= 80.0 {
+        AnointBudgetTier::ValueMidgame
+    } else {
+        AnointBudgetTier::BisChase
+    };
+    let prefix = if is_live_priced { "" } else { "~" };
+    let cost_label = format!("{prefix}{}", format_compact_ex_or_div(cost_ex, div_ex));
+    let decanter_sequence = format!(
+        "[1st {} · 2nd {} · 3rd {}]",
+        recipe.emotions[0], recipe.emotions[1], recipe.emotions[2]
+    );
+    let archetype_score = score_anoint_for_archetype(recipe, archetype);
+
+    PricedAnointRecommendation {
+        recipe,
+        tier,
+        cost_ex,
+        cost_div,
+        is_live_priced,
+        cost_label,
+        decanter_sequence,
+        archetype_score,
+    }
+}
+
+/// Ranks matching [`AnointRecipe`] entries for `archetype` with live 3-Emotion `EconomyDatabase` pricing.
+#[allow(dead_code)]
+pub fn recommend_anoints_for_archetype(
+    archetype: AnointBuildArchetype,
+    eco: Option<&crate::trade::EconomyDatabase>,
+) -> Vec<PricedAnointRecommendation> {
+    let mut list: Vec<PricedAnointRecommendation> = anoint_recipes()
+        .iter()
+        .map(|r| price_anoint_recipe(r, archetype, eco))
+        .filter(|rec| archetype == AnointBuildArchetype::All || rec.archetype_score > 0)
+        .collect();
+    list.sort_by(|a, b| {
+        b.archetype_score
+            .cmp(&a.archetype_score)
+            .then_with(|| a.cost_ex.total_cmp(&b.cost_ex))
+            .then_with(|| a.recipe.notable.cmp(b.recipe.notable))
+    });
+    list
+}
+
+/// 3-element array grouping Anoint recommendations into `[Budget, ValueMidgame, BisChase]`.
+#[allow(dead_code)]
+pub type TieredAnointRecommendations = [(AnointBudgetTier, Vec<PricedAnointRecommendation>); 3];
+
+/// Groups top live-priced Amulet Anoint recommendations into the 3 clear budget tiers:
+/// `[Budget (<10 ex), Value Midgame (10–80 ex), BiS Chase]`.
+#[allow(dead_code)]
+pub fn recommend_anoints_by_budget_tier(
+    archetype: AnointBuildArchetype,
+    eco: Option<&crate::trade::EconomyDatabase>,
+    per_tier_limit: usize,
+) -> TieredAnointRecommendations {
+    let ranked = recommend_anoints_for_archetype(archetype, eco);
+    let cap = per_tier_limit.max(1);
+    let take_tier = |t: AnointBudgetTier| -> Vec<PricedAnointRecommendation> {
+        ranked
+            .iter()
+            .filter(|r| r.tier == t)
+            .take(cap)
+            .cloned()
+            .collect()
+    };
+    [
+        (AnointBudgetTier::Budget, take_tier(AnointBudgetTier::Budget)),
+        (
+            AnointBudgetTier::ValueMidgame,
+            take_tier(AnointBudgetTier::ValueMidgame),
+        ),
+        (
+            AnointBudgetTier::BisChase,
+            take_tier(AnointBudgetTier::BisChase),
+        ),
+    ]
+}
+
+/// Quiet single-fact meta demand & momentum insight combining `.rodata` ladder archetypes with
+/// live `EconomyDatabase` liquidity (`volume_div` top 15%) and 7d sparkline trend (`|delta| >= 15%`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetaDemandInsight {
+    pub item_name: String,
+    pub is_high_velocity: bool,
+    pub is_strong_mover: bool,
+    pub change_7d_pct: Option<f32>,
+    pub archetypes: Option<&'static str>,
+    pub why_bought: Option<&'static str>,
+    /// Ready-to-render quiet 1-line callout, e.g.
+    /// `"High meta demand · +24% 7d · Core on Stormweaver Spark, Invoker Monk & Deadeye"`.
+    pub single_fact_line: String,
+}
+
+#[allow(dead_code)]
+pub fn evaluate_meta_demand_insight(
+    item_name: &str,
+    eco: Option<&crate::trade::EconomyDatabase>,
+) -> Option<MetaDemandInsight> {
+    let primary = item_name.split(" — ").next().unwrap_or(item_name).trim();
+    if primary.is_empty() {
+        return None;
+    }
+    let static_note = lookup_unique_demand_note(primary);
+    let eco_hit = eco.and_then(|db| db.find_exact(primary, None));
+
+    let mut is_high_velocity = false;
+    let mut change_7d_pct: Option<f32> = None;
+    if let (Some(db), Some(hit)) = (eco, eco_hit) {
+        if hit.sparkline_change.is_finite() {
+            change_7d_pct = Some(hit.sparkline_change as f32);
+        }
+        // Top 15% liquidity check across positive-volume items in EconomyDatabase
+        let mut vols: Vec<f64> = db
+            .items
+            .iter()
+            .map(|i| i.volume_div)
+            .filter(|&v| v > 0.0 && v.is_finite())
+            .collect();
+        if !vols.is_empty() && hit.volume_div > 0.0 {
+            vols.sort_by(|a, b| a.total_cmp(b));
+            let p85_idx = ((vols.len() * 85) / 100).min(vols.len() - 1);
+            if hit.volume_div >= vols[p85_idx] {
+                is_high_velocity = true;
+            }
+        }
+    }
+
+    let is_strong_mover = change_7d_pct.is_some_and(|c| c.abs() >= 15.0);
+    if static_note.is_none() && !is_high_velocity && !is_strong_mover {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if is_high_velocity || static_note.is_some() {
+        parts.push("High meta demand".to_string());
+    } else if let Some(c) = change_7d_pct {
+        if c >= 15.0 {
+            parts.push("Rising league demand".to_string());
+        } else {
+            parts.push("Cooling league price".to_string());
+        }
+    }
+    if let Some(c) = change_7d_pct.filter(|c| c.abs() >= 1.0) {
+        parts.push(format!("{c:+.0}% 7d"));
+    }
+    if let Some(note) = static_note {
+        parts.push(format!("Core on {}", note.archetypes));
+    }
+
+    Some(MetaDemandInsight {
+        item_name: primary.to_string(),
+        is_high_velocity,
+        is_strong_mover,
+        change_7d_pct,
+        archetypes: static_note.map(|n| n.archetypes),
+        why_bought: static_note.map(|n| n.why_bought),
+        single_fact_line: parts.join(" · "),
+    })
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -8538,6 +10081,273 @@ Monsters fire 2 additional Projectiles";
             40,
         );
         assert_eq!(merged[0].name, "Ornate Plate");
+    }
+
+    #[test]
+    fn poe2_re_five_mode_regex_builder_multi_chunk_partitioner_and_archetype_prefill_work() {
+        // 1) All 5 RegexToolTab modes populate verified shortest-token entries with balanced quotes
+        for &tab in RegexToolTab::ALL {
+            let opts = regex_mod_options_for_tab(tab);
+            assert!(
+                opts.len() >= 8,
+                "expected >=8 curated mod options in {tab:?}, got {}",
+                opts.len()
+            );
+            let mut builder = RegexBuilderState {
+                active_tab: tab,
+                ..Default::default()
+            };
+            for opt in &opts {
+                assert!(!opt.token.is_empty() && !opt.token.contains('"'));
+                let st = builder.toggle_mod(opt.id);
+                assert_ne!(st, TriModState::Off);
+            }
+            let built = builder.build();
+            assert!(!built.chunks.is_empty());
+            for chunk in &built.chunks {
+                assert!(
+                    chunk.chars().count() <= POE2_STASH_REGEX_MAX_CHARS,
+                    "chunk exceeded 248 chars ({}): {chunk}",
+                    chunk.chars().count()
+                );
+                assert_eq!(
+                    chunk.chars().filter(|&c| c == '"').count() % 2,
+                    0,
+                    "unbalanced quotes in chunk: {chunk}"
+                );
+            }
+            // Zero dropped tokens: every selected option token appears in at least one chunk!
+            let combined = built.chunks.join(" ");
+            for opt in &opts {
+                assert!(
+                    combined.contains(opt.token),
+                    "token '{}' for '{}' was dropped from chunks: {:?}",
+                    opt.token,
+                    opt.id,
+                    built.chunks
+                );
+            }
+        }
+
+        // 2) Multi-chunk splitter partitions oversized 50-token selections across chunks without dropping ANY token!
+        let inc_list: Vec<String> = (0..22).map(|i| format!("include_mod_token_{i:02}")).collect();
+        let exc_list: Vec<String> = (0..22).map(|i| format!("exclude_rip_token_{i:02}")).collect();
+        let spec = StashRegexSpec {
+            min_waystone_tier: Some(15),
+            include_all: vec!["spirit".to_string()],
+            include_any: inc_list.clone(),
+            exclude_any: exc_list.clone(),
+            max_chars: POE2_STASH_REGEX_MAX_CHARS,
+        };
+        let res = build_poe2_stash_regex(&spec);
+        assert!(res.truncated);
+        assert!(res.chunks.len() >= 3, "expected >=3 chunks, got {}", res.chunks.len());
+        for (idx, ch) in res.chunks.iter().enumerate() {
+            let len = ch.chars().count();
+            assert!(
+                len <= POE2_STASH_REGEX_MAX_CHARS,
+                "chunk #{idx} len {len} > 248: {ch}"
+            );
+            assert_eq!(ch.chars().filter(|&c| c == '"').count() % 2, 0);
+        }
+        let all_chunks_joined = res.chunks.join(" ");
+        for tok in inc_list.iter().chain(exc_list.iter()) {
+            assert!(
+                all_chunks_joined.contains(tok),
+                "multi-chunk splitter lost token '{tok}'"
+            );
+        }
+
+        // 3) Build-archetype danger prefill + preset save/delete
+        let mut builder = RegexBuilderState::default();
+        builder.apply_archetype_prefill(WaystoneBuildArchetype::ChaosInoculation);
+        assert_eq!(
+            builder.state_for("ws-avoid-extra-chaos"),
+            TriModState::Off,
+            "CI must not exclude free Extra Chaos Damage"
+        );
+        assert_eq!(builder.state_for("ws-avoid-max-res"), TriModState::Exclude);
+        builder.min_waystone_tier = Some(15);
+        let saved = builder.save_current_preset("My CI T15+").expect("preset saved");
+        assert_eq!(saved.tab, RegexToolTab::Waystones);
+        assert!(saved.chunks[0].contains("tier: 1[56]"));
+        assert!(builder.remove_preset(0));
+    }
+
+    #[test]
+    fn unified_7_pinnacle_cheat_cards_live_entry_cost_and_50_anoints_gem_synergies_work() {
+        use crate::trade::{EconomyDatabase, EconomyItem};
+
+        // 1) Verify all 7 Unified Pinnacle Cheat Cards, audited Arbiter fixes & drop cross-links
+        let cards = pinnacle_cheat_cards();
+        assert_eq!(cards.len(), 7);
+
+        let arbiter = lookup_pinnacle_cheat_card("the-arbiter-of-ash").expect("Arbiter card");
+        assert_eq!(
+            arbiter.entry_keys,
+            &[
+                ("Ancient Crisis Fragment", 1),
+                ("Faded Crisis Fragment", 1),
+                ("Weathered Crisis Fragment", 1),
+            ]
+        );
+        assert!(arbiter
+            .exclusive_drops
+            .iter()
+            .any(|d| d.name == "Sine Aequo" && d.base_type == "Grand Manchettes"));
+        assert!(arbiter
+            .exclusive_drops
+            .iter()
+            .any(|d| d.name == "Solus Ipse" && d.base_type == "Grand Visage"));
+        assert_eq!(arbiter.exclusive_drops.len(), 7);
+
+        for card in cards {
+            assert!(!card.defense_checklist.is_empty());
+            assert!(card.lethal_cues.len() >= 3);
+            assert!(card.exclusive_drops.len() >= 4);
+            let boss_entry = get_wiki_entry_by_id(card.boss_id).expect("boss entry indexed");
+            assert!(boss_entry
+                .boss_details
+                .as_ref()
+                .and_then(|bd| bd.pinnacle_card)
+                .is_some());
+            for drop in card.exclusive_drops {
+                assert!(
+                    get_wiki_entry_by_id(drop.wiki_id).is_some(),
+                    "Pinnacle drop '{}' wiki_id '{}' must resolve in O(1)",
+                    drop.name,
+                    drop.wiki_id
+                );
+            }
+        }
+
+        // 2) Live Pinnacle entry cost calculator (3-fragment sum + 300-splinter fallback)
+        let mk_item = |name: &str, cat: &str, div: f64, vol: f64, chg7d: f64| EconomyItem {
+            name: name.to_string(),
+            category: cat.to_string(),
+            variant: None,
+            primary_value_div: div,
+            volume_div: vol,
+            max_volume_currency: "div".to_string(),
+            max_volume_rate: div,
+            sparkline_change: chg7d,
+            sparkline: vec![0.0, 5.0, 10.0, 14.0, 18.0, 20.0, chg7d],
+        };
+        let eco = EconomyDatabase {
+            league: "Conquerors of Wraeclast".to_string(),
+            fetched_epoch_s: 1,
+            divine_to_exalted: 200.0,
+            divine_to_chaos: 20.0,
+            items: vec![
+                mk_item("Ancient Crisis Fragment", "Fragments", 0.35, 120.0, 10.0),   // 70 ex
+                mk_item("Faded Crisis Fragment", "Fragments", 0.25, 110.0, 8.0),      // 50 ex
+                mk_item("Weathered Crisis Fragment", "Fragments", 0.325, 115.0, 5.0), // 65 ex -> sum = 185 ex
+                mk_item("Breach Splinter", "Breach", 0.001, 400.0, 4.0),              // 0.2 ex * 300 = 60 ex fallback!
+                mk_item("An Audience with the King", "Ritual", 1.5, 95.0, 18.0),      // 300 ex (1.5 div)
+                mk_item("Diluted Liquid Guilt", "Delirium", 0.005, 80.0, 0.0),        // 1 ex
+                mk_item("Diluted Liquid Ire", "Delirium", 0.0025, 80.0, 0.0),         // 0.5 ex
+                mk_item("Liquid Disgust", "Delirium", 0.03, 70.0, 5.0),               // 6 ex
+                mk_item("Distilled Fear", "Delirium", 0.12, 90.0, 12.0),              // 24 ex
+                mk_item("Concentrated Liquid Suffering", "Delirium", 0.35, 60.0, 15.0), // 70 ex
+                mk_item("Concentrated Liquid Isolation", "Delirium", 0.80, 75.0, 22.0), // 160 ex
+                mk_item("Ingenuity", "UniqueAccessories", 18.0, 950.0, 24.0),
+            ],
+        };
+
+        let all_costs = compute_pinnacle_entry_cost(&eco);
+        assert_eq!(all_costs.len(), 7);
+        let arb_cost = all_costs
+            .iter()
+            .find(|c| c.boss_id == "the-arbiter-of-ash")
+            .unwrap();
+        assert!(arb_cost.priced);
+        assert!((arb_cost.total_ex - 185.0).abs() < 0.01);
+        assert_eq!(arb_cost.chip_label, "Arbiter · 185 ex");
+
+        // Xesht has no direct Breachstone row in `eco`, so 300x Breach Splinter fallback prices it at 60 ex!
+        let xesht_cost = all_costs
+            .iter()
+            .find(|c| c.boss_id == "xesht-we-that-are-one")
+            .unwrap();
+        assert!(xesht_cost.priced);
+        assert!((xesht_cost.total_ex - 60.0).abs() < 0.01);
+
+        // 3) 51 Anoint Recipes + Live 3-Emotion Pricing & 3-Budget-Tier Advisor
+        assert_eq!(anoint_recipes().len(), 51);
+        let tiered = recommend_anoints_by_budget_tier(
+            AnointBuildArchetype::CasterSpell,
+            Some(&eco),
+            5,
+        );
+        assert!(!tiered[0].1.is_empty(), "Budget (<10 ex) Caster anoints");
+        assert!(!tiered[1].1.is_empty(), "Value Midgame (10-80 ex) Caster anoints");
+        assert!(!tiered[2].1.is_empty(), "BiS Chase (>80 ex) Caster anoints");
+
+        let open_mind = tiered[0]
+            .1
+            .iter()
+            .find(|r| r.recipe.notable == "Open Mind")
+            .expect("Open Mind in Budget tier");
+        assert!(open_mind.is_live_priced);
+        assert!((open_mind.cost_ex - 2.5).abs() < 0.01); // 1 + 1 + 0.5 ex
+        assert_eq!(open_mind.decanter_sequence, "[1st Guilt · 2nd Guilt · 3rd Ire]");
+
+        // 4) BiS 5-Support + 2-Spirit Gem Synergies resolve 100% through `resolve_wiki_link`
+        let mut gem_count = 0usize;
+        for entry in static_wiki_entries() {
+            if let Some(gm) = entry.gem_meta {
+                gem_count += 1;
+                for &sup in gm.top_supports {
+                    assert!(
+                        resolve_wiki_link(sup).is_some() || get_wiki_entry_by_id(sup).is_some(),
+                        "Support chip '{sup}' on gem '{}' must resolve as a clickable wiki link",
+                        entry.name
+                    );
+                }
+                for &sp in gm.paired_spirit_gems {
+                    assert!(
+                        resolve_wiki_link(sp).is_some() || get_wiki_entry_by_id(sp).is_some(),
+                        "Spirit gem chip '{sp}' on gem '{}' must resolve as a clickable wiki link",
+                        entry.name
+                    );
+                }
+            }
+        }
+        assert!(gem_count >= 38);
+        assert!(lookup_gem_synergies("Spark").is_some());
+
+        // 5) Chase Unique Meta Demand single-fact line
+        let insight = evaluate_meta_demand_insight("Ingenuity — Utility Belt", Some(&eco))
+            .expect("Ingenuity meta insight");
+        assert!(insight.is_high_velocity);
+        assert!(insight.is_strong_mover);
+        assert!(insight.single_fact_line.contains("High meta demand"));
+        assert!(insight.single_fact_line.contains("+24% 7d"));
+        assert!(insight.single_fact_line.contains("Core on Stormweaver Spark"));
+
+        // 6) Speed gate: Pinnacle entry pricing + 50-anoint live scoring + 5-tab regex build < 1 ms
+        let bench_spec = StashRegexSpec {
+            min_waystone_tier: Some(15),
+            include_any: (0..12).map(|i| format!("bench_inc_tok_{i}")).collect(),
+            exclude_any: (0..12).map(|i| format!("bench_exc_tok_{i}")).collect(),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(compute_pinnacle_entry_cost(&eco));
+            std::hint::black_box(recommend_anoints_by_budget_tier(
+                AnointBuildArchetype::CasterSpell,
+                Some(&eco),
+                4,
+            ));
+            std::hint::black_box(build_poe2_stash_regex(&bench_spec));
+        }
+        let avg_us = t0.elapsed().as_micros() as f64 / 100.0;
+        let max_us = if cfg!(debug_assertions) { 1_500.0 } else { 300.0 };
+        assert!(
+            avg_us < max_us,
+            "combined Pinnacle + 50-Anoint + Multi-Chunk Regex took {avg_us:.1} µs (budget < {max_us:.0} µs)"
+        );
     }
 
     #[test]

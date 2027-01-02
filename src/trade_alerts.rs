@@ -146,7 +146,7 @@ fn cached_font(font: &str) -> pango::FontDescription {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TradeDirection {
     /// Another player whispered you to buy your listed item (`@From`).
     Selling,
@@ -240,6 +240,366 @@ fn normalize_ws_lower(s: &str) -> String {
         .to_lowercase()
 }
 
+/// Customizable 1-click trade whisper / command macro (`1 click = 1 server action`, 100% PoE2 ToS safe).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TradeQuickMacro {
+    pub label: String,
+    pub template: String,
+    pub auto_dismiss: bool,
+    pub is_command: bool,
+}
+
+impl Default for TradeQuickMacro {
+    fn default() -> Self {
+        Self {
+            label: "Thanks".to_string(),
+            template: "Thanks, GL!".to_string(),
+            auto_dismiss: false,
+            is_command: false,
+        }
+    }
+}
+
+/// Default customizable quick macros for **Selling** trade cards.
+pub fn default_selling_quick_macros() -> Vec<TradeQuickMacro> {
+    vec![
+        TradeQuickMacro {
+            label: "Wait".to_string(),
+            template: "1m, in map!".to_string(),
+            auto_dismiss: false,
+            is_command: false,
+        },
+        TradeQuickMacro {
+            label: "Sold".to_string(),
+            template: "Sold, sorry!".to_string(),
+            auto_dismiss: true,
+            is_command: false,
+        },
+        TradeQuickMacro {
+            label: "Still?".to_string(),
+            template: "Still interested in {item} ({price})?".to_string(),
+            auto_dismiss: false,
+            is_command: false,
+        },
+        TradeQuickMacro {
+            label: "Thanks".to_string(),
+            template: "Thanks, GL!".to_string(),
+            auto_dismiss: false,
+            is_command: false,
+        },
+    ]
+}
+
+/// Default customizable quick macros for **Buying** trade cards (including 1-click `Leave` = `/leave`).
+pub fn default_buying_quick_macros() -> Vec<TradeQuickMacro> {
+    vec![
+        TradeQuickMacro {
+            label: "Hideout".to_string(),
+            template: "/hideout {player}".to_string(),
+            auto_dismiss: false,
+            is_command: true,
+        },
+        TradeQuickMacro {
+            label: "Trade".to_string(),
+            template: "/tradewith {player}".to_string(),
+            auto_dismiss: false,
+            is_command: true,
+        },
+        TradeQuickMacro {
+            label: "Thanks".to_string(),
+            template: "Thanks, GL!".to_string(),
+            auto_dismiss: false,
+            is_command: false,
+        },
+        TradeQuickMacro {
+            label: "Leave".to_string(),
+            template: "/leave".to_string(),
+            auto_dismiss: false,
+            is_command: true,
+        },
+    ]
+}
+
+impl TradeQuickMacro {
+    /// Expand `{player}`, `{item}`, `{price}`, and `{tab}` placeholders into a strictly single-line,
+    /// 1-server-action PoE2 chat command or `@Player` whisper.
+    pub fn expand_for_deal(&self, deal: &TradeDeal) -> String {
+        let price_val = deal.price.as_deref().unwrap_or("listed price");
+        let tab_val = deal.stash_tab.as_deref().unwrap_or("stash");
+        let expanded = self
+            .template
+            .replace("{player}", &deal.player)
+            .replace("{item}", &deal.item_name)
+            .replace("{price}", price_val)
+            .replace("{tab}", tab_val);
+        // Strictly take the first non-empty line so custom templates can never chain multiple actions.
+        let single_line = expanded
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if single_line.is_empty() {
+            return String::new();
+        }
+        if single_line.starts_with('/') {
+            if matches!(
+                single_line.to_ascii_lowercase().as_str(),
+                "/invite" | "/tradewith" | "/hideout" | "/kick" | "/whois"
+            ) {
+                format!("{single_line} {}", deal.player)
+            } else {
+                single_line.to_string()
+            }
+        } else if self.is_command {
+            format!("/{single_line}")
+        } else if single_line.starts_with('@') {
+            single_line.to_string()
+        } else {
+            crate::clipboard::format_whisper_message(&deal.player, single_line)
+        }
+    }
+
+    pub fn is_thanks_macro(&self) -> bool {
+        let low = self.label.trim().to_ascii_lowercase();
+        low == "thanks" || low == "ty" || low == "thx"
+    }
+}
+
+/// Format a Unix epoch second timestamp deterministically in **Perth time (AWST, UTC+8)**.
+pub fn format_epoch_awst(epoch_s: u64) -> String {
+    let awst = chrono::FixedOffset::east_opt(8 * 3600).expect("valid +08:00 AWST offset");
+    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(epoch_s as i64, 0)
+        .unwrap_or_else(chrono::Utc::now)
+        .with_timezone(&awst);
+    dt.format("%Y-%m-%d %H:%M:%S AWST").to_string()
+}
+
+fn current_epoch_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub const MAX_TRADE_HISTORY_ENTRIES: usize = 100;
+
+/// Single completed trade record persisted to `trade_history.json` (Perth AWST timestamp, cap 100).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CompletedTradeRecord {
+    pub epoch_s: u64,
+    pub timestamp_awst: String,
+    pub direction: String,
+    pub player: String,
+    pub item_name: String,
+    pub price: Option<String>,
+    pub stash_tab: Option<String>,
+    pub stash_pos: Option<(u32, u32)>,
+    pub price_tamper_flagged: bool,
+}
+
+/// Bounded persistent trade history ledger (`trade_history.json`, capped at 100 entries).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TradeHistoryLedger {
+    pub entries: Vec<CompletedTradeRecord>,
+}
+
+impl TradeHistoryLedger {
+    pub fn history_path() -> std::path::PathBuf {
+        crate::config::config_dir().join("trade_history.json")
+    }
+
+    pub fn load_from_path(path: &std::path::Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut ledger: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if ledger.entries.len() > MAX_TRADE_HISTORY_ENTRIES {
+            let drop_n = ledger.entries.len() - MAX_TRADE_HISTORY_ENTRIES;
+            ledger.entries.drain(0..drop_n);
+        }
+        ledger
+    }
+
+    pub fn load_persisted() -> Self {
+        Self::load_from_path(&Self::history_path())
+    }
+
+    pub fn save_to_path(&self, path: &std::path::Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    pub fn save_persisted(&self) {
+        let _ = crate::config::ensure_dirs();
+        let _ = self.save_to_path(&Self::history_path());
+    }
+
+    pub fn record_completed_deal(
+        &mut self,
+        deal: &TradeDeal,
+        epoch_s: u64,
+    ) -> CompletedTradeRecord {
+        let dir_str = match deal.direction {
+            TradeDirection::Selling => "Selling",
+            TradeDirection::Buying => "Buying",
+        };
+        let rec = CompletedTradeRecord {
+            epoch_s,
+            timestamp_awst: format_epoch_awst(epoch_s),
+            direction: dir_str.to_string(),
+            player: deal.player.clone(),
+            item_name: deal.item_name.clone(),
+            price: deal.price.clone(),
+            stash_tab: deal.stash_tab.clone(),
+            stash_pos: deal.stash_pos,
+            price_tamper_flagged: deal.price_tamper_listed.is_some(),
+        };
+        self.entries.push(rec.clone());
+        if self.entries.len() > MAX_TRADE_HISTORY_ENTRIES {
+            let overflow = self.entries.len() - MAX_TRADE_HISTORY_ENTRIES;
+            self.entries.drain(0..overflow);
+        }
+        rec
+    }
+
+    /// Return completed trades ordered newest-first for `Market -> History`.
+    #[allow(dead_code)]
+    pub fn newest_first(&self) -> Vec<&CompletedTradeRecord> {
+        self.entries.iter().rev().collect()
+    }
+}
+
+fn format_20_stack_expr(qty: u64) -> String {
+    let stacks = qty / 20;
+    let rem = qty % 20;
+    if rem == 0 {
+        format!("{stacks}×20")
+    } else {
+        format!("{stacks}×20 + {rem}")
+    }
+}
+
+/// Fast (`<2 µs`, zero-regex) fractional Divine->Exalt & 20-stack currency breakdown helper.
+/// Examples:
+/// - `compute_currency_split("1.5 div", 288.0)` -> `Some("1.5 div → 1 div + 144 ex (7×20 + 4)")`
+/// - `compute_currency_split("0.5 div", 288.0)` -> `Some("0.5 div → 144 ex (7×20 + 4)")`
+/// - `compute_currency_split("340 ex", 288.0)`  -> `Some("340 ex → 17×20 ex")`
+pub fn compute_currency_split(price_str: &str, div_to_ex: f64) -> Option<String> {
+    let trimmed = price_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut split_it = trimmed.split_whitespace();
+    let amt_raw = split_it.next()?;
+    let unit_raw = split_it.next()?;
+    let amt: f64 = amt_raw.parse().ok()?;
+    if !amt.is_finite() || amt <= 0.0 {
+        return None;
+    }
+
+    let unit_low = unit_raw.to_ascii_lowercase();
+    let is_div = unit_low == "div" || unit_low.starts_with("divine");
+    let short_label = shorten_price(&format!("{amt_raw} {unit_raw}"));
+
+    if is_div {
+        let whole_div = amt.floor() as u64;
+        let frac = amt - (whole_div as f64);
+        if frac > 1e-4 && div_to_ex.is_finite() && div_to_ex > 1.0 {
+            let ex_rem = (frac * div_to_ex).round().max(0.0) as u64;
+            if ex_rem == 0 {
+                return None;
+            }
+            match (whole_div > 0, ex_rem >= 20) {
+                (true, true) => {
+                    let stacks = format_20_stack_expr(ex_rem);
+                    return Some(format!(
+                        "{short_label} → {whole_div} div + {ex_rem} ex ({stacks})"
+                    ));
+                }
+                (true, false) => {
+                    return Some(format!("{short_label} → {whole_div} div + {ex_rem} ex"));
+                }
+                (false, true) => {
+                    let stacks = format_20_stack_expr(ex_rem);
+                    return Some(format!("{short_label} → {ex_rem} ex ({stacks})"));
+                }
+                (false, false) => {
+                    return Some(format!("{short_label} → {ex_rem} ex"));
+                }
+            }
+        }
+        return None;
+    }
+
+    // Whole 20-stackable currencies (Exalted, Chaos, Regal, Vaal, Alchemy, Annulment) when > 20 units.
+    let stack_unit = if unit_low == "ex" || unit_low.starts_with("exalt") {
+        Some("ex")
+    } else if unit_low == "c" || unit_low.starts_with("chaos") {
+        Some("c")
+    } else if unit_low.starts_with("regal") {
+        Some("regal")
+    } else if unit_low.starts_with("vaal") {
+        Some("vaal")
+    } else if unit_low == "alch" || unit_low.starts_with("alchemy") {
+        Some("alch")
+    } else if unit_low.starts_with("annul") {
+        Some("annul")
+    } else {
+        None
+    }?;
+
+    if (amt - amt.round()).abs() <= 1e-4 {
+        let total = amt.round() as u64;
+        if total > 20 {
+            let stacks = format_20_stack_expr(total);
+            return Some(format!("{short_label} → {stacks} {stack_unit}"));
+        }
+    }
+    None
+}
+
+fn canonicalize_price_for_compare(raw: &str) -> Option<(u64, String)> {
+    let short = shorten_price(raw);
+    let mut it = short.split_whitespace();
+    let amt: f64 = it.next()?.parse().ok()?;
+    let unit = it.next()?.to_ascii_lowercase();
+    if !amt.is_finite() || amt < 0.0 {
+        return None;
+    }
+    Some(((amt * 10_000.0).round() as u64, unit))
+}
+
+fn prices_equivalent(a: &str, b: &str) -> bool {
+    match (
+        canonicalize_price_for_compare(a),
+        canonicalize_price_for_compare(b),
+    ) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+    }
+}
+
+fn extract_tab_buyout_price(tab_name: &str) -> Option<String> {
+    let trimmed = tab_name.trim();
+    let low = trimmed.to_ascii_lowercase();
+    for prefix in ["~b/o ", "~price "] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            let orig_rest = &trimmed[prefix.len()..];
+            if let Some(hint) = extract_currency_hint(orig_rest).or_else(|| extract_currency_hint(rest)) {
+                return Some(hint);
+            }
+        }
+    }
+    None
+}
+
 /// Persistent trade overlay preferences (per-tab `12×12` vs `24×24` Quad stash grid mode).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -329,6 +689,14 @@ pub struct TradeDeal {
     pub unread_count: u32,
     pub messages: Vec<DealMessage>,
     pub watch_hit: Option<LiveWatchHit>,
+    /// True after `Thanks` has been clicked on this deal, morphing the slot into `Kick` (Selling) or `Leave` (Buying).
+    pub thanked: bool,
+    /// Non-`None` when an incoming whisper altered the previously listed price for `(stash_tab, left, top)`.
+    pub price_tamper_listed: Option<String>,
+    /// Pre-formatted fractional / 20-stack currency split (`"1.5 div → 1 div + 144 ex (7×20 + 4)"`).
+    pub currency_split_hint: Option<String>,
+    /// Optional user-configured quick macros overriding defaults for this deal's direction.
+    pub custom_macros: Option<Vec<TradeQuickMacro>>,
 }
 
 impl TradeDeal {
@@ -487,18 +855,143 @@ pub enum TradeLogEvent {
 
 /// Manages independent per-user trade conversations strictly isolated from all public/unrelated chat.
 /// Each player owns their own independent floating chat window or minimized stacked pill (no tabs!).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TradeDealBook {
     pub deals: Vec<TradeDeal>,
     pub dormant_deals: Vec<TradeDeal>,
     next_id: u64,
     pub last_active_id: Option<u64>,
     pending_arrived_highlights: Vec<(String, u32, u32)>,
+    /// Tracks `(lowercased_tab, left_col, top_row) -> shortened_listed_price` to flag whisper price-tamper scams.
+    pub recent_cell_prices: HashMap<(String, u32, u32), String>,
+    /// Bounded 100-entry completed trade ledger (`trade_history.json`, Perth AWST timestamps).
+    pub history_ledger: TradeHistoryLedger,
+    persist_history_to_disk: bool,
+    pub divine_to_exalted: f64,
+    pub selling_quick_macros: Option<Vec<TradeQuickMacro>>,
+    pub buying_quick_macros: Option<Vec<TradeQuickMacro>>,
+}
+
+impl Default for TradeDealBook {
+    fn default() -> Self {
+        Self {
+            deals: Vec::new(),
+            dormant_deals: Vec::new(),
+            next_id: 0,
+            last_active_id: None,
+            pending_arrived_highlights: Vec::new(),
+            recent_cell_prices: HashMap::new(),
+            history_ledger: TradeHistoryLedger::default(),
+            persist_history_to_disk: false,
+            divine_to_exalted: 300.0,
+            selling_quick_macros: None,
+            buying_quick_macros: None,
+        }
+    }
 }
 
 impl TradeDealBook {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn new_with_persisted_history() -> Self {
+        Self {
+            history_ledger: TradeHistoryLedger::load_persisted(),
+            persist_history_to_disk: true,
+            ..Self::default()
+        }
+    }
+
+    /// Update live `divine_to_exalted` exchange rate and recompute fractional currency splits (`<5 µs`).
+    #[allow(dead_code)]
+    pub fn set_divine_to_exalted(&mut self, div_to_ex: f64) {
+        if !div_to_ex.is_finite() || div_to_ex <= 1.0 {
+            return;
+        }
+        self.divine_to_exalted = div_to_ex;
+        for d in self.deals.iter_mut().chain(self.dormant_deals.iter_mut()) {
+            d.currency_split_hint = d
+                .price
+                .as_deref()
+                .and_then(|p| compute_currency_split(p, div_to_ex));
+        }
+    }
+
+    /// Configure custom Selling & Buying quick macros across active and future trade cards.
+    #[allow(dead_code)]
+    pub fn set_quick_macros(
+        &mut self,
+        selling: Option<Vec<TradeQuickMacro>>,
+        buying: Option<Vec<TradeQuickMacro>>,
+    ) {
+        self.selling_quick_macros = selling.filter(|v| !v.is_empty());
+        self.buying_quick_macros = buying.filter(|v| !v.is_empty());
+        for d in self.deals.iter_mut().chain(self.dormant_deals.iter_mut()) {
+            d.custom_macros = match d.direction {
+                TradeDirection::Selling => self.selling_quick_macros.clone(),
+                TradeDirection::Buying => self.buying_quick_macros.clone(),
+            };
+        }
+    }
+
+    /// Seed an authoritative listed cell price (e.g. from `My Tabs Value` / `Wealth` listed-tab sync)
+    /// so any altered incoming whisper for `(tab, col, row)` triggers `"⚠ Listed X?"`.
+    #[allow(dead_code)]
+    pub fn seed_listed_cell_price(&mut self, tab: &str, col: u32, row: u32, listed_price: &str) {
+        let tab_key = tab.trim().to_lowercase();
+        let price_clean = shorten_price(listed_price);
+        if !tab_key.is_empty() && !price_clean.is_empty() {
+            self.recent_cell_prices
+                .insert((tab_key, col, row), price_clean);
+        }
+    }
+
+    fn verify_and_track_cell_price(
+        &mut self,
+        direction: TradeDirection,
+        stash_tab: Option<&str>,
+        stash_pos: Option<(u32, u32)>,
+        whisper_price: Option<&str>,
+    ) -> Option<String> {
+        if direction != TradeDirection::Selling {
+            return None;
+        }
+        let tab = stash_tab.map(str::trim).filter(|s| !s.is_empty())?;
+        let (col, row) = stash_pos?;
+        let raw_wp = whisper_price.map(str::trim).filter(|s| !s.is_empty())?;
+        if raw_wp.eq_ignore_ascii_case("Offer") {
+            return None;
+        }
+        let short_wp = shorten_price(raw_wp);
+        let key = (tab.to_lowercase(), col, row);
+
+        if let Some(prev_listed) = self.recent_cell_prices.get(&key) {
+            if !prices_equivalent(prev_listed, &short_wp) {
+                return Some(prev_listed.clone());
+            }
+            return None;
+        }
+
+        // First whisper seen for `(tab, col, row)`: also cross-check `~price X` / `~b/o X` public tab headers!
+        if let Some(tab_bo) = extract_tab_buyout_price(tab) {
+            self.recent_cell_prices.insert(key, tab_bo.clone());
+            if !prices_equivalent(&tab_bo, &short_wp) {
+                return Some(tab_bo);
+            }
+            return None;
+        }
+
+        self.recent_cell_prices.insert(key, short_wp);
+        None
+    }
+
+    fn macros_for_direction(&self, direction: TradeDirection) -> Option<Vec<TradeQuickMacro>> {
+        match direction {
+            TradeDirection::Selling => self.selling_quick_macros.clone(),
+            TradeDirection::Buying => self.buying_quick_macros.clone(),
+        }
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -569,6 +1062,10 @@ impl TradeDealBook {
             unread_count: 0,
             messages: Vec::new(),
             watch_hit: Some(hit),
+            thanked: false,
+            price_tamper_listed: None,
+            currency_split_hint: None,
+            custom_macros: None,
         });
         id
     }
@@ -641,7 +1138,11 @@ impl TradeDealBook {
     /// Silently index recent trade conversations from `Client.txt` on startup so live replies
     /// preserve complete session chat history without ever auto-popping old deals on launch!
     pub fn ingest_dormant_history(&mut self, lines: &[String]) {
-        let mut scratch = TradeDealBook::new();
+        let mut scratch = TradeDealBook {
+            persist_history_to_disk: false,
+            divine_to_exalted: self.divine_to_exalted,
+            ..Self::default()
+        };
         for line in lines {
             let _ = scratch.ingest_log_line(line);
         }
@@ -677,6 +1178,17 @@ impl TradeDealBook {
         } else {
             MessageKind::Incoming
         };
+        let split_hint = direct
+            .price
+            .as_deref()
+            .and_then(|p| compute_currency_split(p, self.divine_to_exalted));
+        let custom_macros = self.macros_for_direction(direct.direction);
+        let tamper = self.verify_and_track_cell_price(
+            direct.direction,
+            stash_tab.as_deref(),
+            stash_pos,
+            direct.price.as_deref(),
+        );
 
         let existing_pos = self
             .deals
@@ -689,8 +1201,12 @@ impl TradeDealBook {
             deal.direction = direct.direction;
             deal.item_name = direct.item_name;
             deal.presence = direct.presence;
+            deal.thanked = false;
+            deal.price_tamper_listed = tamper;
+            deal.custom_macros = custom_macros;
             if direct.price.is_some() {
                 deal.price = direct.price;
+                deal.currency_split_hint = split_hint;
             }
             if stash_tab.is_some() {
                 deal.stash_tab = stash_tab;
@@ -726,6 +1242,10 @@ impl TradeDealBook {
             unread_count: 0,
             messages: Vec::new(),
             watch_hit: None,
+            thanked: false,
+            price_tamper_listed: tamper,
+            currency_split_hint: split_hint,
+            custom_macros,
         };
         deal.push_message(msg_kind, initial_line, None, false);
         self.evict_one_for_capacity();
@@ -761,6 +1281,22 @@ impl TradeDealBook {
                 } else {
                     MessageKind::Incoming
                 };
+                let split_hint = price
+                    .as_deref()
+                    .and_then(|p| compute_currency_split(p, self.divine_to_exalted));
+                let custom_macros = self.macros_for_direction(direction);
+                let tamper = self.verify_and_track_cell_price(
+                    direction,
+                    stash_tab.as_deref(),
+                    stash_pos,
+                    price.as_deref(),
+                );
+                let tamper_sys_note = tamper.as_ref().map(|listed| {
+                    format!(
+                        "Price tamper alert: whisper says {}, cell was listed for {listed}!",
+                        price.as_deref().unwrap_or("?")
+                    )
+                });
                 // New trade chats start OPEN (not minimized) so every trade is immediately visible!
                 let existing_pos = self
                     .deals
@@ -777,8 +1313,12 @@ impl TradeDealBook {
                     deal.direction = direction;
                     deal.item_name = item_name;
                     deal.last_activity = now;
+                    deal.thanked = false;
+                    deal.price_tamper_listed = tamper;
+                    deal.custom_macros = custom_macros;
                     if price.is_some() {
                         deal.price = price;
+                        deal.currency_split_hint = split_hint;
                     }
                     if stash_tab.is_some() {
                         deal.stash_tab = stash_tab;
@@ -795,7 +1335,10 @@ impl TradeDealBook {
                     if !deal.minimized {
                         self.last_active_id = Some(deal.id);
                     }
-                    deal.push_message(msg_kind, raw_message, timestamp, count_unread);
+                    deal.push_message(msg_kind, raw_message, timestamp.clone(), count_unread);
+                    if let Some(warn_msg) = tamper_sys_note {
+                        deal.push_message(MessageKind::SystemError, warn_msg, timestamp, false);
+                    }
                     return true;
                 }
 
@@ -816,8 +1359,15 @@ impl TradeDealBook {
                     unread_count: if direction == TradeDirection::Selling { 1 } else { 0 },
                     messages: Vec::new(),
                     watch_hit: None,
+                    thanked: false,
+                    price_tamper_listed: tamper,
+                    currency_split_hint: split_hint,
+                    custom_macros,
                 };
-                deal.push_message(msg_kind, raw_message, timestamp, false);
+                deal.push_message(msg_kind, raw_message, timestamp.clone(), false);
+                if let Some(warn_msg) = tamper_sys_note {
+                    deal.push_message(MessageKind::SystemError, warn_msg, timestamp, false);
+                }
                 self.evict_one_for_capacity();
                 self.deals.push(deal);
                 self.last_active_id = Some(id);
@@ -982,16 +1532,33 @@ impl TradeDealBook {
                     })
                     .or_else(|| self.deals.iter().rposition(|d| d.watch_hit.is_none()));
                 if let Some(pos) = target {
-                    let deal = &mut self.deals[pos];
-                    if deal.status != DealStatus::Traded {
-                        deal.status = DealStatus::Traded;
-                        deal.last_activity = now;
-                        deal.push_message(
-                            MessageKind::System,
-                            "Trade accepted".to_string(),
-                            timestamp,
-                            false,
-                        );
+                    let should_complete = self.deals[pos].status != DealStatus::Traded;
+                    if should_complete {
+                        let deal_snapshot = {
+                            let deal = &mut self.deals[pos];
+                            deal.status = DealStatus::Traded;
+                            deal.last_activity = now;
+                            deal.push_message(
+                                MessageKind::System,
+                                "Trade accepted".to_string(),
+                                timestamp,
+                                false,
+                            );
+                            deal.clone()
+                        };
+                        if let (TradeDirection::Selling, Some(ref tab), Some((col, row))) = (
+                            deal_snapshot.direction,
+                            &deal_snapshot.stash_tab,
+                            deal_snapshot.stash_pos,
+                        ) {
+                            let key = (tab.trim().to_lowercase(), col, row);
+                            self.recent_cell_prices.remove(&key);
+                        }
+                        self.history_ledger
+                            .record_completed_deal(&deal_snapshot, current_epoch_s());
+                        if self.persist_history_to_disk {
+                            self.history_ledger.save_persisted();
+                        }
                         return true;
                     }
                 }
@@ -1098,9 +1665,18 @@ impl TradeDealBook {
         }
     }
 
+    pub fn mark_thanked_for(&mut self, id: u64) {
+        if let Some(d) = self.deal_by_id_mut(id) {
+            d.thanked = true;
+            self.last_active_id = Some(id);
+        }
+    }
+
     pub fn load_demo_deals(&mut self) {
         self.deals.clear();
         let now = Instant::now();
+        let sell_macros = self.macros_for_direction(TradeDirection::Selling);
+        let buy_macros = self.macros_for_direction(TradeDirection::Buying);
         let id1 = self.alloc_id();
         self.deals.push(TradeDeal {
             id: id1,
@@ -1143,6 +1719,10 @@ impl TradeDealBook {
                 },
             ],
             watch_hit: None,
+            thanked: false,
+            price_tamper_listed: None,
+            currency_split_hint: compute_currency_split("70 ex", self.divine_to_exalted),
+            custom_macros: sell_macros,
         });
         let id2 = self.alloc_id();
         self.deals.push(TradeDeal {
@@ -1180,6 +1760,10 @@ impl TradeDealBook {
                 },
             ],
             watch_hit: None,
+            thanked: false,
+            price_tamper_listed: None,
+            currency_split_hint: None,
+            custom_macros: buy_macros.clone(),
         });
         let id3 = self.alloc_id();
         self.deals.push(TradeDeal {
@@ -1211,6 +1795,10 @@ impl TradeDealBook {
                 },
             ],
             watch_hit: None,
+            thanked: false,
+            price_tamper_listed: None,
+            currency_split_hint: None,
+            custom_macros: buy_macros,
         });
         self.last_active_id = Some(id1);
     }
@@ -1809,6 +2397,20 @@ pub enum TradeOverlayCommand {
         dark: bool,
         accent: crate::theme::ThemeAccent,
     },
+    /// Update user-configured Selling & Buying quick macros live from Settings.
+    #[allow(dead_code)]
+    SetQuickMacros {
+        selling: Vec<TradeQuickMacro>,
+        buying: Vec<TradeQuickMacro>,
+    },
+    /// Update live `divine_to_exalted` league rate for exact fractional `Div + Ex` 20-stack splits.
+    #[allow(dead_code)]
+    SetDivineToExalted(f64),
+    /// Pre-seed authoritative `(stash_tab, col, row, listed_price)` records from `My Tabs Value` / `Wealth`.
+    #[allow(dead_code)]
+    SeedListedStashPrices {
+        entries: Vec<(String, u32, u32, String)>,
+    },
     /// Show realistic sample deals (for `exalted-ui test-trade-alert` and Settings `Test Trade`).
     ShowDemo {
         anchor: Option<GameWindowInfo>,
@@ -1962,6 +2564,8 @@ enum TradeButtonAction {
         text: String,
         send: bool,
         mark_invited: bool,
+        mark_thanked: bool,
+        auto_dismiss: bool,
     },
 }
 
@@ -2077,7 +2681,7 @@ impl TradeOverlayRuntime {
             accent,
             effect_tx,
             extra_eff_tx,
-            book: TradeDealBook::new(),
+            book: TradeDealBook::new_with_persisted_history(),
             overlay_state: TradeOverlayState::load_persisted(),
             windows: HashMap::new(),
             keymap,
@@ -2818,12 +3422,17 @@ impl TradeOverlayRuntime {
                     text,
                     send,
                     mark_invited,
+                    mark_thanked,
+                    auto_dismiss,
                 } => {
                     if let Some(dw) = self.windows.get_mut(&deal_id) {
                         dw.reply_focused = false;
                     }
                     if mark_invited {
                         self.book.mark_invited_for(deal_id);
+                    }
+                    if mark_thanked {
+                        self.book.mark_thanked_for(deal_id);
                     }
                     if send && text.trim_start().starts_with('@') {
                         let body = strip_whisper_target_prefix(&text);
@@ -2834,11 +3443,19 @@ impl TradeOverlayRuntime {
                             }
                         }
                     }
+                    if auto_dismiss {
+                        self.book.dismiss_by_id(deal_id);
+                        if let Some(dw) = self.windows.remove(&deal_id) {
+                            self.destroy_deal_window(dw);
+                        }
+                    }
                     self.sync_and_redraw_all();
                     self.focus_game_window();
-                    let _ = self
-                        .effect_tx
-                        .send(TradeOverlayEffect::RunChatCommand { text, send });
+                    if !text.is_empty() {
+                        let _ = self
+                            .effect_tx
+                            .send(TradeOverlayEffect::RunChatCommand { text, send });
+                    }
                 }
             }
             return;
@@ -2909,6 +3526,23 @@ impl TradeOverlayRuntime {
                     }
                     TradeOverlayCommand::SeedHistory { lines } => {
                         self.book.ingest_dormant_history(&lines);
+                    }
+                    TradeOverlayCommand::SetQuickMacros { selling, buying } => {
+                        self.book.set_quick_macros(Some(selling), Some(buying));
+                        if !self.windows.is_empty() {
+                            need_redraw = true;
+                        }
+                    }
+                    TradeOverlayCommand::SetDivineToExalted(rate) => {
+                        self.book.set_divine_to_exalted(rate);
+                        if !self.windows.is_empty() {
+                            need_redraw = true;
+                        }
+                    }
+                    TradeOverlayCommand::SeedListedStashPrices { entries } => {
+                        for (tab, col, row, price) in entries {
+                            self.book.seed_listed_cell_price(&tab, col, row, &price);
+                        }
                     }
                     TradeOverlayCommand::ShowDemo { anchor } => {
                         if anchor.is_some() {
@@ -3381,6 +4015,222 @@ fn measure_minimized_pill_width(deal: &TradeDeal) -> i32 {
     (total.ceil() as i32).clamp(MINI_PILL_MIN_W, MINI_PILL_MAX_W)
 }
 
+fn deal_has_price_meta_strip(deal: &TradeDeal) -> bool {
+    deal.currency_split_hint.is_some() || deal.price_tamper_listed.is_some()
+}
+
+/// Resolved 1-click bottom action bar entry (`1 click = 1 server action`, 100% PoE2 ToS compliant).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDealActionBtn {
+    pub label: String,
+    pub tone: ButtonTone,
+    /// Single PoE2 chat command or `@Player` whisper (`None` when button is pure `DismissDeal`).
+    pub chat_text: Option<String>,
+    pub mark_invited: bool,
+    pub mark_thanked: bool,
+    pub auto_dismiss: bool,
+}
+
+/// Build the exact action bar buttons for `deal`, honoring customizable `TradeQuickMacro` templates
+/// AND the 100% ToS-safe progressive button morph (`Thanks` highlighted on `DealStatus::Traded`,
+/// morphing in-place into `Kick` on Selling or `Leave` = `/leave` on Buying once `deal.thanked == true`).
+pub fn resolve_deal_action_buttons(deal: &TradeDeal) -> Vec<ResolvedDealActionBtn> {
+    let arrived = deal.status == DealStatus::Arrived;
+    let traded = deal.status == DealStatus::Traded;
+
+    match deal.direction {
+        TradeDirection::Selling => {
+            let macros = deal
+                .custom_macros
+                .clone()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(default_selling_quick_macros);
+            let inv_lbl = if deal.status == DealStatus::Invited {
+                "✓Inv"
+            } else {
+                "Invite"
+            };
+            let mut out = Vec::with_capacity(macros.len() + 2);
+            out.push(ResolvedDealActionBtn {
+                label: inv_lbl.to_string(),
+                tone: ButtonTone::AccentSoft,
+                chat_text: Some(format!("/invite {}", deal.player)),
+                mark_invited: true,
+                mark_thanked: false,
+                auto_dismiss: false,
+            });
+            out.push(ResolvedDealActionBtn {
+                label: "Trade".to_string(),
+                tone: if arrived {
+                    ButtonTone::GoodSolid
+                } else {
+                    ButtonTone::GoodSoft
+                },
+                chat_text: Some(format!("/tradewith {}", deal.player)),
+                mark_invited: false,
+                mark_thanked: false,
+                auto_dismiss: false,
+            });
+
+            let mut saw_thanks_slot = false;
+            for m in &macros {
+                if m.is_thanks_macro() && !saw_thanks_slot {
+                    saw_thanks_slot = true;
+                    if deal.thanked {
+                        // Progressive 1-click=1-action morph: `Thanks` -> `Kick` in the exact same slot!
+                        out.push(ResolvedDealActionBtn {
+                            label: "Kick".to_string(),
+                            tone: if traded {
+                                ButtonTone::WarnSoft
+                            } else {
+                                ButtonTone::BadSoft
+                            },
+                            chat_text: Some(format!("/kick {}", deal.player)),
+                            mark_invited: false,
+                            mark_thanked: false,
+                            auto_dismiss: traded || m.auto_dismiss,
+                        });
+                    } else {
+                        out.push(ResolvedDealActionBtn {
+                            label: m.label.clone(),
+                            tone: if traded {
+                                ButtonTone::GoodSolid
+                            } else {
+                                ButtonTone::Neutral
+                            },
+                            chat_text: Some(m.expand_for_deal(deal)),
+                            mark_invited: false,
+                            mark_thanked: true,
+                            auto_dismiss: m.auto_dismiss,
+                        });
+                    }
+                } else {
+                    let expanded = m.expand_for_deal(deal);
+                    let tone = if m.auto_dismiss || m.label.eq_ignore_ascii_case("sold") {
+                        ButtonTone::BadSoft
+                    } else {
+                        ButtonTone::Neutral
+                    };
+                    out.push(ResolvedDealActionBtn {
+                        label: m.label.clone(),
+                        tone,
+                        chat_text: Some(expanded),
+                        mark_invited: false,
+                        mark_thanked: false,
+                        auto_dismiss: m.auto_dismiss,
+                    });
+                }
+            }
+            if !saw_thanks_slot && deal.thanked {
+                out.push(ResolvedDealActionBtn {
+                    label: "Kick".to_string(),
+                    tone: ButtonTone::BadSoft,
+                    chat_text: Some(format!("/kick {}", deal.player)),
+                    mark_invited: false,
+                    mark_thanked: false,
+                    auto_dismiss: traded,
+                });
+            } else if !saw_thanks_slot {
+                out.push(ResolvedDealActionBtn {
+                    label: "Thanks".to_string(),
+                    tone: if traded {
+                        ButtonTone::GoodSolid
+                    } else {
+                        ButtonTone::Neutral
+                    },
+                    chat_text: Some(crate::clipboard::format_whisper_message(
+                        &deal.player,
+                        "Thanks, GL!",
+                    )),
+                    mark_invited: false,
+                    mark_thanked: true,
+                    auto_dismiss: false,
+                });
+            }
+            out
+        }
+        TradeDirection::Buying => {
+            let macros = deal
+                .custom_macros
+                .clone()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(default_buying_quick_macros);
+            let mut out = Vec::with_capacity(macros.len());
+            let mut morphed_thanks_to_leave = false;
+
+            for m in &macros {
+                let expanded = m.expand_for_deal(deal);
+                if m.is_thanks_macro() && !morphed_thanks_to_leave && deal.thanked {
+                    morphed_thanks_to_leave = true;
+                    // Progressive 1-click=1-action morph: `Thanks` -> `Leave` (`/leave`) right under cursor!
+                    out.push(ResolvedDealActionBtn {
+                        label: "Leave".to_string(),
+                        tone: if traded {
+                            ButtonTone::WarnSoft
+                        } else {
+                            ButtonTone::BadSoft
+                        },
+                        chat_text: Some("/leave".to_string()),
+                        mark_invited: false,
+                        mark_thanked: false,
+                        auto_dismiss: traded || m.auto_dismiss,
+                    });
+                } else if m.is_thanks_macro() && !morphed_thanks_to_leave {
+                    out.push(ResolvedDealActionBtn {
+                        label: m.label.clone(),
+                        tone: if traded {
+                            ButtonTone::GoodSolid
+                        } else {
+                            ButtonTone::Neutral
+                        },
+                        chat_text: Some(expanded),
+                        mark_invited: false,
+                        mark_thanked: true,
+                        auto_dismiss: m.auto_dismiss,
+                    });
+                } else if morphed_thanks_to_leave
+                    && (expanded.eq_ignore_ascii_case("/leave")
+                        || m.label.eq_ignore_ascii_case("leave"))
+                {
+                    // Avoid duplicate adjacent `Leave` labels while keeping exact slot geometry!
+                    out.push(ResolvedDealActionBtn {
+                        label: "Close".to_string(),
+                        tone: ButtonTone::Neutral,
+                        chat_text: None,
+                        mark_invited: false,
+                        mark_thanked: false,
+                        auto_dismiss: true,
+                    });
+                } else {
+                    let low_lbl = m.label.to_ascii_lowercase();
+                    let tone = if low_lbl.contains("hideout") || expanded.starts_with("/hideout") {
+                        ButtonTone::AccentSoft
+                    } else if low_lbl == "trade" || expanded.starts_with("/tradewith") {
+                        if arrived {
+                            ButtonTone::GoodSolid
+                        } else {
+                            ButtonTone::GoodSoft
+                        }
+                    } else if low_lbl == "leave" || expanded.eq_ignore_ascii_case("/leave") {
+                        ButtonTone::BadSoft
+                    } else {
+                        ButtonTone::Neutral
+                    };
+                    out.push(ResolvedDealActionBtn {
+                        label: m.label.clone(),
+                        tone,
+                        chat_text: Some(expanded),
+                        mark_invited: false,
+                        mark_thanked: false,
+                        auto_dismiss: m.auto_dismiss,
+                    });
+                }
+            }
+            out
+        }
+    }
+}
+
 fn measure_trade_window_size(deal: &TradeDeal) -> (i32, i32) {
     if deal.watch_hit.is_some() {
         return (WATCH_CARD_W, WATCH_CARD_H);
@@ -3397,13 +4247,16 @@ fn measure_trade_window_size(deal: &TradeDeal) -> (i32, i32) {
 
     let mut h = 30.0; // compact title bar + divider (independent per-user window, ZERO tabs!)
     h += 23.0; // item name + price badge + optional Stash btn
+    if deal_has_price_meta_strip(deal) {
+        h += 20.0; // fractional Div+Ex 20-stack breakdown and/or whisper price-tamper alert pill
+    }
     if deal.direction == TradeDirection::Selling && deal.stash_pos.is_some() {
         h += 22.0; // clickable stash cell highlight badge + 12x12 / 24x24 Quad toggle pill
     }
     h += CHAT_SECTION_HEADER_H + chat_view_h + 6.0; // formatted scrollable chat history box
     h += 23.0 + 6.0; // direct reply input box + Send
     h += 23.0 + 10.0; // compact 1-click legal action bar + bottom pad
-    (DIALOG_W, (h.ceil() as i32).clamp(210, 432))
+    (DIALOG_W, (h.ceil() as i32).clamp(210, 452))
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]
@@ -3582,6 +4435,8 @@ fn render_live_watch_card(
                 text: whisper.clone(),
                 send: true,
                 mark_invited: false,
+                mark_thanked: false,
+                auto_dismiss: false,
             },
             hits,
         )?;
@@ -4251,6 +5106,51 @@ fn render_trade_surface_themed(
     );
     y += 23.0;
 
+    // ── Fractional `Div + Ex (N×20 + R)` Stack Breakdown & Whisper Price-Tamper Scam Guard ──
+    if deal_has_price_meta_strip(deal) {
+        let mut tamper_used = 0.0;
+        if let Some(ref listed) = deal.price_tamper_listed {
+            let warn_lbl = format!("⚠ Listed {listed}?");
+            let ww = measure_pill_width(&cr, &warn_lbl, "Cantarell Bold 7.3").min(cw);
+            draw_pill_fixed(
+                &cr,
+                w - pad - ww,
+                y,
+                ww,
+                17.0,
+                &warn_lbl,
+                pal.bad_soft,
+                pal.bad_line,
+                pal.bad,
+                "Cantarell Bold 7.3",
+            )?;
+            tamper_used = ww + 6.0;
+        }
+        if let Some(ref split_txt) = deal.currency_split_hint {
+            let avail_split_w = (cw - tamper_used).max(60.0);
+            let sw = measure_pill_width(&cr, split_txt, "JetBrains Mono Bold 7.2")
+                .min(avail_split_w);
+            let split_bg = if pal.is_dark() {
+                pal.bg
+            } else {
+                pal.surface_subtle
+            };
+            rounded_rect(&cr, pad, y, sw, 17.0, 2.5);
+            cr.set_source_rgba(split_bg.0, split_bg.1, split_bg.2, 0.96);
+            cr.fill()?;
+            draw_text_ellipsized(
+                &cr,
+                pad + 6.0,
+                y + 2.0,
+                (sw - 12.0).max(40.0),
+                split_txt,
+                "JetBrains Mono Bold 7.2",
+                pal.ink_2,
+            );
+        }
+        y += 20.0;
+    }
+
     // ── Clickable Stash Cell Locator Badge + Compact `12×12` / `24×24` Quad Toggle (Selling) ──
     if deal.direction == TradeDirection::Selling {
         if let Some((gx, gy)) = deal.stash_pos {
@@ -4524,110 +5424,36 @@ fn render_trade_surface_themed(
 
     // ── Compact Bottom 1-Click Legal Action Bar (Strictly 1 Server Action Per Click!) ──
     let btn_h = 23.0;
-    let gap = 4.0;
-    match deal.direction {
-        TradeDirection::Selling => {
-            let arrived = deal.status == DealStatus::Arrived;
-            let traded = deal.status == DealStatus::Traded;
-            let inv_lbl = if deal.status == DealStatus::Invited {
-                "✓Inv"
-            } else {
-                "Invite"
-            };
-            let btns: [(&str, ButtonTone, TradeButtonAction); 5] = [
-                (
-                    inv_lbl,
-                    ButtonTone::AccentSoft,
-                    TradeButtonAction::ChatAction {
-                        text: format!("/invite {}", deal.player),
-                        send: true,
-                        mark_invited: true,
-                    },
-                ),
-                (
-                    "Wait",
-                    ButtonTone::Neutral,
-                    TradeButtonAction::ChatAction {
-                        text: crate::clipboard::format_whisper_message(
-                            &deal.player,
-                            "One sec, in a map!",
-                        ),
-                        send: true,
-                        mark_invited: false,
-                    },
-                ),
-                (
-                    "Trade",
-                    if arrived { ButtonTone::GoodSolid } else { ButtonTone::GoodSoft },
-                    TradeButtonAction::ChatAction {
-                        text: format!("/tradewith {}", deal.player),
-                        send: true,
-                        mark_invited: false,
-                    },
-                ),
-                (
-                    "Thanks",
-                    if traded { ButtonTone::GoodSoft } else { ButtonTone::Neutral },
-                    TradeButtonAction::ChatAction {
-                        text: crate::clipboard::format_whisper_message(&deal.player, "Thanks, glhf!"),
-                        send: true,
-                        mark_invited: false,
-                    },
-                ),
-                (
-                    "Kick",
-                    ButtonTone::BadSoft,
-                    TradeButtonAction::ChatAction {
-                        text: format!("/kick {}", deal.player),
-                        send: true,
-                        mark_invited: false,
-                    },
-                ),
-            ];
-            let bw = (cw - gap * (btns.len() as f64 - 1.0)) / btns.len() as f64;
-            let mut bx = pad;
-            for (lbl, tone, act) in btns {
-                draw_mini_button(&cr, bx, y, bw, btn_h, lbl, tone, &pal, hover, act, hits)?;
-                bx += bw + gap;
-            }
-        }
-        TradeDirection::Buying => {
-            let btns: [(&str, ButtonTone, TradeButtonAction); 3] = [
-                (
-                    "Hideout",
-                    ButtonTone::AccentSoft,
-                    TradeButtonAction::ChatAction {
-                        text: format!("/hideout {}", deal.player),
-                        send: true,
-                        mark_invited: false,
-                    },
-                ),
-                (
-                    "Trade",
-                    ButtonTone::GoodSoft,
-                    TradeButtonAction::ChatAction {
-                        text: format!("/tradewith {}", deal.player),
-                        send: true,
-                        mark_invited: false,
-                    },
-                ),
-                (
-                    "Thanks",
-                    ButtonTone::Neutral,
-                    TradeButtonAction::ChatAction {
-                        text: crate::clipboard::format_whisper_message(&deal.player, "Thanks, glhf!"),
-                        send: true,
-                        mark_invited: false,
-                    },
-                ),
-            ];
-            let bw = (cw - gap * (btns.len() as f64 - 1.0)) / btns.len() as f64;
-            let mut bx = pad;
-            for (lbl, tone, act) in btns {
-                draw_mini_button(&cr, bx, y, bw, btn_h, lbl, tone, &pal, hover, act, hits)?;
-                bx += bw + gap;
-            }
-        }
+    let resolved_btns = resolve_deal_action_buttons(deal);
+    let n_btns = resolved_btns.len().max(1);
+    let gap = if n_btns >= 6 { 3.5 } else { 4.0 };
+    let bw = (cw - gap * (n_btns as f64 - 1.0)) / n_btns as f64;
+    let mut bx = pad;
+    for btn in resolved_btns {
+        let act = match btn.chat_text {
+            Some(text) => TradeButtonAction::ChatAction {
+                text,
+                send: true,
+                mark_invited: btn.mark_invited,
+                mark_thanked: btn.mark_thanked,
+                auto_dismiss: btn.auto_dismiss,
+            },
+            None => TradeButtonAction::DismissDeal,
+        };
+        draw_mini_button(
+            &cr,
+            bx,
+            y,
+            bw,
+            btn_h,
+            &btn.label,
+            btn.tone,
+            &pal,
+            hover,
+            act,
+            hits,
+        )?;
+        bx += bw + gap;
     }
 
     // Subtle crisp bottom-right resize grip on the expanded Trade Chat window
@@ -5066,7 +5892,7 @@ mod windows_trade_overlay {
                         accent,
                         effect_tx,
                         extra_eff_tx,
-                        book: TradeDealBook::new(),
+                        book: TradeDealBook::new_with_persisted_history(),
                         overlay_state: TradeOverlayState::load_persisted(),
                         windows: HashMap::new(),
                         anchor: None,
@@ -5638,12 +6464,17 @@ mod windows_trade_overlay {
                         text,
                         send,
                         mark_invited,
+                        mark_thanked,
+                        auto_dismiss,
                     } => {
                         if let Some(dw) = self.windows.get_mut(&deal_id) {
                             dw.reply_focused = false;
                         }
                         if mark_invited {
                             self.book.mark_invited_for(deal_id);
+                        }
+                        if mark_thanked {
+                            self.book.mark_thanked_for(deal_id);
                         }
                         if send && text.trim_start().starts_with('@') {
                             let body = strip_whisper_target_prefix(&text);
@@ -5654,11 +6485,17 @@ mod windows_trade_overlay {
                                 }
                             }
                         }
+                        if auto_dismiss {
+                            self.book.dismiss_by_id(deal_id);
+                            self.windows.remove(&deal_id);
+                        }
                         self.sync_and_redraw_all();
                         self.focus_game_window();
-                        let _ = self
-                            .effect_tx
-                            .send(TradeOverlayEffect::RunChatCommand { text, send });
+                        if !text.is_empty() {
+                            let _ = self
+                                .effect_tx
+                                .send(TradeOverlayEffect::RunChatCommand { text, send });
+                        }
                     }
                 }
                 return;
@@ -5721,6 +6558,23 @@ mod windows_trade_overlay {
                         }
                         TradeOverlayCommand::SeedHistory { lines } => {
                             self.book.ingest_dormant_history(&lines);
+                        }
+                        TradeOverlayCommand::SetQuickMacros { selling, buying } => {
+                            self.book.set_quick_macros(Some(selling), Some(buying));
+                            if !self.windows.is_empty() {
+                                need_redraw = true;
+                            }
+                        }
+                        TradeOverlayCommand::SetDivineToExalted(rate) => {
+                            self.book.set_divine_to_exalted(rate);
+                            if !self.windows.is_empty() {
+                                need_redraw = true;
+                            }
+                        }
+                        TradeOverlayCommand::SeedListedStashPrices { entries } => {
+                            for (tab, col, row, price) in entries {
+                                self.book.seed_listed_cell_price(&tab, col, row, &price);
+                            }
                         }
                         TradeOverlayCommand::ShowDemo { anchor } => {
                             if anchor.is_some() {
@@ -6713,11 +7567,11 @@ mod tests {
             )
             .unwrap();
             assert!(
-                !hits_b.iter().any(|h| matches!(
+                hits_b.iter().any(|h| matches!(
                     &h.action,
                     TradeButtonAction::ChatAction { text, .. } if text == "/leave"
                 )),
-                "Leave button must be completely removed from Buying trade deals!"
+                "Buying trade card must expose 1-click Leave (/leave) macro button!"
             );
             if let Some(ref d) = preview_dir {
                 let mut f = std::fs::File::create(format!("{d}/{tag}_trade_buying.png")).unwrap();
@@ -7161,5 +8015,211 @@ mod tests {
         book.dismiss_by_id(watch_id);
         assert!(book.deal_by_id(watch_id).is_none());
         assert_eq!(book.dormant_deals.len(), dormant_before);
+    }
+
+    #[test]
+    fn custom_quick_macros_progressive_tos_morph_currency_split_and_tamper_ledger() {
+        // 1) Fractional currency & 20-stack breakdown (`<2 µs` target)
+        let t_split = Instant::now();
+        assert_eq!(
+            compute_currency_split("1.5 div", 288.0).as_deref(),
+            Some("1.5 div → 1 div + 144 ex (7×20 + 4)")
+        );
+        assert_eq!(
+            compute_currency_split("0.5 divine", 288.0).as_deref(),
+            Some("0.5 div → 144 ex (7×20 + 4)")
+        );
+        assert_eq!(
+            compute_currency_split("2.75 div", 288.0).as_deref(),
+            Some("2.75 div → 2 div + 216 ex (10×20 + 16)")
+        );
+        assert_eq!(
+            compute_currency_split("340 ex", 288.0).as_deref(),
+            Some("340 ex → 17×20 ex")
+        );
+        assert_eq!(compute_currency_split("12 ex", 288.0), None);
+        assert_eq!(compute_currency_split("3 div", 288.0), None);
+        assert!(
+            t_split.elapsed() < Duration::from_millis(1),
+            "compute_currency_split latency={:?}",
+            t_split.elapsed()
+        );
+
+        // 2) Default Selling & Buying quick macros + ToS single-action newline stripping
+        let sell_defaults = default_selling_quick_macros();
+        assert_eq!(sell_defaults.len(), 4);
+        assert_eq!(sell_defaults[0].label, "Wait");
+        assert_eq!(sell_defaults[1].label, "Sold");
+        assert!(sell_defaults[1].auto_dismiss);
+        assert_eq!(sell_defaults[2].label, "Still?");
+        assert_eq!(sell_defaults[3].label, "Thanks");
+
+        let buy_defaults = default_buying_quick_macros();
+        assert_eq!(buy_defaults.len(), 4);
+        assert_eq!(buy_defaults[3].label, "Leave");
+        assert_eq!(buy_defaults[3].template, "/leave");
+        assert!(buy_defaults[3].is_command);
+
+        let mut book = TradeDealBook::new();
+        book.set_divine_to_exalted(288.0);
+
+        // 3) Whisper Price-Tamper Scam Guard (`recent_cell_prices` + `~price` tab header!)
+        assert!(book.ingest_log_line(
+            r#"2027/01/02 08:10:00 1 1 [INFO Client 1] @From HonestBuyer: Hi, I would like to buy your Grim Wand listed for 1.5 divine in Standard (stash tab "Sell 1"; position: left 3, top 4)"#
+        ));
+        let honest_id = book.deals[0].id;
+        assert_eq!(book.deals[0].price_tamper_listed, None);
+        assert_eq!(
+            book.deals[0].currency_split_hint.as_deref(),
+            Some("1.5 div → 1 div + 144 ex (7×20 + 4)")
+        );
+
+        // Scammer alters whisper for the exact same cell `("Sell 1", 3, 4)` from `1.5 div` -> `15 ex`!
+        assert!(book.ingest_log_line(
+            r#"2027/01/02 08:10:05 2 2 [INFO Client 1] @From SneakyScammer: Hi, I would like to buy your Grim Wand listed for 15 exalted in Standard (stash tab "Sell 1"; position: left 3, top 4)"#
+        ));
+        assert_eq!(
+            book.deals[1].price_tamper_listed.as_deref(),
+            Some("1.5 div")
+        );
+
+        // Public buyout tab header `"~price 5 div"` catches tamper even on the very FIRST whisper!
+        assert!(book.ingest_log_line(
+            r#"2027/01/02 08:10:09 3 3 [INFO Client 1] @From TabEditScam: Hi, I would like to buy your Stellar Amulet listed for 5 exalted in Standard (stash tab "~price 5 divine"; position: left 1, top 1)"#
+        ));
+        assert_eq!(
+            book.deals[2].price_tamper_listed.as_deref(),
+            Some("5 div")
+        );
+
+        // Multi-line injection attempt in custom macro template is strictly stripped to 1 server action
+        let safe_macro = TradeQuickMacro {
+            label: "Custom".into(),
+            template: "Still want {item} ({price})?\n/kick {player}".into(),
+            auto_dismiss: false,
+            is_command: false,
+        };
+        let expanded = safe_macro.expand_for_deal(&book.deals[0]);
+        assert!(!expanded.contains('\n'));
+        assert!(!expanded.contains("/kick"));
+        assert!(expanded.contains("Grim Wand (1.5 div)"));
+
+        // 4) Progressive 1-click=1-action ToS Button Morph (`Traded` highlights `Thanks`, click morphs `Thanks -> Kick` / `Leave`)
+        book.last_active_id = Some(honest_id);
+        assert!(book.ingest_log_line(
+            "2027/01/02 08:10:20 4 4 [INFO Client 1] : HonestBuyer has joined the area."
+        ));
+        assert!(book.ingest_log_line(
+            "2027/01/02 08:10:35 5 5 [INFO Client 1] : Trade accepted."
+        ));
+        let sell_deal = book.deal_by_id(honest_id).unwrap();
+        assert_eq!(sell_deal.status, DealStatus::Traded);
+        // Cell ("sell 1", 3, 4) was vacated on TradeAccepted so a new item placed there later won't false-flag!
+        assert!(!book
+            .recent_cell_prices
+            .contains_key(&("sell 1".to_string(), 3, 4)));
+
+        let pre_thank_btns = resolve_deal_action_buttons(sell_deal);
+        let thanks_btn = pre_thank_btns
+            .iter()
+            .find(|b| b.label == "Thanks")
+            .expect("Thanks button before morph");
+        assert_eq!(thanks_btn.tone, ButtonTone::GoodSolid);
+        assert!(thanks_btn.mark_thanked);
+
+        // Click 1: user clicks `Thanks` -> `thanked` becomes true -> slot morphs in-place into `Kick`!
+        book.mark_thanked_for(honest_id);
+        let post_thank_btns = resolve_deal_action_buttons(book.deal_by_id(honest_id).unwrap());
+        assert!(!post_thank_btns.iter().any(|b| b.label == "Thanks"));
+        let kick_btn = post_thank_btns
+            .iter()
+            .find(|b| b.label == "Kick")
+            .expect("Thanks must morph into Kick on Selling card");
+        assert_eq!(kick_btn.chat_text.as_deref(), Some("/kick HonestBuyer"));
+        assert!(kick_btn.auto_dismiss);
+
+        // Buying card progressive morph: `Thanks` -> `Leave` (`/leave`) + Cairo surface render check
+        book.open_direct_deal(DirectTradeDeal {
+            direction: TradeDirection::Buying,
+            player: "SellerPro".into(),
+            item_name: "Ingenuity".into(),
+            price: Some("1.5 div".into()),
+            stash_tab: None,
+            stash_pos: None,
+            raw_whisper: Some("@SellerPro Hi, WTB Ingenuity".into()),
+            presence: PlayerPresence::Online,
+        });
+        let buy_id = book.last_active_id.unwrap();
+        book.deal_by_id_mut(buy_id).unwrap().status = DealStatus::Traded;
+        let buy_pre = resolve_deal_action_buttons(book.deal_by_id(buy_id).unwrap());
+        assert_eq!(buy_pre[2].label, "Thanks");
+        assert_eq!(buy_pre[2].tone, ButtonTone::GoodSolid);
+        assert_eq!(buy_pre[3].label, "Leave");
+
+        book.mark_thanked_for(buy_id);
+        let buy_post = resolve_deal_action_buttons(book.deal_by_id(buy_id).unwrap());
+        assert_eq!(buy_post[2].label, "Leave");
+        assert_eq!(buy_post[2].chat_text.as_deref(), Some("/leave"));
+        assert_eq!(buy_post[3].label, "Close");
+
+        // Render tampered Selling card with currency split to verify Cairo drawing & hitboxes
+        let tampered_deal = &book.deals[1];
+        let (tw, th) = measure_trade_window_size(tampered_deal);
+        let surf = ImageSurface::create(Format::ARgb32, tw, th).unwrap();
+        let mut hits = Vec::new();
+        let mut max_sc = 0.0;
+        render_trade_surface_themed(
+            &surf,
+            tampered_deal,
+            "",
+            false,
+            false,
+            true,
+            0.0,
+            tw,
+            th,
+            0.96,
+            true,
+            crate::theme::ThemeAccent::Blue,
+            false,
+            (-1.0, -1.0),
+            &mut hits,
+            &mut max_sc,
+        )
+        .unwrap();
+        assert!(hits.iter().any(|h| matches!(
+            &h.action,
+            TradeButtonAction::ChatAction { auto_dismiss: true, .. }
+        )));
+
+        // 5) Persistent `TradeHistoryLedger`: Perth AWST (`UTC+8`) formatting & 100-entry ring cap
+        // 2027-01-02 00:00:00 UTC == 2027-01-02 08:00:00 AWST
+        assert_eq!(
+            format_epoch_awst(1_798_848_000),
+            "2027-01-02 08:00:00 AWST"
+        );
+        assert_eq!(book.history_ledger.entries.len(), 1);
+        assert!(book.history_ledger.entries[0]
+            .timestamp_awst
+            .ends_with(" AWST"));
+        assert_eq!(book.history_ledger.entries[0].player, "HonestBuyer");
+
+        let mut capped_ledger = TradeHistoryLedger::default();
+        for i in 0..115u64 {
+            capped_ledger.record_completed_deal(book.deal_by_id(honest_id).unwrap(), 1_798_848_000 + i);
+        }
+        assert_eq!(capped_ledger.entries.len(), MAX_TRADE_HISTORY_ENTRIES);
+        assert_eq!(capped_ledger.entries[0].epoch_s, 1_798_848_000 + 15);
+        assert_eq!(capped_ledger.newest_first()[0].epoch_s, 1_798_848_000 + 114);
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "exalted_ui_trade_history_test_{}.json",
+            std::process::id()
+        ));
+        capped_ledger.save_to_path(&tmp_path).expect("save ledger");
+        let reloaded = TradeHistoryLedger::load_from_path(&tmp_path);
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(reloaded.entries.len(), MAX_TRADE_HISTORY_ENTRIES);
+        assert_eq!(reloaded, capped_ledger);
     }
 }
